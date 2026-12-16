@@ -100,6 +100,102 @@ class ReviewAndMetricsTest(unittest.TestCase):
         metrics.plan(questions, answers, self.inventory, self.config, self.root / "plan", archive_index=index, synthetic=True)
         return questions, answers, index
 
+    def test_plan_without_metrics_keeps_verified_cohorts_separate(self):
+        questions, answers, index = self.approve()
+        policy = self.root / "synthetic-policy.json"
+        write_json(policy, {"synthetic_fixture": True})
+        source = {"path": str(policy), "sha256": sha256(policy)}
+        audit = self.root / "synthetic-audit.json"
+        write_json(audit, {
+            "kind": "www_exposure_audit", "exposure_domain": "rgb_qa",
+            "qa_policy": curation.rgb_policy.POLICY, "protocol_source": source,
+            "protocol_sha256": source["sha256"],
+            "buildings": [
+                {"building_id": f"b{i}", "reviewer": "synthetic", "audit_sources": [source],
+                 "cohort": "development" if i == 1 else "evaluation",
+                 "prior_exposure": "used_for_qa_development" if i == 1 else "none_found"}
+                for i in range(8)
+            ],
+        })
+        curation.inventory(self.histories, self.root / "mixed", candidates_path=self.candidates,
+                           exposure_path=audit, qa_policy=curation.rgb_policy.POLICY)
+        for name, modes in (("abc", demo.runner.CONDITIONS), ("c", (diagnostic.C,))):
+            metrics.plan(questions, answers, self.root / "mixed/inventory.json", self.config,
+                         self.root / name, archive_index=index, synthetic=True, conditions=modes)
+        run = self.root / "inference"
+        demo.runner.run(questions, self.config, run, archive_index=index,
+                        pool_factory=demo.SyntheticPool, synthetic=True)
+        plan = self.root / "abc/plan.private.json"
+        metrics.score(questions, answers, run, plan, self.root / "score")
+        report = self.root / "score/metrics.private.json"
+        before = {p: sha256(p) for p in (plan, report, run / "run.json")}
+        for name, path in (("plan-only", None), ("absent", self.root / "missing/metrics.json"), ("full", report)):
+            with self.subTest(name=name):
+                out = self.root / name
+                summary = diagnostic.diagnose(run, out, plan=plan, metrics=path)
+                data = read_json(out / "diagnosis.private.json")
+                self.assertEqual(summary["status"], "completed")
+                self.assertEqual(data["input_sha256"][str(plan)], before[plan])
+                self.assertEqual([(g["cohort"], g["questions"]) for g in data["groups"]],
+                                 [("development", 1), ("evaluation", 4)])
+                self.assertEqual([g["trace"][diagnostic.C]["stages"]["delivered"]["yes"]
+                                  for g in summary["groups"]], [1, 0])
+                if path == report:
+                    self.assertEqual(summary["quality_status"], "available")
+                else:
+                    self.assertEqual(summary["quality_status"], "insufficient_artifacts")
+                    self.assertIn("missing_metrics", summary["reasons"])
+                    self.assertNotIn(str(report), data["input_sha256"])
+                    self.assertNotIn("pairs", data)
+                    self.assertTrue(all(r["correct"] is None for r in data["cases"]))
+        self.assertEqual({p: sha256(p) for p in before}, before)
+        frozen = read_json(plan)
+        first, *rest = frozen["cases"]
+        invalid = {"different_conditions": self.root / "c/plan.private.json"}
+        (self.root / "invalid").mkdir()
+        invalid["different_aggregation"] = self.root / "invalid/aggregation.json"
+        write_json(invalid["different_aggregation"], {
+            **frozen, "aggregation_protocol": {**frozen["aggregation_protocol"], "replicates": 5}})
+        for reason, changes in (
+                ("different_plan_questions", {"question_id": "unplanned"}),
+                ("duplicate_plan_question", {"question_id": rest[0]["question_id"]}),
+                ("different_plan_building", {"building_id": "other"}),
+                ("different_plan_physical_building", {"physical_building_id": "other"}),
+                ("different_identity_split_or_stratum", {"cohort": "unassigned"})):
+            path = self.root / "invalid" / (reason + ".json")
+            write_json(path, {**frozen, "cases": [{**first, **changes}, *rest]})
+            invalid[reason] = path
+        for reason, path in invalid.items():
+            with self.subTest(reason=reason):
+                out = self.root / (reason + "-out")
+                summary = diagnostic.diagnose(run, out, plan=path)
+                data = read_json(out / "diagnosis.private.json")
+                self.assertEqual(summary["status"], "incompatible")
+                self.assertIn(reason, summary["reasons"])
+                self.assertEqual(summary["trace_status"], "available")
+                self.assertEqual(data["input_sha256"][str(path)], sha256(path))
+                self.assertEqual({g["cohort"] for g in data["groups"]}, {"unknown"})
+                self.assertNotIn("pairs", data)
+
+    def test_fragment_cannot_use_scores_without_terminal_manifest(self):
+        questions, answers, index = self.approve()
+        plan = self.root / "plan/plan.private.json"
+        completed = self.root / "inference"
+        demo.runner.run(questions, self.config, completed, archive_index=index,
+                        pool_factory=demo.SyntheticPool, synthetic=True)
+        metrics.score(questions, answers, completed, plan, self.root / "score")
+        fragment = self.root / "fragment"
+        shutil.copytree(completed, fragment, ignore=shutil.ignore_patterns("run.json"))
+        out = self.root / "diagnosis"
+        summary = diagnostic.diagnose(fragment, out, plan=plan, metrics=self.root / "score/metrics.private.json")
+        data = read_json(out / "diagnosis.private.json")
+        self.assertEqual(summary["trace_status"], "partial")
+        self.assertEqual(summary["quality_status"], "insufficient_artifacts")
+        self.assertIn("unverified_plan_freeze_time", summary["reasons"])
+        self.assertEqual({g["cohort"] for g in data["groups"]}, {"unknown"})
+        self.assertTrue(all(r["correct"] is None for r in data["cases"]))
+        self.assertNotIn("pairs", data)
+
     def test_all_reviewed_rgb_plan_preserves_unknown_exposure_and_scores_every_case(self):
         questions, answers, index = self.approve()
         order = ("photos_only", "bounded_agentic_retrieval", "fixed_retrieval")
@@ -530,6 +626,9 @@ class DiagnosisQualityTests(unittest.TestCase):
                 self.assertIn(reason, summary["reasons"])
                 self.assertNotIn("quality", summary["groups"][0])
                 self.assertEqual(summary["trace_status"], "available")
+                data = read_json(out / "diagnosis.private.json")
+                cohort = plan["cases"][0]["cohort"] if label == "metrics" else "unknown"
+                self.assertEqual(data["groups"][0]["cohort"], cohort)
         (self.root / "only").mkdir()
         write_json(self.root / "only/summary.json", report["summaries"])
         result = diagnostic.diagnose(self.root / "only", self.root / "none")

@@ -3,6 +3,9 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +59,8 @@ class ActionDebugTests(unittest.TestCase):
         first, final = selected("evidence", condition=C, evidence_id="a-photo")
         self.assertEqual((first["call_index"], first["record_sent"]), (0, "no"))
         self.assertEqual((final["image"], final["photo_title"], final["cited"]), ("no", "yes", "yes"))
+        case, = selected("cases", condition=C)
+        self.assertEqual((case["archive_presentation"], case["archive_image_presentation"]), ("yes", "no"))
         self.assertEqual(final["document_text"], "not_applicable")
         self.assertTrue(final["omitted_image_assets"])
         self.assertEqual(final["image_omission_reason"], "archive_image_limit")
@@ -72,7 +77,146 @@ class ActionDebugTests(unittest.TestCase):
         self.assertEqual((search["action_call_index"], search["jina_call_indices"]), (0, [1, 2]))
         self.assertEqual(selected("searches", condition=B)[0]["initiator"], "code")
         self.assertEqual(selected("cases", condition=A)[0]["allowed"], "not_applicable")
+        self.assertEqual(selected("cases", condition=A)[0]["archive_presentation"], "not_applicable")
         self.assertNotIn("fixture-archival-question", json.dumps(report["summary"]))
+
+    def test_fragment_recovers_only_linked_calls_without_terminal_status(self):
+        self.run_fixture()
+        fragment = self.root / "fragment"
+        shutil.copytree(self.root / "run", fragment, ignore=shutil.ignore_patterns("run.json"))
+        before = {p: sha256(p) for p in fragment.rglob("*") if p.is_file()}
+        replay = self.root / "replay"
+        script = Path(__file__).resolve().parents[1] / "scripts/2026-11-17-www-action-replay.py"
+        subprocess.run([sys.executable, "-s", "-B", str(script), "--run", str(fragment),
+                        "--out", str(replay)], check=True, stdout=subprocess.DEVNULL)
+        report = self.diagnose("fragment")
+        summary = report["summary"]
+        self.assertEqual((summary["status"], summary["trace_status"]), ("completed", "partial"))
+        self.assertIn("missing_run_manifest", summary["reasons"])
+        self.assertEqual(summary["quality_status"], "insufficient_artifacts")
+        self.assertTrue(report["source"]["fragment"])
+        self.assertIsNone(report["source"]["run_id"])
+        self.assertEqual(report["source"]["status"], "unknown")
+        self.assertNotIn("pairs", report)
+        qwen = [c for c in report["calls"] if c["role"] == "qwen"]
+        self.assertEqual(len(qwen), read_json(replay / "summary.json")["calls"])
+        self.assertEqual((len(qwen), len(report["calls"]) - len(qwen)), (15, 8))
+        self.assertTrue(all(c["call_sha256"] == c["source_call_sha256"] for c in qwen))
+        self.assertEqual({p: sha256(p) for p in fragment.rglob("*") if p.is_file()}, before)
+
+        # A fragment can also omit results, ledgers and entire questions.
+        tiny = self.root / "tiny"
+        qid = "fixture-archival-question"
+        folder = Path("questions") / qid / C
+        (tiny / folder / "calls").mkdir(parents=True)
+        for path in (Path("questions.json"), Path("contract.json"), folder / "calls/000-qwen.json",
+                     folder / "reply-001.json", folder / "calls/003-qwen.json"):
+            shutil.copyfile(fragment / path, tiny / path)
+        partial = self.diagnose("tiny", "tiny-diagnosis")
+        self.assertEqual(partial["summary"]["trace_status"], "partial")
+        self.assertEqual(len(partial["cases"]), 9)
+        self.assertEqual([c["call_index"] for c in partial["calls"]], [0])
+        self.assertIn("unbound_fragment_call", partial["summary"]["reasons"])
+        steps = partial["summary"]["groups"][0]["trace"][C]["stages"]
+        self.assertEqual((steps["accepted"]["yes"], steps["accepted"]["unknown"]), (1, 2))
+        self.assertEqual(steps["started"]["unknown"], 3)
+        for reason in ("request_contract_mismatch", "reply_call_hash_mismatch"):
+            copy = self.root / reason
+            shutil.copytree(tiny, copy)
+            path = copy / folder / "calls/000-qwen.json"
+            call = read_json(path)
+            reply = copy / folder / "reply-001.json"
+            if reason == "request_contract_mismatch":
+                call["request"]["geometry"]["www_contract_sha256"] = "0" * 64
+                write_json(path, call)
+                write_json(reply, {**read_json(reply), "source_call_sha256": sha256(path)})
+            else:
+                path.write_bytes(path.read_bytes() + b"\n")
+            invalid = self.diagnose(reason, reason + "-out")
+            self.assertEqual(invalid["summary"]["status"], "incompatible")
+            self.assertIn(reason, invalid["summary"]["reasons"])
+            self.assertNotIn("calls", invalid)
+
+    def test_fragment_rejects_hash_conflicts_and_requires_linked_replies(self):
+        self.run_fixture(conditions=(C,))
+        source = self.root / "run"
+        folder = Path("questions/fixture-archival-question") / C
+        for reason, path, key in (
+                ("reply_call_hash_mismatch", folder / "reply-001.json", "source_call_sha256"),
+                ("results_contract_mismatch", Path("results.json"), "contract_sha256"),
+                ("call_hash_mismatch", folder / "calls/000-qwen.json", None),
+                ("questions_hash_mismatch", Path("questions.json"), "kind")):
+            with self.subTest(reason=reason):
+                copy = self.root / reason
+                shutil.copytree(source, copy, ignore=shutil.ignore_patterns("run.json"))
+                if key:
+                    write_json(copy / path, {**read_json(copy / path), key: "0" * 64})
+                else:
+                    (copy / path).write_bytes((copy / path).read_bytes() + b"\n")
+                report = self.diagnose(reason, reason + "-out")
+                self.assertEqual(report["summary"]["status"], "incompatible")
+                self.assertIn(reason, report["summary"]["reasons"])
+                self.assertNotIn("calls", report)
+        shutil.copytree(source, self.root / "no-replies",
+                        ignore=shutil.ignore_patterns("run.json", "reply-*.json"))
+        unlinked = self.diagnose("no-replies", "no-replies-out")
+        self.assertEqual(unlinked["summary"]["trace_status"], "insufficient_artifacts")
+        self.assertIn("no_bound_fragment_calls", unlinked["summary"]["reasons"])
+        self.assertNotIn("calls", unlinked)
+
+    def test_corrupt_or_active_manifest_cannot_enable_fragment_mode(self):
+        self.run_fixture(conditions=(C,))
+        for name, reason in (("broken", "invalid_saved_input"), ("active", "nonterminal_run"),
+                             ("incomplete", "invalid_run_manifest")):
+            with self.subTest(name=name):
+                copy = self.root / name
+                shutil.copytree(self.root / "run", copy)
+                path = copy / "run.json"
+                if name == "broken":
+                    path.write_text("{", encoding="utf-8")
+                elif name == "incomplete":
+                    write_json(path, {"kind": "www_task_qa", "status": "completed"})
+                else:
+                    write_json(path, {**read_json(path), "status": "running"})
+                report = self.diagnose(name, name + "-out")
+                self.assertEqual(report["summary"]["status"], "incompatible")
+                self.assertIn(reason, report["summary"]["reasons"])
+                self.assertNotIn("missing_run_manifest", report["summary"]["reasons"])
+                self.assertNotIn("calls", report)
+
+    def test_failed_first_archive_request_leaves_archive_presentation_unknown(self):
+        class FailAfterRetrieve(demo.SyntheticPool):
+            def call(self, role, payload):
+                if role == "qwen":
+                    control = json.loads(payload["messages"][-1]["content"][0]["text"])
+                    if control["archive_state"]["searches_performed"]:
+                        return {"status": "error", "error": "synthetic failure", "usage": {}}
+                return super().call(role, payload)
+
+        self.run_fixture(conditions=(C,), pool_factory=FailAfterRetrieve)
+        report = self.diagnose()
+        qid = "fixture-archival-question"
+        case, = (r for r in report["cases"] if r["question_id"] == qid)
+        self.assertEqual(case["presentation"], "yes")
+        self.assertEqual(case["archive_presentation"], "unknown")
+        self.assertEqual(case["archive_image_presentation"], "unknown")
+        self.assertEqual([(r["call_index"], r["record_sent"]) for r in report["evidence"]
+                          if r["question_id"] == qid and r["origin"] == "archive"],
+                         [(0, "no"), (3, "unknown")])
+
+    def test_disabled_choice_is_not_a_negative_or_an_incomplete_trace(self):
+        self.run_fixture(conditions=(C,), protocol={"max_retrieval_rounds": 0})
+        report = self.diagnose()
+        self.assertEqual(len(report["calls"]), 3)
+        stages = report["summary"]["groups"][0]["trace"][C]["stages"]
+        for step in ("allowed", "proposed", "accepted"):
+            self.assertTrue(all(c[step] == "not_applicable" for c in report["calls"]))
+            self.assertEqual(stages[step], {"yes": 0, "no": 0, "unknown": 0, "not_applicable": 3})
+        self.assertEqual(stages["started"]["no"], 3)
+        self.assertEqual(stages["delivered"]["no"], 3)
+        shutil.copytree(self.root / "run", self.root / "missing", ignore=shutil.ignore_patterns("calls"))
+        missing = self.diagnose("missing", "missing-out")
+        self.assertEqual(missing["summary"]["groups"][0]["trace"][C]["stages"]["proposed"]["unknown"], 3)
 
     def test_rejected_proposal_is_not_a_search_or_an_accepted_action(self):
         class Invalid(demo.SyntheticPool):
@@ -187,6 +331,15 @@ class ActionDebugTests(unittest.TestCase):
                                           "images": sum(b["type"] == "image" for m in payload["messages"] for b in m["content"])}}
                 return super().call(role, payload)
         self.run_fixture(pool_factory=NullQueryPool)
+        stages = self.diagnose()["summary"]["groups"][0]["trace"][C]["stages"]
+        self.assertEqual(stages["proposed"], {"yes": 1, "no": 2, "unknown": 0, "not_applicable": 0})
+        self.assertEqual(stages["accepted"], stages["proposed"])
+        shutil.copytree(self.root / "run", self.root / "partial",
+                        ignore=shutil.ignore_patterns("001-qwen.json", "004-qwen.json"))
+        partial = self.diagnose("partial", "partial-out")
+        observed = partial["summary"]["groups"][0]["trace"][C]["stages"]
+        self.assertEqual(observed["proposed"], {"yes": 1, "no": 0, "unknown": 2, "not_applicable": 0})
+        self.assertEqual(observed["accepted"], observed["proposed"])
         self.assertEqual(digest(runner.SYSTEM), "46b84a65c29c8674fc6dbaa7675fb73580175bf0c93b140c6a2dc5058244d96c")
         for row in read_json(self.root / "run/results.json")["results"]:
             folder = self.root / "run/questions" / row["question_id"] / row["condition"]

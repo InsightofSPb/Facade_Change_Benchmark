@@ -163,8 +163,42 @@ def saved_results(root, read, contract, questions, issues):
     return results
 
 
+def fragment_provenance(root, read, contract, questions):
+    """Cross-check surviving RunStore copies without inventing a run ID or finish state."""
+    snapshot = None
+    if (root / "experiment_contract.json").is_file():
+        experiment = read(root / "experiment_contract.json", public=False)
+        require(experiment["config"] == contract, "experiment_contract_mismatch")
+        snapshot = experiment["source"]
+    if (root / "source_snapshot.json").is_file():
+        source = read(root / "source_snapshot.json", public=False)
+        require(snapshot is None or source == snapshot, "different_source_snapshot")
+        snapshot = source
+    if snapshot is not None:
+        require(digest(snapshot["files"]) == snapshot["source_sha256"], "snapshot_hash_mismatch")
+        for name, expected in contract.get("implementation_sha256", {}).items():
+            path = ("facade_change/" + name[3:] if name.startswith("../")
+                    else "facade_change/agentic/" + name)
+            if path in snapshot["files"]:
+                require(snapshot["files"][path] == expected, "implementation_hash_mismatch")
+    for folder in (root / "questions").glob("*/*"):
+        if folder.is_dir():
+            require(folder.parent.name in questions and folder.name in contract["conditions"],
+                    "unplanned_trace_directory")
+
+
 def saved_inference(root, fingerprints, issues):
-    record = run_record(root, "www_task_qa", fingerprints, issues)
+    manifest = root / "run.json"
+    try:
+        manifest.lstat()
+    except FileNotFoundError:
+        record = {}
+        issues.append({"reason": "missing_run_manifest", "path": str(manifest)})
+    else:
+        require(manifest.is_file() and not manifest.is_symlink(), "invalid_run_manifest")
+        record = run_record(root, "www_task_qa", fingerprints, issues)
+        require(record.get("run_id") and record.get("started_utc")
+                and isinstance(record.get("artifact_sha256"), dict), "invalid_run_manifest")
     hashes = record.get("artifact_sha256", {})
 
     def read(path, expected=None, *, public=True):
@@ -182,6 +216,8 @@ def saved_inference(root, fingerprints, issues):
             require(read(root / name, public=False) == contract, "run_config_mismatch")
     links = (read(root / "input_hashes.json", public=False)
              if (root / "input_hashes.json").is_file() else {})
+    if not record and not links:
+        issues.append({"reason": "missing_inference_input_hashes"})
     if links:
         require(contract["questions_sha256"] in links.values(), "input_questions_hash_mismatch")
         if contract.get("archive_index_sha256"):
@@ -192,13 +228,17 @@ def saved_inference(root, fingerprints, issues):
     if fingerprints.add(path) != frozen:
         # The runner serializes a copy. Only a byte-bound original can explain
         # a noncanonical JSON encoding; never substitute a semantic hash.
+        # A fragment lacks the manifest hash for that serialized copy.
+        require(record, "questions_hash_mismatch")
         source = linked_path(links, frozen, "questions")
         require(qa.read_bound(source, fingerprints, frozen) == read(path), "questions_mismatch")
     questions = by_question(runner.public_questions(path)["questions"], "question")
     if not questions:
         raise Missing("no_questions")
+    if not record:
+        fragment_provenance(root, read, contract, questions)
     results = saved_results(root, read, contract, questions, issues)
-    return SimpleNamespace(root=root, record=record, read=read, contract=contract, links=links,
+    return SimpleNamespace(root=root, record=record, fragment=not record, read=read, contract=contract, links=links,
                            questions=questions, results=results, fingerprints=fingerprints, issues=issues)
 
 
@@ -229,12 +269,24 @@ def preparation(run, q):
     folder = run.root / "questions" / q["question_id"]
     path = folder / "preparation.json"
     local = unique(q["observations"], lambda r: r["observation_id"], "observation")
-    if not path.is_file():
+    prepared = None
+    if path.is_file():
+        prepared = run.read(path)
+        require(isinstance(prepared, dict), "invalid_preparation")
+    selected = prepared["selected_observations"] if prepared is not None else []
+    for key, observation in local.items():
+        for kind in ("rgb", "support"):
+            source = Path(observation[kind + "_path"])
+            if source.is_file():
+                check_file(source, observation[kind + "_sha256"], run.fingerprints,
+                           "local_observation_hash_mismatch")
+            elif prepared is None or key in selected:
+                run.issues.append({"question_id": q["question_id"], "reason": "local_bytes_unavailable",
+                                   "observation_id": key, "component": kind})
+    if prepared is None:
         run.issues.append({"question_id": q["question_id"], "reason": "missing_preparation"})
         return {}
-    prepared = run.read(path)
     require(prepared["question"] == q, "preparation_question_mismatch")
-    selected = prepared["selected_observations"]
     omitted = [r["observation_id"] for r in prepared["omitted_observations"]]
     require(set(selected + omitted) == set(local) and len(selected + omitted) == len(local)
             and len(selected) <= run.contract["protocol"]["max_local_images"],
@@ -246,15 +298,6 @@ def preparation(run, q):
     require(prepared["compared_observations"] == [
         next(k for k in selected if local[k]["date"] == date) for date in (dates[0], dates[-1])],
         "compared_observations_mismatch")
-    for key in local:
-        for kind in ("rgb", "support"):
-            source = Path(local[key][kind + "_path"])
-            if source.is_file():
-                check_file(source, local[key][kind + "_sha256"], run.fingerprints,
-                           "local_observation_hash_mismatch")
-            elif key in selected:
-                run.issues.append({"question_id": q["question_id"], "reason": "local_bytes_unavailable",
-                                   "observation_id": key, "component": kind})
     support = folder / "common_support.npy"
     if support.is_file():
         check_file(support, prepared["common_support_sha256"], run.fingerprints, "support_hash_mismatch")
@@ -308,7 +351,8 @@ def private_document(path, kind, run_kind, run):
     return doc, record.get("config", {})
 
 
-def checked_quality(run, plan_path, report_path, launch):
+def checked_plan(run, plan_path, launch):
+    """Validate frozen membership before looking at any scored rows."""
     plan, config = private_document(plan_path, "www_cohort_plan", "www_cohort_freeze", run)
     contract = run.contract
     require(plan["execution_contract"]["conditions"] == contract["conditions"], "different_conditions")
@@ -316,6 +360,19 @@ def checked_quality(run, plan_path, report_path, launch):
             "different_archive_index")
     require(plan["execution_contract"] == contract, "different_execution_contract")
     require(plan["questions_sha256"] == contract["questions_sha256"], "different_questions")
+    protocol = plan.get("aggregation_protocol", evaluation.AGGREGATION)
+    require(type(protocol.get("seed")) is int and protocol["seed"] >= 0
+            and protocol == {**evaluation.AGGREGATION, "seed": protocol["seed"]}, "different_aggregation")
+    declared = by_question(plan["cases"], "plan_question")
+    require(declared.keys() == run.questions.keys(), "different_plan_questions")
+    for qid, member in declared.items():
+        building = run.questions[qid]["building_id"]
+        require(member["building_id"] == building, "different_plan_building")
+        if run.identities:
+            require(member.get("physical_building_id", building) == run.identities.physical(building),
+                    "different_plan_physical_building")
+    sources = plan["input_sha256"]
+    check_links(sources, run.fingerprints, run.issues, "plan")
     archive = run.archive
     if contract["archive_index_sha256"]:
         archive = archive or frozen_archive(run, plan["input_sha256"])
@@ -330,56 +387,23 @@ def checked_quality(run, plan_path, report_path, launch):
     if config:
         require(config == {**bindings, "inventory_sha256": plan["inventory_sha256"],
                            "execution_contract_sha256": digest(contract)}, "plan_config_mismatch")
-    report, config = private_document(report_path, "www_metrics", "www_offline_metrics", run)
-    scored = unique(report["cases"], lambda r: (r["question_id"], r["condition"]), "score_case")
-    expected = {(q, c) for q in run.questions for c in contract["conditions"]}
-    require(not set(scored) - expected, "different_score_cohort_or_conditions")
-    if expected - set(scored):
-        raise Missing("missing_score_cases")
-    if config:
-        require(Path(config["inference_run"]).resolve() == run.root, "different_inference_run")
-        require(config["plan_sha256"] == sha256(plan_path)
-                and fields(config, *bindings) == bindings, "score_plan_mismatch")
-    links = report["input_sha256"]
-    sources = plan["input_sha256"]
-    for path in (plan_path, run.root / "run.json", run.root / "contract.json",
-                 run.root / "questions.json", run.root / "results.json"):
-        if path.is_file():
-            require(links.get(str(path)) == run.fingerprints.files[str(path)], "score_binding_mismatch")
-    if not (run.root / "results.json").is_file():
-        for qid, mode in run.results:
-            path = run.root / "questions" / qid / mode / "result.json"
-            require(links.get(str(path)) == run.fingerprints.files[str(path)], "unbound_result")
-    check_links(sources, run.fingerprints, run.issues, "plan")
-    check_links(links, run.fingerprints, run.issues, "score")
-    questions = linked_path(sources, plan["questions_sha256"], "questions")
-    answers = linked_path(sources, plan["answers_sha256"], "answers")
-    require(links.get(str(questions)) == plan["questions_sha256"]
-            and links.get(str(answers)) == plan["answers_sha256"], "different_score_export")
     if launch and launch.is_file():
         original = qa.read_bound(launch, run.fingerprints)
         check_links(original, run.fingerprints, run.issues, "launch")
-        for path in (questions, answers):
-            require(original.get(str(path)) == sources[str(path)], "different_launch_export")
+        for expected in bindings.values():
+            path = linked_path(sources, expected, "export")
+            require(original.get(str(path)) == expected, "different_launch_export")
         require(plan["inventory_sha256"] in original.values(), "different_launch_inventory")
         if archive:
             require(archive.index["corpus_sha256"] in original.values(), "different_launch_corpus")
+    if run.fragment:
+        raise Missing("unverified_plan_freeze_time")
+    questions = linked_path(sources, plan["questions_sha256"], "questions")
+    answers = linked_path(sources, plan["answers_sha256"], "answers")
     public, labels = evaluation.evaluation.approved_cohort(questions, answers, run.fingerprints)
     members, cohort, identities = evaluation.checked_cohort(
         questions, answers, public, labels, plan, run.record, contract, run.fingerprints)
     require(cohort == run.questions, "different_public_questions")
-    require(report.get("identity_source") == identities.source
-            and report["synthetic_fixture"] == contract["synthetic_fixture"]
-            and report["cohort_scope"] == plan["cohort_scope"], "different_score_protocol")
-    if "frozen_exposure" in report:
-        exposure = by_question(report["frozen_exposure"], "frozen_exposure")
-        require(exposure == {qid: fields(m, "question_id", "cohort", "qa_exposure_status",
-                                        "evaluation_eligible") for qid, m in members.items()},
-                "different_frozen_exposure")
-    protocol = plan.get("aggregation_protocol", evaluation.AGGREGATION)
-    require(report.get("aggregation_protocol", evaluation.AGGREGATION) == protocol
-            and protocol == {**evaluation.AGGREGATION, "seed": protocol["seed"]}
-            and type(protocol["seed"]) is int and protocol["seed"] >= 0, "different_aggregation")
     inventory = qa.read_bound(linked_path(sources, plan["inventory_sha256"], "inventory"),
                               run.fingerprints, plan["inventory_sha256"])
     require(inventory.get("identity_source") == identities.source, "different_inventory_identity")
@@ -387,14 +411,53 @@ def checked_quality(run, plan_path, report_path, launch):
     for qid, q in cohort.items():
         member = members[qid]
         view = views[q["building_id"], q["view_id"]]
-        require(member["building_id"] == q["building_id"] and view["split"] == q["split"]
-                and view["cohort"] == member["cohort"] and view["eligible"]
+        require(view["split"] == q["split"] and view["cohort"] == member["cohort"] and view["eligible"]
                 and member["archival_stratum"] == labels[qid]["archival_stratum"]
                 and not identities.pending(q["building_id"]), "different_identity_split_or_stratum")
+    run.archive = archive
+    return SimpleNamespace(plan=plan, path=plan_path, members=members, labels=labels,
+                           questions=questions, answers=answers)
+
+
+def checked_quality(run, frozen, report_path):
+    plan, members, labels = frozen.plan, frozen.members, frozen.labels
+    contract = run.contract
+    report, config = private_document(report_path, "www_metrics", "www_offline_metrics", run)
+    scored = unique(report["cases"], lambda r: (r["question_id"], r["condition"]), "score_case")
+    expected = {(q, c) for q in run.questions for c in contract["conditions"]}
+    require(not set(scored) - expected, "different_score_cohort_or_conditions")
+    if expected - set(scored):
+        raise Missing("missing_score_cases")
+    if config:
+        bindings = fields(plan, "questions_sha256", "answers_sha256")
+        require(Path(config["inference_run"]).resolve() == run.root, "different_inference_run")
+        require(config["plan_sha256"] == sha256(frozen.path)
+                and fields(config, *bindings) == bindings, "score_plan_mismatch")
+    links = report["input_sha256"]
+    for path in (frozen.path, run.root / "run.json", run.root / "contract.json",
+                 run.root / "questions.json", run.root / "results.json"):
+        if path.is_file():
+            require(links.get(str(path)) == run.fingerprints.files[str(path)], "score_binding_mismatch")
+    if not (run.root / "results.json").is_file():
+        for qid, mode in run.results:
+            path = run.root / "questions" / qid / mode / "result.json"
+            require(links.get(str(path)) == run.fingerprints.files[str(path)], "unbound_result")
+    check_links(links, run.fingerprints, run.issues, "score")
+    require(links.get(str(frozen.questions)) == plan["questions_sha256"]
+            and links.get(str(frozen.answers)) == plan["answers_sha256"], "different_score_export")
+    require(report.get("identity_source") == run.identities.source
+            and report["synthetic_fixture"] == contract["synthetic_fixture"]
+            and report["cohort_scope"] == plan["cohort_scope"], "different_score_protocol")
+    if "frozen_exposure" in report:
+        exposure = by_question(report["frozen_exposure"], "frozen_exposure")
+        require(exposure == {qid: fields(m, "question_id", "cohort", "qa_exposure_status",
+                                        "evaluation_eligible") for qid, m in members.items()},
+                "different_frozen_exposure")
+    require(report.get("aggregation_protocol", evaluation.AGGREGATION)
+            == plan.get("aggregation_protocol", evaluation.AGGREGATION), "different_aggregation")
     for (qid, mode), row in sorted(scored.items()):
         matched_case(run, qid, mode, labels[qid], members[qid], row)
-    run.archive = archive
-    return scored, labels, plan
+    return scored
 
 
 def contrasts(rows, contract, protocol):
@@ -507,6 +570,14 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
         if not source or not reply.get("source_call_sha256"):
             run.issues.append({**key, "reason": "unbound_legacy_reply", "path": str(path)})
             continue
+        if run.fragment:
+            recorded = Path(reply["source_call"])
+            if len(recorded.parts) >= 4:
+                require(recorded.parts[-4:] == (q["question_id"], mode, "calls", source),
+                        "reply_directory_mismatch")
+            if source in entries and "sha256" in entries[source]:
+                require(entries[source]["sha256"] == reply["source_call_sha256"],
+                        "reply_call_hash_mismatch")
         require(source not in replies and source.endswith("-qwen.json"), "duplicate_or_non_qwen_reply")
         replies[source] = (int(path.stem.split("-")[1]), reply)
         if source not in paths:
@@ -535,8 +606,8 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
                "status": response.get("status"), "cache_hit": response.get("cache_hit"),
                "retries": response.get("usage", {}).get("retries"),
                "attempts": [a.get("status") for a in response.get("usage", {}).get("attempts", [])]}
-        rows.append(row)
         if role == "jina":
+            rows.append(row)
             embedded.append((index, digest(fields(call, "request", "response"))))
             continue
         geometry = request.get("geometry", {})
@@ -557,6 +628,10 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
         if expected:
             require(digest(blocks[0]["content"][0]["text"]) == expected, "different_system_prompt")
         selected = run.prepared[q["question_id"]].get("selected_observations")
+        if run.fragment:
+            local = {o["observation_id"]: o["rgb_path"] for o in q["observations"]}
+            require(all(local.get(b["evidence_id"]) == b["path"] for b in blocks[1]["content"]
+                        if b["type"] == "image"), "different_local_request")
         if selected:
             shown_local = [b["evidence_id"] for b in blocks[1]["content"] if b["type"] == "image"]
             require(shown_local == selected, "different_local_request")
@@ -577,6 +652,10 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
             run.issues.append({**key, "reason": "missing_reply", "call_index": index})
         row.update(qwen_number=ordinal or (number if entries else None),
                    **qwen_action(call, reply, control, mode))
+        if run.fragment and (not reply or "www_contract_sha256" not in geometry):
+            run.issues.append({**key, "reason": "unbound_fragment_call", "call_index": index})
+            continue
+        rows.append(row)
         metadata, images = request_blocks(blocks)
         if selected:
             local = {o["observation_id"] for o in q["observations"]}
@@ -675,6 +754,7 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
     q = run.questions[qid]
     local = {r["observation_id"]: r for r in q["observations"]}
     known = set((label or {}).get("supporting_evidence_ids", []))
+    archive_ids = set(names) | set(available)
     names = names | set(exposed) | known | set(citations or [])
     for metadata, images, _ in requests.values():
         names.update(metadata)
@@ -707,7 +787,10 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
         support = YES if name in known else UNKNOWN
         if not is_local and (label or {}).get("known_support_exhaustive"):
             support = state(name in known)
-        base = {**key, "evidence_id": name, "origin": record.get("origin"),
+        origin = "local_photo" if is_local else "archive" if name in archive_ids else record.get("origin")
+        if record:
+            require(record["origin"] == origin, "exposure_origin_mismatch")
+        base = {**key, "evidence_id": name,
                 "record_type": kind, "shape": record.get("shape", record.get("frame", {}).get("shape")),
                 "coordinate_system": record.get("coordinate_system", "observation_native" if path else None),
                 "image_sha256": image_hash, "image_bytes_verified": state(verified) if path else NA,
@@ -722,9 +805,9 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
             meta = metadata.get(name, {})
             if name in images and record:
                 require(images[name] == path, "requested_image_mismatch")
-            if meta and record:
-                require(meta["origin"] == record["origin"], "requested_origin_mismatch")
-                if is_local:
+            if meta and origin:
+                require(meta["origin"] == origin, "requested_origin_mismatch")
+                if is_local and record:
                     require(meta["date"] == record["date"] and meta["region_id"] == q["region_id"],
                             "requested_photo_mismatch")
             excerpt = meta.get("source_excerpt")
@@ -734,7 +817,8 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
                 require(excerpt == prefix, "requested_excerpt_mismatch")
                 header = "\n".join(source[k] for k in ("title", "publisher") if source.get(k))
                 body = bool(excerpt[len(header):].strip())
-            yield {**base, "call_index": index, "request_ok": state(ok) if index is not None else UNKNOWN,
+            yield {**base, "origin": origin or meta.get("origin"), "call_index": index,
+                   "request_ok": state(ok) if index is not None else UNKNOWN,
                    "metadata": state(name in metadata) if ok else UNKNOWN,
                    "record_sent": state(name in metadata or name in images) if ok else UNKNOWN,
                    "image_block": state(name in images) if index is not None else UNKNOWN,
@@ -749,7 +833,9 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
 def any_stage(values, complete):
     if YES in values:
         return YES
-    return NO if complete and UNKNOWN not in values else UNKNOWN
+    if not complete or UNKNOWN in values:
+        return UNKNOWN
+    return NA if values and all(value == NA for value in values) else NO
 
 
 def trace_case(run, q, mode, label, available):
@@ -799,13 +885,23 @@ def trace_case(run, q, mode, label, available):
         if available:
             require(available[hit["evidence_id"]]["eligible"] == hit["eligible"],
                     "search_eligibility_mismatch")
+    if run.fragment:
+        # A Jina payload has no question or contract of its own. Require a
+        # bound Qwen request in this case and a match in the saved tool log.
+        linked = {i for r in rounds for i in r["jina_call_indices"]} if requests else set()
+        kept = [c for c in calls if c["role"] == "qwen" or c["call_index"] in linked]
+        if len(kept) != len(calls):
+            run.issues.append({**key, "reason": "unbound_fragment_jina"})
+            calls = kept
+        if not requests:
+            rounds, hits, count = [], [], None
     answer = saved.get("answer") or {}
     citations = answer.get("citations")
     evidence = list(evidence_rows(run, key, requests, exposure.get("evidence", {}),
                                   {name for r in rounds for name in r["returned_ids"]},
                                   citations, label, available))
     qwen = [c for c in calls if c["role"] == "qwen"]
-    complete = bool(qwen) and len(qwen) == ledger.get("qwen_requests", len(qwen))
+    complete = bool(qwen) and len(qwen) == ledger.get("qwen_requests")
     if not complete:
         run.issues.append({**key, "reason": "incomplete_qwen_trace"})
     stages = dict.fromkeys(STEPS, NA)
@@ -815,6 +911,15 @@ def trace_case(run, q, mode, label, available):
     if mode != A:
         stages["started"] = YES if rounds else state(count)
         stages["delivered"] = any_stage([r["delivered"] for r in rounds], count == len(rounds))
+    archived = [e for e in evidence if e["origin"] == "archive"]
+
+    def archive_stage(field):
+        if mode == A:
+            return NA
+        # A failed request cannot confirm either presence or absence.
+        covered = complete and all(ok for _, _, ok in requests.values())
+        return any_stage([e[field] for e in archived], covered)
+
     case = {**key, "status": status, "reused": reused, "qwen_calls_logged": len(qwen),
             "calls_complete": complete, "search_configured": NA if mode == A else state(
                 bool(run.contract.get("archive_index_sha256"))),
@@ -823,6 +928,8 @@ def trace_case(run, q, mode, label, available):
             "original_searches": count if reused else None, "retrieval_logs": len(rounds),
             "resumed_from": saved.get("resumed_from") or costs.get("resumed_from"),
             "presentation": any_stage([e["record_sent"] for e in evidence], complete),
+            "archive_presentation": archive_stage("record_sent"),
+            "archive_image_presentation": archive_stage("image"),
             "costs": measured}
     return case, calls, rounds, hits, evidence
 
@@ -880,21 +987,33 @@ def analyze(run, plan_path, report_path, launch, tables):
         run.issues.append({"reason": "frozen_identity_unavailable"})
     run.archive = frozen_archive(run, run.links)
     run.prepared = {qid: preparation(run, q) for qid, q in sorted(run.questions.items())}
-    scored, labels, plan = {}, {}, {}
+    scored, labels, plan, members = {}, {}, {}, {}
     quality = "insufficient_artifacts"
     for name, path in (("plan", plan_path), ("metrics", report_path)):
         if path is None or not path.is_file():
             run.issues.append({"scope": "quality", "reason": "missing_" + name})
-    if plan_path and report_path and plan_path.is_file() and report_path.is_file():
+    if plan_path and plan_path.is_file():
         try:
-            scored, labels, plan = checked_quality(run, plan_path, report_path, launch)
-            quality = "available"
+            frozen = checked_plan(run, plan_path, launch)
+            plan, members = frozen.plan, frozen.members
+            if report_path and report_path.is_file():
+                scored = checked_quality(run, frozen, report_path)
+                labels = frozen.labels
+                quality = "available"
         except INPUT_ERRORS as exc:
             quality = describe_error(run.issues, exc, scope="quality")
 
+    if run.fragment and report_path and report_path.is_file():
+        # Surviving score digests can contradict the trace, never certify a terminal run.
+        try:
+            report, _ = private_document(report_path, "www_metrics", "www_offline_metrics", run)
+            check_links(report["input_sha256"], run.fingerprints, run.issues, "score")
+        except Missing as exc:
+            describe_error(run.issues, exc, scope="quality")
+
     versions = defaultdict(list)
     for qid, q in sorted(run.questions.items()):
-        member = scored.get((qid, contract["conditions"][0]), {})
+        member = members.get(qid, {})
         version = (member.get("cohort", UNKNOWN), q["split"], q["task_mode"], q["knowledge_cutoff"])
         versions[version].append(qid)
     groups = []
@@ -935,11 +1054,12 @@ def analyze(run, plan_path, report_path, launch, tables):
                 try:
                     case, calls, rounds, hits, evidence = trace_case(run, q, mode, labels.get(qid), available)
                 except INPUT_ERRORS as exc:
-                    if isinstance(exc, Conflict) and "hash_mismatch" in str(exc):
+                    if run.fragment or (isinstance(exc, Conflict) and "hash_mismatch" in str(exc)):
                         raise
                     describe_error(run.issues, exc, scope="trace", **key)
                     incompatible_trace = True
-                    row["presentation"] = UNKNOWN
+                    row.update(presentation=UNKNOWN, archive_presentation=UNKNOWN,
+                               archive_image_presentation=UNKNOWN)
                     continue
                 traces.append(case)
                 row.update({k: v for k, v in case.items() if k not in ("costs", "status")})
@@ -960,12 +1080,14 @@ def analyze(run, plan_path, report_path, launch, tables):
             group_summary["pairs"] = [{k: v for k, v in pair.items()
                                        if k not in {"buildings", "cell_ids", "missing_ids"}} for pair in pairs]
             tables["pairs"].extend({"group": group, **pair} for pair in pairs)
+    if run.fragment and not any(c["role"] == "qwen" for c in tables["calls"]):
+        raise Missing("no_bound_fragment_calls")
     trace = "available"
     if incompatible_trace:
         trace = "incompatible"
     elif not tables["calls"] and not tables["searches"]:
         trace = "insufficient_artifacts"
-    elif (any(not row["calls_complete"] for row in tables["cases"])
+    elif (run.fragment or any(not row["calls_complete"] for row in tables["cases"])
           or any(i["reason"] in {"missing_reply", "unbound_legacy_reply", "missing_retrieval_log",
                                  "unbound_jina_call", "missing_call"} for i in run.issues)):
         trace = "partial"
@@ -974,7 +1096,8 @@ def analyze(run, plan_path, report_path, launch, tables):
         status = "incompatible"
     elif quality == trace == "insufficient_artifacts":
         status = "insufficient_artifacts"
-    tables["source"] = {"run_id": run.record.get("run_id"), "status": run.record["status"],
+    tables["source"] = {"run_id": run.record.get("run_id"), "status": run.record.get("status", UNKNOWN),
+                        "fragment": run.fragment,
                         "git_commit": run.record.get("environment", {}).get("git_commit"),
                         "execution_contract_sha256": digest(contract),
                         "config_sha256": digest(contract.get("config")),
@@ -1002,7 +1125,7 @@ def diagnose(run_path, out, *, plan=None, metrics=None):
     metrics = Path(metrics).expanduser().resolve() if metrics else None
     launch = None
     sources = [base, root.resolve(), *(p.parent for p in (plan, metrics) if p)]
-    if plan and metrics and root.name == "inference" and plan.parent.parent == root.parent:
+    if plan and root.name == "inference" and plan.parent.parent == root.parent:
         launch = root.parent / "inputs/2026-11-17-launch-inputs.private.json"
         if launch.is_file():
             sources.append(root.parent)
