@@ -1,4 +1,4 @@
-"""S1 single-frame CPU checks. No worker, dataset, model or checkpoint loader."""
+"""S1 CPU checks and the explicit, isolated one-image comparison."""
 from __future__ import annotations
 
 import importlib
@@ -8,9 +8,10 @@ import time
 import numpy as np
 
 from facade_change.methods.dinov2 import _source_provenance
-from facade_change.segmentation.data import rasterize_annotations
+from facade_change.segmentation.data import PreparedData, rasterize_annotations
 from facade_change.semantic_training import audit_semantic_leakage
 from . import semantic_adapters as adapters
+from . import semantic_remote as remote
 from . import semantic_report as report
 from . import semantic_worker as worker
 from .robustness_common import atomic_json, digest, read_json, sha256
@@ -21,6 +22,13 @@ from .semantic_geometry import regions, semantic_prediction, stitch
 
 VERSION = '2026-12-16-s1-check-v2'
 DINO = 'dino_semantic'
+DINO_PROCESSING = {
+    'features': 'last_four_normalized_intermediate_patch_maps',
+    'prediction': 'independent sigmoid probabilities; fixed threshold 0.5',
+    'input_preparation': ('ImageNet normalization; bottom/right reflect padding to 14 '
+                          '(replicate for tiny dimensions)'),
+    'output_preparation': 'bilinear logits to padded RGB grid, then remove padding',
+}
 SCORES = {
     DINO: 'independent_sigmoid',
     'stock_maskclip': 'vocabulary_softmax_uncalibrated',
@@ -94,15 +102,8 @@ def _dino_origin(checked, confidence):
             size and stride and stride > size):
         raise ValueError('Invalid crop_size/crop_stride')
     same = None
-    processing = ('features', 'input_preparation', 'output_preparation', 'prediction')
-    if size and stride and all(model.get(k) for k in processing):
-        same = (confidence == .5
-                and model['features'] == 'last_four_normalized_intermediate_patch_maps'
-                and model['prediction'] == 'independent sigmoid probabilities; fixed threshold 0.5'
-                and model['input_preparation'] == (
-                    'ImageNet normalization; bottom/right reflect padding to 14 '
-                    '(replicate for tiny dimensions)')
-                and model['output_preparation'] == 'bilinear logits to padded RGB grid, then remove padding')
+    if size and stride and all(model.get(k) for k in DINO_PROCESSING):
+        same = confidence == .5 and all(model[k] == v for k, v in DINO_PROCESSING.items())
     return dict(training_status=run['status'], model=model, categories=categories,
                 category_to_channel=mapping, ontology_sha256=digest([categories, mapping]),
                 class_names=[c['name'] for c in categories], **spatial,
@@ -111,7 +112,7 @@ def _dino_origin(checked, confidence):
                 dataset_sha256=config.get('dataset_provenance', {}).get('sha256'))
 
 
-def _inspect(spec, kind, config, variants, vocabulary_key):
+def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
     """Keep the original preflight evidence even if further S1 checks fail."""
     result = dict(status='unavailable', reason=None, weights_loaded=False,
                   compatible=None, worker_packages_checked=False, features=None,
@@ -133,7 +134,7 @@ def _inspect(spec, kind, config, variants, vocabulary_key):
         for field in required[kind]:
             if not isinstance(spec.get(field), str) or not spec[field].strip():
                 raise ValueError(f'Missing local path: {field}')
-        checked = adapters.preflight(spec)
+        checked = (resolve or adapters.preflight)(spec)
         result['preflight'] = checked
         if not checked['ok']:
             # resolve(strict=True) may name only the first absent ancestor.
@@ -539,3 +540,306 @@ def synthetic_check(out, cache, config, run):
         metrics.extend(dict(context, unit_id=unit_id, **row) for row in rows)
     report._write_csv(out / 'per_unit.csv', metrics)
     atomic_json(out / 'metrics.json', report.aggregate_metrics(metrics))
+
+
+# Only these standalone entries in a generated semantic config are eligible.
+COMPARISON = (
+    ('S1.0', 'dino_semantic', DINO),
+    ('S1.5', 'lposs_stock', 'stock_lposs'),
+    ('S1.7', 'sam3', 'sam3'),
+)
+WORKER_OPTIONS = {
+    DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
+           'crop_size', 'crop_stride'},
+    'stock_lposs': {'source_root', 'model_config', 'clip_checkpoint', 'dino_source_root',
+                    'dino_checkpoint', 'cache_home', 'graph', 'softmax_scale', 'trust_checkpoint'},
+    'sam3': {'checkpoint', 'source_root', 'bpe_path', 'precision', 'confidence_threshold',
+             'mask_threshold', 'trust_checkpoint'},
+}
+
+
+def _selected_frame(selection, cache, run):
+    split, requested = selection['split'], selection['image_id']
+    if split not in ('train', 'val') or not requested:
+        raise ValueError('Select one TRAIN or VAL image ID')
+    data = PreparedData(selection['dataset'], splits=(split,))
+    run['dataset_provenance'] = data.metadata
+    matches = [key for key in data.image_ids(split) if str(key) == requested]
+    if len(matches) != 1:
+        raise ValueError(f'Expected exactly one image ID {requested!r} in {split}')
+    image_id, = matches
+    image = data.images[image_id]
+    mapping = data.metadata['category_to_channel']
+    categories = report._ontology(data.categories, mapping)
+    rgb, packed, opaque = data.load_image(image_id)
+    worker.validate_rgb(rgb)
+    report._grid(packed, opaque, len(categories))
+    if packed.shape != rgb.shape[:2]:
+        raise ValueError('Expected labels and opacity on the original RGB grid')
+    support = opaque.copy()
+    if selection['valid_mask'] is not None:
+        path = Path(selection['valid_mask']).expanduser().resolve(strict=True)
+        run['validity_mask'] = dict(path=str(path), sha256=sha256(path))
+        mask = np.load(path, allow_pickle=False)
+        if (not isinstance(mask, np.ndarray) or mask.dtype != bool or mask.shape != support.shape
+                or sha256(path) != run['validity_mask']['sha256']):
+            raise ValueError('Expected a stable boolean validity mask on the native RGB grid')
+        support &= mask
+    known = support & (packed != 0)
+    frame = dict(rgb=rgb, opaque=opaque, packed=packed, support=support, valid=known)
+    hashes = {key: hash_array(value) for key, value in frame.items()}
+    ontology = digest([categories, mapping])
+    spec = dict(stage='s1_frame', arrays=hashes, ontology_sha256=ontology,
+                split=split, image_id=image_id, dataset=data.metadata['sha256'])
+    source = cache.put(spec, frame, dict(image=image, categories=categories,
+                                         category_to_channel=mapping))
+    run.update(cache_root=str(cache.root), input_cache_key=source['cache_key'],
+               image=image, rgb_sha256=hashes['rgb'], ontology_sha256=ontology,
+               categories=categories, category_to_channel=mapping,
+               grid=dict(shape=list(known.shape), coordinates='native RGB, no EXIF rotation',
+                         pixels=known.size, known_pixels=int(known.sum()),
+                         known_sha256=hashes['valid']))
+    return frame
+
+
+def _training_crops(checked):
+    """Use only the training index bound by the recipe, or explicit local geometry."""
+    cfg = checked['config']
+    training = read_json(checked['files']['config.json']['path'])
+    provenance = training.get('dataset_provenance', {})
+    dataset = provenance.get('paths', {}).get('dataset') or training.get('dataset')
+    checked['crop_sources'] = dict(crop_size='explicit', crop_stride='explicit')
+    if dataset and Path(dataset).is_file():
+        if sha256(dataset) != provenance.get('sha256', {}).get('dataset'):
+            raise ValueError('Training dataset geometry hash mismatch')
+        index = read_json(dataset)
+        stride = index.get('crop_stride', index.get('stride'))
+        for key, value in (('crop_size', index['crop_size']), ('crop_stride', stride)):
+            if value is not None:
+                if cfg.get(key, value) != value:
+                    raise ValueError(f'{key} conflicts with the training dataset')
+                cfg[key] = value
+                checked['crop_sources'][key] = str(dataset)
+    if any(cfg.get(key) is None for key in ('crop_size', 'crop_stride')):
+        raise ValueError('Need bound training geometry or explicit crop_size and crop_stride')
+
+
+def _resolve_worker(spec):
+    """Resolve local assets in the designated interpreter, never pass evaluator options."""
+    kind = spec['kind']
+    allowed = WORKER_OPTIONS[kind] | {'kind', 'device', 'worker_python', 'worker_timeout'}
+    unknown = set(spec) - allowed - {'name', 'description', 'variants', 'confidence'}
+    if unknown:
+        raise ValueError(f'Unexpected segmenter options: {sorted(unknown)}')
+    options = {key: spec[key] for key in allowed if key in spec}
+    if kind == 'sam3' and options.get('source_root') and not options.get('bpe_path'):
+        root = Path(options['source_root']).expanduser().resolve(strict=True)
+        options['bpe_path'] = str(root / 'sam3/assets/bpe_simple_vocab_16e6.txt.gz')
+    checked = remote.preflight_remote(options)
+    if checked['ok'] and kind == DINO:
+        _training_crops(checked)
+    return checked
+
+
+def _project_head(rows, categories):
+    """Bind native channels to prepared bits before any predictor sees the RGB."""
+    by_name = {c['name']: (index, c['id']) for index, c in enumerate(categories)}
+    head = []
+    for channel, row in enumerate(rows):
+        name = row['name']
+        if name not in by_name:
+            raise ValueError(f'No exact prepared category for {name!r}')
+        bit, category_id = by_name[name]
+        for key in ('id', 'category_id'):
+            if key in row and (type(row[key]) is not int or row[key] != category_id):
+                raise ValueError(f'Conflicting {key}/name for {name!r}')
+        head.append(dict(name=name, category_id=category_id, channel=channel,
+                         prepared_channel=bit))
+    return head
+
+
+def _compare_preflight(config, categories, variants, vocabulary_key):
+    checks = {}
+    for plan, name, kind in COMPARISON:
+        check = dict(plan=plan, kind=kind, status='unavailable')
+        checks[name] = check
+        try:
+            spec = config['segmenters'].get(name)
+            if not isinstance(spec, dict) or spec.get('kind') != kind:
+                raise ValueError(f'Require segmenters.{name} with kind={kind}')
+            variant = 'fixed' if kind == DINO else 'domain'
+            if variant not in variants(spec):
+                raise ValueError(f'{name} does not declare {variant} mode')
+            spec = dict(spec, variants=[variant])
+            spec.setdefault('device', config.get('device', 'cpu' if kind == DINO else 'cuda:0'))
+            if kind == DINO:
+                spec.setdefault('confidence', .5)
+            check.update(_inspect(spec, kind, config, variants, vocabulary_key,
+                                  resolve=_resolve_worker))
+            if check['status'] != 'resources_checked':
+                continue
+            if kind == DINO:
+                origin = check['origin']
+                for key, expected in DINO_PROCESSING.items():
+                    if origin['model'].get(key) != expected:
+                        raise ValueError(f'Unverified training preprocessing: {key}')
+                rows, vocabulary = origin['categories'], []
+                rule = 'independent sigmoid >= confidence'
+                spatial = dict(protocol=origin['spatial_protocol'], crop_size=origin['crop_size'],
+                               crop_stride=origin['crop_stride'])
+            else:
+                if kind == 'sam3' and not check['bpe_checked']:
+                    raise ValueError('Missing local SAM3 bpe_path')
+                rows = config['vocabularies']['domain']
+                vocabulary = adapters._vocabulary(rows)
+                rule = ('softmax argmax and score >= confidence' if kind == 'stock_lposs'
+                        else 'independent score > 0 and score >= confidence')
+                spatial = dict(protocol='whole native image, no external crop or stitching')
+            check.update(head=_project_head(rows, categories), vocabulary=vocabulary,
+                         variant=variant, decision_rule=rule, spatial_protocol=spatial)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as error:
+            check.update(status='unavailable', reason=f'{type(error).__name__}: {error}')
+    return checks
+
+
+def _native_prediction(pool, check, rgb, run):
+    """The predictor receives exactly one RGB, frozen adapter settings and fixed text."""
+    checked = check['preflight']
+    bound = adapters.asset_fingerprint(checked)
+    options = dict(checked['config'], s1_assets_sha256=bound)
+    try:
+        native = pool.predict(options, check['vocabulary'], rgb.copy())
+        run['inference_performed'] = True
+    finally:
+        pool.release()
+
+    shape = rgb.shape[:2]
+    worker.validate_prediction(native, shape)
+    metadata = native['metadata']
+    if adapters.asset_fingerprint(metadata['provenance']) != bound:
+        raise ValueError('Worker model/source provenance differs from preflight')
+    if native['score_kind'] != check['score_kind']:
+        raise ValueError('Unexpected native score_kind')
+    names = [c['name'] for c in check['head']]
+    if native['class_names'] != names or metadata.get('class_names', names) != names:
+        raise ValueError('Native class order differs from the declared head or vocabulary')
+    if check['kind'] == DINO:
+        origin = check['origin']
+        for field in ('categories', 'category_to_channel', 'crop_size', 'crop_stride'):
+            if metadata[field] != origin[field]:
+                raise ValueError(f'Worker {field} differs from training declaration')
+        # The shared scorer also describes a temporal delta that was never run.
+        pair_fields = {'semantic_delta', 'uncertainty', 'uncertainty_gating', 'support_policy',
+                       'export_probabilities', 'output_kind'}
+        metadata = {k: v for k, v in metadata.items() if k not in pair_fields}
+        metadata.update(method=DINO, score=native['score_kind'])
+    elif 'prompt_texts' in metadata:
+        texts = [text for row in check['vocabulary'] for text in row['prompts']]
+        if metadata['prompt_texts'] != texts:
+            raise ValueError('Worker prompts differ from the frozen vocabulary')
+    extras = native.get('extra_arrays', {})
+    covered = native.get('covered', extras.get('covered'))
+    if covered is None:
+        covered = np.ones(shape, bool)
+    if not isinstance(covered, np.ndarray) or covered.dtype != bool or covered.shape != shape:
+        raise ValueError('Expected boolean prediction coverage on the native RGB grid')
+    scores, predicted, _ = semantic_prediction(native, check['vocabulary'], check['variant'],
+                                               check['confidence'])
+    predicted[:, ~covered] = False
+    if check['kind'] == 'sam3':
+        predicted &= scores > 0
+    arrays = dict(scores=scores, predictions=predicted, covered=covered)
+    arrays.update({worker.EXTRA_PREFIX + key: value for key, value in extras.items()})
+    return arrays, dict(method_metadata=metadata, class_names=names,
+                        init_seconds=metadata.get('init_seconds'),
+                        elapsed_seconds=native['elapsed_seconds'],
+                        request_elapsed_seconds=native.get('request_elapsed_seconds'),
+                        peak_memory_bytes=metadata.get('peak_memory_bytes'))
+
+
+def _save_native(check, arrays, metadata, cache, run):
+    # Native exports do not depend on GT or on which other models are available.
+    spec = dict(stage='segmentation_native', schema='S1-002', code=run['source_sha256'],
+                rgb=run['rgb_sha256'], model=check['preflight'],
+                vocabulary=check['vocabulary'], score_kind=check['score_kind'],
+                decision_rule=check['decision_rule'], confidence=check['confidence'])
+    return cache.put(spec, arrays, metadata)
+
+
+def compare_frame(out, cache, run, event, variants, vocabulary_key):
+    config = run['config']
+    frame = _selected_frame(config['selection'], cache, run)
+    known = frame['valid']
+    checks = _compare_preflight(config, run['categories'], variants, vocabulary_key)
+    blocked = {name: c['reason'] for name, c in checks.items()
+               if c['status'] != 'resources_checked'}
+    atomic_json(out / 'preflight.json', dict(segmenters=checks, blocked=blocked))
+    event('preflight', blocked=blocked)
+    if sha256(run['input_config']['path']) != run['input_config']['sha256']:
+        raise ValueError('Input config changed during preflight')
+
+    pool = remote.SemanticPool(log_dir=out / 'logs')
+    coverage, metrics, supported = [], [], []
+    run.update(units=[], comparison_complete=False)
+    for name, check in checks.items():
+        context = dict(run_id=run['run_id'], plan=check['plan'], segmenter=name,
+                       image_id=run['image']['image_id'], split=run['image']['split'])
+        result = dict(context, status='blocked', reason=blocked.get(name))
+        coverage.append(result)
+        if name in blocked:
+            continue
+        event('method_started', segmenter=name)
+        started = time.monotonic()
+        try:
+            arrays, meta = _native_prediction(pool, check, frame['rgb'], run)
+        except Exception as error:
+            result.update(status='failed', reason=f'{type(error).__name__}: {error}',
+                          wall_seconds=time.monotonic() - started)
+            event('method_failed', segmenter=name, reason=result['reason'])
+            continue
+        if hash_array(frame['rgb']) != run['rgb_sha256']:
+            raise ValueError('Source RGB changed during inference')
+        native = _save_native(check, arrays, meta, cache, run)
+        rows = report.segmentation_metrics(
+            arrays['scores'], arrays['predictions'], meta['class_names'],
+            frame['packed'], known, run['categories'], run['category_to_channel'])
+        supported.append({r['class_id'] for r in rows if r['status'] == 'evaluated'})
+        covered = arrays['covered']
+        result.update(status='completed', covered_pixels=int(covered.sum()),
+                      uncovered_pixels=int((~covered).sum()), known_pixels=int(known.sum()),
+                      uncovered_known_pixels=int((known & ~covered).sum()),
+                      init_seconds=meta['init_seconds'], elapsed_seconds=meta['elapsed_seconds'],
+                      request_elapsed_seconds=meta['request_elapsed_seconds'],
+                      peak_memory_bytes=meta['peak_memory_bytes'],
+                      wall_seconds=time.monotonic() - started)
+        key = native['cache_key']
+        unit_id = digest([run['input_cache_key'], key, native['artifact_sha256']])
+        unit = dict(result, unit_id=unit_id, cache_key=key,
+                    cache_artifact=str(cache.root / native['artifact_path']),
+                    artifact_sha256=native['artifact_sha256'],
+                    input_cache_key=run['input_cache_key'],
+                    rgb_sha256=run['rgb_sha256'], head=check['head'], variant=check['variant'],
+                    vocabulary=check['vocabulary'], score_kind=check['score_kind'],
+                    decision_rule=check['decision_rule'], confidence=check['confidence'],
+                    spatial_protocol=check['spatial_protocol'], metrics=rows)
+        atomic_json(out / 'units' / (unit_id + '.json'), unit)
+        run['units'].append(unit_id)
+        run['records'] += 1
+        metrics.extend(dict(context, unit_id=unit_id, **row) for row in rows)
+        event('method_completed', segmenter=name, unit_id=unit_id, cache_key=key)
+        del arrays
+
+    common = sorted(set.intersection(*supported)) if len(supported) >= 2 else []
+    for row in metrics:
+        row['comparable'] = row['class_id'] in common
+    run['comparison_complete'] = bool(common) and len(supported) == len(checks)
+    report._write_csv(out / 'coverage.csv', coverage)
+    report._write_csv(out / 'per_unit.csv', metrics)
+    atomic_json(out / 'metrics.json', dict(comparison_complete=run['comparison_complete'],
+                                           common_class_ids=common, methods=coverage,
+                                           classes=metrics))
+    if run['comparison_complete']:
+        return 'completed', 0
+    run['reason'] = {r['segmenter']: r['reason'] for r in coverage if r['reason']} or (
+        'No common evaluable classes')
+    return 'incomplete', 1 if any(r['status'] == 'failed' for r in coverage) else 2

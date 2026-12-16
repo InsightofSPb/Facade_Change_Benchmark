@@ -624,17 +624,17 @@ class SingleFrameCommandTests(unittest.TestCase):
         self.assertEqual([r['same_as_s1_1'] for r in rows if r['plan'] == 'S1.0'], [None])
         self.assertNotIn('yoloe', adapters.KINDS)
 
-    def test_head_provenance_alias_processing_and_changed_bytes(self):
-        root = self.root
+    @staticmethod
+    def write_head(root, categories, **extra):
         source = root / 'source'
         (source / 'dinov2').mkdir(parents=True)
         for path in ('hubconf.py', 'dinov2/__init__.py'):
             (source / path).write_text('raise AssertionError("no imports")')
         for path in ('best.pth', 'base.bin'):
             (root / path).write_bytes(path.encode())
-        cfg = s1.synthetic_config()
-        training = dict(categories=cfg['categories'], category_to_channel=cfg['category_to_channel'],
-                        checkpoint=str(root / 'base.bin'), source_root=str(source))
+        mapping = [dict(category_id=c['id'], channel=i) for i, c in enumerate(categories)]
+        training = dict(categories=categories, category_to_channel=mapping,
+                        checkpoint=str(root / 'base.bin'), source_root=str(source), **extra)
         model = dict(head='BatchNorm2d + Conv2d(kernel_size=1)', num_classes=2,
                      backbone='dinov2_vits14', backbone_frozen=True,
                      features='last_four_normalized_intermediate_patch_maps',
@@ -649,6 +649,10 @@ class SingleFrameCommandTests(unittest.TestCase):
         artifacts = {p: sha256(root / p) for p in ('best.pth', 'summary.json', 'config.json')}
         atomic_json(root / 'run.json', dict(config=training, model=model, kind='dino_semantic_training',
                                             status='completed_smoke', artifact_sha256=artifacts))
+
+    def test_head_provenance_alias_processing_and_changed_bytes(self):
+        root = self.root
+        self.write_head(root, s1.synthetic_config()['categories'])
         spec = dict(kind='semantic_dino', confidence=.5, training_run=str(root), crop_size=12, crop_stride=8)
         config = root / 'semantic.json'
         atomic_json(config, dict(segmenters=dict(baseline=spec), change_methods=dict(semantic_dino={})))
@@ -760,6 +764,286 @@ class SingleFrameCommandTests(unittest.TestCase):
         self.assertEqual(result['segmenters']['old']['class_names'], list(adapters.LEGACY_CLASSES))
         self.assertEqual([row['status'] for row in result['availability'] if row['plan'] == 'S1.6'],
                          ['not_implemented'])
+
+
+class FrameComparisonTests(unittest.TestCase):
+    """Prepared native frame through the CLI, substituting only inference."""
+
+    def write_split(self, split):
+        root = self.root
+        row = dict(image_id=2, split=split, building_id='a', view_id='front',
+                   width=7, height=4, image_path='frame.png', metadata_status='reviewed',
+                   sha256=sha256(root / 'frame.png'))
+        atomic_json(root / 'manifest.json', dict(images=[row]))
+        atomic_json(root / 'split.json', dict(building_assignments={'a': split}))
+        crops = [dict(row, width=4, crop_id=str(x), image_sha256=row['sha256'],
+                      x=x, y=0, pad_right=0, pad_bottom=0) for x in (0, 3)]
+        (root / 'crops.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in crops))
+
+    def setUp(self):
+        from PIL import Image
+        from scripts.real_eval.semantic_config import STOCK_REQUIRED_FILES
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        categories = [dict(id=17, name='ELEMENT'), dict(id=42, name='DEFECT'),
+                      dict(id=57, name='OTHER')]
+        rgba = np.zeros((4, 7, 4), np.uint8)
+        rgba[..., 3] = 255
+        rgba[0, 0, 3] = 0
+        rgba[1, 3:5, 0] = 255  # TP on tile seam, FP next to it.
+        rgba[0, 0, 0] = rgba[3, 5, 0] = rgba[1, 6, 0] = 255  # Ignored.
+        self.rgb = rgba[..., :3].copy()
+        Image.fromarray(rgba).save(root / 'frame.png')
+        valid = np.ones((4, 7), bool)
+        valid[3, 5] = False
+        np.save(root / 'valid.npy', valid)
+        self.write_split('val')
+        annotations = [
+            dict(id=1, image_id=2, category_id=17, segmentation=[[0, 0, 6, 0, 6, 4, 0, 4]]),
+            dict(id=2, image_id=2, category_id=42, segmentation=[[3, 1, 4, 1, 4, 2, 3, 2]]),
+            dict(id=3, image_id=2, category_id=42, segmentation=[[1, 2, 2, 2, 2, 3, 1, 3]])]
+        self.coco = dict(categories=categories[::-1], images=[dict(id=2, width=7, height=4)],
+                         annotations=annotations)
+        atomic_json(root / 'coco.json', self.coco)
+        dataset = root / 'dataset.json'
+        atomic_json(dataset, dict(kind='semantic_crop_index', crop_size=4, stride=3,
+                                  source_coco='coco.json', manifest='manifest.json',
+                                  split='split.json', crops='crops.jsonl'))
+        # Training head and text vocabulary each have their own order.
+        training = root / 'training'
+        provenance = dict(paths=dict(dataset=str(dataset)), sha256=dict(dataset=sha256(dataset)))
+        SingleFrameCommandTests.write_head(training, categories[1::-1],
+                                           dataset_provenance=provenance)
+        for name in (*STOCK_REQUIRED_FILES, 'configs/stock_lposs.yaml', 'clip.bin', 'dino.pth',
+                     'dino/hubconf.py', 'sam3/model_builder.py',
+                     'sam3/model/sam3_image_processor.py', 'sam.pt', 'bpe.gz'):
+            path = root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b'fixture only')
+        methods = dict(
+            dino_semantic=dict(kind='dino_semantic', training_run=str(training), device='cpu'),
+            lposs_stock=dict(kind='stock_lposs', source_root=str(root), device='cpu',
+                             clip_checkpoint=str(root / 'clip.bin'),
+                             dino_source_root=str(root / 'dino'),
+                             dino_checkpoint=str(root / 'dino.pth'), confidence=0),
+            sam3=dict(kind='sam3', source_root=str(root), checkpoint=str(root / 'sam.pt'),
+                      bpe_path=str(root / 'bpe.gz'), device='cpu', confidence=0))
+        vocabulary = [dict(name=c['name'], prompts=[c['name'].lower()]) for c in categories[::-1]]
+        self.config = dict(segmenters=methods, vocabularies=dict(domain=vocabulary),
+                           change_methods=dict(semantic_dino={}), prepared='never-open')
+        self.calls = []
+
+    def predict(self, pool, config, vocabulary, rgb):
+        kind = config['kind']
+        self.calls.append((kind, vocabulary, hash_array(rgb)))
+        metadata = dict(provenance=adapters.preflight(config))
+        hit = (rgb[..., 0] == 255).astype(np.float32)
+        ones = np.ones_like(hit)
+        extras = {}
+        if kind == 'dino_semantic':
+            training = read_json(self.root / 'training/config.json')
+            metadata.update(categories=training['categories'], crop_size=config['crop_size'],
+                            crop_stride=config['crop_stride'],
+                            category_to_channel=training['category_to_channel'])
+            names = [c['name'] for c in training['categories']]
+            scores = np.stack([hit, ones])
+            parts = []
+            for x in (0, 3):
+                tile = scores[:, :, x:x + 4]
+                parts.append(((x, 0, x + 4, 4), tile, tile > .5))
+            scores, _, extras['covered'] = s1.stitch(parts, hit.shape, channels=2)
+        else:
+            names = [v['name'] for v in vocabulary]
+            if kind == 'stock_lposs':
+                scores = np.stack([ones - 1, hit, 1 - hit])
+                covered = np.ones(hit.shape, bool)
+                covered[1, 3] = False
+                scores[:, ~covered] = 0
+                extras = dict(raw_scores=scores * 2, covered=covered)
+            else:
+                # Supported but no detections, even for the positive GT classes.
+                scores = np.zeros((3, *hit.shape), np.float32)
+                extras = dict(instance_masks=np.empty((0, *hit.shape), bool))
+        return dict(class_names=names, scores=scores, score_kind=s1.SCORES[kind],
+                    metadata=metadata, extra_arrays=extras, elapsed_seconds=.01)
+
+    def compare(self, name, *, split='val', image_id=2, code=0, predict=None):
+        out = self.root / name
+        config = self.root / 'semantic.json'
+        atomic_json(config, self.config)
+        args = ['s1-compare', '--config', str(config),
+                '--dataset', str(self.root / 'dataset.json'),
+                '--split', split, '--image-id', str(image_id), '--out', str(out),
+                '--valid-mask', str(self.root / 'valid.npy')]
+        with patch.object(routes.SemanticPool, 'predict', autospec=True,
+                          side_effect=predict or self.predict), \
+                patch.object(routes.SemanticPool, 'release') as release, \
+                patch.object(routes, 'Runner', side_effect=AssertionError), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            result = routes.main(args)
+        self.assertEqual(result, code, errors.getvalue())
+        run = read_json(out / 'run.json')
+        self.assertEqual(run['task'], 'S1-002')
+        self.assertEqual(run['config_revision'], digest(read_json(out / 'resolved_config.json')))
+        for path, checksum in run['artifact_sha256'].items():
+            self.assertEqual(sha256(out / path), checksum)
+        return run, release.call_count
+
+    def test_native_comparison_and_counterfactual_labels(self):
+        run, released = self.compare('first')
+        self.assertEqual((run['status'], run['records'], released), ('completed', 3, 3))
+        self.assertEqual([x[0] for x in self.calls], ['dino_semantic', 'stock_lposs', 'sam3'])
+        self.assertFalse(self.calls[0][1])
+        self.assertEqual(self.calls[1][1], self.calls[2][1])
+        self.assertEqual({x[2] for x in self.calls}, {hash_array(self.rgb)})
+        first = self.root / 'first'
+        report = read_json(first / 'metrics.json')
+        self.assertEqual(report['common_class_ids'], [17, 42])
+        self.assertEqual(run['grid']['shape'], [4, 7])
+        self.assertEqual(run['grid']['known_pixels'], 22)
+        self.assertEqual(report['methods'][1]['uncovered_known_pixels'], 1)
+        cache = Cache(first / 'cache')
+
+        def arrays(key):
+            entry = read_json(cache.root / 'records' / (key + '.json'))
+            return cache.get(entry['spec'])[0]
+
+        source = arrays(run['input_cache_key'])
+        np.testing.assert_array_equal(source['rgb'], self.rgb)
+        self.assertTrue(source['valid'][2, 1])  # black defect
+        self.assertFalse(source['valid'][:, 6].any())  # unknown
+        units = [read_json(first / 'units' / (key + '.json')) for key in run['units']]
+        dino, stock, sam = [arrays(u['cache_key']) for u in units]
+        self.assertEqual(dino['predictions'].shape, (2, 4, 7))
+        self.assertTrue(dino['predictions'][:, 1, 3].all())
+        self.assertFalse(stock['predictions'][:, 1, 3].any())
+        self.assertIn('extra__raw_scores', stock)
+        self.assertFalse(sam['predictions'].any())
+        self.assertEqual([h['category_id'] for h in units[1]['head']], [57, 42, 17])
+        element, defect, missing = units[0]['metrics']
+        self.assertEqual(element['tp'], 22)
+        self.assertEqual([defect[k] for k in ('tp', 'fp', 'fn', 'f1', 'iou')],
+                         [1, 1, 1, .5, 1 / 3])
+        self.assertEqual((missing['status'], missing['f1']), ('unsupported_class', None))
+        for unit in units[1:]:
+            defect = unit['metrics'][1]
+            self.assertEqual((defect['fn'], defect['valid_pixels']), (2, 22))
+
+        self.coco['annotations'].pop()
+        atomic_json(self.root / 'coco.json', self.coco)
+        other, _ = self.compare('second')
+        self.assertEqual(self.calls[:3], self.calls[3:])
+        self.assertNotEqual(run['input_cache_key'], other['input_cache_key'])
+        for unit, key in zip(units, other['units']):
+            changed = read_json(self.root / 'second/units' / (key + '.json'))
+            self.assertEqual(unit['cache_key'], changed['cache_key'])
+            self.assertEqual(unit['artifact_sha256'], changed['artifact_sha256'])
+            self.assertEqual(changed['metrics'][1]['fn'], unit['metrics'][1]['fn'] - 1)
+
+    def test_selection_before_rgb_or_worker(self):
+        with patch.object(PreparedData, 'load_image') as load, \
+                patch.object(s1.remote, 'preflight_remote') as preflight:
+            self.assertRaises(SystemExit, self.compare, 'test', split='test')
+            for name, split, image_id in [('wrong', 'train', 2), ('absent', 'val', 5)]:
+                run, calls = self.compare(name, split=split, image_id=image_id, code=1)
+                self.assertEqual((run['status'], calls), ('failed', 0))
+            load.assert_not_called()
+            preflight.assert_not_called()
+
+    def test_train_without_extra_mask_through_isolated_worker(self):
+        # Exercise the actual init, asset binding, RGB archive and close protocol.
+        # Only the constructor in the test child is replaced. No weight loader runs.
+        script = """
+import numpy as np
+from scripts.real_eval import semantic_adapters as adapters, semantic_worker as worker
+
+class EmptyQueries:
+    def __init__(self, config, vocabulary):
+        self.names = [row['name'] for row in vocabulary]
+        self.metadata = dict(class_names=self.names)
+
+    def predict(self, rgb):
+        return dict(class_names=self.names, score_kind='max_instance_score_times_mask_probability',
+                    scores=np.zeros((len(self.names), *rgb.shape[:2]), np.float32))
+
+    def close(self):
+        pass
+
+adapters._SAM3Segmenter = EmptyQueries
+worker.main()
+"""
+        launch = s1.remote._worker_launch
+
+        def fixture_worker(config):
+            exe, root, env, _ = launch(config)
+            return exe, root, env, [str(exe), '-s', '-B', '-u', '-c', script]
+
+        self.write_split('train')
+        self.config['segmenters'] = {'sam3': self.config['segmenters']['sam3']}
+        config, out = self.root / 'semantic.json', self.root / 'train'
+        atomic_json(config, self.config)
+        args = ['s1-compare', '--config', str(config),
+                '--dataset', str(self.root / 'dataset.json'),
+                '--split', 'train', '--image-id', '2', '--out', str(out)]
+        with patch.object(s1.remote, '_worker_launch', fixture_worker), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(routes.main(args), 2)
+            run = read_json(out / 'run.json')
+            self.assertEqual(routes.main(args), 2)
+        self.assertEqual(read_json(out / 'run.json'), run)
+        self.assertEqual((run['status'], run['records']), ('incomplete', 1), run['reason'])
+        self.assertEqual(run['grid']['known_pixels'], 23)
+        unit = read_json(out / 'units' / (run['units'][0] + '.json'))
+        self.assertEqual((unit['segmenter'], unit['metrics'][1]['fn']), ('sam3', 2))
+        self.assertGreaterEqual(unit['init_seconds'], 0)
+
+    def test_blocked_and_failed_methods_leave_other_results_intact(self):
+        self.config['segmenters']['dino_semantic']['training_run'] = str(self.root / 'missing')
+        self.config['segmenters']['lposs_stock']['clip_checkpoint'] = str(self.root / 'absent.bin')
+        run, calls = self.compare('partial', code=2)
+        self.assertEqual((run['status'], calls, run['records']), ('incomplete', 1, 1))
+        self.assertEqual(self.calls[0][0], 'sam3')
+        self.assertIn('training_run', run['reason']['dino_semantic'])
+        self.assertIn('absent.bin', run['reason']['lposs_stock'])
+
+    def test_bad_geometry_and_load_failure_do_not_prevent_sam(self):
+        self.config['segmenters']['dino_semantic']['crop_stride'] = 1
+
+        def broken_stock(pool, config, vocabulary, rgb):
+            if config['kind'] == 'stock_lposs':
+                raise RuntimeError('incompatible weights')
+            return self.predict(pool, config, vocabulary, rgb)
+
+        run, calls = self.compare('load-error', code=1, predict=broken_stock)
+        self.assertEqual((run['status'], run['records'], calls), ('incomplete', 1, 2))
+        self.assertIn('crop_stride', run['reason']['dino_semantic'])
+        self.assertIn('incompatible weights', run['reason']['lposs_stock'])
+        self.assertEqual(self.calls[0][0], 'sam3')
+
+    def test_changed_asset_rejected_before_loading(self):
+        spec = self.config['segmenters']['sam3']
+        checked = s1.remote.preflight_remote(spec)
+        bound = adapters.asset_fingerprint(checked)
+        (self.root / 'sam.pt').write_bytes(b'changed')
+        with patch.object(adapters, '_SAM3Segmenter') as constructor:
+            with self.assertRaisesRegex(ValueError, 'changed after preflight'):
+                adapters.make_segmenter(dict(spec, s1_assets_sha256=bound), VOCAB)
+            constructor.assert_not_called()
+
+    def test_conflicting_identity_and_unexpected_worker_order(self):
+        self.config['vocabularies']['domain'][0]['category_id'] = 17
+
+        def swapped(*args):
+            result = self.predict(*args)
+            result['class_names'].reverse()
+            return result
+
+        run, calls = self.compare('conflict', code=1, predict=swapped)
+        self.assertEqual((run['records'], calls), (0, 1))
+        self.assertIn('class order', run['reason']['dino_semantic'])
+        self.assertIn('Conflicting', run['reason']['sam3'])
 
 
 if __name__ == "__main__":
