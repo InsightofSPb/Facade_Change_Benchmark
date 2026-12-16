@@ -395,6 +395,7 @@ class ControlRunTests(unittest.TestCase):
             for source in (result, summary, record):
                 self.assertEqual(source["status"], status)
             self.assertEqual(final["event_type"], status)
+            self.assertEqual((result.get("reason"), summary.get("reason")), (reason, reason))
             self.assertEqual((record["reason"], final["reason"]), (reason, reason))
             self.assertEqual(summary["diagnostics"], result["diagnostics"])
             return {row["method"]: row for row in result["diagnostics"]

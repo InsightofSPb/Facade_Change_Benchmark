@@ -655,11 +655,12 @@ def controls(out_path, *, synthetic, passport=None):
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=peak if sys.platform == "darwin" else peak * 1024)
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
+        if incomplete:
+            summary["reason"] = "incomplete_control_coverage"
         atomic_json(out / "summary.json", summary)
         artifacts = {str(p.relative_to(out)): sha256(p) for p in sorted(out.rglob("*"))
                      if p.is_file() and p.name not in ("run.json", "events.jsonl", ".run.lock")}
-        store.finish(status, cost=cost, artifact_sha256=artifacts,
-                     reason="incomplete_control_coverage" if incomplete else None)
+        store.finish(status, cost=cost, artifact_sha256=artifacts, reason=summary.get("reason"))
         return summary
     except BaseException as exc:
         store.finish("interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
