@@ -1,6 +1,7 @@
 """CPU integration tests: no model loading, GT isolation, persistence and resume."""
 import contextlib
 import copy
+import importlib
 import io
 import tempfile
 import unittest
@@ -9,8 +10,13 @@ from unittest.mock import patch
 
 import numpy as np
 
+from facade_change.augmentations import apply_nuisance
+from facade_change.methods.registry import make_method
+from scripts.real_eval import real_robustness
+from scripts.real_eval import robustness_prepare as prep
 from scripts.real_eval import robustness_run as runner
 from scripts.real_eval.robustness_common import atomic_json, atomic_npz, read_json, sha256
+from tests.test_real_robustness_prepare import tree_hashes
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -299,6 +305,141 @@ class RobustnessRunTests(unittest.TestCase):
         row = next(row for row in summary["results"] if row["hypothesis"] == "H0" and row["condition"] == "exposure")
         with np.load(self.out / row["artifact_path"], allow_pickle=False) as arrays:
             np.testing.assert_allclose(arrays["scores"][arrays["support"]], 25/255, rtol=1e-6)
+
+
+class ControlRunTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_cli_modes_and_read_only_preflight(self):
+        root = self.root
+        adapter = importlib.import_module("scripts.real_eval.2026-12-16_x1_pair")
+        passport = adapter.write_fixture(root / "assets")
+        args = ["controls", "--out", str(root / "out")]
+        for extra in ([], ["--synthetic", "--preflight"], ["--preflight"],
+                      ["--synthetic", "--passport", str(passport)]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                real_robustness.main([*args, *extra])
+            self.assertEqual(exc.exception.code, 2)
+        original = tree_hashes(passport.parent)
+        with patch("facade_change.methods.registry.make_method", side_effect=AssertionError):
+            real_robustness.main([*args, "--preflight", "--passport", str(passport)])
+        self.assertEqual(original, tree_hashes(passport.parent))
+        self.assertFalse((root / "out/maps").exists())
+        summary = read_json(root / "out/summary.json")
+        self.assertTrue(summary["no_model_inference"])
+        self.assertFalse(summary["x1"]["real_run_ready"])
+        self.assertIn("visibility", summary["x1"]["unknown_fields"])
+        self.assertNotIn("per_pair", summary)
+        (passport.parent / "a.png").write_bytes(b"corrupted")
+        with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            runner.controls(root / "failed", synthetic=False, passport=passport)
+        self.assertEqual(read_json(root / "failed/run.json")["status"], "failed")
+        self.assertFalse((root / "failed/summary.json").exists())
+
+    def test_preflight_rechecks_fingerprints_before_success(self):
+        adapter = importlib.import_module("scripts.real_eval.2026-12-16_x1_pair")
+        passport = adapter.write_fixture(self.root / "assets")
+        original = adapter.read_pair
+
+        def mutate_after_read(path, fingerprints):
+            output = original(path, fingerprints)
+            with path.open("a") as stream:
+                stream.write(" ")
+            return output
+
+        out = self.root / "check"
+        with patch.object(adapter, "read_pair", mutate_after_read), self.assertRaisesRegex(ValueError, "changed"):
+            runner.controls(out, synthetic=False, passport=passport)
+        self.assertEqual(read_json(out / "run.json")["status"], "failed")
+        self.assertFalse((out / "summary.json").exists())
+
+    def test_fresh_late_rgb_only_no_wrap_or_gt_motion(self):
+        _, pair = next((m, p) for m, p in prep.synthetic_pairs(42) if m["pair_id"] == "fixture-train-H1")
+        before = copy.deepcopy(pair)
+        a, b = pair["reference_opaque"], pair["source_opaque"]
+        for spec in prep.CONTROL_SPECS:
+            arrays, params = prep.control_arrays(pair, spec)
+            np.testing.assert_array_equal(arrays["reference"], pair["reference"])
+            np.testing.assert_array_equal(arrays["target"], pair["target"])
+            np.testing.assert_array_equal(arrays["known"], pair["known"])
+            np.testing.assert_array_equal(arrays["labels"] != 255,
+                                          arrays["support"] & arrays["true_visibility"] & pair["known"])
+            if spec["kind"] == "shift_x":
+                dx = spec["dx"]
+                self.assertFalse(arrays["source"][:, :dx].any())
+                self.assertFalse(arrays["support"][:, :dx].any())
+                width = b.shape[1] - dx
+                np.testing.assert_array_equal(arrays["source"][:, dx:], pair["source"][:, :width])
+                np.testing.assert_array_equal(arrays["support"][:, dx:], a[:, dx:] & b[:, :width])
+            else:
+                expected = apply_nuisance(pair["source"], a & b, spec)
+                np.testing.assert_array_equal(arrays["source"], expected["rgb"])
+                np.testing.assert_array_equal(arrays["support"], a & b)
+                for key in ("true_visibility", "actual_change_mask", "nuisance_mask", "alpha"):
+                    np.testing.assert_array_equal(arrays[key], expected[key])
+                self.assertEqual(params, expected["parameters"])
+        for key in pair:
+            np.testing.assert_array_equal(pair[key], before[key])
+
+    def test_two_runs_preserve_inputs_and_reproduce_scores_and_history(self):
+        first, second = self.root / "one", self.root / "two"
+        a = runner.controls(first, synthetic=True)
+        before = tree_hashes(first)
+        b = runner.controls(second, synthetic=True)
+        for key in ("per_pair", "diagnostics", "calibration", "aggregate", "history"):
+            self.assertEqual(a[key], b[key])
+        self.assertEqual(len(a["per_pair"]), 40)
+        self.assertNotEqual(a["run_id"], b["run_id"])
+        self.assertEqual(a["cost"]["scope"], "synthetic")
+        record = read_json(first / "run.json")
+        self.assertEqual(record["kind"], "real_robustness_controls")
+        self.assertEqual(record["status"], "completed")
+        for path, checksum in record["artifact_sha256"].items():
+            self.assertEqual(before[path], checksum)
+        contract = read_json(first / "experiment_contract.json")
+        pairs = {p["pair_id"]: p for p in contract["pairs"]}
+        self.assertEqual(a["history"]["total"], 2)
+        self.assertEqual(a["history"]["common_pair_ids"], ["fixture-train-H1"])
+        for track in a["history"]["tracks"]:
+            pair = pairs[track["pair_id"]]
+            self.assertEqual(track["last_pair"], [pair["reference_image_id"], pair["source_image_id"]])
+            for variant in track["inputs"]:
+                self.assertEqual(variant["observation_ids"][-2:], track["last_pair"])
+            self.assertFalse(track["temporal_inference"])
+            if track["status"] == "not_applicable":
+                self.assertEqual(len(track["inputs"]), 1)
+            else:
+                self.assertEqual(len(track["inputs"]), 6)
+        for row in a["per_pair"] + a["diagnostics"]:
+            path = row["artifact_path"]
+            self.assertEqual(before[path], row["artifact_sha256"])
+            self.assertEqual(sha256(second / path), before[path])
+            self.assertEqual(row["source_artifact_sha256"], pairs[row["pair_id"]]["artifact_sha256"])
+            with np.load(first / path, allow_pickle=False) as data:
+                self.assertEqual(runner.payload_sha256(data), row["input_sha256"])
+                expected = make_method(row["method"])(data["reference"], data["source"], data["support"])
+                np.testing.assert_array_equal(data["scores"], expected)
+                np.testing.assert_array_equal(data["method_support"], data["support"])
+                if row["cohort"] == "matrix" and row["condition"] == "shift_0":
+                    track = next(t for t in a["history"]["tracks"] if t["pair_id"] == row["pair_id"])
+                    self.assertEqual(prep.array_sha256(data["support"]), track["geometry_sha256"])
+                    self.assertEqual(prep.array_sha256(data["labels"] != 255), track["target_support_sha256"])
+        for item in a["calibration"]:
+            self.assertEqual(item["selection_split"], "val")
+            self.assertEqual(len(item["source_unit_ids"]), 1)
+            origin = read_json(first / "units" / (item["source_unit_ids"][0] + ".json"))
+            self.assertEqual((origin["split"], origin["cohort"], origin["hypothesis"], origin["condition"]),
+                             ("val", "calibration", "H0", "shift_0"))
+            selected = [r for r in a["per_pair"] if r["method"] == item["method"]]
+            self.assertEqual({r["threshold"] for r in selected}, {item["choices"][0]["threshold"]})
+            self.assertEqual({r["split"] for r in selected}, {"train"})
+            self.assertNotIn(origin["group_id"], {r["group_id"] for r in selected})
+        with self.assertRaises(FileExistsError):
+            runner.controls(first, synthetic=True)
+        self.assertEqual(tree_hashes(first), before)
 
 
 if __name__ == "__main__":

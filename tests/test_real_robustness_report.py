@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 import numpy as np
 
+from facade_change.methods.registry import make_method
 from scripts.real_eval import real_gt_metrics as metrics
+from scripts.real_eval import robustness_prepare as prep
 from scripts.real_eval import robustness_report as report
 from scripts.real_eval import robustness_run as runner
 from scripts.real_eval.robustness_common import atomic_json, atomic_npz, read_json, sha256
@@ -237,6 +239,75 @@ class RobustnessAggregateTests(unittest.TestCase):
         self.assertEqual((row['pairs'], row['positive_pairs'], row['facades']), (4, 3, 2))
         self.assertEqual((row['tp'], row['fp'], row['fn'], row['tn']), (1, 1, 2, 102))
         self.assertAlmostEqual(select(facades, building_id='A')['f1'], .5)
+
+
+class ControlMetricTests(unittest.TestCase):
+    def setUp(self):
+        self.pair = prep.diagnostic_pair()
+        self.inputs, _ = prep.control_arrays(self.pair, prep.CONTROL_SPECS[0])
+
+    def evaluate(self, inputs):
+        output = runner.control_output(make_method("rgb_diff"), inputs)
+        return report.control_metrics({**inputs, **output}, "score", .5, ">=")
+
+    def test_exact_d_counts_persistent_detail_and_fully_hidden(self):
+        row = self.evaluate(self.inputs)
+        self.assertEqual(self.inputs["labels"][1, 2], 0)
+        self.assertEqual(self.inputs["reference_bits"][1, 2], 3)
+        self.assertEqual((row["geometric_pixels"], row["visible_pixels"], row["valid_pixels"]), (88, 84, 83))
+        self.assertEqual((row["tp"], row["fp"], row["fn"], row["tn"]), (1, 1, 1, 80))
+        self.assertEqual((row["positive_pixels"], row["negative_pixels"]), (2, 81))
+        self.assertEqual((row["f1"], row["recall"], row["recall_small"]), (.5, .5, .5))
+        self.assertEqual((row["available_fraction"], row["fpr"]), (83 / 96, 1 / 81))
+        self.pair["visible"][:] = False
+        inputs, _ = prep.control_arrays(self.pair, prep.CONTROL_SPECS[0])
+        hidden = self.evaluate(inputs)
+        self.assertEqual(hidden["tn"], 0)
+        self.assertEqual(hidden["reason"], "empty_evaluation_support")
+        for key in ("fpr", "f1", "recall", "recall_small"):
+            self.assertIsNone(hidden[key])
+            self.assertTrue(hidden[key + "_reason"])
+
+    def test_incomplete_score_cannot_shrink_denominator_or_hide_missed_event(self):
+        class Partial:
+            metadata = dict(method="rgb_diff", output_kind="score")
+
+            def __call__(self, early, late, support):
+                self.seen = support.copy()
+                result = make_method("rgb_diff")(early, late, support)
+                result[3, 6] = np.nan
+                return result
+
+        scorer = Partial()
+        output = runner.control_output(scorer, self.inputs)
+        self.assertEqual(scorer.seen.sum(), 88)
+        self.assertTrue(scorer.seen[2, 7] and scorer.seen[1, 1])
+        row = report.control_metrics({**self.inputs, **output}, "score", .5, ">=")
+        self.assertEqual((row["method_pixels"], row["lost_valid_pixels"], row["valid_pixels"]), (87, 1, 83))
+        self.assertEqual(row["reason"], "incomplete_method_support")
+        self.assertIsNone(row["recall"])
+        self.assertIsNone(row["tn"])
+
+    def test_ties_and_native_operating_point(self):
+        arrays = dict(self.inputs, **runner.control_output(make_method("rgb_diff"), self.inputs))
+        arrays["scores"][2, 6] = .5
+        self.assertEqual(report.control_metrics(arrays, "score", .5, ">=")["tp"], 1)
+        self.assertEqual(report.control_metrics(arrays, "score", .5, ">")["tp"], 0)
+        arrays["native_prediction"] = arrays["labels"] == 1
+        row = report.control_metrics(arrays, "native_mask", None, "native")
+        self.assertEqual((row["tp"], row["fp"], row["recall_small"]), (2, 0, 1.))
+
+    def test_occlusion_excludes_only_invisible_small_region(self):
+        _, pair = next((m, p) for m, p in prep.synthetic_pairs(42) if m["pair_id"] == "fixture-train-H1")
+        occ = next(s for s in prep.CONTROL_SPECS if s["kind"] == "occlusion")
+        arrays, _ = prep.control_arrays(pair, occ)
+        row = self.evaluate(arrays)
+        self.assertGreater(row["positive_pixels"], 0)
+        self.assertEqual(row["small_pixels"], 0)
+        self.assertIsNone(row["recall_small"])
+        self.assertEqual(row["recall_small_reason"], "no_small_changed_pixels")
+        self.assertTrue(np.all(arrays["support"][pair["small_change"]]))
+        self.assertTrue(np.all(arrays["labels"][pair["small_change"]] == 255))
 
 
 if __name__ == '__main__':

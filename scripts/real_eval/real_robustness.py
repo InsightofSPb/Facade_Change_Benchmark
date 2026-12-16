@@ -34,10 +34,23 @@ def main(argv=None):
     report.add_argument('--out', required=True, help='Новый каталог отчёта')
     report.add_argument('--calibration-run', help='Необязательно: готовая real LOFO-калибровка исходных карт')
     report.add_argument('--budgets', nargs='+', type=float, default=[.01, .05])
+    controls = sub.add_parser('controls', help='CPU: синтетические контроли или проверка одной пары X1')
+    mode = controls.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--synthetic', action='store_true', help='Только процедурные данные, RGB-DIFF и SSIM')
+    mode.add_argument('--preflight', action='store_true', help='Только проверка входов, без прогнозов')
+    controls.add_argument('--passport', help='Локальный паспорт X1 для --preflight')
+    controls.add_argument('--out', required=True, help='Новый каталог')
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo))
-    if args.command == 'prepare':
+    if args.command == 'controls':
+        if args.preflight != (args.passport is not None):
+            parser.error('--passport обязателен и разрешён только с --preflight')
+        from scripts.real_eval.robustness_run import controls
+        result = controls(args.out, synthetic=args.synthetic, passport=args.passport)
+        print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
+                          'real_run_ready': result['x1']['real_run_ready']}, ensure_ascii=False))
+    elif args.command == 'prepare':
         from scripts.real_eval.robustness_prepare import prepare
         result = prepare(args.run, args.snapshot, args.out, repo_path=args.repo or repo,
                          boundary_tolerance=args.boundary_tolerance)

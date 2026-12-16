@@ -1,6 +1,7 @@
 """CPU-only, immutable preparation and browser review of real VAL robustness pairs."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 from collections import defaultdict
@@ -10,7 +11,8 @@ import numpy as np
 from PIL import Image
 from tqdm import tqdm
 
-from facade_change.augmentations import apply_nuisance
+from facade_change.augmentations import apply_nuisance, render_state
+from facade_change.saved_geometry import FrameSampler
 from . import real_gt_metrics
 from .robustness_common import atomic_json, atomic_npz, digest, read_json, safe_path, sha256
 
@@ -361,3 +363,208 @@ def prepare(run_path, snapshot_path, out_path, repo_path=None, boundary_toleranc
         state.update(status="failed", error=f"{type(exc).__name__}: {exc}")
         atomic_json(out / "run.json", state)
         raise
+
+
+# CD-001 uses whole, already aligned transitions, independent of gallery selection.
+CONTROL_SHAPE = (32, 48)
+CONTROL_SPECS = [
+    *[dict(id=f"shift_{dx}", kind="shift_x", dx=dx) for dx in (0, 1, 2, 4, 8)],
+    *CONDITION_SPECS,
+    dict(id="occlusion", kind="occlusion", rectangle=[.68, .25, .88, .8], color=[62, 68, 58]),
+    dict(id="blur", kind="blur", sigma=.8),
+    dict(id="jpeg", kind="jpeg", quality=70),
+]
+
+
+def _bit_pair(reference, source, old, new, a, b, small, visible):
+    # Derive K independently of geometry. GT never moves with the late image.
+    target = real_gt_metrics.derive_labels(old, new, np.ones_like(a), 2)
+    return dict(reference=reference, source=source, reference_opaque=a, source_opaque=b,
+                reference_bits=old, source_bits=new, target=target, known=target != 255,
+                small_change=small, visible=visible)
+
+
+def diagnostic_pair():
+    rgb = np.zeros((8, 12, 3), np.uint8)
+    rgb[1, 2] = 127
+    source = rgb.copy()
+    source[2:4, 6:8] = 255
+    source[3, 6] = 0
+    source[4, 4] = 255
+    old = np.ones(rgb.shape[:2], np.uint16)
+    old[1, 2], old[1, 1] = 3, 0
+    new = old.copy()
+    new[2:4, 6:8] = 3
+    a = np.ones(old.shape, bool)
+    a[:, -1] = False
+    visible = np.ones_like(a)
+    visible[2:4, 7:9] = False
+    return _bit_pair(rgb, source, old, new, a, np.ones_like(a), old != new, visible)
+
+
+def synthetic_pairs(seed):
+    """A disjoint clean VAL source, two matched TRAIN cases and the D diagnostic."""
+    rng = np.random.default_rng(seed)
+    for split in ("val", "train"):
+        rgb = rng.integers(32, 190, (*CONTROL_SHAPE, 3), dtype=np.uint8)
+        rgb[3:6, 4:7] = 210  # Persistent detail in both hypotheses.
+        old = np.ones(CONTROL_SHAPE, np.uint16)
+        old[3:6, 4:7], old[1, 1] = 3, 0
+        a, b = np.ones(CONTROL_SHAPE, bool), np.ones(CONTROL_SHAPE, bool)
+        a[:, -1], b[6:8, 5:7] = False, False
+        group = "fixture-" + split
+        for hypothesis in (("H0",) if split == "val" else ("H0", "H1")):
+            state = "paint_patch" if hypothesis == "H1" else "unchanged"
+            edit = render_state(rgb, a & b, state)
+            source, new = edit["rgb"], old.copy()
+            new[edit["edit_mask"]] = 3
+            small = np.zeros_like(a)
+            if hypothesis == "H1":
+                small[10:12, 34:36] = True
+                new[small], source[small] = 3, 255
+            pair = _bit_pair(rgb, source, old, new, a, b, small, np.ones_like(a))
+            if hypothesis == "H1":
+                # The long fixture also supplies earlier RGBs. The short one ends
+                # with just the two observations, in the same physical group.
+                for t in (0, 1):
+                    frame = rgb.copy()
+                    frame[12:16, 5:9] = 30 + 70 * t
+                    pair[f"t{t}"] = frame
+            meta = dict(pair_id=f"{group}-{hypothesis}", group_id=group, split=split,
+                        cohort="calibration" if split == "val" else "matrix",
+                        hypothesis=hypothesis, state_parameters=edit["parameters"])
+            yield meta, pair
+    yield dict(pair_id="D", group_id="fixture-D", split="train",
+               cohort="diagnostic", hypothesis="H1"), diagnostic_pair()
+
+
+def control_arrays(pair, spec):
+    """Change one late observation on the fixed early grid. Only G enters scoring."""
+    source = pair["source"]
+    a, b = pair["reference_opaque"], pair["source_opaque"]
+    h, w = a.shape
+    arrays = {key: pair[key] for key in ("reference", "target", "known", "small_change",
+                                        "reference_bits", "source_bits")}
+    if spec["kind"] == "shift_x":
+        dx = spec["dx"]
+        if type(dx) is not int or not 0 <= dx < w:
+            raise ValueError("Expected integer residual shift smaller than width")
+        matrix = [[1, 0, dx], [0, 1, 0], [0, 0, 1]]
+        sampler = FrameSampler({"source_to_reference": matrix})
+        crop = (0, 0, w, h)
+        source = sampler.warp(source, crop)
+        b = sampler.support(b, crop)
+        visible = pair["visible"] & a & b
+        parameters = dict(spec, residual_source_to_reference=matrix, border="constant_zero")
+    else:
+        effect = apply_nuisance(source, a & b, spec)
+        source = effect["rgb"]
+        visible = pair["visible"] & effect["true_visibility"]
+        parameters = effect["parameters"]
+        arrays.update({key: effect[key] for key in ("nuisance_mask", "actual_change_mask", "alpha")})
+    support = a & b
+    eligible = support & visible & pair["known"]
+    arrays.update(source=source, support=support, true_visibility=visible,
+                  labels=np.where(eligible, pair["target"], 255).astype(np.uint8),
+                  reference_opaque=a, source_opaque=b)
+    return arrays, parameters
+
+
+def array_sha256(array):
+    return hashlib.sha256(array.tobytes(order="C")).hexdigest()
+
+
+def history_inputs(observations, last_pair, as_of):
+    """Select available RGB IDs only. The final ordered pair is fixed by the caller."""
+    last_pair = list(last_pair)
+    by_id = {row["observation_id"]: row for row in observations}
+    if len(by_id) != len(observations) or len(last_pair) != 2 or not set(last_pair) <= by_id.keys():
+        raise ValueError("Missing or duplicate observation ID")
+    for field in ("group_id", "view_id", "split"):
+        if len({row.get(field) for row in observations}) != 1:
+            raise ValueError("Mixed history identities: " + field)
+    early, late = (by_id[key] for key in last_pair)
+
+    def available(row):
+        return (row.get("observed_at") is not None and row.get("available_at") is not None
+                and row["observed_at"] <= as_of and row["available_at"] <= as_of)
+
+    if not available(early) or not available(late) or early["observed_at"] >= late["observed_at"]:
+        raise ValueError("Last pair is out of order or unavailable")
+    past = sorted((row for row in observations if available(row)
+                   and row["observed_at"] < early["observed_at"]), key=lambda row: row["observed_at"])
+    if len({row["observed_at"] for row in past}) != len(past):
+        raise ValueError("Ambiguous past dates")
+    ids = [row["observation_id"] for row in past]
+    variants = {"pair": list(last_pair)}
+    if ids:
+        variants.update(chronological=ids + last_pair, repeat=[last_pair[0]] * len(ids) + last_pair)
+        if len(ids) >= 2:
+            variants["permuted"] = ids[::-1] + last_pair
+            for i in range(len(ids)):
+                variants[f"drop_{i}"] = ids[:i] + ids[i + 1:] + last_pair
+    return variants
+
+
+def history_control(meta, pair, clean):
+    """Bind all input selections to one transition, without running a temporal model."""
+    group = meta["group_id"]
+    observations = []
+    for t, name in enumerate(("t0", "t1", "reference", "source")):
+        if name not in pair:
+            continue
+        owner = meta["pair_id"] if t == 3 else group
+        observations.append(dict(observation_id=f"{owner}-t{t}", observed_at=t, available_at=t,
+                                 group_id=group, view_id=meta["view_id"], split=meta["split"],
+                                 array=name, image_sha256=array_sha256(pair[name])))
+    last_pair = [meta["reference_image_id"], meta["source_image_id"]]
+    variants = history_inputs(observations, last_pair, as_of=3)
+    return dict(pair_id=meta["pair_id"], group_id=group, split=meta["split"],
+                observations=observations, last_pair=last_pair, as_of=3, view_id=meta["view_id"],
+                shape_hw=meta["shape_hw"], artifact_path=meta["artifact_path"],
+                artifact_sha256=meta["artifact_sha256"],
+                geometry_sha256=array_sha256(clean["support"]),
+                target_support_sha256=array_sha256(clean["labels"] != 255),
+                target_sha256=array_sha256(clean["labels"]),
+                status="comparable" if "permuted" in variants else "not_applicable",
+                history_at_training="not_applicable", temporal_inference=False,
+                inputs=[dict(mode=name, observation_ids=ids,
+                             history_at_application=name not in ("pair", "repeat"))
+                        for name, ids in variants.items()])
+
+
+def prepare_controls(out, seed, passport, doc, external):
+    """Freeze original inputs once, including overlap-free single-grid targets."""
+    pairs, cases, tracks = [], [], []
+    for meta, pair in synthetic_pairs(seed):
+        specs = CONTROL_SPECS[:1]
+        if meta["cohort"] == "matrix":
+            specs = CONTROL_SPECS
+        elif meta["cohort"] == "diagnostic":
+            specs = [*specs, dict(id="fully_hidden", kind="occlusion", rectangle=[0, 0, 1, 1])]
+        group = meta["group_id"]
+        source_id = meta["pair_id"] + "-t3"
+        path = f"pairs/{meta['pair_id']}.npz"
+        meta.update(artifact_path=path, artifact_sha256=atomic_npz(out / path, pair),
+                    group_unit="synthetic_base", view_id=group + "-view",
+                    reference_image_id=group + "-t2", source_image_id=source_id,
+                    shape_hw=list(pair["target"].shape), observed_at=[2, 3], available_at=[2, 3],
+                    source_image_sha256={k: array_sha256(pair[k]) for k in ("reference", "source")})
+        pairs.append(meta)
+        for spec in specs:
+            inputs, parameters = control_arrays(pair, spec)
+            if meta["cohort"] == "matrix" and spec["id"] == "shift_0":
+                tracks.append(history_control(meta, pair, inputs))
+            cases.append((meta, inputs, parameters))
+    meta = {k: doc[k] for k in ("pair_id", "group_id", "group_unit", "split", "shape_hw")}
+    meta.update(cohort="x1_fixture", hypothesis="H1",
+                artifact_sha256=sha256(passport),
+                artifact_path=str(passport.relative_to(out)))
+    pairs.append(meta)
+    cases.append((meta, dict(external, small_change=external["target"] == 1,
+                             true_visibility=external["support"].copy()),
+                  dict(id="original", kind="identity")))
+    common = [t["pair_id"] for t in tracks if t["status"] == "comparable"]
+    history = dict(tracks=tracks, total=len(tracks), comparable=len(common),
+                   short=len(tracks) - len(common), common_pair_ids=common)
+    return pairs, cases, history
