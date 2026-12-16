@@ -322,6 +322,57 @@ def grayscale_mask_png(bits):
             + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
+class ReviewedPairTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.selection = self.root / "reviewed_selection.json"
+        run, snapshot, adapter, *_ = fixture(self.root)
+        self.prepared = self.root / "prepared"
+        self.manifest = self.prepared / "manifest.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.doc = prep.prepare(run, snapshot, self.prepared, input_adapter=adapter)
+        self.pair_id = self.doc["pairs"][0]["pair_id"]
+
+    def select(self, doc):
+        atomic_json(self.manifest, doc)
+        atomic_json(self.selection, dict(schema_version=1, reviewed=True,
+                                         manifest_sha256=sha256(self.manifest),
+                                         pair_ids=[self.pair_id]))
+
+    def test_source_controls_membership_before_opening_artifact(self):
+        for field, value in (("domain", "synthetic"), ("split", "train"), ("split", "test"),
+                             ("mode", "earliest"), ("target", "state"), ("method", "ssim"),
+                             ("building_id", "other"), ("sequence_id", "other"), ("frame", 2),
+                             ("status", "failed"), ("unit_id", "missing"), ("variant", "new")):
+            doc = copy.deepcopy(self.doc)
+            doc["source_records"][0][field] = value
+            doc["pairs"][0]["split"] = "val"
+            self.select(doc)
+            with self.subTest(field=field, value=value), patch.object(
+                    prep, "load_pair", side_effect=AssertionError), self.assertRaises(ValueError):
+                prep.reviewed_pair(self.prepared, self.selection, self.pair_id, Fingerprints())
+        self.doc["source_records"].append(self.doc["source_records"][0])
+        self.select(self.doc)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            prep.reviewed_pair(self.prepared, self.selection, self.pair_id, Fingerprints())
+
+    def test_exact_review_and_artifact_required(self):
+        self.select(self.doc)
+        with self.assertRaisesRegex(ValueError, "reviewed"):
+            other = self.doc["pairs"][1]["pair_id"]
+            prep.reviewed_pair(self.prepared, self.selection, other, Fingerprints())
+        with self.manifest.open("a") as stream:
+            stream.write(" ")
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            prep.reviewed_pair(self.prepared, self.selection, self.pair_id, Fingerprints())
+        self.select(self.doc)
+        (self.prepared / self.doc["pairs"][0]["artifact_path"]).write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            prep.reviewed_pair(self.prepared, self.selection, self.pair_id, Fingerprints())
+
+
 class X1PairTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

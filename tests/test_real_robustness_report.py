@@ -241,6 +241,45 @@ class RobustnessAggregateTests(unittest.TestCase):
         self.assertAlmostEqual(select(facades, building_id='A')['f1'], .5)
 
 
+class PairMetricTests(unittest.TestCase):
+    def setUp(self):
+        labels = np.array([[0, 1, 255], [0, 1, 255]], np.uint8)
+        scores = np.array([[0, .8, .99], [.5, 0, np.nan]], np.float32)
+        support = np.isfinite(scores)
+        self.arrays = dict(labels=labels, scores=scores, support=support,
+                           method_support=support.copy(), evaluable=labels != 255)
+
+    def test_missing_and_zero_are_distinct_and_ignore_is_not_negative(self):
+        row, prediction = report.pair_metrics(self.arrays, None)
+        self.assertIsNone(prediction)
+        self.assertEqual(row["threshold_reason"], "no_authorised_frozen_threshold")
+        self.assertFalse({"tp", "fp", "tn", "fn", "fpr", "recall"} & row.keys())
+        self.assertEqual(row["valid_pixels"], 4)
+        self.assertEqual(row["average_precision"], .75)
+        row, prediction = report.pair_metrics(self.arrays, 0.)
+        self.assertEqual([row[k] for k in ("tp", "fp", "fn", "tn")], [1, 1, 1, 1])
+        self.assertFalse(prediction[1, 1])
+
+    def test_partial_and_empty_never_turn_into_zero_scores(self):
+        self.arrays["method_support"][0, 1] = False
+        self.arrays["scores"][0, 1] = np.nan
+        row, pred = report.pair_metrics(self.arrays, 0.)
+        self.assertEqual((row["valid_pixels"], row["lost_valid_pixels"]), (4, 1))
+        self.assertEqual(row["reason"], "incomplete_method_support")
+        self.assertIsNone(row["average_precision"])
+        self.assertIsNone(pred)
+        self.arrays["scores"][0, 1] = .8
+        self.arrays["method_support"][0, 1] = True
+        self.arrays["labels"][:] = 255
+        self.arrays["evaluable"][:] = False
+        row, pred = report.pair_metrics(self.arrays, 0.)
+        self.assertEqual((row["status"], row["reason"]),
+                         ("unavailable", "empty_evaluation_support"))
+        self.assertIsNone(row["average_precision"])
+        self.assertIsNone(pred)
+        self.assertNotIn("tn", row)
+
+
 class ControlMetricTests(unittest.TestCase):
     def setUp(self):
         self.pair = prep.diagnostic_pair()

@@ -15,6 +15,9 @@ from .robustness_common import atomic_json, safe_path, sha256
 EXPOSURE = ("no_target_exposure", "target_exposed_or_adapted", "unknown")
 PROTOCOL_FIELDS = ("protocol_version", "primary_source", "access_terms", "license_confirmed",
                    "official_split", "change_definition", "official_metric", "weight_exposure")
+FIXTURE_ID = dict(dataset="synthetic-x1", version="1", split_version="fixture-v1",
+                  split="train", group_unit="scene", group_id="scene-A", pair_id="pair-A")
+FIXTURE_CODES = dict(stable=[0], change=[255], ignore=[7])
 
 
 def _text(record, field):
@@ -158,9 +161,8 @@ def read_pair(passport, fingerprints):
                         raw_labels=raw, known=target != 255)
 
 
-def write_fixture(root):
-    """Artificial non-square PNG example, deliberately using 255 for change."""
-    root.mkdir()
+def fixture_arrays():
+    """Canonical pixels, independent of any user-provided passport or run."""
     y, x = np.indices((16, 24))
     a = np.stack((x * 9, y * 12, x + y), axis=-1).astype(np.uint8)
     b = a.copy()
@@ -168,21 +170,44 @@ def write_fixture(root):
     raw = np.zeros(a.shape[:2], np.uint8)
     raw[3:5, 14:16] = 255
     raw[1, 2] = 7
+    return a, b, raw
+
+
+def require_fixture(inputs, passport=None):
+    """Synthetic cutoffs are restricted to the generated pair, even after rehashing."""
+    a, b, raw = fixture_arrays()
+    labels = _codes(FIXTURE_CODES)[raw]
+    if (not np.array_equal(inputs["reference"], a)
+            or not np.array_equal(inputs["source"], b)
+            or not inputs["support"].all()
+            or not np.array_equal(inputs["labels"], labels)):
+        raise ValueError("Expected the original synthetic fixture RGB, support and labels")
+    if passport is not None:
+        if (any(passport[key] != value for key, value in FIXTURE_ID.items())
+                or [row["observation_id"] for row in passport["observations"]] != ["a", "b"]
+                or passport["mask_codes"] != FIXTURE_CODES
+                or not np.array_equal(inputs["raw_labels"], raw)):
+            raise ValueError("Unrecognised X1 fixture. Real X1 protocol and membership unverified")
+
+
+def write_fixture(root):
+    """Artificial non-square PNG example, deliberately using 255 for change."""
+    root.mkdir()
+    a, b, raw = fixture_arrays()
 
     def save(name, array):
         path = root / (name + ".png")
         Image.fromarray(array).save(path)
         return dict(path=path.name, sha256=sha256(path))
 
-    doc = dict(dataset="synthetic-x1", version="1", split_version="fixture-v1",
-               split="train", group_unit="scene", group_id="scene-A", pair_id="pair-A",
+    doc = dict(FIXTURE_ID,
                orientation="earlier_to_later", axes="yx", geometry="aligned_identity",
                valid_area="full_grid", shape_hw=list(raw.shape),
                observations=[dict(observation_id=name, **save(name, rgb))
                              for name, rgb in (("a", a), ("b", b))],
                labels=dict(grid="reference", observation_ids=["a", "b"], pair_id="pair-A",
                            **save("labels", raw)),
-               mask_codes=dict(stable=[0], change=[255], ignore=[7]),
+               mask_codes=FIXTURE_CODES,
                protocol=dict.fromkeys(PROTOCOL_FIELDS))
     path = root / "x1-passport.json"
     atomic_json(path, doc)

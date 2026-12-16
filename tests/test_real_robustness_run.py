@@ -17,7 +17,7 @@ from scripts.real_eval import real_robustness
 from scripts.real_eval import robustness_prepare as prep
 from scripts.real_eval import robustness_run as runner
 from scripts.real_eval.robustness_common import atomic_json, atomic_npz, read_json, sha256
-from tests.test_real_robustness_prepare import tree_hashes
+from tests.test_real_robustness_prepare import fixture as prepare_fixture, tree_hashes
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -308,6 +308,180 @@ class RobustnessRunTests(unittest.TestCase):
             np.testing.assert_allclose(arrays["scores"][arrays["support"]], 25/255, rtol=1e-6)
 
 
+class PairRunTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.controls = self.root / "controls"
+        self.passport = self.controls / "fixture/x1-passport.json"
+
+    def test_cli_parity_and_frozen_controls(self):
+        matrix = runner.controls(self.controls, synthetic=True)
+        local = self.controls / "fixture/local"
+        before = tree_hashes(self.controls)
+        routes = {
+            "local": ["--prepared", str(local), "--selection",
+                      str(local / "reviewed_selection.json"), "--pair-id", "local-A"],
+            "x1": ["--passport", str(self.passport), "--pair-id", "pair-A"],
+        }
+        inputs = {}
+        for route, args in routes.items():
+            out = self.root / route
+            with patch("facade_change.methods.registry.make_method", wraps=make_method) as factory:
+                real_robustness.main(["score-pair", *args, "--fixture-run", str(self.controls),
+                                      "--out", str(out)])
+            self.assertEqual([call.args for call in factory.call_args_list],
+                             [("rgb_diff",), ("ssim",)])
+            summary = read_json(out / "summary.json")
+            run = read_json(out / "run.json")
+            contract = read_json(out / "experiment_contract.json")
+            self.assertEqual((run["run_id"], run["status"]), (route, "completed"))
+            self.assertEqual(run["artifact_sha256"]["summary.json"], sha256(out / "summary.json"))
+            self.assertTrue(contract["inputs"] and contract["code_sha256"])
+            self.assertTrue(run["config_sha256"])
+            self.assertEqual(summary["visibility"], "unknown")
+            self.assertIsNone(summary["official_score"])
+            self.assertEqual(summary["mode"], route)
+            if route == "x1":
+                self.assertFalse(summary["x1"]["real_run_ready"])
+                self.assertNotIn("building_id", summary["pair"])
+                self.assertIn("visibility", summary["x1"]["unknown_fields"])
+            self.assertEqual(len(summary["per_pair"]), 2)
+            for row in summary["per_pair"]:
+                method = row["method"]
+                self.assertEqual((row["operator"], row["threshold"], row["fpr_target"]),
+                                 (">", 0., .05))
+                origin = next(c for c in matrix["calibration"] if c["method"] == method)
+                self.assertEqual([row["calibration_unit_id"]], origin["source_unit_ids"])
+                self.assertEqual(row["valid_pixels"], 383)
+                expected = (4, 0, 0, 379) if method == "rgb_diff" else (4, 116, 0, 263)
+                self.assertEqual(tuple(row[k] for k in ("tp", "fp", "fn", "tn")), expected)
+                with np.load(out / row["artifact_path"], allow_pickle=False) as data:
+                    self.assertNotIn("true_visibility", data)
+                    self.assertEqual(data["reference"][3, 14].tolist(), [126, 36, 17])
+                    self.assertEqual(data["source"][3, 14].tolist(), [255, 255, 255])
+                    self.assertTrue(data["method_support"].all())
+                    np.testing.assert_array_equal(np.argwhere(~data["evaluable"]), [[1, 2]])
+                    np.testing.assert_array_equal(np.argwhere(data["labels"] == 1),
+                                                  [[3, 14], [3, 15], [4, 14], [4, 15]])
+                    predicted = np.zeros((16, 24), bool)
+                    if method == "rgb_diff":
+                        predicted[3:5, 14:16] = True
+                    else:  # Radius 5 around the changed pixels, clipped at the top.
+                        predicted[:10, 9:21] = True
+                    np.testing.assert_array_equal(data["prediction"], predicted)
+                    if route == "local":
+                        inputs[method] = dict(data)
+                    else:
+                        self.assertEqual(data["raw_labels"][1, 2], 7)
+                        for k in ("scores", "support", "evaluable", "labels", "prediction"):
+                            np.testing.assert_array_equal(inputs[method][k], data[k])
+        self.assertEqual(tree_hashes(self.controls), before)
+        with self.assertRaises(FileExistsError):
+            runner.score_pair(out, passport=self.passport, pair_id="pair-A",
+                              fixture_run=self.controls)
+
+    def test_prepared_val_without_authorised_threshold_and_ignored_transition(self):
+        run, snapshot, adapter, *_ = prepare_fixture(self.root)
+        prepared = self.root / "prepared"
+        manifest = prep.prepare(run, snapshot, prepared, input_adapter=adapter)
+        chosen = [manifest["pairs"][i]["pair_id"] for i in (0, 2)]
+        selection = self.root / "selection.json"
+        atomic_json(selection, dict(schema_version=1, reviewed=True, pair_ids=chosen,
+                                    manifest_sha256=sha256(prepared / "manifest.json")))
+        for i, pair_id in enumerate(chosen):
+            out = self.root / pair_id
+            real_robustness.main(["score-pair", "--prepared", str(prepared),
+                                  "--selection", str(selection), "--pair-id", pair_id,
+                                  "--out", str(out)])
+            result = read_json(out / "summary.json")
+            self.assertEqual(result["pair"]["building_id"], "A")
+            self.assertEqual(result["pair"]["split"], "val")
+            self.assertEqual(result["status"], "completed_with_failures" if i else "completed")
+            for row in result["per_pair"]:
+                self.assertIsNone(row["threshold"])
+                self.assertFalse({"tp", "fp", "fn", "tn", "operator"} & row.keys())
+                with np.load(out / row["artifact_path"]) as data:
+                    self.assertNotIn("prediction", data)
+                    self.assertTrue(np.isfinite(data["scores"][data["support"]]).all())
+                    self.assertTrue(np.isnan(data["scores"][:, -1]).all())
+                    self.assertEqual(int(data["evaluable"].sum()), 0 if i else 84)
+                if i:
+                    self.assertEqual(row["reason"], "empty_evaluation_support")
+                    self.assertIsNone(row["average_precision"])
+                else:
+                    self.assertEqual(row["threshold_reason"], "no_authorised_frozen_threshold")
+                    self.assertIsNotNone(row["average_precision"])
+        with self.assertRaisesRegex(ValueError, "domain"):
+            runner.score_pair(self.root / "reject", prepared=prepared, selection=selection,
+                              pair_id=chosen[0], fixture_run=self.controls)
+
+    def test_external_failures_precede_scoring_even_with_a_valid_list_hash(self):
+        runner.controls(self.controls, synthetic=True)
+        doc = read_json(self.passport)
+        directory = self.root / "assets"
+        x1 = importlib.import_module("scripts.real_eval.2026-12-16_x1_pair")
+        path = x1.write_fixture(directory)
+        split = directory / "train.txt"
+        split.write_text("unrelated-pair\n")
+        evidence = dict(split="train", path=split.name, sha256=sha256(split))
+        protocol = dict(doc["protocol"], license_confirmed=True, official_split=evidence)
+        for case, fields in [
+                ("test", dict(split="test")), ("val", dict(split="val")),
+                ("codes", dict(mask_codes=dict(stable=[0], change=[255], ignore=[3]))),
+                ("hash", dict(labels=dict(doc["labels"], sha256="0" * 64))),
+                ("real", dict(dataset="VL-CMU-CD", protocol=protocol)),
+                ("spoof", dict(dataset="PSCD", protocol=protocol))]:
+            atomic_json(path, dict(doc, **fields))
+            out = self.root / case
+            with self.subTest(case=case), patch(
+                    "facade_change.methods.registry.make_method", side_effect=AssertionError
+            ), self.assertRaises(ValueError):
+                runner.score_pair(out, pair_id="pair-A", passport=path,
+                                  fixture_run=None if case == "real" else self.controls)
+            run = read_json(out / "run.json")
+            self.assertEqual(run["status"], "failed")
+            self.assertTrue(run["inputs"] and run["code_sha256"] and run["config_sha256"])
+            if case == "real":
+                self.assertIn("split_membership_unverified", run["error"])
+            self.assertFalse((out / "maps").exists())
+
+    def test_rehashed_rgb_and_changed_calibration_are_rejected(self):
+        runner.controls(self.controls, synthetic=True)
+        doc = read_json(self.passport)
+        a = self.passport.parent / "a.png"
+        original = a.read_bytes()
+        a.write_bytes((a.parent / "b.png").read_bytes())
+        changed = copy.deepcopy(doc)
+        changed["observations"][0]["sha256"] = sha256(a)
+        atomic_json(self.passport, changed)
+        with self.assertRaisesRegex(ValueError, "synthetic fixture"):
+            runner.score_pair(self.root / "rehash", pair_id="pair-A", passport=self.passport,
+                              fixture_run=self.controls)
+        a.write_bytes(original)
+        atomic_json(self.passport, doc)
+        atomic_json(self.controls / "thresholds.json", [])
+        with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            runner.score_pair(self.root / "changed", pair_id="pair-A", passport=self.passport,
+                              fixture_run=self.controls)
+
+    def test_training_or_disturbed_map_cannot_supply_a_threshold(self):
+        controls = runner.controls(self.controls, synthetic=True)
+        thresholds = controls["calibration"]
+        row = next(r for r in controls["per_pair"] if r["hypothesis"] == "H0"
+                   and r["method"] == thresholds[0]["method"] and r["condition"] == "shadow")
+        thresholds[0]["source_unit_ids"] = [row["unit_id"]]
+        path = self.controls / "thresholds.json"
+        atomic_json(path, thresholds)
+        run = read_json(self.controls / "run.json")
+        run["artifact_sha256"][path.name] = sha256(path)
+        atomic_json(self.controls / "run.json", run)
+        with self.assertRaisesRegex(ValueError, "Invalid frozen synthetic control"):
+            runner.score_pair(self.root / "disturbed", pair_id="pair-A", passport=self.passport,
+                              fixture_run=self.controls)
+
+
 class ControlRunTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -482,6 +656,19 @@ class ControlRunTests(unittest.TestCase):
                              ("val", "calibration", "H0", "shift_0"))
             selected = [r for r in a["per_pair"] if r["method"] == item["method"]]
             self.assertEqual({r["threshold"] for r in selected}, {item["choices"][0]["threshold"]})
+            self.assertEqual(item["choices"][0]["fpr_target"], .05)
+            self.assertEqual({r["operator"] for r in selected}, {">"})
+            for hypothesis in ("H0", "H1"):
+                levels = {r["condition"]: r for r in selected if r["hypothesis"] == hypothesis}
+                clean = levels["shift_0"]
+                for condition in ("shift_0", "shift_1", "shadow"):
+                    row = levels[condition]
+                    if condition != "shift_0":
+                        self.assertGreater(row["fp"], clean["fp"])
+                    if hypothesis == "H1":
+                        self.assertEqual((row["small_pixels"], row["recall_small"]), (4, 1.))
+                    else:
+                        self.assertIsNone(row["recall_small"])
             self.assertEqual({r["split"] for r in selected}, {"train"})
             self.assertNotIn(origin["group_id"], {r["group_id"] for r in selected})
         with self.assertRaises(FileExistsError):
