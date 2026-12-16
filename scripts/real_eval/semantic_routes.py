@@ -12,6 +12,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 import copy
 import fcntl
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -985,6 +986,73 @@ class Runner:
             return 1 if failures else 0
 
 
+def _s1_check(args):
+    """Local inventory or diagnostic arrays only. Never enter the pair queue."""
+    from facade_change.io import finish_record, new_directory, run_record, strict_json_decoder
+    from .semantic_report import _write_csv
+
+    s1 = importlib.import_module('.2026-12-16_s1_check', __package__)
+    mode = 'synthetic' if args.synthetic else 'preflight'
+    started = time.monotonic()
+    try:
+        out = new_directory(args.out)
+    except OSError as error:
+        print(f's1-check requires a new --out: {error}', file=sys.stderr)
+        return 2
+    run = dict(run_id=out.name, schema=SCHEMA, task='S1-001', mode=mode,
+               seed=0 if args.synthetic else None, inference_performed=False,
+               reason=None, records=0)
+
+    def event(kind, **fields):
+        _event(out, kind, run_id=out.name, **fields)
+
+    try:
+        event('request_started', mode=mode)
+        if args.synthetic:
+            config = s1.synthetic_config()
+        else:
+            path = Path(args.config).expanduser().resolve(strict=True)
+            run['input_config'] = dict(path=str(path), sha256=sha256(path))
+            config = strict_json_decoder().decode(path.read_text(encoding='utf-8'))
+            if not isinstance(config, dict) or not isinstance(config.get('segmenters'), dict):
+                raise ValueError('Expected semantic config with a segmenters object')
+        run.update(run_record('semantic_routes', config), config_revision=digest(config))
+        run['source_sha256'] = {
+            name: sha256(Path(__file__).with_name(name)) for name in (
+                Path(s1.__file__).name, 'semantic_routes.py', 'semantic_geometry.py',
+                'semantic_adapters.py', 'semantic_worker.py', 'semantic_config.py',
+                'semantic_cache.py', 'semantic_report.py', 'real_gt_metrics.py',
+                'robustness_common.py', 'robustness_run.py')}
+        atomic_json(out / 'resolved_config.json', config)
+        atomic_json(out / 'run.json', run)
+        inventory = s1.inventory(config, variants, vocabulary_key)
+        if not args.synthetic and sha256(path) != run['input_config']['sha256']:
+            raise ValueError('Input config changed during preflight')
+        atomic_json(out / 'preflight.json', inventory)
+        _write_csv(out / 'coverage_matrix.csv', inventory['availability'])
+        event('preflight', blocked=inventory['blocked'])
+        if args.synthetic:
+            cache = Cache(out / 'cache', event=event)
+            s1.synthetic_check(out, cache, config, run)
+        if inventory['blocked']:
+            run['reason'] = inventory['blocked']
+            status, code = 'blocked', 2
+        else:
+            status, code = 'completed', 0
+    except (Exception, KeyboardInterrupt) as error:
+        if 'config' not in run:
+            run.update(run_record('semantic_routes', dict(command='s1-check', mode=mode)))
+        run['reason'] = f'{type(error).__name__}: {error}'
+        status, code = ('interrupted', 130) if isinstance(error, KeyboardInterrupt) else ('failed', 1)
+    event('request_' + status, reason=run['reason'])
+    run['elapsed_seconds'] = time.monotonic() - started
+    finish_record(out, run, status)
+    print(f"s1-check {mode} {status} — {out / 'run.json'}")
+    if run['reason']:
+        print(run['reason'], file=sys.stderr)
+    return code
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -996,6 +1064,12 @@ def main(argv=None):
     repair.add_argument('--stock-root')
     repair.add_argument('--trust-lposs-checkpoint', action='store_true',
                         help='Allow legacy torch.load for the existing local LPOSS DINO checkpoint')
+    check = sub.add_parser('s1-check', help='CPU-проверка состояния одного кадра без загрузки моделей')
+    mode = check.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--synthetic', action='store_true', help='Проверить подстановки на одном RGB')
+    mode.add_argument('--preflight', action='store_true', help='Сверить локальные ресурсы из --config')
+    check.add_argument('--config', help='JSON semantic routes, только для --preflight')
+    check.add_argument('--out', required=True, help='Новый каталог проверки')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)
         child.add_argument('--config', required=True)
@@ -1012,6 +1086,10 @@ def main(argv=None):
             child.add_argument('--smoke-first', action='store_true',
                                help='Run all-route smoke under OUT/smoke; start the full queue only if it succeeds')
     args = parser.parse_args(argv)
+    if args.command == 's1-check':
+        if args.preflight != (args.config is not None):
+            parser.error('s1-check requires --config exactly with --preflight')
+        return _s1_check(args)
     if args.command == 'configure':
         configure(args)
         return 0

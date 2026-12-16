@@ -327,3 +327,59 @@ def _html(out, summary, classes):
                 table(summary['coverage'], ['pair_id', 'method', 'hypothesis', 'condition', 'status', 'error']), '</section></details>',
                 '<p>Полные таблицы: <a href="aggregate.csv">aggregate.csv</a> · <a href="deltas.csv">deltas.csv</a> · <a href="class_aggregate.csv">class_aggregate.csv</a> · <a href="coverage.csv">coverage.csv</a></p></html>']
     (out / 'report.html').write_text('\n'.join(content), encoding='utf-8')
+
+
+def control_metrics(arrays, output_kind, threshold, operator):
+    """Score one full reference grid. A method cannot select its own denominator."""
+    support, visible = arrays["support"], arrays["true_visibility"]
+    eligible = support & visible & arrays["known"]
+    labels = arrays["labels"]
+    if (not np.array_equal(eligible, labels != 255)
+            or not np.array_equal(arrays["target"][eligible], labels[eligible])):
+        raise ValueError("Control labels differ from the fixed G/V/K target")
+    method = arrays["method_support"]
+    missing = support & ~method
+    row = dict(geometric_pixels=int(support.sum()), visible_pixels=int((support & visible).sum()),
+               known_pixels=int(arrays["known"].sum()), method_pixels=int(method.sum()),
+               lost_geometric_pixels=int(missing.sum()), lost_valid_pixels=int((eligible & ~method).sum()),
+               valid_pixels=int(eligible.sum()), available_fraction=float(eligible.mean()),
+               small_pixels=int((eligible & arrays["small_change"]).sum()))
+    if missing.any():
+        return dict(row, status="unavailable", reason="incomplete_method_support",
+                    **dict.fromkeys(("tp", "fp", "fn", "tn", *METRICS, "recall_small")))
+    if output_kind == "native_mask":
+        prediction = arrays["native_prediction"]
+    elif output_kind == "score" and operator in (">", ">=") and np.isfinite(threshold):
+        compare = np.greater if operator == ">" else np.greater_equal
+        prediction = compare(arrays["scores"], np.float32(threshold))
+    else:
+        raise ValueError("Missing or invalid control operating point")
+    counts = metrics.evaluate_mask(prediction, labels)
+    small = np.where(arrays["small_change"], labels, 255).astype(np.uint8)
+    counts["recall_small"] = metrics.evaluate_mask(prediction, small)["recall"]
+    counts["marked_fraction"] = float(prediction[eligible].mean()) if eligible.any() else None
+    if not counts["tp"] and not counts["fp"]:
+        counts["precision"] = None
+    reasons = {"fpr": "no_stable_pixels", "recall": "no_changed_pixels",
+               "recall_small": "no_small_changed_pixels", "precision": "no_predictions",
+               "f1": "no_change_or_prediction", "iou": "no_change_or_prediction",
+               "marked_fraction": "empty_support"}
+    for key, reason in reasons.items():
+        if counts[key] is None:
+            row[key + "_reason"] = reason
+    row.update(counts)
+    row.update(status="completed" if eligible.any() else "unavailable",
+               reason=None if eligible.any() else "empty_evaluation_support")
+    return row
+
+
+def control_tables(out, rows):
+    """Keep calibration, D and X1 diagnostics out of matrix aggregation."""
+    matrix = [row for row in rows if row["cohort"] == "matrix"]
+    write_csv(out / "per_pair.csv", matrix)
+    grouped = [dict(row, building_id=row["group_id"], comparison="", predictor=row["method"],
+                    point=row["threshold_source"]) for row in matrix if row["status"] == "completed"]
+    aggregates, _ = aggregate(grouped)
+    write_csv(out / "aggregate.csv", aggregates)
+    return dict(per_pair=matrix, aggregate=aggregates,
+                diagnostics=[row for row in rows if row["cohort"] != "matrix"])

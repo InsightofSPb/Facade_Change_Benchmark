@@ -1,5 +1,10 @@
 """Contracts that do not load pretrained models or require a GPU."""
+import copy
+import csv
 import importlib.util
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
@@ -8,7 +13,14 @@ from unittest.mock import patch
 
 import numpy as np
 
+from facade_change.segmentation.data import PreparedData
+from facade_change.segmentation.metrics import aggregate_metrics, confusion_counts
 from scripts.real_eval import semantic_adapters as adapters
+from scripts.real_eval import semantic_routes as routes
+from scripts.real_eval.robustness_common import atomic_json, digest, read_json, sha256
+from scripts.real_eval.semantic_cache import Cache, hash_array
+
+s1 = importlib.import_module('scripts.real_eval.2026-12-16_s1_check')
 
 
 VOCAB = [
@@ -244,6 +256,510 @@ class SemanticAdaptersTests(unittest.TestCase):
             (root / "b").write_text("b")
             with self.assertRaisesRegex(FileNotFoundError, "auto candidates"):
                 adapters._one_local("auto", "weights", [root / "a", root / "b"])
+
+
+class SingleFrameTests(unittest.TestCase):
+    def setUp(self):
+        self.config = s1.synthetic_config()
+        self.frame = s1._fixture(self.config)
+        self.rgb = self.frame['rgb']
+        self.ontology = digest([self.config['categories'], self.config['category_to_channel']])
+
+    def predict(self, index=0, predictor=None):
+        return s1.state(self.rgb, self.config['prompts'][index],
+                        predictor or (s1.proposals if index else s1.direct),
+                        self.config, hash_array(self.rgb))
+
+    def test_exact_native_rgb_and_single_frame_counts(self):
+        early = np.zeros((8, 12, 3), np.uint8)
+        early[1, 2] = 127
+        late = early.copy()
+        late[2:4, 6:8] = 255
+        late[3, 6], late[4, 4] = 0, 255
+        np.testing.assert_array_equal(self.frame['reference'], early)
+        np.testing.assert_array_equal(self.rgb, late)
+        np.testing.assert_array_equal(self.frame['source_to_reference'], np.eye(3))
+        packed = np.ones(early.shape[:2], np.uint16)
+        packed[1, 1], packed[1, 2] = 0, 3
+        np.testing.assert_array_equal(self.frame['reference_bits'], packed)
+        packed[2:4, 6:8] = 3
+        np.testing.assert_array_equal(self.frame['packed'], packed)
+        arrays, metadata = self.predict()
+        expected = np.zeros((2, 8, 12), np.float32)
+        expected[0] = .9
+        expected[1, 1, 2] = expected[1, 2:4, 6:8] = .8
+        np.testing.assert_array_equal(arrays['scores'], expected)
+        self.assertTrue(arrays['predictions'][:, 1, 2].all())
+        # Destroy the earlier frame's support, including its known labels.
+        for key in ('reference_bits', 'reference_geometry', 'reference_visible'):
+            self.frame[key].fill(0)
+        rows, masks = s1.evaluate(arrays, metadata, self.frame, self.config, self.ontology)
+        self.assertEqual([self.frame['geometry'].sum(), masks['support'].sum(),
+                          masks['valid'].sum()], [88, 84, 83])
+        self.assertTrue(masks['valid'][3, 6])  # black pixel
+        self.assertFalse(masks['valid'][1, 1])
+        targets = np.stack([(packed & i) != 0 for i in (1, 2)])
+        counts = confusion_counts(arrays['predictions'], targets, masks['valid'])
+        np.testing.assert_array_equal(counts, [[83, 0, 0], [3, 0, 0]])
+        baseline = aggregate_metrics([dict(image_id=2, building_id='a', counts=counts)],
+                                     self.config['categories'])['per_building'][0]['classes']
+        fields = ('tp', 'fp', 'fn', 'f1', 'iou')
+        self.assertEqual([[r[k] for k in fields] for r in rows], [[r[k] for k in fields] for r in baseline])
+
+    def test_prepared_data_unsorted_export_matches_fixture(self):
+        from PIL import Image
+        from pycocotools import mask
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.fromarray(self.rgb).save(root / 'rgb.png')
+            row = dict(image_id=2, split='val', building_id='a', view_id='front',
+                       width=12, height=8, image_path='rgb.png', metadata_status='reviewed',
+                       sha256=sha256(root / 'rgb.png'))
+            annotations = []
+            for bit, category in [(1, 17), (2, 42)]:
+                bits = (self.frame['packed'] & bit) != 0
+                rle = mask.encode(np.asfortranarray(bits, dtype=np.uint8))
+                rle['counts'] = rle['counts'].decode('ascii')
+                annotations.append(dict(id=bit, category_id=category, image_id=2, segmentation=rle))
+            atomic_json(root / 'coco.json', dict(categories=self.config['categories'][::-1],
+                        images=[dict(id=2, width=12, height=8)], annotations=annotations))
+            atomic_json(root / 'manifest.json', dict(images=[row]))
+            atomic_json(root / 'split.json', dict(building_assignments={'a': 'val'}))
+            crop = dict(row, crop_id='all', image_sha256=row['sha256'], x=0, y=0, pad_right=0, pad_bottom=4)
+            (root / 'crops.jsonl').write_text(json.dumps(crop) + '\n')
+            dataset = dict(kind='semantic_crop_index', crop_size=12, source_coco='coco.json',
+                           manifest='manifest.json', split='split.json', crops='crops.jsonl')
+            atomic_json(root / 'dataset.json', dataset)
+            data = PreparedData(root, splits=('val',))
+            rgb, packed, _ = data.load_image(2)
+            self.assertEqual(data.metadata['category_to_channel'], self.config['category_to_channel'])
+            np.testing.assert_array_equal(rgb, self.rgb)
+            np.testing.assert_array_equal(packed, self.frame['packed'])
+
+    def test_prompt_isolation_score_contract_and_independent_order(self):
+        def spy(rgb, prompt):
+            self.assertEqual(prompt, {'mode': 'fixed'})
+            self.assertFalse(np.shares_memory(rgb, self.rgb))
+            rgb[:] = 0
+            return s1.direct(rgb, prompt)
+
+        before = self.rgb.copy()
+        self.predict(predictor=spy)
+        np.testing.assert_array_equal(self.rgb, before)
+        good = s1.direct(self.rgb, {})
+        for changes in (dict(class_names=['DEFECT', 'ELEMENT']),
+                        dict(score_kind='vocabulary_softmax_uncalibrated'),
+                        dict(scores=good['scores'].astype(float)), dict(scores=good['scores'][:, :-1]),
+                        dict(scores=good['scores'] * np.nan), dict(scores=good['scores'] * 2)):
+            with self.subTest(changes=list(changes)), self.assertRaises(ValueError):
+                self.predict(predictor=lambda rgb, prompt: dict(good, **changes))
+        for prompt in (dict(mode='fixed', target='defect'),
+                       dict(mode='ovd_box', text='detail', box=[1, 2, 3, 4]),
+                       dict(mode='ovd_box', text='detail', examples=[2]), dict(mode='gt_box')):
+            self.config['prompts'][0] = prompt
+            with self.assertRaises(ValueError):
+                self.predict(predictor=spy)
+        with self.assertRaisesRegex(ValueError, 'RGB hash'):
+            s1.state(self.rgb, {}, spy, self.config, 'bad')
+        with self.assertRaisesRegex(ValueError, 'uint8'):
+            s1.state(self.rgb.astype(float), {}, spy, self.config, 'bad')
+
+    def test_ontology_bit_limit_unsupported_and_unknown(self):
+        arrays, metadata = self.predict()
+        with self.assertRaisesRegex(ValueError, 'Ontology hash'):
+            s1.evaluate(arrays, metadata, self.frame, self.config, 'bad')
+        cfg = copy.deepcopy(self.config)
+        cfg['category_to_channel'][0]['channel'], cfg['category_to_channel'][1]['channel'] = 1, 0
+        swapped = digest([cfg['categories'], cfg['category_to_channel']])
+        with self.assertRaisesRegex(ValueError, 'category ID/name/channel'):
+            s1.evaluate(arrays, metadata, self.frame, cfg, swapped)
+        self.frame['packed'][0, 0] = 4
+        with self.assertRaisesRegex(ValueError, 'bits'):
+            s1.evaluate(arrays, metadata, self.frame, self.config, self.ontology)
+        self.frame['packed'].fill(0)
+        rows, _ = s1.evaluate(arrays, metadata, self.frame, self.config, self.ontology)
+        for row in rows:
+            self.assertEqual(row['status'], 'no_evaluable_pixels')
+            self.assertIsNone(row['f1'])
+            self.assertIsNone(row['iou'])
+        self.config['categories'].append(dict(id=67, name='UNSEEN'))
+        self.config['category_to_channel'].append(dict(category_id=67, channel=2))
+        ontology = digest([self.config['categories'], self.config['category_to_channel']])
+        rows, _ = s1.evaluate(arrays, metadata, self.frame, self.config, ontology)
+        self.assertEqual(rows[-1]['status'], 'unsupported_class')
+        self.assertIsNone(rows[-1]['fn'])
+        self.assertEqual(metadata['class_names'], ['ELEMENT', 'DEFECT'])
+        with self.assertRaisesRegex(ValueError, '16'):
+            s1._fixture(dict(self.config, categories=[dict(id=i, name=str(i)) for i in range(17)]))
+
+    def test_predicted_regions_round_trip_and_empty_coverage(self):
+        lp, meta = self.predict(1)
+        self.assertEqual(meta['prompt']['mode'], 'lposs_component')
+        np.testing.assert_array_equal(lp['extra__component'], self.rgb[..., 0] > 0)
+        np.testing.assert_allclose(lp['extra__proposal_scores'].sum(axis=0), 1)
+        np.testing.assert_array_equal(lp['extra__boxes'][0], [6, 2, 8, 4])
+        self.assertTrue(lp['covered'][3, 6])
+        self.assertEqual(lp['scores'][0, 3, 6], 0.)
+        ovd, _ = self.predict(2)
+        np.testing.assert_array_equal(ovd['extra__boxes'] * 2, ovd['extra__detector_boxes'])
+        np.testing.assert_array_equal(ovd['extra__boxes'], [[2, 1, 3, 2], [4, 2, 8, 5]])
+        self.assertTrue(ovd['predictions'][:, 2, 6].all())
+        self.assertFalse(ovd['predictions'][:, 0, 0].any())
+        with patch.object(s1, '_ovd', return_value=[[0, 0, 16, 10], [4, 2, 16, 10]]):
+            overlap, info = self.predict(2)
+        rows, _ = s1.evaluate(overlap, info, self.frame, self.config, self.ontology)
+        self.assertEqual(overlap['covered'].sum(), 40)
+        self.assertEqual([r['valid_pixels'] for r in rows], [83, 83])
+        self.assertEqual(rows[1]['tp'], 1)
+        with patch.object(s1, '_ovd', return_value=[[3, 1, 7, 5]]):
+            odd, _ = self.predict(2)
+            np.testing.assert_array_equal(odd['extra__boxes'], [[1, 0, 4, 3]])
+        with patch.object(s1, '_ovd', return_value=[[0, 0, 25, 16]]):
+            with self.assertRaisesRegex(ValueError, 'detector grid'):
+                self.predict(2)
+        with patch.object(s1, '_refine', side_effect=AssertionError):
+            empty, info = self.predict(3)
+        rows, _ = s1.evaluate(empty, info, self.frame, self.config, self.ontology)
+        self.assertFalse(empty['covered'].any())
+        self.assertFalse(empty['predictions'].any())
+        self.assertEqual([r['fn'] for r in rows], [83, 3])
+        self.assertEqual([r['iou'] for r in rows], [0., 0.])
+
+    def test_empty_proposals_stay_negative_at_zero_and_default_confidence(self):
+        prompt = dict(mode='ovd_box', text='absent')
+        for confidence in (0., .5):
+            with self.subTest(confidence=confidence):
+                config = dict(self.config, confidence=confidence)
+                arrays, info = s1.state(self.rgb, prompt, s1.proposals, config,
+                                        hash_array(self.rgb))
+                rows, masks = s1.evaluate(arrays, info, self.frame, config, self.ontology)
+                self.assertFalse(arrays['covered'].any())
+                self.assertEqual(arrays['predictions'].sum(), 0)
+                self.assertEqual(masks['valid'].sum(), 83)
+                self.assertEqual([[r['tp'], r['fp'], r['fn']] for r in rows],
+                                 [[0, 0, 83], [0, 0, 3]])
+
+    def test_zero_confidence_keeps_covered_zeros_and_uncovered_misses(self):
+        self.config['confidence'] = 0.
+        fixed, _ = self.predict()
+        self.assertTrue(fixed['covered'].all())
+        self.assertTrue(fixed['predictions'].all())
+        arrays, info = self.predict(2)
+        rows, masks = s1.evaluate(arrays, info, self.frame, self.config, self.ontology)
+        covered = arrays['covered']
+        self.assertEqual(covered.sum(), 13)
+        scores = s1.proposals(self.rgb, info['prompt'])['scores']
+        np.testing.assert_array_equal(arrays['scores'], scores)
+        self.assertTrue((scores[:, covered] == 0).any())
+        np.testing.assert_array_equal(arrays['predictions'][:, covered], scores[:, covered] >= 0.)
+        self.assertFalse(arrays['predictions'][:, ~covered].any())
+        self.assertEqual(masks['valid'].sum(), 83)
+        self.assertEqual(rows[0]['fn'], 72)  # Only 11 known ELEMENT pixels are covered.
+
+    def test_feature_grid_and_native_vocabulary_competition(self):
+        names = ['BACKGROUND', 'DEFECT']
+        self.config['head'] = [dict(head='legacy', channel=i, name=n) for i, n in enumerate(names)]
+        self.config['score_kind'] = 'native_exclusive_probability'
+        features = np.zeros((3, 8, 12), np.float32)
+
+        def fixed(rgb, prompt):
+            scores = np.full((2, 8, 12), .5, np.float32)
+            return dict(scores=scores, score_kind='native_exclusive_probability',
+                        extra_arrays=dict(features=features), class_names=names)
+
+        arrays, info = self.predict(predictor=fixed)
+        self.assertEqual(info['features'], dict(available=True, shape=[3, 8, 12], grid='native_rgb'))
+        self.assertTrue(arrays['predictions'][0].all())
+        self.assertFalse(arrays['predictions'][1].any())
+        rows, _ = s1.evaluate(arrays, info, self.frame, self.config, self.ontology)
+        self.assertEqual(rows[0]['status'], 'unsupported_class')
+        self.assertEqual(rows[1]['fn'], 3)
+        features = features[:, :, 1:]
+        with self.assertRaisesRegex(ValueError, 'features'):
+            self.predict(predictor=fixed)
+
+    def test_query_buildings_excluded_only_from_few_shot(self):
+        pool, frozen = self.config['support_pool'], self.config['pool_sha256']
+        query = dict(pool[0], image_id=99, building_id='query', view_id='view-99', sha256='f' * 64)
+        control = s1.support_plan(pool, frozen)
+        for target, expected in ((query, [3, 4, 5, 6]),
+                                 (dict(query, split='val'), [3, 4, 5, 6]),
+                                 (dict(query, building_id=' TRAIN-3 '), [4, 5, 6])):
+            with self.subTest(building=target['building_id'], split=target['split']):
+                targets = [target]
+                before = copy.deepcopy((pool, targets))
+                plan = s1.support_plan(pool, frozen, targets)
+                self.assertEqual((pool, targets), before)
+                self.assertEqual(plan['available'], len(expected))
+                self.assertEqual(plan['few_shot'], [
+                    dict(requested=1, selected=expected[:1], status='available'),
+                    dict(requested=5, selected=expected, status='insufficient')])
+                self.assertEqual(plan['training_buildings'], control['training_buildings'])
+        with self.assertRaisesRegex(ValueError, 'reviewed'):
+            s1.support_plan(pool, frozen, [dict(query, building_id=' TRAIN-3 ', split='val')])
+        with self.assertRaisesRegex(ValueError, 'image_id'):
+            s1.support_plan(pool, frozen, [dict(query, source_image_id=3)])
+
+    def test_train_pool_immutability_groups_and_nested_budgets(self):
+        pool = self.config['support_pool']
+        pool.append(dict(pool[0], image_id=11, building_id=' TRAIN-3 ', source_image_id=3))
+        frozen = digest(pool)
+        plan = s1.support_plan(pool, frozen)
+        self.assertEqual(plan['available'], 4)
+        one, five = plan['few_shot']
+        self.assertEqual(one['selected'], [3])
+        self.assertEqual(five['selected'], [3, 4, 5, 6])
+        self.assertEqual(five['status'], 'insufficient')
+        splits = plan['training_buildings']
+        self.assertEqual(splits['25'], splits['50'][:1])
+        self.assertEqual(splits['50'], splits['100'][:2])
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            s1.support_plan(pool[::-1], frozen)
+        for changes in (dict(split='val'), dict(split='test'), dict(building_id=None),
+                        dict(view_id='other', building_id='alias')):
+            changed = pool[:-1] + [dict(pool[-1], **changes)]
+            with self.assertRaises(ValueError):
+                s1.support_plan(changed, digest(changed))
+        with self.assertRaises(ValueError):
+            s1.support_plan(pool, frozen, [dict(pool[0], split='val', image_id=1234)])
+        changed = pool[:-1] + [dict(pool[-1], sha256='d' * 64, building_id='alias', view_id='crop')]
+        with self.assertRaisesRegex(ValueError, 'image_id'):
+            s1.support_plan(changed, digest(changed))
+
+
+class SingleFrameCommandTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def cli(self, *args):
+        with patch.object(routes, 'Runner', side_effect=AssertionError), \
+                patch.object(adapters, 'make_segmenter', side_effect=AssertionError), \
+                patch.object(routes.night_common, 'load_prepared', side_effect=AssertionError), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            return routes.main(['s1-check', *map(str, args)])
+
+    def test_exclusive_modes_and_no_overwrite(self):
+        out = self.root / 'out'
+        for args in ([], ['--preflight'], ['--synthetic', '--config', 'unused'],
+                     ['--synthetic', '--preflight'], ['--synthetic', '--smoke-first']):
+            with self.assertRaises(SystemExit):
+                self.cli('--out', out, *args)
+        self.assertFalse(out.exists())
+        out.mkdir()
+        self.assertEqual(self.cli('--out', out, '--synthetic'), 2)
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_repeated_synthetic_numerical_parity_and_artifact_chain(self):
+        def read(out):
+            self.assertEqual(self.cli('--out', out, '--synthetic'), 0)
+            run = read_json(out / 'run.json')
+            self.assertEqual(run['status'], 'completed')
+            self.assertEqual(run['config_revision'], digest(read_json(out / 'resolved_config.json')))
+            self.assertEqual(run['records'], 4)
+            self.assertEqual(run['task'], 'S1-001')
+            self.assertGreaterEqual(run['elapsed_seconds'], 0)
+            self.assertEqual(run['dataset_provenance']['pixels'],
+                             dict(total=96, geometry=88, visible=84, known=83))
+            for path, checksum in run['artifact_sha256'].items():
+                self.assertEqual(sha256(out / path), checksum)
+            cache = Cache(out / 'cache')
+            values = []
+            for key in [run['input_cache_key'], *run['units']]:
+                marker = read_json(cache.root / 'records' / (key + '.json'))
+                arrays, verified = cache.get(marker['spec'])
+                self.assertEqual(marker, verified)
+                values.append({k: hash_array(a) for k, a in arrays.items()})
+                if key == run['input_cache_key']:
+                    continue
+                unit = read_json(out / 'units' / (key + '.json'))
+                self.assertEqual(unit['artifact_sha256'], sha256(unit['cache_artifact']))
+                self.assertEqual(marker['spec']['input_cache_key'], run['input_cache_key'])
+                self.assertEqual(unit['rgb_sha256'], values[0]['rgb'])
+                self.assertEqual(arrays['scores'].dtype, np.float32)
+                self.assertEqual(arrays['scores'].shape, (2, 8, 12))
+                self.assertEqual(arrays['valid'].sum(), 83)
+                self.assertFalse(unit['features']['available'])
+                values.append(unit['metrics'])
+            self.assertEqual(unit['reason'], 'no_proposals')
+            with (out / 'per_unit.csv').open() as stream:
+                self.assertEqual(len(list(csv.DictReader(stream))), 8)
+            return values
+
+        self.assertEqual(read(self.root / 'first'), read(self.root / 'second'))
+
+    def test_preflight_separates_registration_missing_paths_and_partial_sam(self):
+        config, out = self.root / 'config.json', self.root / 'out'
+        stub = self.root / 'stub.pt'
+        stub.write_bytes(b'only synthetic bytes')
+        atomic_json(config, dict(change_methods={'semantic_dino': {}}, prepared='do-not-open',
+                    segmenters=dict(baseline=dict(kind='dino_semantic', training_run=None),
+                                    missing=dict(kind='sam3', checkpoint=str(self.root / 'missing/absent.pt')),
+                                    partial=dict(kind='sam3', checkpoint=str(stub)),
+                                    future=dict(kind='yoloe'))))
+        original = sha256(config)
+        with patch.object(importlib.util, 'find_spec', return_value=None):
+            self.assertEqual(self.cli('--preflight', '--config', config, '--out', out), 2)
+        self.assertEqual(sha256(config), original)
+        run, report = read_json(out / 'run.json'), read_json(out / 'preflight.json')
+        self.assertFalse(run['inference_performed'])
+        self.assertEqual(run['status'], 'blocked')
+        self.assertFalse((out / 'cache').exists())
+        self.assertFalse((out / 'metrics.json').exists())
+        checks = report['segmenters']
+        self.assertIn('training_run', checks['baseline']['reason'])
+        self.assertIn('missing/absent.pt', checks['missing']['reason'])
+        self.assertEqual(checks['future']['status'], 'not_implemented')
+        self.assertTrue(checks['partial']['preflight']['ok'])
+        self.assertEqual(checks['partial']['status'], 'registered')
+        self.assertIn('worker', checks['partial']['reason'])
+        self.assertEqual(checks['partial']['preflight']['files']['checkpoint']['sha256'], sha256(stub))
+        rows = report['availability']
+        self.assertEqual({r['plan'] for r in rows}, {f'S1.{i}' for i in range(14)})
+        self.assertTrue(all(r['scientific_result'] is None for r in rows))
+        self.assertEqual(len({r['control'] for r in rows if r['plan'] == 'S1.13'}), 2)
+        self.assertEqual(len([r for r in rows if r['plan'] == 'S1.8']), 2)
+        self.assertEqual([r['same_as_s1_1'] for r in rows if r['plan'] == 'S1.0'], [None])
+        self.assertNotIn('yoloe', adapters.KINDS)
+
+    def test_head_provenance_alias_processing_and_changed_bytes(self):
+        root = self.root
+        source = root / 'source'
+        (source / 'dinov2').mkdir(parents=True)
+        for path in ('hubconf.py', 'dinov2/__init__.py'):
+            (source / path).write_text('raise AssertionError("no imports")')
+        for path in ('best.pth', 'base.bin'):
+            (root / path).write_bytes(path.encode())
+        cfg = s1.synthetic_config()
+        training = dict(categories=cfg['categories'], category_to_channel=cfg['category_to_channel'],
+                        checkpoint=str(root / 'base.bin'), source_root=str(source))
+        model = dict(head='BatchNorm2d + Conv2d(kernel_size=1)', num_classes=2,
+                     backbone='dinov2_vits14', backbone_frozen=True,
+                     features='last_four_normalized_intermediate_patch_maps',
+                     prediction='independent sigmoid probabilities; fixed threshold 0.5',
+                     input_preparation='ImageNet normalization; bottom/right reflect padding to 14 '
+                                       '(replicate for tiny dimensions)',
+                     output_preparation='bilinear logits to padded RGB grid, then remove padding',
+                     checkpoint=dict(sha256=sha256(root / 'base.bin')),
+                     sources=s1._source_provenance(source))
+        atomic_json(root / 'config.json', training)
+        atomic_json(root / 'summary.json', dict(best_epoch=1))
+        artifacts = {p: sha256(root / p) for p in ('best.pth', 'summary.json', 'config.json')}
+        atomic_json(root / 'run.json', dict(config=training, model=model, kind='dino_semantic_training',
+                                            status='completed_smoke', artifact_sha256=artifacts))
+        spec = dict(kind='semantic_dino', confidence=.5, training_run=str(root), crop_size=12, crop_stride=8)
+        config = root / 'semantic.json'
+        atomic_json(config, dict(segmenters=dict(baseline=spec), change_methods=dict(semantic_dino={})))
+        out = root / 'out'
+        self.assertEqual(self.cli('--preflight', '--config', config, '--out', out), 0)
+        result = read_json(out / 'preflight.json')
+        self.assertEqual(list(result['segmenters']), ['baseline'])
+        check = result['segmenters']['baseline']
+        self.assertEqual(check['kind'], 'dino_semantic')
+        self.assertEqual(check['status'], 'resources_checked')
+        self.assertIsNone(check['compatible'])
+        self.assertFalse(check['weights_loaded'])
+        self.assertTrue(check['origin']['same_as_s1_1'])
+        self.assertEqual(check['origin']['class_names'], ['ELEMENT', 'DEFECT'])
+        duplicates = dict(segmenters=dict(original=spec, other=dict(spec, kind='dino_semantic')))
+        report = s1.inventory(duplicates, routes.variants, routes.vocabulary_key)
+        self.assertEqual(report['segmenters']['other']['alias_of'], 'original')
+        self.assertEqual(len([r for r in report['availability'] if r['plan'] == 'S1.0']), 1)
+        spec.pop('crop_stride')
+        report = s1.inventory(dict(segmenters=dict(model=spec)), routes.variants, routes.vocabulary_key)
+        self.assertIsNone(report['segmenters']['model']['origin']['same_as_s1_1'])
+        (root / 'best.pth').write_bytes(b'wrong')
+        self.assertEqual(self.cli('--preflight', '--config', config, '--out', root / 'changed'), 2)
+        self.assertIn('hash mismatch', read_json(root / 'changed/preflight.json')['blocked']['baseline'])
+
+    def test_stock_lposs_requires_dino_hubconf_without_executing_it(self):
+        from scripts.real_eval.semantic_config import STOCK_REQUIRED_FILES
+
+        root = self.root.resolve()
+        for name in (*STOCK_REQUIRED_FILES, 'configs/stock_lposs.yaml', 'clip.bin', 'dino.pth',
+                     'dino/utils.py', 'dino/vision_transformer.py'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        hub = root / 'dino/hubconf.py'
+        spec = dict(kind='stock_lposs', source_root=str(root), variants=['domain'],
+                    clip_checkpoint=str(root / 'clip.bin'), dino_checkpoint=str(root / 'dino.pth'),
+                    dino_source_root=str(hub.parent), cache_home=str(root))
+        config = root / 'config.json'
+        atomic_json(config, dict(segmenters=dict(lposs=spec), vocabularies=dict(domain=VOCAB)))
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    hub.write_text('raise AssertionError()')
+                out = root / ('present' if present else 'missing')
+                code = self.cli('--preflight', '--config', config, '--out', out)
+                run, report = read_json(out / 'run.json'), read_json(out / 'preflight.json')
+                check = report['segmenters']['lposs']
+                row, = [r for r in report['availability'] if r['plan'] == 'S1.5']
+                self.assertTrue(check['preflight']['ok'])
+                self.assertFalse(run['inference_performed'])
+                self.assertFalse(check['weights_loaded'])
+                self.assertIsNone(check['compatible'])
+                self.assertEqual(code, 0 if present else 2)
+                self.assertEqual(run['status'], 'completed' if present else 'blocked')
+                expected = 'resources_checked' if present else 'unavailable'
+                self.assertEqual(check['status'], expected)
+                self.assertEqual(row['status'], check['status'])
+                if present:
+                    self.assertFalse(report['blocked'])
+                else:
+                    self.assertIn(str(hub), check['reason'])
+                    self.assertEqual(row['reason'], check['reason'])
+                    self.assertEqual(report['blocked']['lposs'], check['reason'])
+
+    def test_text_inventory_preserves_vocabulary_and_checks_only_local_assets(self):
+        from scripts.real_eval.semantic_config import STOCK_REQUIRED_FILES
+
+        root = self.root
+        files = (*STOCK_REQUIRED_FILES, 'configs/stock_lposs.yaml', 'sam3/model_builder.py',
+                 'sam3/model/sam3_image_processor.py', 'clip.bin', 'sam.pt')
+        for path in files:
+            (root / path).parent.mkdir(exist_ok=True, parents=True)
+            (root / path).write_text('fixture')
+        stock = dict(kind='stock_maskclip', source_root=str(root),
+                     clip_checkpoint=str(root / 'clip.bin'), variants=['domain'])
+        sam = dict(kind='sam3', source_root=str(root), checkpoint=str(root / 'sam.pt'),
+                   variants=['domain'])
+        config = dict(segmenters=dict(stock=stock, sam=sam), vocabularies=dict(domain=VOCAB))
+        result = s1.inventory(config, routes.variants, routes.vocabulary_key)
+        self.assertFalse(result['blocked'])
+        for check in result['segmenters'].values():
+            self.assertEqual(check['status'], 'resources_checked')
+            self.assertFalse(check['worker_packages_checked'])
+            self.assertEqual(check['vocabularies']['domain']['class_names'], ['CRACK', 'WINDOW'])
+        self.assertFalse(result['segmenters']['sam']['bpe_checked'])
+        self.assertEqual(result['segmenters']['stock']['score_kind'], 'vocabulary_softmax_uncalibrated')
+        stock['softmax_scale'] = 0
+        result = s1.inventory(config, routes.variants, routes.vocabulary_key)
+        self.assertEqual(list(result['blocked']), ['stock'])
+
+    def test_legacy_maskclip_recipe_cannot_establish_lposs(self):
+        root = self.root
+        for path in ('models/maskclip/maskclip.py', 'tools/finetune.py',
+                     'configs/maskclip.yaml', 'legacy.pth'):
+            (root / path).parent.mkdir(exist_ok=True, parents=True)
+            (root / path).write_text('fixture')
+        spec = dict(kind='finetuned_maskclip', source_root=str(root), checkpoint=str(root / 'legacy.pth'))
+        config = dict(segmenters=dict(old=spec))
+        result = s1.inventory(config, routes.variants, routes.vocabulary_key)
+        self.assertIsNone(result['segmenters']['old']['recipe_bound'])
+        recipe = dict(depth=1)
+        atomic_json(root / 'config.json', recipe)
+        artifacts = {p: sha256(root / p) for p in ('legacy.pth', 'config.json')}
+        atomic_json(root / 'run.json', dict(config=recipe, status='completed', artifact_sha256=artifacts))
+        spec['training_run'] = str(root)
+        result = s1.inventory(config, routes.variants, routes.vocabulary_key)
+        self.assertTrue(result['segmenters']['old']['recipe_bound'])
+        self.assertEqual(result['segmenters']['old']['class_names'], list(adapters.LEGACY_CLASSES))
+        self.assertEqual([row['status'] for row in result['availability'] if row['plan'] == 'S1.6'],
+                         ['not_implemented'])
 
 
 if __name__ == "__main__":
