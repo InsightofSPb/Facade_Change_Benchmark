@@ -27,6 +27,13 @@ PAIRED_CONTRASTS = (("photos_only", "fixed_retrieval"), ("fixed_retrieval", "bou
                     ("photos_only", "bounded_agentic_retrieval"))  # B−A, C−B, C−A.
 
 
+def contrasts_for(contract):
+    if "diagnostic" in contract:
+        fixed, plus, oracle = runner.controls.MODES
+        return ((fixed, plus), (fixed, oracle), (plus, oracle))
+    return PAIRED_CONTRASTS
+
+
 def _reference_corpus(labels, corpus_sha256, identity_source=None):
     for label in labels.values():
         binding = label.get("earliest_archive")
@@ -38,7 +45,7 @@ def _reference_corpus(labels, corpus_sha256, identity_source=None):
 
 def plan(questions_path, answers_path, inventory_path, config, out, *, archive_index=None,
          allow_empty_archive=False, protocol=None, synthetic=False, identity_map=None, include_reviewed=False,
-         conditions=runner.CONDITIONS, condition_major=False):
+         conditions=runner.CONDITIONS, condition_major=False, diagnostic=False):
     """Freeze reviewed stratum/cohort membership before any model outcomes exist."""
     fingerprints = Fingerprints()
     identities = runner.archive.identity.Identities(identity_map, fingerprints)
@@ -78,10 +85,17 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
                         "evaluation_eligible": view.get("evaluation_eligible", view["cohort"] == "evaluation")})
         if archive:
             archive.eligible(question)
-    if not conditions or len(set(conditions)) != len(conditions) or set(conditions) - set(runner.CONDITIONS):
+    if not runner.valid_conditions({"conditions": conditions}):
         raise ValueError("A plan requires distinct supported conditions; pairing needs both predeclared conditions")
+    if diagnostic:
+        if tuple(conditions) != runner.CONDITIONS or archive is None:
+            raise ValueError("Use --diagnostic with a frozen index and without --conditions")
+        conditions = runner.controls.MODES
+        selected = runner.controls.selection(public["questions"], labels, archive.records)
     contract = runner.execution_contract(questions_path, config, archive.sha256 if archive else None,
                                          conditions, protocol, budgets, synthetic, identities.source, condition_major)
+    if diagnostic:
+        runner.controls.freeze(contract, public["questions"], selected)
     journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
         "inventory_sha256": sha256(inventory_path), "execution_contract_sha256": digest(contract)}, "www_cohort_freeze")
     try:
@@ -92,6 +106,8 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
             execution_contract=contract, archive_corpus_sha256=corpus_sha, cases=members,
             aggregation_protocol=AGGREGATION, input_sha256=fingerprints.files)
         write_json(journal.out / "plan.private.json", payload)
+        if diagnostic:
+            write_json(journal.out / runner.controls.BINDING, selected)
         fingerprints.verify()
         summary = {"status": "completed", "questions": len(members), "cohorts": dict(Counter(r["cohort"] for r in members)),
             "archival_stratum_questions": sum(r["archival_stratum"] for r in members), "models_executed": False}
@@ -196,7 +212,7 @@ def paired_intervals(rows, a, b, protocol=AGGREGATION):
     return result
 
 
-def aggregate(rows):
+def aggregate(rows, *, diagnostic=False):
     counts = Counter(r["status"] for r in rows)
     buildings = {}
     for building in sorted({physical_id(r) for r in rows}):
@@ -212,8 +228,12 @@ def aggregate(rows):
         "response_coverage": ratio(counts["completed"] + counts["abstained"], len(rows)),
         "decision_coverage": ratio(counts["completed"], len(rows)),
         "legitimate_abstentions": sum(r["legitimate_abstention"] for r in rows),
-        "known_support_questions": len(supported), "known_support_hit_rate": ratio(sum(r["known_support_hits"] > 0 for r in supported), len(supported)),
-        "known_support_recall": ratio(sum(r["known_support_hits"] for r in supported), sum(r["known_archive_support_count"] for r in supported)),
+        "known_support_questions": None if diagnostic else len(supported),
+        "known_support_hit_rate": None if diagnostic else ratio(
+            sum(r["known_support_hits"] > 0 for r in supported), len(supported)),
+        "known_support_recall": None if diagnostic else ratio(
+            sum(r["known_support_hits"] for r in supported),
+            sum(r["known_archive_support_count"] for r in supported)),
         "citation_id_validity": ratio(sum(r["valid_citations"] for r in rows), sum(r["citations"] for r in rows)),
         "cost_totals": {k: sum(r["costs"].get(k, 0) for r in rows) for k in (
             "model_calls", "qwen_requests", "retrieval_rounds", "input_tokens", "output_tokens", "images", "repeated_images",
@@ -275,14 +295,15 @@ def validated_result(saved, folder, question, prepared, common, support, protoco
     return result, exposed
 
 
-def structured_case(question, condition, label, result, member, physical_building_id, local, exposed):
+def structured_case(question, condition, label, result, member, physical_building_id, local, exposed,
+                    *, diagnostic=False):
     """The saved score row, after the runner's answer validation."""
     identifier = question["question_id"]
     answer = result.get("answer") or {}
     tool_ids = {k for k, v in exposed.items() if v.get("origin") == "archive"}
     gold_support = set(label.get("supporting_evidence_ids", [])) - set(local)
     citations = answer.get("citations", [])
-    return {
+    row = {
         "question_id": identifier, "building_id": question["building_id"], "family": question["task"],
         "physical_building_id": physical_building_id, "decision": answer.get("decision"),
         "assessment": label["assessment"], "condition": condition,
@@ -295,12 +316,17 @@ def structured_case(question, condition, label, result, member, physical_buildin
         "citations": len(citations), "valid_citations": len(set(citations) & set(exposed)),
         "costs": result.get("costs", {}),
     }
+    if diagnostic:
+        # Legacy ID overlaps include staged evidence, even before a failed
+        # request. Only diagnose joins the actual top K, copies and call bytes.
+        row.update(known_archive_support_count=None, known_support_hits=None,
+                   known_cited_support_hits=None, control_unavailable=result.get("control_unavailable"))
+    return row
 
 
 def checked_cohort(questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints):
     """Check a frozen plan against the terminal run and the original reviewed export."""
-    conditions = contract["conditions"]
-    if not conditions or len(set(conditions)) != len(conditions) or set(conditions) - set(runner.CONDITIONS):
+    if not runner.valid_conditions(contract):
         raise ValueError("Unknown/duplicate conditions in the saved execution contract")
     if record.get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
         raise ValueError("Score only a terminal immutable inference run")
@@ -367,6 +393,17 @@ def score(questions_path, answers_path, run_path, plan_path, out):
     record = qa.read_bound(root / "run.json", fingerprints)
     contract = qa.read_bound(root / "contract.json", fingerprints)
     conditions = contract["conditions"]
+    diagnostic = "diagnostic" in contract
+    if diagnostic:
+        plan_root = Path(plan_path).resolve().parent
+        selection = qa.read_bound(plan_root / runner.controls.BINDING, fingerprints)
+        if (digest(selection) != contract["diagnostic"]["selection_sha256"]
+                or record["config"] != contract):
+            raise ValueError("Diagnostic binding differs from the frozen execution")
+        if (root / "input_hashes.json").is_file():
+            links = qa.read_bound(root / "input_hashes.json", fingerprints)
+            if links.get(str(plan_root / "run.json")) != sha256(plan_root / "run.json"):
+                raise ValueError("Diagnostic execution used a different frozen plan")
     members, questions, identities = checked_cohort(
         questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints)
     identity_source = contract.get("identity_source")
@@ -406,11 +443,13 @@ def score(questions_path, answers_path, run_path, plan_path, out):
                                                    prepared, common, support, contract["protocol"], fingerprints)
                 normalized[identifier, condition] = result
                 row = structured_case(question, condition, label, result, members[identifier],
-                                      identities.physical(question["building_id"]), local, exposed)
+                                      identities.physical(question["building_id"]), local, exposed,
+                                      diagnostic=diagnostic)
                 rows.append(row)
                 blind_id = digest([blind_salt, identifier, condition])[:16]
                 blind_row, blind_item, section, trace = factual.blind_case(question, result, exposed, folder, journal.out,
-                    fingerprints, blind_id, root=root, target={"reference_answer": label["reference_answer"]})
+                    fingerprints, blind_id, root=root, target={"reference_answer": label["reference_answer"]},
+                    successful_only=diagnostic)
                 blind.append(blind_row)
                 blind_items.append(blind_item)
                 panels.append(section)
@@ -427,10 +466,12 @@ def score(questions_path, answers_path, run_path, plan_path, out):
                 summaries[key] = {}
                 for condition in conditions:
                     selected = [r for r in subset if r["condition"] == condition]
-                    summaries[key][condition] = {**aggregate(selected), "families": {
-                        family: aggregate([r for r in selected if r["family"] == family]) for family in sorted({r["family"] for r in selected})}}
+                    summaries[key][condition] = {**aggregate(selected, diagnostic=diagnostic), "families": {
+                        family: aggregate([r for r in selected if r["family"] == family],
+                                          diagnostic=diagnostic)
+                        for family in sorted({r["family"] for r in selected})}}
                 paired[key] = []
-                for a, b in PAIRED_CONTRASTS:
+                for a, b in contrasts_for(contract):
                     paired[key].append(paired_comparison(
                         subset, summaries[key], contract, a, b, plan_doc.get("aggregation_protocol", AGGREGATION)))
         localization, localization_strata = {}, {}
@@ -478,6 +519,9 @@ def score(questions_path, answers_path, run_path, plan_path, out):
             archive_scope=(read_json(root / "summary.json").get("comparison_scope") if (root / "summary.json").is_file()
                            else "plumbing_no_archive" if contract["archive_index_sha256"] is None else "frozen_archive_incomplete_run"),
             input_sha256=fingerprints.files)
+        if diagnostic:
+            report["citation_scope"] = "ID validity only. See www diagnose for verified delivery and Hit@K."
+            report["diagnostic"] = contract["diagnostic"]
         write_json(journal.out / "metrics.private.json", report)
         write_json(journal.out / "annotation-diagnostics.private.json", annotation_report)
         write_static_gallery(gold_root, "PRIVATE — reviewed localization, never an inference input", gold_panels)
