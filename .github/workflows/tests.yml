@@ -1,12 +1,30 @@
 name: CPU verification
 on:
   push:
+    branches: [dev_late, main]
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  quick:
+    name: Quick CPU check (3.12)
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-cpu.txt
+      - run: bash scripts/setup_cloud.sh
   tests:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     # Keep an image with setup-python builds for the supported Python 3.9.
     runs-on: ubuntu-24.04
     strategy:
