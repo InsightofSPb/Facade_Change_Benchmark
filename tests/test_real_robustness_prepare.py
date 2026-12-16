@@ -2,16 +2,22 @@
 import builtins
 import contextlib
 import copy
+import importlib
 import io
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 import numpy as np
+from PIL import Image
 
+from facade_change.history_features import Fingerprints
 from scripts.real_eval import robustness_prepare as prep
+from scripts.real_eval import robustness_run as runner
 from scripts.real_eval.robustness_common import atomic_json, load_pair, load_prepared, load_selection, sha256
 
 
@@ -299,6 +305,163 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(chosen, prep.recommend(list(reversed(rows))))
         rows.append(dict(rows[0], pair_id='no-event', positive_pixels=0))
         self.assertEqual(chosen, prep.recommend(rows))
+
+
+def grayscale_mask_png(bits):
+    """Pack one maximum sample at [3, 14] without Pillow expanding it to 8 bits."""
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data)))
+
+    header = struct.pack(">IIBBBBB", 24, 16, bits, 0, 0, 0, 0)
+    # Each row starts with filter 0. Samples are packed most significant first.
+    sample = ((1 << bits) - 1) << ((24 - 1 - 14) * bits)
+    rows = b"".join(b"\0" + (sample if y == 3 else 0).to_bytes(24 * bits // 8, "big")
+                    for y in range(16))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+class X1PairTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.x1 = importlib.import_module("scripts.real_eval.2026-12-16_x1_pair")
+        self.path = self.x1.write_fixture(self.root / "fixture")
+        self.doc = json.loads(self.path.read_text())
+
+    def read(self, **fields):
+        atomic_json(self.path, {**self.doc, **fields})
+        return self.x1.read_pair(self.path, Fingerprints())
+
+    def test_preflight_requires_native_8_bit_grayscale_labels(self):
+        mask = self.path.parent / self.doc["labels"]["path"]
+        self.doc["mask_codes"] = dict(stable=[0], change=[255], ignore=[3, 15])
+        for bits in (2, 4, 8):
+            with self.subTest(bits=bits):
+                mask.write_bytes(grayscale_mask_png(bits))
+                self.assertEqual(mask.read_bytes()[24:26], bytes((bits, 0)))
+                self.doc["labels"]["sha256"] = sha256(mask)
+                atomic_json(self.path, self.doc)
+                out = self.root / f"preflight-{bits}"
+                if bits == 8:
+                    result = runner.controls(out, synthetic=False, passport=self.path)
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(result["x1"]["positive_pixels"], 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, "8-bit") as error:
+                        runner.controls(out, synthetic=False, passport=self.path)
+                    self.assertIn(str(mask), str(error.exception))
+                    self.assertEqual(json.loads((out / "run.json").read_text())["status"], "failed")
+                    self.assertFalse((out / "summary.json").exists())
+                self.assertFalse((out / "maps").exists())
+
+    def test_explicit_positive_ignore_and_alpha_on_native_png_grid(self):
+        ref = self.path.parent / "a.png"
+        with Image.open(ref) as img:
+            rgba = np.array(img.convert("RGBA"))
+        rgba[4, 15, 3] = 254
+        Image.fromarray(rgba).save(ref)
+        self.doc["observations"][0]["sha256"] = sha256(ref)
+        report, arrays = self.read()
+        self.assertEqual(report["positive_pixels"], 3)
+        labels = arrays["labels"]
+        self.assertEqual(labels.shape, (16, 24))
+        self.assertEqual(labels.dtype, np.uint8)
+        self.assertEqual(labels[[3, 14, 1, 4], [14, 3, 2, 15]].tolist(), [1, 0, 255, 255])
+        self.assertFalse(arrays["support"][4, 15])
+        self.assertTrue(arrays["known"][4, 15])
+        self.assertNotIn("building_id", report["passport"])
+        self.assertIn("a.observed_at", report["unknown_fields"])
+        self.assertEqual(report["history"], "not_applicable")
+        for code, expected in ((dict(stable=[255], change=[7], ignore=[0]), [0, 1, 255]),
+                               (dict(stable=[0], change=[7], ignore=[255]), [255, 1, 0])):
+            _, other = self.read(mask_codes=code)
+            self.assertEqual(other["labels"][[3, 1, 0], [14, 2, 0]].tolist(), expected)
+
+    def test_axes_order_grid_group_and_unknown_codes_fail_closed(self):
+        a, b = self.doc["observations"]
+        mask = self.doc["labels"]
+        for change in (
+                dict(shape_hw=[24, 16]), dict(axes="xy"), dict(geometry="unknown"),
+                dict(orientation="later_to_earlier"), dict(group_unit="building"),
+                dict(labels=dict(mask, grid="source")), dict(labels=dict(mask, pair_id="other")),
+                dict(observations=[a, b, b]), dict(observations=[b, a]),
+                dict(observations=[a, dict(b, group_id="other")]),
+                dict(observations=[dict(a, observed_at="2020-03-02"), dict(b, observed_at="2020-03-01")]),
+                dict(mask_codes=dict(stable=[0], change=[1], ignore=[7])),
+                dict(mask_codes=dict(stable=[0], change=[255], ignore=[7, 255])),
+                dict(mask_codes=dict(stable=[False], change=[255], ignore=[7])),
+                dict(mask_codes=dict(stable=[0], change=[255]))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.read(**change)
+
+    def test_holdout_never_opens_assets_and_duplicate_keys_are_rejected(self):
+        with patch.object(self.x1, "safe_path", side_effect=AssertionError("TEST was accessed")):
+            with self.assertRaisesRegex(ValueError, "TEST"):
+                self.read(split="test")
+        self.path.write_text('{"split":"test","split":"train"}')
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.x1.read_pair(self.path, Fingerprints())
+
+    def test_paths_hashes_and_transposed_label_bytes(self):
+        mask = self.doc["labels"]
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            self.read(labels=dict(mask, path="../escape.png"))
+        for path in ("a.png", "b.png", "labels.png"):
+            file = self.path.parent / path
+            original = file.read_bytes()
+            file.write_bytes(original + b"X")
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Hash mismatch"):
+                self.read()
+            file.write_bytes(original)
+        file = self.path.parent / "labels.png"
+        with Image.open(file) as image:
+            transpose = np.array(image).T
+        Image.fromarray(transpose).save(file)
+        with self.assertRaisesRegex(ValueError, "grid"):
+            self.read(labels=dict(mask, sha256=sha256(file)))
+
+    def test_split_evidence_and_exposure_are_separate_from_official_readiness(self):
+        path = self.path.parent / "train.txt"
+        path.write_text("pair-A")
+        split = dict(path=path.name, sha256=sha256(path), split="train")
+        for exposure in self.x1.EXPOSURE:
+            protocol = dict(self.doc["protocol"], weight_exposure=exposure, official_split=split)
+            report, _ = self.read(protocol=protocol)
+            self.assertEqual(report["weight_exposure"], exposure)
+            self.assertFalse(report["real_run_ready"])
+            self.assertIn("protocol.primary_source", report["blockers"])
+            self.assertIn("license_unconfirmed", report["blockers"])
+            self.assertIsNone(report["official_score"])
+        path.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            self.read(protocol=protocol)
+
+
+class ControlHistoryTests(unittest.TestCase):
+    def test_past_preserves_pair_and_excludes_future_and_late_information(self):
+        rows = [dict(observation_id=f"t{t}", observed_at=t, available_at=t) for t in range(5)]
+        pair = ["t2", "t3"]
+        variants = prep.history_inputs(rows[::-1], pair, as_of=3)
+        self.assertEqual(variants["pair"], pair)
+        self.assertEqual(variants["repeat"], ["t2", "t2", *pair])
+        self.assertEqual(variants["chronological"], ["t0", "t1", *pair])
+        self.assertEqual(variants["permuted"], ["t1", "t0", *pair])
+        self.assertEqual(variants["drop_0"], ["t1", *pair])
+        self.assertEqual(variants["drop_1"], ["t0", *pair])
+        rows[0]["available_at"] = 4
+        short = prep.history_inputs(rows, pair, as_of=3)
+        self.assertEqual(short["chronological"], ["t1", *pair])
+        self.assertEqual(prep.history_inputs(rows[2:], pair, as_of=4), {"pair": pair})
+        self.assertEqual(prep.history_inputs([dict(rows[1], available_at=None), *rows[2:]],
+                                             pair, as_of=3), {"pair": pair})
+        for past, last, cutoff in ((rows, pair, 2), (rows, pair[::-1], 3),
+                                   ([dict(rows[0], group_id="other"), *rows[1:]], pair, 3),
+                                   (rows + [rows[1]], pair, 3)):
+            with self.assertRaises(ValueError):
+                prep.history_inputs(past, last, cutoff)
 
 
 if __name__ == '__main__':
