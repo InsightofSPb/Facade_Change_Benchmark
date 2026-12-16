@@ -127,7 +127,12 @@ def parser():
     costs = commands.add_parser("costs", help="Saved A/B/C costs by Qwen/Jina role; no inference or image reads")
     costs.add_argument("--run", required=True)
     costs.add_argument("--questions")
-    for command in (imp, index, run, demo, inventory, batch, handoff, public, review, package, plan, score, pending, audit, costs):
+    diagnose = commands.add_parser("diagnose", help="Offline paired outcomes and evidence in saved WWW calls")
+    diagnose.add_argument("--run", required=True, help="One approved run root or inference directory")
+    diagnose.add_argument("--plan", help="Explicit plan.private.json for an inference directory")
+    diagnose.add_argument("--metrics", help="Matching metrics.private.json, never inferred from totals")
+    for command in (imp, index, run, demo, inventory, batch, handoff, public, review,
+                    package, plan, score, pending, audit, costs, diagnose):
         command.add_argument("--out", required=True)
         command.add_argument("--quiet", action="store_true")
     return root
@@ -194,9 +199,14 @@ def main(argv=None):
                     protocol=read_json(args.protocol) if args.protocol else None, identity_map=args.identity_map)
             elif args.action == "score":
                 result = module("evaluation").score(args.questions, args.answers, args.run, args.plan, args.out)
+            elif args.action == "diagnose":
+                diagnostic = importlib.import_module(".2026-12-16_www_diagnose", __package__)
+                result = diagnostic.diagnose(args.run, args.out, plan=args.plan, metrics=args.metrics)
             else:
                 result = module("demo").demo(args.out, progress=progress)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        if args.action == "diagnose" and result["status"] != "completed":
+            return 2
         return 1 if result.get("status") == "completed_with_errors" else 0
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
         print(f"agentic www: {exc}", file=sys.stderr, flush=True)

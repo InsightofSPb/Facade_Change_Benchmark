@@ -17,6 +17,7 @@ demo = importlib.import_module("facade_change.agentic.2026-11-15_www_demo")
 qa = demo.qa
 curation = importlib.import_module("facade_change.agentic.2026-11-15_www_curation")
 metrics = importlib.import_module("facade_change.agentic.2026-11-15_www_evaluation")
+diagnostic = importlib.import_module("facade_change.agentic.2026-12-16_www_diagnose")
 
 
 class ReviewAndMetricsTest(unittest.TestCase):
@@ -280,6 +281,12 @@ class ReviewAndMetricsTest(unittest.TestCase):
         self.assertEqual(sum(p.get("status") == "pending_condition" for p in pairs), 2)
         ac = next(p for p in pairs if p["contrast"] == "bounded_agentic_retrieval minus photos_only")
         self.assertIsNotNone(ac["mean_paired_difference"])
+        summary = diagnostic.diagnose(
+            self.root / "partial", self.root / "diagnosis", plan=self.root / "phased-plan/plan.private.json",
+            metrics=self.root / "partial-score/metrics.private.json")
+        pairs = summary["groups"][0]["pairs"]
+        self.assertEqual([p["status"] for p in pairs], ["pending_condition", "pending_condition", "complete"])
+        self.assertEqual(summary["reasons"]["missing_result"], 5)
 
     def test_reviewed_endpoint_costs_support_and_all_error_denominators(self):
         questions, answers, index = self.approve()
@@ -318,13 +325,22 @@ class ReviewAndMetricsTest(unittest.TestCase):
         self.assertEqual(direct["paired_confidence_intervals"]["change_stability_macro_f1"]["interval"], [0., 0.])
         self.assertTrue(all("physical_event_f1" in r for r in result["localization"]["photos_only"]))
         self.assertEqual(result["localization_by_cohort_and_stratum"]["photos_only"]["evaluation/all"][0]["eligible_events"], 0)
-        diagnostic = read_json(self.root / "score/annotation-diagnostics.private.json")
-        self.assertEqual(diagnostic["access"], qa.PRIVATE)
-        self.assertIn("change_proposal_precision", diagnostic)
+        annotations = read_json(self.root / "score/annotation-diagnostics.private.json")
+        self.assertEqual(annotations["access"], qa.PRIVATE)
+        self.assertIn("change_proposal_precision", annotations)
         self.assertTrue((self.root / "score/reviewed-overlays.private/gallery.html").is_file())
         blind_header = (self.root / "score/blind-review.private.csv").read_text().splitlines()[0]
         self.assertNotIn("condition", blind_header)
         self.assertEqual(len(read_json(self.root / "score/blind-key.private.json")["cases"]), 15)
+        summary = diagnostic.diagnose(
+            self.root / "run", self.root / "diagnosis", plan=self.root / "plan/plan.private.json",
+            metrics=self.root / "score/metrics.private.json")
+        self.assertEqual(summary["quality_status"], "available")
+        self.assertEqual(summary["reasons"]["technical_error"], 3)
+        for value in summary["groups"][0]["quality"].values():
+            self.assertEqual(value["legitimate_abstentions"], 1)
+            self.assertEqual(value["structured_correct"], 4)
+            self.assertEqual(value["change_stability"]["questions"], 3)
 
     def test_interrupted_run_keeps_missing_questions_in_denominator(self):
         questions, answers, index = self.approve()
@@ -348,6 +364,17 @@ class ReviewAndMetricsTest(unittest.TestCase):
         self.assertAlmostEqual(direct["mean_paired_difference"], expected)
         self.assertEqual(direct["paired_confidence_intervals"], metrics.paired_intervals(
             result["cases"], "photos_only", "bounded_agentic_retrieval"))
+        diagnosis = diagnostic.diagnose(
+            self.root / "run", self.root / "diagnosis", plan=self.root / "plan/plan.private.json",
+            metrics=self.root / "score/metrics.private.json")
+        group = diagnosis["groups"][0]
+        self.assertEqual(diagnosis["quality_status"], "available")
+        for pair in group["pairs"]:
+            self.assertEqual(pair["status"], "incomplete_intersection")
+            self.assertEqual(pair["planned_questions"], 5)
+            self.assertLess(pair["matched_pairs"], 5)
+            self.assertFalse(pair["identity_checked"])
+            self.assertEqual(pair["matched_pairs"], sum(pair["cells"].values()))
 
     def test_equivalent_observation_and_archival_answer_contract(self):
         row = next(r for r in self.rows if r["task"] == "earliest_evidence")
@@ -363,6 +390,157 @@ class ReviewAndMetricsTest(unittest.TestCase):
         checked = qa._checked_label(case, label, Fingerprints())
         self.assertEqual(checked["events"], [])
         self.assertTrue(metrics.structured_correct(case, checked, {"status": "completed", "answer": label["acceptable_structured_answers"][0]}))
+
+
+class DiagnosisQualityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def build(self, root, reverse=False):
+        # Two overlapping crops of b1, then two independent physical buildings.
+        _, package, config = demo.fixture(root / "fixture")
+        candidates = read_json(root / "fixture/candidates/candidates.json")
+        rows = [next(r for r in candidates["candidates"] if r["region_id"] == name)
+                for name in ("change", "overlap", "stable", "occluded")]
+        decisions = []
+        for i, row in enumerate(rows):
+            row["question_id"] = f"q{i}"
+            decisions.append({"question_id": row["question_id"], "expected_revision": 0,
+                              "reviewer": "synthetic", "status": "approved", "private_notes": "CPU fixture",
+                              "label": {"assessment": "confirmed_stability", "observability": "visible",
+                                        "reference_answer": "Synthetic stability", "events": [],
+                                        "archival_stratum": False}})
+        ids = [r["question_id"] for r in rows]
+        if reverse:
+            ids.reverse()
+        source = root / "candidates.json"
+        write_json(source, {**candidates, "candidates": rows})
+        write_json(root / "decisions.json", {"candidate_sha256": sha256(source), "decisions": decisions})
+        write_json(root / "audit.json", {"kind": "www_exposure_audit", "buildings": [
+            {"building_id": b, "cohort": "development", "reason": "synthetic"}
+            for b in sorted({r["building_id"] for r in rows})]})
+        curation.inventory(root / "fixture/inputs/histories", root / "inventory",
+                           candidates_path=source, exposure_path=root / "audit.json")
+        qa.review(source, root / "decisions.json", root / "review", reviewed_gallery_only=True)
+        qa.export(root / "review/reviewed.json", root / "public", question_ids=ids, preserve_selection_order=True)
+        demo.archive.import_archive(package, root / "archive")
+        demo.archive.index_archive(root / "archive/corpus.json", config, root / "archive-index",
+                                   synthetic=True, pool_factory=demo.SyntheticPool)
+        index = root / "archive-index/index.json"
+        questions, answers = root / "public/questions.json", root / "public/answers.private.json"
+        inventory = root / "inventory/inventory.json"
+        (root / "inputs").mkdir()
+        write_json(root / "inputs/2026-11-17-launch-inputs.private.json",
+                   {str(p): sha256(p) for p in (questions, answers, inventory, root / "archive/corpus.json")})
+        metrics.plan(questions, answers, inventory, config, root / "plan", archive_index=index, synthetic=True)
+
+        class Matrix(demo.SyntheticPool):
+            def call(self, role, payload):
+                result = super().call(role, payload)
+                if role != "qwen":
+                    return result
+                value = json.loads(result["text"])
+                messages = payload["messages"]
+                control = json.loads(messages[-1]["content"][0]["text"])
+                if value["type"] == "final":
+                    c = messages[0]["content"][0]["text"] == demo.runner.FINAL_SYSTEM
+                    b = control["archive_state"]["searches_performed"]
+                    correct = ("q1", "q3") if c else ("q0", "q2") if b else ("q0", "q1")
+                    if payload["geometry"]["question_id"] in correct:
+                        value.update(decision="no_change", boxes=[])
+                        result["text"] = json.dumps(value)
+                return result
+
+        demo.runner.run(questions, config, root / "inference", archive_index=index,
+                        pool_factory=Matrix, synthetic=True)
+        metrics.score(questions, answers, root / "inference", root / "plan/plan.private.json", root / "score")
+
+    def test_four_questions_and_fresh_shuffled_run(self):
+        numeric = []
+        for n in range(2):
+            root, out = self.root / f"source-{n}", self.root / f"out-{n}"
+            self.build(root, reverse=bool(n))
+            args = ["--run", str(root)]
+            if n:
+                args = ["--run", str(root / "inference"), "--plan", str(root / "plan/plan.private.json"),
+                        "--metrics", str(root / "score/metrics.private.json")]
+            before = {p: sha256(p) for p in root.rglob("*") if p.is_file()}
+            command = [sys.executable, "-s", "-B", "-m", "facade_change", "workflow", "agentic",
+                       "www", "diagnose", *args, "--out", str(out), "--quiet"]
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout[:500])
+            self.assertEqual(before, {p: sha256(p) for p in root.rglob("*") if p.is_file()})
+            self.assertNotIn(str(root), result.stdout)
+            self.assertNotIn('"q0"', result.stdout)
+            summary = json.loads(result.stdout)
+            self.assertEqual(summary["quality_status"], "available")
+            group = summary["groups"][0]
+            for total in group["quality"].values():
+                self.assertEqual((total["structured_correct"], total["questions"]), (2, 4))
+            private = read_json(out / "diagnosis.private.json")
+            self.assertEqual(private["access"], qa.PRIVATE)
+            self.assertEqual([r["physical_building_id"] for r in private["cases"]
+                              if r["condition"] == diagnostic.A], ["b1", "b1", "b2", "b3"])
+            ab, bc, ac = private["pairs"]
+            for pair in (ab, ac):
+                self.assertEqual(list(pair["cells"].values()), [1, 1, 1, 1])
+            self.assertEqual(list(bc["cells"].values()), [0, 2, 2, 0])
+            self.assertEqual(ab["cell_ids"]["second_only"], ["q2"])
+            self.assertEqual(ab["cell_ids"]["first_only"], ["q1"])
+            self.assertEqual((ab["ideal_correct"], ab["ideal_denominator"]), (3, 4))
+            self.assertEqual(ab["full_question_difference"], 0)
+            self.assertAlmostEqual(ab["mean_paired_difference"], 1 / 6)
+            self.assertEqual(ab["paired_confidence_intervals"]["replicates"], 2000)
+            self.assertEqual(ab["paired_confidence_intervals"]["seed"], metrics.AGGREGATION["seed"])
+            numeric.append((group["quality"], private["pairs"],
+                            [m["stages"] for m in group["trace"].values()]))
+        self.assertEqual(*numeric)
+
+    def test_absent_calls_keep_bound_quality(self):
+        root = self.root / "approved"
+        self.build(root)
+        for i, path in enumerate(sorted((root / "inference/questions").glob("*/*/calls"))):
+            path.rename(self.root / f"absent-{i}")
+        out = self.root / "diagnosis"
+        summary = diagnostic.diagnose(root, out)
+        self.assertEqual(summary["quality_status"], "available")
+        self.assertEqual(summary["groups"][0]["trace"][diagnostic.C]["stages"]["allowed"]["unknown"], 4)
+        private = read_json(out / "diagnosis.private.json")
+        self.assertTrue(all(r["presentation"] == "unknown" for r in private["cases"]))
+        self.assertTrue(all(r["image"] == "unknown" for r in private["evidence"]))
+        self.assertEqual(private["calls"], [])
+
+    def test_conflicting_versions_duplicates_and_aggregate_only(self):
+        root = self.root / "approved"
+        self.build(root)
+        plan = read_json(root / "plan/plan.private.json")
+        report = read_json(root / "score/metrics.private.json")
+        for label, doc, reason in (
+                ("plan", {**plan, "archive_corpus_sha256": "0" * 64}, "different_corpus"),
+                ("metrics", {**report, "cases": report["cases"] * 2}, "duplicate_score_case"),
+                ("metrics", {**report, "cases": report["cases"][:-1]}, "missing_score_cases")):
+            with self.subTest(reason=reason):
+                path = self.root / "conflicts" / (reason + ".json")
+                path.parent.mkdir(exist_ok=True)
+                write_json(path, doc)
+                out = self.root / (reason + "-out")
+                summary = diagnostic.diagnose(root, out, **{label: path})
+                self.assertIn(reason, summary["reasons"])
+                self.assertNotIn("quality", summary["groups"][0])
+                self.assertEqual(summary["trace_status"], "available")
+        (self.root / "only").mkdir()
+        write_json(self.root / "only/summary.json", report["summaries"])
+        result = diagnostic.diagnose(self.root / "only", self.root / "none")
+        self.assertEqual(result["status"], "insufficient_artifacts")
+        self.assertNotIn("cases", read_json(self.root / "none/diagnosis.private.json"))
+        with (root / "inference/results.json").open("ab") as stream:
+            stream.write(b"\n")
+        damaged = diagnostic.diagnose(root, self.root / "damaged")
+        self.assertEqual(damaged["status"], "incompatible")
+        self.assertIn("artifact_hash_mismatch", damaged["reasons"])
+        self.assertNotIn("pairs", read_json(self.root / "damaged/diagnosis.private.json"))
 
 
 if __name__ == "__main__":

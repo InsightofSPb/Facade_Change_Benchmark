@@ -253,15 +253,52 @@ def annotation_diagnostics(answers_path, labels, fingerprints):
         earliest_annotated_matches_reviewed_rate=ratio(sum(r["earliest_annotation_matches_reviewed_visible_presence"] is True for r in earliest), len(earliest)))
 
 
-def score(questions_path, answers_path, run_path, plan_path, out):
-    fingerprints = Fingerprints()
-    public, labels = evaluation.approved_cohort(questions_path, answers_path, fingerprints)
-    plan_doc = qa.read_bound(plan_path, fingerprints)
-    _verify_recorded_artifacts(Path(plan_path).resolve().parent, fingerprints.files)
-    root = Path(run_path).resolve()
-    _verify_recorded_artifacts(root, fingerprints.files)
-    record = qa.read_bound(root / "run.json", fingerprints)
-    contract = qa.read_bound(root / "contract.json", fingerprints)
+def validated_result(saved, folder, question, prepared, common, support, protocol, fingerprints):
+    result = (saved or {"status": "missing", "answer": None, "costs": {"incomplete": True}}).copy()
+    exposed = {}
+    try:
+        if (folder / "exposure.json").is_file():
+            exposure = qa.read_bound(folder / "exposure.json", fingerprints)
+            reject_forbidden(exposure)
+            exposed = exposure["evidence"]
+        if result["status"] in {"completed", "abstained"}:
+            raw = qa.read_bound(folder / "final_raw.json", fingerprints)
+            answer = runner.validate_answer(raw, question, exposed, prepared, common, support, protocol)
+            if answer != result["answer"] or answer["status"] != result["status"]:
+                raise ValueError("Saved answer differs from its validated raw final JSON")
+    except PrivateEvidenceError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        result.update(status="error", answer=None, error="Saved answer validation: " + str(exc))
+    if result["status"] not in {"completed", "abstained", "error", "failed", "missing"}:
+        result.update(status="error", answer=None, error="Unknown saved execution status")
+    return result, exposed
+
+
+def structured_case(question, condition, label, result, member, physical_building_id, local, exposed):
+    """The saved score row, after the runner's answer validation."""
+    identifier = question["question_id"]
+    answer = result.get("answer") or {}
+    tool_ids = {k for k, v in exposed.items() if v.get("origin") == "archive"}
+    gold_support = set(label.get("supporting_evidence_ids", [])) - set(local)
+    citations = answer.get("citations", [])
+    return {
+        "question_id": identifier, "building_id": question["building_id"], "family": question["task"],
+        "physical_building_id": physical_building_id, "decision": answer.get("decision"),
+        "assessment": label["assessment"], "condition": condition,
+        **{k: member[k] for k in ("cohort", "archival_stratum")},
+        "status": result["status"], "correct": structured_correct(question, label, result), "error": result.get("error"),
+        "legitimate_abstention": label["assessment"] == "insufficient_evidence" and result["status"] == "abstained",
+        "known_archive_support_count": len(gold_support), "known_support_hits": len(gold_support & tool_ids),
+        "known_cited_support_hits": len(gold_support & set(citations)),
+        "known_support_exhaustive": label.get("known_support_exhaustive", False),
+        "citations": len(citations), "valid_citations": len(set(citations) & set(exposed)),
+        "costs": result.get("costs", {}),
+    }
+
+
+def checked_cohort(questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints):
+    """Check a frozen plan against the terminal run and the original reviewed export."""
     conditions = contract["conditions"]
     if not conditions or len(set(conditions)) != len(conditions) or set(conditions) - set(runner.CONDITIONS):
         raise ValueError("Unknown/duplicate conditions in the saved execution contract")
@@ -276,19 +313,20 @@ def score(questions_path, answers_path, run_path, plan_path, out):
     identities = (runner.archive.identity.Identities(identity_source["path"], fingerprints, identity_source["sha256"])
                   if identity_source else runner.archive.identity.Identities())
     _reference_corpus(labels, plan_doc.get("archive_corpus_sha256"), identity_source)
-    members = {r["question_id"]: r for r in plan_doc["cases"]}
+    members = {}
+    for row in plan_doc["cases"]:
+        if row["question_id"] in members:
+            raise ValueError("Duplicate question in the fixed cohort plan")
+        members[row["question_id"]] = row
     questions = {r["question_id"]: r for r in public["questions"]}
-    if len(members) != len(plan_doc["cases"]) or set(members) != set(questions):
+    if set(members) != set(questions):
         raise ValueError("Plan must retain the exact fixed cohort")
     if any(members[k].get("physical_building_id", q["building_id"]) != identities.physical(q["building_id"]) for k, q in questions.items()):
         raise ValueError("Plan and score use different physical building identities")
-    if (root / "results.json").is_file():
-        payload = qa.read_bound(root / "results.json", fingerprints)
-        if payload.get("questions_sha256") != sha256(questions_path) or payload.get("contract_sha256") != digest(contract):
-            raise ValueError("Saved results do not bind this execution contract")
-        saved = payload["results"]
-    else:
-        saved = [qa.read_bound(p, fingerprints) for p in sorted((root / "questions").glob("*/*/result.json"))]
+    return members, questions, identities
+
+
+def index_results(saved, questions, conditions):
     reject_forbidden(saved, private_only=True)
     results = {}
     for result in saved:
@@ -296,6 +334,50 @@ def score(questions_path, answers_path, run_path, plan_path, out):
         if key in results or key[0] not in questions or key[1] not in conditions:
             raise ValueError("Duplicate/unknown saved question-condition; no result-based cohort selection")
         results[key] = result
+    return results
+
+
+def paired_comparison(subset, summaries, contract, a, b, protocol):
+    """Use exactly the score denominator and condition-major interruption policy."""
+    contrast = b + " minus " + a
+    observed = {r["condition"] for r in subset if r["status"] != "missing"}
+    if not {a, b} <= set(contract["conditions"]):
+        status = "not_planned_in_this_execution"
+    elif subset and contract.get("execution_order") == "conditions_first" and not {a, b} <= observed:
+        status = "pending_condition"
+    else:
+        left, right = summaries[a]["buildings"], summaries[b]["buildings"]
+        differences = {name: right[name]["structured_accuracy"] - left[name]["structured_accuracy"]
+                       for name in left}
+        return {"contrast": contrast, "buildings": differences,
+                "independent_buildings": len(differences),
+                "mean_paired_difference": ratio(sum(differences.values()), len(differences)),
+                "paired_confidence_intervals": paired_intervals(subset, a, b, protocol)}
+    return {"contrast": contrast, "status": status, "mean_paired_difference": None,
+            "paired_confidence_intervals": None}
+
+
+def score(questions_path, answers_path, run_path, plan_path, out):
+    fingerprints = Fingerprints()
+    public, labels = evaluation.approved_cohort(questions_path, answers_path, fingerprints)
+    plan_doc = qa.read_bound(plan_path, fingerprints)
+    _verify_recorded_artifacts(Path(plan_path).resolve().parent, fingerprints.files)
+    root = Path(run_path).resolve()
+    _verify_recorded_artifacts(root, fingerprints.files)
+    record = qa.read_bound(root / "run.json", fingerprints)
+    contract = qa.read_bound(root / "contract.json", fingerprints)
+    conditions = contract["conditions"]
+    members, questions, identities = checked_cohort(
+        questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints)
+    identity_source = contract.get("identity_source")
+    if (root / "results.json").is_file():
+        payload = qa.read_bound(root / "results.json", fingerprints)
+        if payload.get("questions_sha256") != sha256(questions_path) or payload.get("contract_sha256") != digest(contract):
+            raise ValueError("Saved results do not bind this execution contract")
+        saved = payload["results"]
+    else:
+        saved = [qa.read_bound(p, fingerprints) for p in sorted((root / "questions").glob("*/*/result.json"))]
+    results = index_results(saved, questions, conditions)
     journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
         "plan_sha256": sha256(plan_path), "inference_run": str(root), "primary_endpoint": "reviewed_task_specific_structured_answer"}, "www_offline_metrics")
     try:
@@ -319,38 +401,12 @@ def score(questions_path, answers_path, run_path, plan_path, out):
             if images:
                 gold_panels.append({"title": identifier, "caption": "Reviewed events on saved region_crop_pixels; geometric support is not localization accuracy.", "panels": images})
             for condition in conditions:
-                result = results.get((identifier, condition), {"status": "missing", "answer": None, "costs": {"incomplete": True}}).copy()
-                exposed, tool_ids = {}, set()
                 folder = root / "questions" / identifier / condition
-                try:
-                    if (folder / "exposure.json").is_file():
-                        exposure = qa.read_bound(folder / "exposure.json", fingerprints)
-                        reject_forbidden(exposure)
-                        exposed = exposure["evidence"]
-                        tool_ids = {k for k, v in exposed.items() if v.get("origin") == "archive"}
-                    if result["status"] in {"completed", "abstained"}:
-                        raw = qa.read_bound(folder / "final_raw.json", fingerprints)
-                        answer = runner.validate_answer(raw, question, exposed, prepared, common, support, contract["protocol"])
-                        if answer != result["answer"] or answer["status"] != result["status"]:
-                            raise ValueError("Saved answer differs from its validated raw final JSON")
-                except PrivateEvidenceError:
-                    raise
-                except (OSError, ValueError, TypeError, KeyError) as exc:
-                    result.update(status="error", answer=None, error="Saved answer validation: " + str(exc))
-                if result["status"] not in {"completed", "abstained", "error", "failed", "missing"}:
-                    result.update(status="error", answer=None, error="Unknown saved execution status")
-                answer = result.get("answer") or {}
+                result, exposed = validated_result(results.get((identifier, condition)), folder, question,
+                                                   prepared, common, support, contract["protocol"], fingerprints)
                 normalized[identifier, condition] = result
-                gold_support = set(label.get("supporting_evidence_ids", [])) - set(local)
-                citations = answer.get("citations", [])
-                row = {"question_id": identifier, "building_id": question["building_id"], "family": question["task"],
-                    "physical_building_id": identities.physical(question["building_id"]), "decision": answer.get("decision"),
-                    "assessment": label["assessment"], "condition": condition, **{k: members[identifier][k] for k in ("cohort", "archival_stratum")},
-                    "status": result["status"], "correct": structured_correct(question, label, result), "error": result.get("error"),
-                    "legitimate_abstention": label["assessment"] == "insufficient_evidence" and result["status"] == "abstained",
-                    "known_archive_support_count": len(gold_support), "known_support_hits": len(gold_support & tool_ids),
-                    "known_cited_support_hits": len(gold_support & set(citations)), "known_support_exhaustive": label.get("known_support_exhaustive", False),
-                    "citations": len(citations), "valid_citations": len(set(citations) & set(exposed)), "costs": result.get("costs", {})}
+                row = structured_case(question, condition, label, result, members[identifier],
+                                      identities.physical(question["building_id"]), local, exposed)
                 rows.append(row)
                 blind_id = digest([blind_salt, identifier, condition])[:16]
                 blind_row, blind_item, section, trace = factual.blind_case(question, result, exposed, folder, journal.out,
@@ -375,20 +431,8 @@ def score(questions_path, answers_path, run_path, plan_path, out):
                         family: aggregate([r for r in selected if r["family"] == family]) for family in sorted({r["family"] for r in selected})}}
                 paired[key] = []
                 for a, b in PAIRED_CONTRASTS:
-                    if not {a, b} <= set(conditions):
-                        paired[key].append({"contrast": b + " minus " + a, "status": "not_planned_in_this_execution",
-                                            "mean_paired_difference": None, "paired_confidence_intervals": None})
-                        continue
-                    observed = {r["condition"] for r in subset if r["status"] != "missing"}
-                    if subset and contract.get("execution_order") == "conditions_first" and not {a, b} <= observed:
-                        paired[key].append({"contrast": b + " minus " + a, "status": "pending_condition",
-                                            "mean_paired_difference": None, "paired_confidence_intervals": None})
-                        continue
-                    left, right = summaries[key][a]["buildings"], summaries[key][b]["buildings"]
-                    differences = {name: right[name]["structured_accuracy"] - left[name]["structured_accuracy"] for name in left}
-                    paired[key].append({"contrast": b + " minus " + a, "buildings": differences,
-                        "independent_buildings": len(differences), "mean_paired_difference": ratio(sum(differences.values()), len(differences)),
-                        "paired_confidence_intervals": paired_intervals(subset, a, b, plan_doc.get("aggregation_protocol", AGGREGATION))})
+                    paired[key].append(paired_comparison(
+                        subset, summaries[key], contract, a, b, plan_doc.get("aggregation_protocol", AGGREGATION)))
         localization, localization_strata = {}, {}
         for condition in conditions:
             wrapped = []
