@@ -488,6 +488,360 @@ class ReviewAndMetricsTest(unittest.TestCase):
         self.assertTrue(metrics.structured_correct(case, checked, {"status": "completed", "answer": label["acceptable_structured_answers"][0]}))
 
 
+class ControlPool(demo.SyntheticPool):
+    """Equal vectors force evidence_id order. Only public messages drive replies."""
+    def call(self, role, payload):
+        if role == "jina":
+            return super().call(role, payload)
+        qid = payload["geometry"]["question_id"]
+        if qid == "failure":
+            return {"status": "error", "error": "synthetic request failure", "usage": {}}
+        reply = super().call(role, payload)
+        answer = json.loads(reply["text"])
+        blocks = [b for m in payload["messages"] for b in m["content"]]
+        ids = json.loads(blocks[-1]["text"])["archive_state"]["exposed_archive_evidence_ids"]
+        if qid in ("window", "wrong"):
+            answer["citations"].extend(ids)
+            answer["boxes"] = []
+            if qid == "window" and any(b.get("evidence_id") == "b-in" for b in blocks):
+                answer["decision"] = "no_change"
+        if qid in ("view", "absent"):
+            answer.update(decision="insufficient_data", limitations=["fixture"], boxes=[],
+                          observation_ids=[], date_interval=None)
+        reply["text"] = json.dumps(answer)
+        return reply
+
+
+class DiagnosticControlsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    @staticmethod
+    def inputs(root):
+        from PIL import Image
+
+        _, package, config = demo.fixture(root / "fixture")
+        write_json(root / "config.json", config)
+        source = read_json(root / "fixture/candidates/candidates.json")
+        questions, decisions = [], []
+        for region, qid, name in (
+            ("change", "window", "b-in"), ("overlap", "wrong", "b-in"),
+            ("stable", "view", "other-view"), ("occluded", "absent", "missing"),
+            ("missing", "short", "doc-short"), ("error", "text", "doc-full"),
+            ("unsupported", "failure", "failed-request"),
+        ):
+            row = next(r for r in source["candidates"] if r["region_id"] == region)
+            row.update(question_id=qid, question="Что   не изменилось с 2009 по 2015?")
+            label = {"assessment": "confirmed_stability", "observability": "visible",
+                     "reference_answer": "NEVER_SEND_REFERENCE", "events": [],
+                     "archival_stratum": True, "archival_status": "verified_useful",
+                     "supporting_evidence_ids": [name]}
+            if qid == "window":
+                label["search_needed"] = True
+            if qid in ("text", "short"):
+                row.update(task="archival_qa", question="Что сообщает документ?")
+                label.update(assessment="archival_fact", acceptable_structured_answers=[
+                    {"decision": "supported", "observation_ids": [], "date_interval": None}])
+                start = 0 if qid == "text" else 60
+                label["supporting_text_spans"] = {name: [start, start + 5]}
+            questions.append(row)
+            decisions.append({"question_id": qid, "expected_revision": 0, "reviewer": "synthetic",
+                              "status": "approved", "private_notes": "NEVER_SEND_NOTES", "label": label})
+        candidates = root / "candidates.json"
+        write_json(candidates, {**source, "candidates": questions})
+        write_json(root / "decisions.json", {"candidate_sha256": sha256(candidates), "decisions": decisions})
+        write_json(root / "audit.json", {"kind": "www_exposure_audit", "buildings": [
+            {"building_id": b, "cohort": "development", "reason": "synthetic"}
+            for b in sorted({r["building_id"] for r in questions})]})
+        curation.inventory(root / "fixture/inputs/histories", root / "inventory",
+                           candidates_path=candidates, exposure_path=root / "audit.json")
+        qa.review(candidates, root / "decisions.json", root / "review", reviewed_gallery_only=True)
+        qa.export(root / "review/reviewed.json", root / "public")
+        data = read_json(package)
+        photo, = data["records"]
+
+        def asset(number):
+            image = package.parent / f"photo-{number}.png"
+            Image.new("RGB", (10, 10), (40, 20, number)).save(image)
+            return {**photo["assets"][0], "sha256": sha256(image), "path": image.name}
+
+        outside = {**photo, "evidence_id": "a-old", "assets": [asset(1)],
+                   "observation_date": {**photo["observation_date"], "start": "2005", "end": "2005"}}
+        inside = {**photo, "evidence_id": "b-in", "publication_date": "2019", "available_at": "2019",
+                  "assets": [asset(2)], "source_text": None, "publisher": None}
+        doc = {**photo, "record_type": "document", "title": "Title", "publisher": None,
+               "assets": [], "access_status": "metadata_only", "source_text": "proof" + "." * 55 + "proof"}
+        data["records"] = [
+            outside, inside, {**inside, "evidence_id": "c-copy"}, {**doc, "evidence_id": "d-doc"},
+            {**inside, "evidence_id": "z-tail", "assets": [], "access_status": "metadata_only"},
+            {**photo, "evidence_id": "other-view", "building_id": "b2", "view_id": "elsewhere",
+             "assets": [asset(3)]},
+            {**doc, "evidence_id": "doc-short", "building_id": "b4", "view_id": "b4-view"},
+            {**doc, "evidence_id": "doc-full", "building_id": "b5", "view_id": "b5-view"},
+            {**photo, "evidence_id": "failed-request", "building_id": "b6", "view_id": "b6-view",
+             "assets": [asset(4)]},
+        ]
+        write_json(package.parent / "diagnostic.json", data)
+        demo.archive.import_archive(package.parent / "diagnostic.json", root / "archive")
+        demo.archive.index_archive(root / "archive/corpus.json", config, root / "index",
+                                   text_chars=40, synthetic=True, pool_factory=ControlPool)
+
+    @staticmethod
+    def example(root, k=1, images=1):
+        """Use the actual WWW parser and handlers. Only the workers/index are synthetic."""
+        from contextlib import redirect_stdout
+        from functools import partial
+        from io import StringIO
+
+        www = importlib.import_module("facade_change.agentic.2026-11-15_www")
+        root = Path(root).resolve()
+        DiagnosticControlsTest.inputs(root)
+        write_json(root / "protocol.json", {"max_archive_records": k, "max_archive_images": images})
+        public = ["--questions", root / "public/questions.json"]
+        approved = [*public, "--answers", root / "public/answers.private.json"]
+        shared = ["--archive-index", root / "index/index.json", "--config", root / "config.json",
+                  "--protocol", root / "protocol.json"]
+        inference = root / "inference"
+        binding = root / "plan" / demo.runner.controls.BINDING
+        commands = [
+            ("plan", [*approved, "--inventory", root / "inventory/inventory.json", *shared, "--diagnostic"]),
+            ("run", [*public, *shared, "--diagnostic", binding]),
+            ("score", [*approved, "--run", inference, "--plan", root / "plan/plan.private.json"]),
+            ("costs", ["--run", inference]),
+            ("diagnose", ["--run", root]),
+        ]
+        run = partial(demo.runner.run, synthetic=True, pool_factory=ControlPool)
+        with patch.object(metrics, "plan", partial(metrics.plan, synthetic=True)), \
+                patch.object(demo.runner, "run", run):
+            for action, args in commands:
+                out = inference if action == "run" else root / action
+                if action == "diagnose":
+                    out = root.with_name(root.name + "-diagnosis")
+                with redirect_stdout(StringIO()) as log:
+                    code = www.main([action, *map(str, args), "--out", str(out), "--quiet"])
+                if code != int(action == "run"):  # Explicit injected worker failure.
+                    raise AssertionError((action, code, log.getvalue()[:500]))
+        return read_json(out / "diagnosis.private.json")
+
+    def test_scored_controls(self):
+        root = self.root / "example"
+        report = self.example(root)
+        b, plus, oracle = demo.runner.controls.MODES
+        summary = report["summary"]
+        self.assertEqual((summary["quality_status"], summary["trace_status"]), ("available", "available"))
+        group, = summary["groups"]
+        self.assertEqual(set(group["quality"]), {b, plus, oracle})
+        self.assertEqual(group["quality"][oracle]["questions"], 7)
+        self.assertEqual(group["quality"][oracle]["independent_buildings"], 6)
+        self.assertEqual(group["support"][oracle]["unavailable_reasons"], {
+            "missing_source": 1, "different_building_or_view": 1, "supporting_text_outside_excerpt": 1})
+        self.assertNotIn("hit_at_k", group["support"][oracle])
+        conditional = group["support"][oracle]["given_verified_delivery"]
+        self.assertEqual((conditional["structured_correct"], conditional["questions"]), (2, 3))
+        self.assertEqual(conditional["building_macro_accuracy"], .75)
+        self.assertEqual(group["support"][plus]["hit_at_k_denominator"], 5)
+        self.assertEqual(group["support"][plus]["hit_questions"], 5)
+        self.assertEqual(group["support"][plus]["verified_deliveries"], 3)
+        self.assertEqual(group["support"][b]["hit_questions"], 3)
+        self.assertEqual(group["support"][b]["building_macro_hit_at_k"], .75)
+        self.assertEqual(group["support"][b]["hit_at_k"], .6)
+        self.assertEqual(len(report["pairs"]), 3)
+        self.assertEqual([p["contrast"] for p in report["pairs"]],
+                         [f"{plus} minus {b}", f"{oracle} minus {b}", f"{oracle} minus {plus}"])
+        self.assertEqual({r["condition"] for r in report["searches"]}, {b, plus})
+        cases = {(r["question_id"], r["condition"]): r for r in report["cases"]}
+        for mode, rank, hit, name, delivered in (
+                (b, 2, "no", "a-old", "no"), (plus, 1, "yes", "b-in", "yes")):
+            row = cases["window", mode]
+            self.assertEqual((row["first_known_rank"], row["hit_at_k"]), (rank, hit))
+            self.assertEqual((row["returned_ids"], row["verified_delivery"]), ([name], delivered))
+            self.assertEqual(row["search_needed"], "yes")
+        self.assertEqual(cases["wrong", plus]["search_needed"], "unknown")
+        for mode in (plus, oracle):
+            wrong = cases["wrong", mode]
+            self.assertEqual((wrong["support_cited"], wrong["verified_delivery"], wrong["correct"]),
+                             ("yes", "yes", False))
+            self.assertEqual(wrong["claim_support"], "unreviewed")
+        for mode in (b, plus, oracle):
+            self.assertEqual(cases["failure", mode]["verified_delivery"], "unknown")
+            self.assertTrue(cases["failure", mode]["technical_error"])
+        self.assertEqual(cases["window", oracle]["hit_at_k"], "not_applicable")
+        self.assertIsNone(cases["window", oracle]["first_known_rank"])
+        self.assertEqual(cases["absent", plus]["hit_at_k"], "unknown")
+        self.assertEqual(cases["short", plus]["verified_delivery"], "no")
+        self.assertEqual(cases["short", plus]["support_cited"], "yes")
+        self.assertEqual(cases["text", oracle]["verified_delivery"], "yes")
+        blind = read_json(root / "score/blind-review.private.json")
+        failed = [r for r in blind["cases"] if r["execution_status"] == "error"]
+        self.assertEqual([r["evidence"] for r in failed], [[], [], []])
+        candidates = {r["evidence_id"]: r for r in report["candidates"]
+                      if r["condition"] == plus and r["question_id"] == "window"}
+        old = candidates["a-old"]
+        self.assertEqual((old["eligible"], old["known_support"], old["policy_exclusion"]),
+                         ("yes", "unknown", "outside_observation_window"))
+        self.assertEqual(candidates["d-doc"]["policy_exclusion"], "source_type")
+        self.assertEqual(candidates["b-in"]["base_rank"], 2)
+        self.assertEqual(candidates["b-in"]["rank"], 1)
+        self.assertTrue(all(candidates[k]["eligible"] == "yes" for k in ("a-old", "b-in")))
+        self.check_calls(root)
+
+    def check_calls(self, root):
+        b, plus, oracle = demo.runner.controls.MODES
+        costs = read_json(root / "costs/costs.private.json")["conditions"]
+        self.assertEqual(costs[oracle]["roles"]["jina"]["requests"], 0)
+        self.assertEqual(costs[oracle]["retrieval_calls"], 0)
+        questions = root / "inference/questions"
+        folder = questions / "window"
+        requests = {}
+        for mode in (b, plus, oracle):
+            path, = (folder / mode / "calls").glob("*-qwen.json")
+            requests[mode] = read_json(path)["request"]
+            self.assertEqual(requests[mode]["messages"][:2], requests[b]["messages"][:2])
+            for key in ("max_images", "max_input_tokens", "max_new_tokens"):
+                self.assertEqual(requests[mode][key], requests[b][key])
+        for path in questions.glob("*/*/calls/*.json"):
+            request = json.dumps(read_json(path)["request"]).lower()
+            for word in ("never_send", "oracle", "selection_sha256", "verified_useful",
+                         "supporting_evidence", "search_needed", "confirmed_stability", "text_span"):
+                self.assertNotIn(word, request)
+        self.assertNotIn("b-in", json.dumps(requests[b]))
+        for mode in (b, plus):
+            for path in (folder / mode / "calls").glob("*-jina.json"):
+                self.assertNotIn("b-in", json.dumps(read_json(path)["request"]))
+        self.assertEqual(requests[oracle]["messages"][2], requests[plus]["messages"][2])
+        for mode in (b, plus):
+            for path in questions.glob(f"*/{mode}/exposure.json"):
+                exposure = read_json(path)
+                tool, = exposure["tools"]
+                self.assertEqual([m["evidence_id"] for m in tool["result"]["matches"]],
+                                 [k for k, r in exposure["evidence"].items() if r["origin"] == "archive"])
+            calls = sorted((folder / mode / "calls").glob("*-jina.json"))
+            photo = read_json(calls[1])["request"]["image_paths"]
+            self.assertEqual(photo, [requests[mode]["messages"][1]["content"][-1]["path"]])
+        self.assertFalse(any((folder / oracle).glob("retrieval-*")))
+        self.assertFalse(any("answers.private" in k for k in read_json(root / "inference/input_hashes.json")))
+
+    def test_title_only_and_copies_do_not_extend_k(self):
+        root = self.root / "capped"
+        report = self.example(root, k=2, images=1)
+        b, plus, oracle = demo.runner.controls.MODES
+        cases = {r["condition"]: r for r in report["cases"] if r["question_id"] == "window"}
+        self.assertEqual(cases[b]["returned_ids"], ["a-old", "b-in"])
+        self.assertEqual((cases[b]["hit_at_k"], cases[b]["support_cited"],
+                          cases[b]["verified_delivery"]), ("yes", "yes", "no"))
+        row, = [r for r in report["evidence"] if r["question_id"] == "window"
+                and r["condition"] == b and r["evidence_id"] == "b-in"]
+        self.assertEqual((row["photo_title"], row["image"], row["image_omission_reason"]),
+                         ("yes", "no", "archive_image_limit"))
+        path, = (root / "inference/questions/window" / b / "calls").glob("*-qwen.json")
+        blocks = read_json(path)["request"]["messages"][2]["content"]
+        second = json.loads(blocks[-1]["text"])
+        self.assertEqual((second["evidence_id"], second["image_exposed"], second["source_excerpt"]),
+                         ("b-in", False, "Explicit synthetic source"))
+        self.assertEqual(cases[plus]["returned_ids"], ["b-in", "c-copy"])
+        self.assertEqual(cases[plus]["unique_returned"], 1)
+        self.assertEqual(cases[plus]["known_eligible_supports"], 1)
+        self.assertEqual(cases[plus]["retrieved_supports"], 1)
+        self.assertEqual(cases[plus]["verified_supports"], 1)
+        self.assertEqual(cases[oracle]["verified_delivery"], "yes")
+
+    def test_zero_image_cap_blocks_oracle_and_missing_requests_stay_unknown(self):
+        root = self.root / "text-only"
+        report = self.example(root, images=0)
+        _, plus, oracle = demo.runner.controls.MODES
+        cases = {(r["question_id"], r["condition"]): r for r in report["cases"]}
+        self.assertEqual(cases["window", oracle]["control_unavailable"], "archive_image_limit")
+        self.assertEqual(cases["window", oracle]["qwen_calls_logged"], 0)
+        self.assertEqual(cases["window", plus]["verified_delivery"], "no")
+        self.assertEqual(cases["text", oracle]["verified_delivery"], "yes")
+        path, = (root / "inference/questions/text" / oracle / "calls").glob("*-qwen.json")
+        path.unlink()
+        out = self.root / "partial"
+        summary = diagnostic.diagnose(root, out)
+        self.assertEqual((summary["trace_status"], summary["quality_status"]), ("partial", "available"))
+        case, = [r for r in read_json(out / "diagnosis.private.json")["cases"]
+                 if r["question_id"] == "text" and r["condition"] == oracle]
+        self.assertEqual(case["verified_delivery"], "unknown")
+        self.assertTrue(case["correct"])
+
+    def test_private_changes_and_frozen_contract(self):
+        root = self.root / "original"
+        self.example(root)
+        runner = demo.runner
+        b, plus, oracle = runner.controls.MODES
+        config = read_json(root / "config.json")
+        inventory = root / "inventory/inventory.json"
+        options = dict(archive_index=root / "index/index.json", synthetic=True,
+                       protocol=read_json(root / "protocol.json"))
+        for variant in ("answer", "selection"):
+            new = self.root / variant
+            new.mkdir()
+            review = read_json(root / "decisions.json")
+            label = review["decisions"][0]["label"]
+            if variant == "answer":
+                label.update(reference_answer="DIFFERENT_PRIVATE_ANSWER", search_needed=False)
+            else:
+                label.update(supporting_evidence_ids=["b-in", "c-copy"], oracle_evidence_id="c-copy")
+            write_json(new / "decisions.json", review)
+            qa.review(root / "candidates.json", new / "decisions.json", new / "review",
+                      reviewed_gallery_only=True)
+            qa.export(new / "review/reviewed.json", new / "public")
+            questions = new / "public/questions.json"
+            answers = new / "public/answers.private.json"
+            self.assertEqual(sha256(questions), sha256(root / "public/questions.json"))
+            metrics.plan(questions, answers, inventory, config, new / "plan", diagnostic=True, **options)
+            binding = new / "plan" / runner.controls.BINDING
+            before = root / "inference"
+            after = new / "inference"
+            inference = dict(**options, diagnostic=binding, pool_factory=ControlPool)
+            runner.run(questions, config, after, **inference)
+            for mode in (b, plus):
+                logs = [read_json(p / "questions/window" / mode / "retrieval-01.json")
+                        for p in (before, after)]
+                self.assertEqual(logs[0]["arguments"], logs[1]["arguments"])
+                for key in ("ranking", "matches", "excluded", "policy_excluded", "policy"):
+                    self.assertEqual(logs[0]["result"].get(key), logs[1]["result"].get(key))
+            if variant == "selection":
+                result = read_json(after / "questions/window" / oracle / "result.json")
+                self.assertIn("c-copy", result["exposed_evidence_ids"])
+                with self.assertRaisesRegex(ValueError, "Resume .*changed"):
+                    runner.run(questions, config, new / "resume", resume_from=before, **inference)
+                with self.assertRaisesRegex(ValueError, "binding differs"):
+                    metrics.score(questions, answers, before, new / "plan/plan.private.json", new / "score")
+            else:
+                with self.assertRaisesRegex(ValueError, "different frozen plan"):
+                    metrics.score(questions, answers, before, new / "plan/plan.private.json", new / "score")
+            with self.assertRaisesRegex(ValueError, "differ from the frozen plan"):
+                runner.run(questions, config, new / "bad-policy",
+                           **{**inference, "protocol": {"max_archive_records": 2}})
+            write_json(binding, {})
+            with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+                runner.run(questions, config, new / "tampered", **inference)
+
+    def test_public_scope_and_capture_precision(self):
+        control = demo.runner.controls
+        q = {"task": "earliest_evidence", "task_dates": ["2009", "2015"], "building_id": "b1",
+             "knowledge_cutoff": "2026-11-15", "question": "Есть ли  фото не позднее  2001?"}
+        old = {"record_type": "image", "observation_date": {
+            "start": "2000", "end": "2000", "precision": "year"}, "publication_date": "2011"}
+        policy = control.query_policy(q, 500)
+        self.assertIsNone(policy["observation_window"])
+        self.assertEqual(policy["query"], "Есть ли фото не позднее 2001? | b1")
+        self.assertIsNone(control.policy_exclusion(old, policy))
+        q.update(task="archival_qa", question="Публиковались ли данные за предыдущие годы?")
+        self.assertIsNone(control.policy_exclusion(old, control.query_policy(q, 500)))
+        q.update(task="temporal_change", task_dates=["2009-11-02", "2015-05-01"])
+        policy = control.query_policy(q, 500)
+        self.assertEqual(control.policy_exclusion(old, policy), "outside_observation_window")
+        for start, end in (("2009", "2009"), ("2015-05", "2015-05"), ("2008", "2010")):
+            photo = {**old, "observation_date": {"start": start, "end": end}}
+            self.assertIsNone(control.policy_exclusion(photo, policy))
+        with self.assertRaisesRegex(ValueError, "scope"):
+            control.query_policy(q, 10)
+
+
 class DiagnosisQualityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
