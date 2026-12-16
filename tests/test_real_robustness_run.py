@@ -3,6 +3,7 @@ import contextlib
 import copy
 import importlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -383,6 +384,51 @@ class ControlRunTests(unittest.TestCase):
                 self.assertEqual(params, expected["parameters"])
         for key in pair:
             np.testing.assert_array_equal(pair[key], before[key])
+
+    def test_fully_hidden_control_only_exempts_empty_evaluation_support(self):
+        def run(name, status, reason):
+            out = self.root / name
+            result = runner.controls(out, synthetic=True)
+            summary = read_json(out / "summary.json")
+            record = read_json(out / "run.json")
+            final = json.loads((out / "events.jsonl").read_text().splitlines()[-1])
+            for source in (result, summary, record):
+                self.assertEqual(source["status"], status)
+            self.assertEqual(final["event_type"], status)
+            self.assertEqual((record["reason"], final["reason"]), (reason, reason))
+            self.assertEqual(summary["diagnostics"], result["diagnostics"])
+            return {row["method"]: row for row in result["diagnostics"]
+                    if row["pair_id"] == "D" and row["condition"] == "fully_hidden"}
+
+        def faulty_method(method):
+            scorer = make_method(method)
+            if method != "rgb_diff":
+                return scorer
+
+            def score(early, late, support):
+                scores = scorer(early, late, support)
+                if support.shape == (8, 12) and np.all(late[support] == [62, 68, 58]):
+                    scores[0, 0] = np.nan
+                return scores
+
+            score.metadata = scorer.metadata
+            return score
+
+        normal = run("normal", "completed", None)
+        for method in ("rgb_diff", "ssim"):
+            row = normal[method]
+            self.assertEqual((row["status"], row["reason"]), ("unavailable", "empty_evaluation_support"))
+            self.assertEqual((row["tn"], row["fpr"], row["recall"]), (0, None, None))
+        with patch("facade_change.methods.registry.make_method", faulty_method):
+            faulty = run("faulty", "completed_with_failures", "incomplete_control_coverage")
+        self.assertEqual(faulty["ssim"], normal["ssim"])
+        row = faulty["rgb_diff"]
+        self.assertEqual((row["status"], row["reason"]), ("unavailable", "incomplete_method_support"))
+        self.assertEqual((row["lost_geometric_pixels"], row["lost_valid_pixels"]), (1, 0))
+        before = tree_hashes(self.root / "normal" / "maps")
+        after = tree_hashes(self.root / "faulty" / "maps")
+        self.assertEqual(before.keys(), after.keys())
+        self.assertEqual([k for k in before if before[k] != after[k]], [Path(row["artifact_path"]).name])
 
     def test_two_runs_preserve_inputs_and_reproduce_scores_and_history(self):
         first, second = self.root / "one", self.root / "two"

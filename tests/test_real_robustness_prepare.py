@@ -6,15 +6,18 @@ import importlib
 import io
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 import numpy as np
 from PIL import Image
 
 from facade_change.history_features import Fingerprints
 from scripts.real_eval import robustness_prepare as prep
+from scripts.real_eval import robustness_run as runner
 from scripts.real_eval.robustness_common import atomic_json, load_pair, load_prepared, load_selection, sha256
 
 
@@ -304,6 +307,21 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(chosen, prep.recommend(rows))
 
 
+def grayscale_mask_png(bits):
+    """Pack one maximum sample at [3, 14] without Pillow expanding it to 8 bits."""
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data)))
+
+    header = struct.pack(">IIBBBBB", 24, 16, bits, 0, 0, 0, 0)
+    # Each row starts with filter 0. Samples are packed most significant first.
+    sample = ((1 << bits) - 1) << ((24 - 1 - 14) * bits)
+    rows = b"".join(b"\0" + (sample if y == 3 else 0).to_bytes(24 * bits // 8, "big")
+                    for y in range(16))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
 class X1PairTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -316,6 +334,28 @@ class X1PairTests(unittest.TestCase):
     def read(self, **fields):
         atomic_json(self.path, {**self.doc, **fields})
         return self.x1.read_pair(self.path, Fingerprints())
+
+    def test_preflight_requires_native_8_bit_grayscale_labels(self):
+        mask = self.path.parent / self.doc["labels"]["path"]
+        self.doc["mask_codes"] = dict(stable=[0], change=[255], ignore=[3, 15])
+        for bits in (2, 4, 8):
+            with self.subTest(bits=bits):
+                mask.write_bytes(grayscale_mask_png(bits))
+                self.assertEqual(mask.read_bytes()[24:26], bytes((bits, 0)))
+                self.doc["labels"]["sha256"] = sha256(mask)
+                atomic_json(self.path, self.doc)
+                out = self.root / f"preflight-{bits}"
+                if bits == 8:
+                    result = runner.controls(out, synthetic=False, passport=self.path)
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(result["x1"]["positive_pixels"], 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, "8-bit") as error:
+                        runner.controls(out, synthetic=False, passport=self.path)
+                    self.assertIn(str(mask), str(error.exception))
+                    self.assertEqual(json.loads((out / "run.json").read_text())["status"], "failed")
+                    self.assertFalse((out / "summary.json").exists())
+                self.assertFalse((out / "maps").exists())
 
     def test_explicit_positive_ignore_and_alpha_on_native_png_grid(self):
         ref = self.path.parent / "a.png"

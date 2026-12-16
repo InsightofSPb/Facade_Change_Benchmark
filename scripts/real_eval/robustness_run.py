@@ -642,8 +642,14 @@ def controls(out_path, *, synthetic, passport=None):
                 if sha256(out / pair["artifact_path"]) != pair["artifact_sha256"]:
                     raise ValueError("Changed original control input")
         fp.verify()
-        incomplete = any(row["status"] != "completed" and row["condition"] != "fully_hidden"
-                         for key in ("per_pair", "diagnostics") for row in summary.get(key, []))
+        incomplete = any(
+            row["status"] != "completed" and not (
+                row["cohort"] == "diagnostic" and row["pair_id"] == "D"
+                and row["condition"] == "fully_hidden" and row["status"] == "unavailable"
+                and row["reason"] == "empty_evaluation_support"
+            )
+            for key in ("per_pair", "diagnostics") for row in summary.get(key, [])
+        )
         status = "completed_with_failures" if incomplete else "completed"
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,

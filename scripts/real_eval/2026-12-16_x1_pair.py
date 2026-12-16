@@ -40,6 +40,12 @@ def _codes(codes):
 
 
 def _png(path, shape, modes):
+    if "L" in modes:
+        # Pillow exposes packed grayscale samples as L and expands their codes.
+        with Path(path).open("rb") as stream:
+            header = stream.read(25)
+        if len(header) != 25 or header[12:16] != b"IHDR" or header[24] != 8:
+            raise ValueError(f"Expected 8-bit grayscale X1 label PNG: {path}")
     with Image.open(path) as image:
         if (image.format != "PNG" or image.mode not in modes or image.n_frames != 1
                 or "transparency" in image.info or image.size != tuple(reversed(shape))):
