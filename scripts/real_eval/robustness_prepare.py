@@ -644,3 +644,51 @@ def prepare_controls(out, seed, passport, doc, external):
     history = dict(tracks=tracks, total=len(tracks), comparable=len(common),
                    short=len(tracks) - len(common), common_pair_ids=common)
     return pairs, cases, history
+
+
+def layer_cases(config, fingerprints):
+    """Reconstruct the three existing controls or revalidate one reviewed VAL pair."""
+    root = Path(config["baseline_run"])
+    fingerprints.add(root / "run.json")
+    run = read_json(root / "run.json")
+    synthetic = config["substitute"]
+    kind = "real_robustness_controls" if synthetic else "real_robustness_pair"
+    previous = run["config"]
+    if (run["kind"] != kind or run["status"] != "completed"
+            or previous["mode"] != config["mode"] or previous.get("fixture_run") is not None):
+        raise ValueError("Need completed synthetic controls or a local VAL score-pair, no X1")
+
+    def verified(name):
+        path = root / name
+        fingerprints.add(path, run["artifact_sha256"][name])
+        return read_json(path)
+
+    summary = verified("summary.json")
+    if synthetic:
+        if (previous["dataset"] != "CD-001-procedural-v1" or previous["seed"] != 42
+                or previous["fpr_target"] != config["fpr_target"]):
+            raise ValueError("Expected CD-001 controls with seed 42 and the same FPR budget")
+        specs = {s["id"]: s for s in CONTROL_SPECS}
+        cases = []
+        for meta, pair in synthetic_pairs(previous["seed"]):
+            if meta["cohort"] not in ("calibration", "matrix"):
+                continue
+            conditions = ["shift_0"] if meta["cohort"] == "calibration" else config["conditions"]
+            for condition in conditions:
+                arrays, _ = control_arrays(pair, specs[condition])
+                cases.append((dict(meta, domain="synthetic", condition=condition), arrays))
+        rows = summary["per_pair"] + summary["diagnostics"]
+    else:
+        if (previous["pair_id"] != config["pair_id"] or summary["pair"]["split"] != "val"
+                or summary["pair"]["domain"] != "real"):
+            raise ValueError("Expected the same reviewed real VAL pair. TEST is closed")
+        original = verified("experiment_contract.json")
+        meta, arrays = reviewed_pair(previous["prepared"], previous["selection"],
+                                     config["pair_id"], fingerprints)
+        if (meta != summary["pair"] or any(fingerprints.files.get(path) != value
+                                           for path, value in original["inputs"].items())):
+            raise ValueError("Prepared pair or selection changed since score-pair")
+        meta["source_artifact_sha256"] = meta.pop("artifact_sha256")
+        cases = [(dict(meta, cohort="local", condition="original"), arrays)]
+        rows = summary["per_pair"]
+    return cases, rows, run["artifact_sha256"]

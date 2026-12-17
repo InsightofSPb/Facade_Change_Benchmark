@@ -48,6 +48,14 @@ def main(argv=None):
     pair.add_argument('--pair-id', required=True, help='Точный ID выбранной пары')
     pair.add_argument('--fixture-run', help='Только для примеров из controls --synthetic')
     pair.add_argument('--out', required=True, help='Новый отдельный каталог')
+    layers = sub.add_parser('compare-layers', help='CPU: сравнение четырёх блоков DINOv2')
+    baseline = layers.add_mutually_exclusive_group(required=True)
+    baseline.add_argument('--controls-run', help='Выход controls --synthetic, подставные признаки')
+    baseline.add_argument('--pair-run', help='Выход score-pair для реальной VAL / PREVIOUS')
+    layers.add_argument('--pair-id', help='Проверенный ID для --pair-run')
+    layers.add_argument('--source-root', help='Локальный каталог DINOv2 с hubconf.py')
+    layers.add_argument('--checkpoint-path', help='Локальный checkpoint ViT-S/14')
+    layers.add_argument('--out', required=True, help='Новый отдельный каталог')
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo))
@@ -67,6 +75,17 @@ def main(argv=None):
                             fixture_run=args.fixture_run)
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'pair_id': result['pair']['pair_id'], 'route': result['mode']}))
+    elif args.command == 'compare-layers':
+        local = (args.pair_id, args.source_root, args.checkpoint_path)
+        if (args.pair_run and not all(local)) or (args.controls_run and any(local)):
+            parser.error('--pair-id, --source-root и --checkpoint-path нужны только вместе '
+                         'с --pair-run')
+        from scripts.real_eval.robustness_run import compare_layers
+        result = compare_layers(args.out, controls_run=args.controls_run, pair_run=args.pair_run,
+                                pair_id=args.pair_id, source_root=args.source_root,
+                                checkpoint_path=args.checkpoint_path)
+        print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
+                          'substitute': result['substitute'], 'parity': result['parity']}))
     elif args.command == 'prepare':
         from scripts.real_eval.robustness_prepare import prepare
         result = prepare(args.run, args.snapshot, args.out, repo_path=args.repo or repo,
