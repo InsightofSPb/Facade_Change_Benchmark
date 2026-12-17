@@ -842,3 +842,189 @@ def _score_pair(store, fp, contract, x1):
         summary["per_pair"].append(dict(record, artifact_path=saved["artifact_path"],
                                         artifact_sha256=saved["artifact_sha256"]))
     return summary
+
+
+def _layer_fixture_backbone():
+    """Deterministic CPU plumbing check. No learned parameters or downloads."""
+    import torch
+
+    class Substitute(torch.nn.Module):
+        patch_size = 14
+        embed_dim = 384
+        n_blocks = 12
+
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(torch.nn.Tanh() for _ in range(self.n_blocks))
+            self.norm = torch.nn.LayerNorm(self.embed_dim, elementwise_affine=False)
+
+        def forward_features(self, image):
+            pooled = torch.nn.functional.avg_pool2d(image, 14, 14)
+            patches = pooled.flatten(2).transpose(1, 2).repeat(1, 1, self.embed_dim // 3)
+            tokens = torch.cat([torch.zeros_like(patches[:, :1]), patches], dim=1)
+            for block in self.blocks:
+                tokens = block(tokens)
+            return {"x_norm_patchtokens": self.norm(tokens)[:, 1:]}
+
+    return Substitute()
+
+
+def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
+                   source_root=None, checkpoint_path=None):
+    """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
+    from facade_change.methods.dinov2 import COMPARISON_BLOCKS
+
+    synthetic = controls_run is not None
+    local = (pair_id, source_root, checkpoint_path)
+    if (synthetic == (pair_run is not None) or (synthetic and any(local))
+            or (not synthetic and not all(local))):
+        raise ValueError("Choose controls only or reviewed pair ID with local DINOv2 files")
+    root = Path(controls_run if synthetic else pair_run).expanduser().resolve()
+    out = Path(out_path).expanduser().resolve()
+    if out == root or root in out.parents:
+        raise ValueError("Use a new output outside the baseline run")
+    config = dict(task="CD-003", mode="synthetic" if synthetic else "local",
+                  baseline_run=str(root), pair_id=pair_id, substitute=synthetic, device="cpu",
+                  indices=list(COMPARISON_BLOCKS), parity_atol=1e-6, methods=["dinov2"],
+                  conditions=["shift_0", "shift_1", "shadow"] if synthetic else ["original"])
+    if synthetic:
+        config.update(seed=42, fpr_target=.05, substitute_version="rgb_patch_mean_tanh_v1")
+    else:
+        config.update(source_root=str(Path(source_root).expanduser().resolve()),
+                      checkpoint_path=str(Path(checkpoint_path).expanduser().resolve()))
+    return _cpu_run(out, config, "real_robustness_layers", _run_layers)
+
+
+def _layer_baselines(config, fp, cases, rows, hashes):
+    """Bind the raw results to exactly the same RGB, geometry and evaluation grid."""
+    from .robustness_report import pair_metrics
+
+    root = Path(config["baseline_run"])
+    baselines = []
+    for meta, inputs in cases:
+        inputs["evaluable"] = inputs["support"] & (inputs["labels"] != 255)
+        for method in ("rgb_diff", "ssim"):
+            matches = [r for r in rows if r["pair_id"] == meta["pair_id"]
+                       and r["method"] == method and r["split"] == meta["split"]
+                       and r["domain"] == meta["domain"] and r["status"] == "completed"
+                       and r.get("condition", "original") == meta["condition"]]
+            if len(matches) != 1:
+                raise ValueError(f"Missing or ambiguous {method} baseline")
+            row = matches[0]
+            path = row["artifact_path"]
+            fp.add(safe_path(root, path), hashes[path])
+            saved = _load_output(root, row, inputs, method)
+            if (row["input_sha256"] != payload_sha256(inputs)
+                    or any(not np.array_equal(saved[key], inputs[key])
+                           for key in ("labels", "small_change", "true_visibility")
+                           if key in inputs)):
+                raise ValueError("Baseline differs from the selected pair")
+            if config["substitute"]:
+                # CD-001 already supplies the counts. Add AP from the saved raw map only.
+                diagnostics, _ = pair_metrics(dict(saved, evaluable=inputs["evaluable"]), None)
+                row = dict(row, **{k: v for k, v in diagnostics.items()
+                                   if k.startswith("average_precision")})
+            baselines.append(row)
+    return baselines
+
+
+def _run_layers(store, fp, contract, _x1):
+    from facade_change.methods.dinov2 import _source_provenance
+    from facade_change.methods.registry import make_method
+    from .robustness_prepare import layer_cases
+    from .robustness_report import write_csv
+
+    config = store.record["config"]
+    cases, rows, hashes = layer_cases(config, fp)
+    baselines = _layer_baselines(config, fp, cases, rows, hashes)
+    if config["substitute"]:
+        scorer = make_method("dinov2", _fixture_backbone=_layer_fixture_backbone())
+    else:
+        if not Path(config["checkpoint_path"]).is_file():
+            raise FileNotFoundError(
+                f"Missing local DINOv2 checkpoint: {config['checkpoint_path']}")
+        scorer = make_method("dinov2", source_root=config["source_root"], device="cpu",
+                             checkpoint_path=config["checkpoint_path"])
+    try:
+        if not config["substitute"]:
+            fp.add(config["checkpoint_path"], scorer.metadata["checkpoint"]["sha256"])
+        specs = scorer.layer_specs(config["indices"])
+        store.contract(dict(contract, layers=specs, model=scorer.metadata,
+                            cases=[meta for meta, _ in cases]))
+        visibility = "known_unoccluded_fixture" if config["substitute"] else "unknown"
+        summary = dict(mode=config["mode"], substitute=config["substitute"],
+                       scope="project_pair_diagnostics", official_score=None,
+                       visibility=visibility,
+                       baseline_run=config["baseline_run"], baselines=baselines,
+                       layers=specs, per_pair=[], extractions=[], parity=[])
+        frozen = {}
+        for meta, inputs in cases:
+            _score_layers(store, scorer, meta, inputs, frozen, summary)
+        if not config["substitute"]:
+            if _source_provenance(config["source_root"]) != scorer.metadata["sources"]:
+                raise ValueError("DINOv2 source changed during inference")
+        else:
+            atomic_json(store.out / "thresholds.json", list(frozen.values()))
+        write_csv(store.out / "per_pair.csv", summary["per_pair"])
+        return summary
+    finally:
+        scorer.close()
+
+
+def _score_layers(store, scorer, meta, inputs, frozen, summary):
+    from .robustness_report import final_layer_parity, layer_metrics
+
+    config = store.record["config"]
+    identity = [meta["pair_id"], meta["condition"]]
+    extraction = digest(identity)[:32]
+    support = inputs["support"]
+    started = time.perf_counter()
+    maps, reference = scorer.compare_layers(inputs["reference"].copy(), inputs["source"].copy(),
+                                            support.copy(), indices=config["indices"])
+    elapsed = time.perf_counter() - started
+    if list(maps) != config["indices"]:
+        raise ValueError("DINOv2 layer identities or output order differ")
+    parity = final_layer_parity(maps[config["indices"][-1]], reference, support,
+                                config["parity_atol"])
+    parity.update(pair_id=meta["pair_id"], condition=meta["condition"])
+    store.event("final_layer_parity", **parity)
+    if not parity["passed"]:
+        raise ValueError(f"DINOv2 final layer parity failed: {parity}")
+    summary["parity"].append(parity)
+    summary["extractions"].append(dict(extraction_id=extraction, pair_id=meta["pair_id"],
+                                       condition=meta["condition"], backbone_passes=2,
+                                       elapsed_seconds=elapsed))
+    padding = scorer.metadata["last_padding"]
+    grid = [n // 14 for n in padding["padded_shape"]]
+    payload = payload_sha256(inputs)
+    for spec in summary["layers"]:
+        index = spec["block_index"]
+        output = _validated_output(dict(scores=maps[index]), support, "dinov2")
+        arrays = dict(inputs, **output)
+        row = dict(meta, **spec, method="dinov2", variant=f"block_{index}",
+                   mode="previous", target="step_event", output_kind="score",
+                   unit_id=digest([*identity, index])[:32], run_id=store.record["run_id"],
+                   input_sha256=payload, extraction_id=extraction, substitute=config["substitute"],
+                   padding=padding, patch_grid_hw=grid, threshold=None)
+        if config["substitute"]:
+            if meta["cohort"] == "calibration":
+                if index in frozen:
+                    raise ValueError("Duplicate layer calibration")
+                result = _clean_calibration(row, arrays, config["fpr_target"])
+                frozen[index] = dict(result, **spec, substitute=True)
+                store.event("threshold_frozen", block_index=index, source_unit_id=row["unit_id"],
+                            **result["choices"][0])
+            point = frozen[index]
+            row.update(point["choices"][0], operator=">",
+                       threshold_source="clean_synthetic_VAL_H0",
+                       calibration_unit_id=point["source_unit_ids"][0])
+        diagnostics, prediction = layer_metrics(arrays, row["threshold"])
+        if prediction is not None:
+            arrays["prediction"] = prediction
+        row.update(diagnostics)
+        if row["status"] != "completed":
+            summary["reason"] = row["reason"]
+        saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
+        if meta["cohort"] != "calibration":
+            summary["per_pair"].append(dict(row, artifact_path=saved["artifact_path"],
+                                            artifact_sha256=saved["artifact_sha256"]))

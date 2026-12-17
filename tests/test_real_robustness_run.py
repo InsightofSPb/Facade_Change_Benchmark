@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import importlib
+import importlib.util
 import io
 import json
 import tempfile
@@ -480,6 +481,205 @@ class PairRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid frozen synthetic control"):
             runner.score_pair(self.root / "disturbed", pair_id="pair-A", passport=self.passport,
                               fixture_run=self.controls)
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "Optional torch dependency is unavailable")
+class LayerRunTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.controls = self.root / "controls"
+        self.out = self.root / "layers"
+
+    def test_cli_frozen_controls_and_shared_extraction(self):
+        runner.controls(self.controls, synthetic=True)
+        before = tree_hashes(self.controls)
+        model = runner._layer_fixture_backbone()
+        with patch.object(runner, "_layer_fixture_backbone", return_value=model), patch.object(
+                model, "forward_features", wraps=model.forward_features) as forward, patch(
+                "torch.hub.load", side_effect=AssertionError):
+            real_robustness.main(["compare-layers", "--controls-run", str(self.controls),
+                                  "--out", str(self.out)])
+        self.assertEqual(forward.call_count, 14)  # 7 pairs, no repeat per layer or for parity.
+        self.assertEqual(tree_hashes(self.controls), before)
+        summary = read_json(self.out / "summary.json")
+        run = read_json(self.out / "run.json")
+        self.assertTrue(summary["substitute"] and run["config"]["substitute"])
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(len(summary["baselines"]), 14)
+        for row in summary["baselines"]:
+            self.assertEqual(row["average_precision"] is None, row["hypothesis"] == "H0")
+            self.assertEqual(row["artifact_sha256"], sha256(self.controls / row["artifact_path"]))
+        self.assertEqual(len(summary["extractions"]), 7)
+        self.assertEqual(len(summary["per_pair"]), 24)
+        self.assertTrue(all(p["passed"] and p["shared_pixels"] == p["geometric_pixels"]
+                            for p in summary["parity"]))
+        frozen = {p["block_index"]: p for p in read_json(self.out / "thresholds.json")}
+        self.assertEqual(list(frozen), [2, 5, 8, 11])
+        self.assertEqual([p["relative_depth"] for p in frozen.values()], [.25, .5, .75, 1.])
+        for index, point in frozen.items():
+            source, = point["source_unit_ids"]
+            marker = read_json(self.out / "units" / f"{source}.json")
+            self.assertEqual((marker["block_index"], marker["split"], marker["hypothesis"],
+                              marker["condition"]), (index, "val", "H0", "shift_0"))
+            choice, = point["choices"]
+            self.assertEqual(choice["fpr_target"], .05)
+            self.assertLessEqual(choice["h0_pixel_fpr"], .05)
+            self.assertEqual(choice["h0_pixel_fpr"], marker["fp"] / 1499)
+        for row in summary["per_pair"]:
+            point = frozen[row["block_index"]]
+            self.assertEqual([row["calibration_unit_id"]], point["source_unit_ids"])
+            self.assertEqual((row["operator"], row["threshold"]),
+                             (">", point["choices"][0]["threshold"]))
+            self.assertEqual(row["patch_grid_hw"], [3, 4])
+            self.assertEqual(row["padding"]["padded_shape"], [42, 56])
+            self.assertEqual(row["lost_valid_pixels"], 0)
+            self.assertEqual(row["split"], "train")
+            shifted = row["condition"] == "shift_1"
+            changed = row["hypothesis"] == "H1"
+            self.assertEqual(row["negative_pixels"], (1467 if shifted else 1499)
+                             - (107 if changed else 0))
+            with np.load(self.out / row["artifact_path"]) as data:
+                stable = data["labels"] == 0
+                hits = data["scores"] > row["threshold"]
+                self.assertEqual(row["fp"], int(hits[stable].sum()))
+                self.assertAlmostEqual(row["fpr"], hits[stable].mean())
+                if changed:
+                    self.assertEqual(row["small_pixels"], 4)
+                    self.assertEqual(row["recall_small"], hits[10:12, 34:36].mean())
+                    self.assertIsNotNone(row["average_precision"])
+                else:
+                    self.assertIsNone(row["average_precision"])
+                    self.assertIsNone(row["recall_small"])
+                    self.assertEqual(row["recall_small_reason"], "no_small_changed_pixels")
+
+    def test_rejects_changed_baseline_before_backbone_construction(self):
+        controls = runner.controls(self.controls, synthetic=True)
+        row = next(r for r in controls["per_pair"] if r["condition"] == "shift_1")
+        with (self.controls / row["artifact_path"]).open("ab") as stream:
+            stream.write(b"changed")
+        with patch.object(runner, "_layer_fixture_backbone", side_effect=AssertionError), \
+                self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            runner.compare_layers(self.out, controls_run=self.controls)
+
+    def test_missing_coverage_is_reported_without_shrinking_the_denominator(self):
+        from facade_change.methods.dinov2 import DINOv2Scorer
+
+        runner.controls(self.controls, synthetic=True)
+        original = DINOv2Scorer.compare_layers
+
+        def partial(scorer, *args, **kwargs):
+            maps, reference = original(scorer, *args, **kwargs)
+            if partial.called:
+                maps[2][10, 34] = np.nan
+            partial.called = True
+            return maps, reference
+
+        partial.called = False
+        with patch.object(DINOv2Scorer, "compare_layers", partial):
+            summary = runner.compare_layers(self.out, controls_run=self.controls)
+        self.assertEqual(summary["status"], "completed_with_failures")
+        row = next(r for r in summary["per_pair"] if r["block_index"] == 2
+                   and r["hypothesis"] == "H1" and r["condition"] == "shift_0")
+        self.assertEqual(row["reason"], "incomplete_method_support")
+        self.assertEqual((row["valid_pixels"], row["lost_valid_pixels"]), (1499, 1))
+        self.assertIsNone(row["average_precision"])
+        self.assertIsNone(row["recall_small"])
+        self.assertNotIn("fpr", row)
+
+    def test_parity_failure_stops_before_metrics_and_records_coverage(self):
+        runner.controls(self.controls, synthetic=True)
+        model = runner._layer_fixture_backbone()
+        original = model.forward_features
+
+        def corrupt_final(image):
+            result = original(image)
+            result["x_norm_patchtokens"].zero_()
+            return result
+
+        with patch.object(runner, "_layer_fixture_backbone", return_value=model), patch.object(
+                model, "forward_features", corrupt_final), self.assertRaisesRegex(
+                ValueError, "parity failed"):
+            runner.compare_layers(self.out, controls_run=self.controls)
+        self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
+        self.assertFalse((self.out / "maps").exists())
+        events = [json.loads(s) for s in (self.out / "events.jsonl").read_text().splitlines()]
+        parity = next(e for e in events if e["event_type"] == "final_layer_parity")
+        self.assertGreater(parity["max_abs_error"], parity["atol"])
+        self.assertEqual(parity["shared_pixels"], 1500)
+
+    def _local_baseline(self, name, source, snapshot, adapter):
+        prepared, baseline = self.root / f"prepared-{name}", self.root / f"baseline-{name}"
+        manifest = prep.prepare(source, snapshot, prepared, input_adapter=adapter)
+        pair_id = manifest["pairs"][0]["pair_id"]
+        selection = prepared / "reviewed_selection.json"
+        atomic_json(selection, dict(schema_version=1, reviewed=True, pair_ids=[pair_id],
+                                    manifest_sha256=sha256(prepared / "manifest.json")))
+        runner.score_pair(baseline, prepared=prepared, selection=selection, pair_id=pair_id)
+        return dict(pair_run=baseline, pair_id=pair_id, source_root=self.root / "dino",
+                    checkpoint_path=self.root / "substitute.pth")
+
+    def test_mocked_local_parity_no_threshold_and_label_independence(self):
+        import torch
+
+        source, snapshot, adapter, frames, records, _ = prepare_fixture(self.root)
+        first = self._local_baseline("first", source, snapshot, adapter)
+        frames[(records[0]["sequence_id"], 1)]["packed"][1:4, 2:5] = 1
+        second = self._local_baseline("second", source, snapshot, adapter)
+        first["source_root"].mkdir()
+        (first["source_root"] / "hubconf.py").write_text("# test substitute")
+        model = runner._layer_fixture_backbone()
+        model.register_buffer("fixture", torch.ones(1))
+        torch.save(model.state_dict(), first["checkpoint_path"])
+        maps = []
+        for i, args in enumerate((first, second)):
+            out = self.root / f"mocked-{i}"
+            with patch("torch.hub.load", return_value=model):
+                real_robustness.main([
+                    "compare-layers", "--pair-run", str(args["pair_run"]),
+                    "--pair-id", args["pair_id"], "--source-root", str(args["source_root"]),
+                    "--checkpoint-path", str(args["checkpoint_path"]), "--out", str(out)])
+            summary = read_json(out / "summary.json")
+            self.assertEqual(summary["status"], "completed")
+            self.assertFalse((out / "thresholds.json").exists())
+            self.assertEqual(summary["parity"][0]["shared_pixels"], 88)
+            contract = read_json(out / "experiment_contract.json")
+            self.assertEqual(contract["model"]["checkpoint"]["sha256"],
+                             sha256(first["checkpoint_path"]))
+            self.assertTrue(contract["model"]["sources"]["python_tree_sha256"])
+            self.assertEqual(len(summary["per_pair"]), 4)
+            for row in summary["per_pair"]:
+                self.assertEqual(row["threshold_reason"], "no_authorised_frozen_threshold")
+                self.assertFalse({"tp", "fp", "fn", "tn", "fpr", "operator"} & row.keys())
+                self.assertEqual(row["average_precision"] is None, bool(i))
+                with np.load(out / row["artifact_path"]) as data:
+                    self.assertNotIn("prediction", data)
+                    if not i:
+                        maps.append(data["scores"])
+                    else:
+                        np.testing.assert_array_equal(maps.pop(0), data["scores"])
+
+    def test_missing_checkpoint_test_and_x1_fail_closed(self):
+        source, snapshot, adapter, *_ = prepare_fixture(self.root)
+        args = self._local_baseline("local", source, snapshot, adapter)
+        with patch("torch.hub.load", side_effect=AssertionError), self.assertRaisesRegex(
+                FileNotFoundError, "checkpoint"):
+            runner.compare_layers(self.out, **args)
+        self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
+        prepared = self.root / "prepared-local"
+        manifest = read_json(prepared / "manifest.json")
+        manifest["source_records"][0]["split"] = "test"
+        atomic_json(prepared / "manifest.json", manifest)
+        selection = prepared / "reviewed_selection.json"
+        atomic_json(selection, dict(read_json(selection),
+                                    manifest_sha256=sha256(prepared / "manifest.json")))
+        with patch.object(prep, "load_pair", side_effect=AssertionError), self.assertRaisesRegex(
+                ValueError, "split"):
+            runner.compare_layers(self.root / "test-rejected", **args)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            real_robustness.main(["compare-layers", "--controls-run", str(self.controls),
+                                  "--passport", "x1.json", "--out", "unused"])
 
 
 class ControlRunTests(unittest.TestCase):
