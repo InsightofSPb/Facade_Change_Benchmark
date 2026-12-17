@@ -952,6 +952,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
             raise ValueError("Resume corpus/questions/prompt/model/config/protocol changed; use a fresh run without incompatible reuse")
         if diagnostic is not None:
             controls.verify_plan_link(old, previous, Path(diagnostic).expanduser().resolve().parent, fingerprints)
+            resume_from = old
     journal = new_run(out, contract, "www_task_qa", progress)
     factory = pool_factory or ModelPool
     results, sections = [], []
@@ -992,7 +993,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                 for condition in case_conditions:
                     destination = base / condition
                     journal.event("mode_started", case_id=question["question_id"], mode=condition)
-                    prior = old / "questions" / question["question_id"] / condition if resume_from else None
+                    prior = Path(resume_from) / "questions" / question["question_id"] / condition if resume_from else None
                     cached = read_json(prior / "result.json") if prior and (prior / "result.json").is_file() else None
                     if cached and cached["status"] in {"completed", "abstained"}:
                         source_costs = cached.get("source_costs", cached["costs"])
