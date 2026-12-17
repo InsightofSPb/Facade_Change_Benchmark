@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -1401,6 +1402,170 @@ class PolicyDTest(unittest.TestCase):
                       root / "plan/plan.private.json", out)
         return out / "metrics.private.json"
 
+    def inspect_pair(self, root, run, trace="available"):
+        metrics_file = self.score(root, run, run.name + "-score")
+        out = self.root / (run.name + "-costs")
+        metrics.factual.audit(run, out, costs_only=True)
+        costs = read_json(out / "costs.private.json")
+        audit = self.root / (run.name + "-audit")
+        summary = diagnostic.diagnose(run, audit, plan=root / "plan/plan.private.json",
+                                      metrics=metrics_file)
+        self.assertEqual((summary["quality_status"], summary["trace_status"]), ("available", trace))
+        data = read_json(audit / "diagnosis.private.json")
+        reported = {(r["question_id"], r["condition"]): r for r in data["costs"]}
+        cases = {(r["question_id"], r["condition"]): r for r in data["cases"]}
+        for row in costs["cases"]:
+            key = row["question_id"], row["condition"]
+            cost = row["costs"]
+            self.assertEqual(cost, {k: reported[key][k] for k in cost})
+            self.assertEqual(cases[key]["new_searches"], cost["retrieval_calls"])
+        group, = summary["groups"]
+        for mode, totals in costs["conditions"].items():
+            self.assertEqual(totals["retrieval_calls"],
+                             group["trace"][mode]["new_searches_observed"])
+        return cases, reported, group["search_decisions"], data["searches"]
+
+    def test_interrupted_embedding_preserves_dispatch_and_resume(self):
+        root, _ = self.prepare_plans()
+        original = demo.runner._condition
+        for mode, missed, reused in ((self.plus, 0, 6), (self.rule, 1, 7)):
+            run = self.root / ("interrupted-" + mode)
+            folder = run / "questions/earlier" / mode
+
+            def stop(role, request):
+                self.assertEqual(role, "jina")
+                ledger = read_json(folder / "costs.json")
+                self.assertTrue(ledger["incomplete"])
+                self.assertEqual(ledger["retrieval_rounds"], 1)
+                self.assertEqual(ledger["calls"][0]["request"], request)
+                self.assertEqual(ledger["pending_retrieval"]["query"], request["texts"][0])
+                raise KeyboardInterrupt("first Jina call")
+
+            def condition(question, which, *args, **kwargs):
+                if which == mode and question["question_id"] == "earlier":
+                    with patch.object(args[5], "call", side_effect=stop):
+                        return original(question, which, *args, **kwargs)
+                return original(question, which, *args, **kwargs)
+
+            with patch.object(demo.runner, "_condition", side_effect=condition):
+                with self.assertRaisesRegex(KeyboardInterrupt, "first Jina"):
+                    self.execute(root, run)
+            self.assertEqual(read_json(run / "run.json")["status"], "interrupted")
+            cases, costs, stats, searches = self.inspect_pair(root, run, trace="partial")
+            key = "earlier", mode
+            row = cases[key]
+            self.assertEqual(row["search_decision"]["intent"], "search")
+            self.assertEqual((row["search_dispatched"], row["new_searches"]), ("yes", 1))
+            self.assertEqual(row["missed_required_search"], "no")
+            self.assertIsNone(row["returned_ids"])
+            for field in ("search_outcome", "delivered", "archive_image_presentation",
+                          "verified_delivery"):
+                self.assertEqual(row[field], "unknown")
+            search, = [s for s in searches if (s["question_id"], s["condition"]) == key]
+            self.assertEqual((search["status"], search["delivered"]), ("unknown", "unknown"))
+            self.assertIsNone(search["returned_ids"])
+            self.assertEqual(costs[key]["retrieval_status_counts"], {"unknown": 1})
+            self.assertTrue(costs[key]["incomplete"])
+            jina = costs[key]["roles"]["jina"]
+            self.assertEqual((jina["requests"], jina["incomplete_requests"]), (1, 1))
+            self.assertEqual(stats[mode]["missed_required_search"], missed)
+            self.assertEqual(stats[mode]["missed_required_search_denominator"], 2)
+            if mode == self.plus:
+                self.assertEqual(cases["earlier", self.rule]["search_dispatched"], "unknown")
+            prior_hash = sha256(folder / "costs.json")
+            resumed = self.root / ("resumed-" + mode)
+            self.execute(root, resumed, run)
+            cases, costs, stats, _ = self.inspect_pair(root, resumed)
+            self.assertEqual(sha256(folder / "costs.json"), prior_hash)
+            self.assertEqual(sum(c["reused"] for c in cases.values()), reused)
+            self.assertEqual(cases[key]["new_searches"], 1)
+            self.assertIsNone(cases[key]["original_searches"])
+            self.assertEqual(cases[key]["verified_delivery"], "yes")
+            self.assertEqual(costs[key]["roles"]["jina"]["requests"], 2)
+            self.assertEqual(stats[self.rule]["missed_required_search"], 1)
+            self.assertEqual(stats[self.rule]["missed_required_search_denominator"], 5)
+            cached = "needed", self.plus
+            self.assertEqual(cases[cached]["new_searches"], 0)
+            self.assertEqual(cases[cached]["original_searches"], 1)
+            self.assertEqual(costs[cached]["roles"]["jina"]["requests"], 0)
+            self.assertEqual(costs[cached]["source_costs"],
+                             read_json(run / "questions/needed" / self.plus / "costs.json"))
+
+    def test_timeout_before_dispatch_and_empty_round(self):
+        root, _ = self.prepare_plans()
+        run = self.root / "timed"
+        original = demo.runner._condition
+        entered = {}
+
+        def condition(question, mode, *args, **kwargs):
+            if question["question_id"] != "earlier":
+                return original(question, mode, *args, **kwargs)
+            search = args[4]
+            policy = run / "questions/earlier" / mode / "fixed_query_policy.json"
+            expired = self.config["budgets"]["max_seconds"] + 1.
+            clock = SimpleNamespace(monotonic=lambda: expired if policy.is_file() else 0.)
+            with patch.object(demo.runner, "time", clock), patch.object(
+                search, "search", wraps=search.search
+            ) as called:
+                result = original(question, mode, *args, **kwargs)
+                entered[mode] = called.call_count
+                return result
+
+        with patch.object(demo.runner, "_condition", side_effect=condition):
+            self.execute(root, run)
+        self.assertEqual(entered, {self.plus: 0, self.rule: 0})
+        cases, costs, stats, searches = self.inspect_pair(root, run)
+        self.assertFalse(any(s["question_id"] == "earlier" for s in searches))
+        for mode, missed in ((self.plus, 1), (self.rule, 2)):
+            row = cases["earlier", mode]
+            self.assertEqual(row["search_decision"]["action"], "search")
+            self.assertEqual((row["status"], row["search_dispatched"]), ("error", "no"))
+            self.assertEqual((row["search_outcome"], row["search_block_reason"]),
+                             ("budget_blocked", "time_budget_exhausted"))
+            self.assertIn("time budget exhausted", row["error"])
+            self.assertEqual(row["missed_required_search"], "yes")
+            self.assertEqual(stats[mode]["missed_required_search"], missed)
+            self.assertEqual(stats[mode]["missed_required_search_denominator"], 5)
+            self.assertEqual(costs["earlier", mode]["retrieval_calls"], 0)
+            self.assertEqual(costs["earlier", mode]["retrieval_status_counts"], {})
+            for role in ("jina", "qwen"):
+                self.assertEqual(costs["earlier", mode]["roles"][role]["requests"], 0)
+            empty = cases["empty", mode]
+            self.assertEqual(empty["search_dispatched"], "yes")
+            self.assertEqual(empty["search_outcome"], "no_matches")
+            self.assertEqual(costs["empty", mode]["retrieval_calls"], 1)
+            self.assertEqual(costs["empty", mode]["roles"]["jina"]["requests"], 0)
+
+    def test_unconfirmed_dispatch_stays_unknown(self):
+        root, _ = self.prepare_plans()
+        run = self.root / "intent-only"
+        original = demo.runner._condition
+
+        def condition(question, mode, *args, **kwargs):
+            if mode == self.rule and question["question_id"] == "earlier":
+                with patch.object(demo.runner.controls, "query_policy",
+                                  side_effect=KeyboardInterrupt):
+                    return original(question, mode, *args, **kwargs)
+            return original(question, mode, *args, **kwargs)
+
+        with patch.object(demo.runner, "_condition", side_effect=condition):
+            with self.assertRaises(KeyboardInterrupt):
+                self.execute(root, run)
+        cases, costs, stats, _ = self.inspect_pair(root, run, trace="partial")
+        key = "earlier", self.rule
+        self.assertEqual(cases[key]["search_decision"]["action"], "search")
+        for field in ("search_dispatched", "search_outcome", "missed_required_search",
+                      "verified_delivery"):
+            self.assertEqual(cases[key][field], "unknown")
+        self.assertTrue(costs[key]["incomplete"])
+        self.assertIsNone(costs[key]["retrieval_calls"])
+        self.assertEqual(stats[self.rule]["missed_required_search_denominator"], 1)
+        # v1 saved this same zero while waiting for the first Jina reply.
+        folder = run / "questions/earlier" / self.rule
+        legacy = metrics.factual.costs.case_costs({"status": "missing"}, folder, read_json,
+                                                  policy_version=demo.runner.policy.LEGACY_VERSION)
+        self.assertIsNone(legacy["retrieval_calls"])
+
     def test_private_changes_and_policy_binding(self):
         original, revised = self.prepare_plans()
         run = original / "inference"
@@ -1483,6 +1648,78 @@ class PolicyDTest(unittest.TestCase):
                                       plan=original / "plan/plan.private.json", metrics=scores)
         self.assertEqual((summary["quality_status"], summary["trace_status"]),
                          ("insufficient_artifacts", "available"))
+
+    def test_public_archive_request_and_prohibition(self):
+        src = self.root / "inputs"
+        self.inputs(src)
+        changes = {
+            "restricted": "Когда впервые видно повреждение на этих снимках? Не ищи в архиве.",
+            "earlier": "Среди показанных наблюдений нет снимков до 2009 года. Проверь архив. "
+                       "Есть ли более раннее свидетельство повреждения?",
+        }
+        decisions = read_json(src / "decisions.json")
+        for entry in decisions["decisions"]:
+            if entry["question_id"] in changes:
+                entry["reviewed_question"] = changes[entry["question_id"]]
+        root = self.root / "reworded"
+        root.mkdir()
+        write_json(root / "decisions.json", decisions)
+        qa.review(src / "candidates.json", root / "decisions.json", root / "review",
+                  reviewed_gallery_only=True)
+        qa.export(root / "review/reviewed.json", root / "public")
+        self.config = read_json(src / "config.json")
+        self.options = dict(archive_index=src / "index/index.json", synthetic=True,
+                            protocol=read_json(src / "protocol.json"))
+        metrics.plan(root / "public/questions.json", root / "public/answers.private.json",
+                     src / "inventory/inventory.json", self.config, root / "plan",
+                     policy_d=True, **self.options)
+        run = root / "inference"
+        self.execute(root, run)
+        cases, costs, stats, _ = self.inspect_pair(root, run)
+        restricted = cases["restricted", self.rule]
+        self.assertEqual(restricted["search_decision"]["reason"], "explicit_local_only")
+        self.assertEqual(restricted["search_dispatched"], "no")
+        self.assertEqual(restricted["archive_presentation"], "no")
+        self.assertEqual(costs["restricted", self.rule]["roles"]["jina"]["requests"], 0)
+        self.assertEqual(cases["restricted", self.plus]["archive_image_presentation"], "yes")
+        self.assertEqual(costs["restricted", self.plus]["roles"]["jina"]["requests"], 2)
+        folder = run / "questions/restricted" / self.rule
+        self.assertFalse(list(folder.glob("retrieval-*.json")))
+        self.assertTrue(all(r["origin"] == "local_photo"
+                            for r in read_json(folder / "exposure.json")["evidence"].values()))
+        messages = read_json(folder / "calls/000-qwen.json")["request"]["messages"]
+        self.assertEqual(len(messages), 3)  # System, local photos, answer contract.
+        self.assertNotIn('"early"', json.dumps(messages))
+        self.assertEqual(stats[self.rule]["missed_required_search"], 1)
+        requests, logs = [], []
+        for mode in (self.plus, self.rule):
+            key = "earlier", mode
+            self.assertEqual(cases[key]["new_searches"], 1)
+            self.assertEqual(cases[key]["returned_ids"], ["early"])
+            self.assertEqual(cases[key]["archive_image_presentation"], "yes")
+            self.assertEqual(costs[key]["roles"]["jina"]["requests"], 2)
+            folder = run / "questions/earlier" / mode
+            requests.append(read_json(folder / "calls/002-qwen.json")["request"]["messages"])
+            logs.append(read_json(folder / "retrieval-01.json"))
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(logs[0]["arguments"], logs[1]["arguments"])
+        for field in ("policy", "base_ranking", "excluded", "policy_excluded",
+                      "ranking", "matches"):
+            self.assertEqual(logs[0]["result"][field], logs[1]["result"][field])
+        policy = demo.runner.policy
+        for text, answer in (("Ответь только по двум предоставленным снимкам", True),
+                             ("Do not search in the archive", True),
+                             ("Не только по двум предоставленным снимкам. Проверь архив.", False),
+                             ("Among the supplied photos none is older. Check the archive.", False)):
+            self.assertEqual(policy.local_scope(text, policy.VERSION), answer)
+        self.assertFalse(policy.local_scope(changes["restricted"], policy.LEGACY_VERSION))
+        self.assertTrue(policy.local_scope(changes["earlier"], policy.LEGACY_VERSION))
+        contract = read_json(run / "contract.json")
+        self.assertEqual(contract[self.rule]["version"], "2026-12-17-v2")
+        contract[self.rule]["version"] = policy.LEGACY_VERSION
+        questions = read_json(root / "public/questions.json")["questions"]
+        with self.assertRaisesRegex(ValueError, r"Different B\+/D implementation"):
+            policy.verify_policy(contract, questions)
 
     def test_public_scope_invalid_inputs_and_stale_review(self):
         root = self.root / "original"
