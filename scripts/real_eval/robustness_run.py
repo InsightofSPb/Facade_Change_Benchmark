@@ -972,7 +972,7 @@ def _run_layers(store, fp, contract, _x1):
 
 
 def _score_layers(store, scorer, meta, inputs, frozen, summary):
-    from .robustness_report import final_layer_parity, layer_metrics
+    from .robustness_report import final_layer_parity
 
     config = store.record["config"]
     identity = [meta["pair_id"], meta["condition"]]
@@ -999,32 +999,40 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary):
     payload = payload_sha256(inputs)
     for spec in summary["layers"]:
         index = spec["block_index"]
-        output = _validated_output(dict(scores=maps[index]), support, "dinov2")
-        arrays = dict(inputs, **output)
         row = dict(meta, **spec, method="dinov2", variant=f"block_{index}",
                    mode="previous", target="step_event", output_kind="score",
                    unit_id=digest([*identity, index])[:32], run_id=store.record["run_id"],
                    input_sha256=payload, extraction_id=extraction, substitute=config["substitute"],
                    padding=padding, patch_grid_hw=grid, threshold=None)
-        if config["substitute"]:
-            if meta["cohort"] == "calibration":
-                if index in frozen:
-                    raise ValueError("Duplicate layer calibration")
-                result = _clean_calibration(row, arrays, config["fpr_target"])
-                frozen[index] = dict(result, **spec, substitute=True)
-                store.event("threshold_frozen", block_index=index, source_unit_id=row["unit_id"],
-                            **result["choices"][0])
-            point = frozen[index]
-            row.update(point["choices"][0], operator=">",
-                       threshold_source="clean_synthetic_VAL_H0",
-                       calibration_unit_id=point["source_unit_ids"][0])
-        diagnostics, prediction = layer_metrics(arrays, row["threshold"])
-        if prediction is not None:
-            arrays["prediction"] = prediction
-        row.update(diagnostics)
-        if row["status"] != "completed":
-            summary["reason"] = row["reason"]
-        saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
-        if meta["cohort"] != "calibration":
-            summary["per_pair"].append(dict(row, artifact_path=saved["artifact_path"],
-                                            artifact_sha256=saved["artifact_sha256"]))
+        output = _validated_output(dict(scores=maps[index]), support, "dinov2")
+        _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+
+
+def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
+    """Calibrate once per variant, then use the existing pair diagnostics and RunStore."""
+    from .robustness_report import layer_metrics
+
+    config = store.record["config"]
+    variant = row["variant"]
+    if config["substitute"]:
+        if row["cohort"] == "calibration":
+            if variant in frozen:
+                raise ValueError("Duplicate layer calibration")
+            result = _clean_calibration(row, arrays, config["fpr_target"])
+            frozen[variant] = dict(result, **spec, substitute=True)
+            store.event("threshold_frozen", block_index=spec["block_index"],
+                        source_unit_id=row["unit_id"], **result["choices"][0])
+        point = frozen[variant]
+        row.update(point["choices"][0], operator=">", threshold_source="clean_synthetic_VAL_H0",
+                   calibration_unit_id=point["source_unit_ids"][0])
+    diagnostics, prediction = layer_metrics(arrays, row["threshold"])
+    if prediction is not None:
+        arrays["prediction"] = prediction
+    row.update(diagnostics)
+    if row["status"] != "completed":
+        summary["reason"] = row["reason"]
+    saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
+    if row["cohort"] != "calibration":
+        summary["per_pair"].append(dict(row, artifact_path=saved["artifact_path"],
+                                        artifact_sha256=saved["artifact_sha256"]))
+    return saved
