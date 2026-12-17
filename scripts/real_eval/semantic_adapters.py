@@ -21,6 +21,7 @@ import sys
 import numpy as np
 
 VERSION = "2026-10-18-semantic-adapters-v1"
+yoloe = importlib.import_module("scripts.real_eval.2026-12-17_yoloe")
 LEGACY_CLASSES = (
     "BACKGROUND", "CRACK", "SPALLING", "DELAMINATION", "MISSING_ELEMENT",
     "WATER_STAIN", "EFFLORESCENCE", "CORROSION", "ORNAMENT_INTACT",
@@ -93,10 +94,12 @@ def preflight(config):
     kind = cfg.get("kind", cfg.get("adapter"))
     cfg["kind"] = kind
     try:
-        if kind not in KINDS:
+        if kind not in KINDS and kind != "yoloe":
             raise ValueError(f"Unknown segmentation adapter {kind!r}; available: {KINDS}")
         result["files"]["adapter"] = _file_info(__file__)
-        if kind in {"dino_semantic", "semantic_dino"}:
+        if kind == "yoloe":
+            yoloe.resources(result)
+        elif kind in {"dino_semantic", "semantic_dino"}:
             root = Path(cfg["training_run"]).expanduser().resolve(strict=True)
             cfg["training_run"] = str(root)
             for name in ("best.pth", "config.json", "run.json", "summary.json"):
@@ -650,7 +653,8 @@ def make_segmenter(config, vocabulary):
         if cfg["kind"] != "dino_semantic" and cfg["device"] != "cpu":
             from facade_change.segmentation.train import gpu_preflight
             gpu = gpu_preflight(cfg["device"])
-    classes = {"dino_semantic": _DinoSegmenter, "semantic_dino": _DinoSegmenter,
+    classes = {"yoloe": yoloe.Detector,
+               "dino_semantic": _DinoSegmenter, "semantic_dino": _DinoSegmenter,
                "sam3": _SAM3Segmenter, "stock_maskclip": _StockSegmenter,
                "stock_lposs": _StockSegmenter, "finetuned_maskclip": _FineTunedSegmenter}
     adapter = classes[cfg["kind"]](cfg, vocabulary)

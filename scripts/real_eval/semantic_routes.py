@@ -1012,7 +1012,8 @@ def _s1_check(args):
         event('request_started', mode=mode)
         run['source_sha256'] = {
             name: sha256(Path(__file__).with_name(name)) for name in (
-                Path(s1.__file__).name, 'semantic_routes.py', 'semantic_geometry.py',
+                Path(s1.__file__).name, Path(s1.adapters.yoloe.__file__).name,
+                'semantic_routes.py', 'semantic_geometry.py',
                 'semantic_adapters.py', 'semantic_worker.py', 'semantic_config.py',
                 'semantic_cache.py', 'semantic_report.py', 'real_gt_metrics.py',
                 'robustness_common.py', 'robustness_run.py')}
@@ -1032,6 +1033,10 @@ def _s1_check(args):
             if args.refine_lposs is not None:
                 run['task'] = 'S1-003'
                 config['selection']['refine_lposs'] = s1.refinement_policy(args.refine_lposs)
+            if args.refine_yoloe is not None:
+                run['task'] = 'S1-004'
+                config['selection']['refine_yoloe'] = s1.refinement_policy(
+                    args.refine_yoloe, source='yoloe')
         run.update(run_record('semantic_routes', config), config_revision=digest(config))
         atomic_json(out / 'resolved_config.json', config)
         atomic_json(out / 'run.json', run)
@@ -1095,6 +1100,9 @@ def main(argv=None):
     compare.add_argument('--refine-lposs', type=int, metavar='MAX_PER_CLASS',
                          choices=range(1, MAX_BOXES_PER_CLASS + 1),
                          help=f'Добавить S1.11, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
+    compare.add_argument('--refine-yoloe', type=int, metavar='MAX_PER_CLASS',
+                         choices=range(1, MAX_BOXES_PER_CLASS + 1),
+                         help=f'Добавить S1.9, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
     compare.add_argument('--out', required=True, help='Новый каталог сравнения')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)
