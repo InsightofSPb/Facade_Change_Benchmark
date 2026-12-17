@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import time
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -125,7 +126,8 @@ def valid_conditions(contract):
         return ("diagnostic" not in contract and tuple(modes) == policy.MODES
                 and bool(contract["archive_index_sha256"]) and isinstance(rule, dict)
                 and set(rule) == {"version", "policy_sha256", "decisions"}
-                and rule["version"] == policy.VERSION and isinstance(rule["decisions"], dict)
+                and rule["version"] in (policy.VERSION, policy.LEGACY_VERSION)
+                and isinstance(rule["decisions"], dict)
                 and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
                         for v in (rule["policy_sha256"], *rule["decisions"].values())))
     if "diagnostic" in contract:
@@ -627,6 +629,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                                "worker_starts", "retries", "qwen_requests", "retrieval_rounds", "presented_images",
                                "budget_input_tokens", "budget_output_tokens", "budget_images")}
     costs.update(elapsed_seconds=0., calls=[], incomplete=False)
+    if search_decision and search_decision["budget_blocked"]:
+        costs["retrieval_blocked"] = "archive_record_limit"
     seen_images, tools = set(), []
     invalid = rounds = archive_images = 0
     stage = "choose_action" if condition == "bounded_agentic_retrieval" else "answer"
@@ -692,20 +696,38 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                     'Это значения ответа, не описание схемы. Кавычки внутри строк экранируй по правилам JSON.')
         return value
 
-    def persist():
+    def persist(*, costs_only=False):
         costs["elapsed_seconds"] = time.monotonic() - started
         costs["unique_presented_images"] = len(seen_images)
         costs["repeated_images"] = costs["presented_images"] - len(seen_images)
-        write_json(out / "messages.json", messages)
-        exposure = {"evidence": evidence, "tools": tools}
-        if search_decision:
-            exposure["search_decision"] = search_decision
-        write_json(out / "exposure.json", exposure)
-        write_json(out / "costs.json", costs)
+        if not costs_only:
+            write_json(out / "messages.json", messages)
+            exposure = {"evidence": evidence, "tools": tools}
+            if search_decision:
+                exposure["search_decision"] = search_decision
+            write_json(out / "exposure.json", exposure)
+        snapshot = {**costs, "incomplete": True} if "pending_retrieval" in costs else costs
+        write_json(out / "costs.json", snapshot)
+
+    def call_path(role):
+        return out / "calls" / f"{len(costs['calls']):03d}-{role}.json"
+
+    def request_embedding(role, request):
+        # A dispatched request can lack both a reply and usage. The normal account
+        # callback replaces this pending entry at the same index on return.
+        costs["calls"].append({"artifact": str(call_path(role)), "role": role,
+                               "pending": True, "request": request})
+        persist(costs_only=True)
+        try:
+            response = pool.call(role, request)
+        except BaseException:
+            costs["incomplete"] = True
+            raise
+        costs["calls"].pop()
+        return response
 
     def account(role, request, response):
-        index = len(costs["calls"])
-        path = out / "calls" / f"{index:03d}-{role}.json"
+        path = call_path(role)
         write_json(path, {"role": role, "request": request, "response": response})
         usage = response.get("usage", {})
         for key in ("model_calls", "input_tokens", "output_tokens", "images", "cache_hits", "model_loads", "worker_starts", "retries"):
@@ -757,22 +779,38 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         remaining = protocol["max_archive_records"] - sum(r["origin"] == "archive" for r in evidence.values())
         if remaining <= 0:
             raise ValueError("Additional evidence cap exhausted")
+        if search_decision and time.monotonic() - started >= budgets["max_seconds"]:
+            costs["retrieval_blocked"] = "time_budget_exhausted"
+            raise RuntimeError("QA time budget exhausted before retrieval")
         rounds += 1
         costs["retrieval_rounds"] += 1
         arguments = {"query": query, "observation_id": observation_id, "limit": remaining if fixed else min(2, remaining)}
+        worker = pool
+        if search_decision:
+            # One atomic checkpoint at dispatch, even if there are no eligible
+            # records or the first embedding never returns.
+            costs["pending_retrieval"] = arguments
+            persist(costs_only=True)
+            worker = SimpleNamespace(call=request_embedding)
         journal.event("agent_tool_requested", case_id=question["question_id"], mode=condition, name="archive_search", arguments=arguments)
         try:
-            if time.monotonic() - started >= budgets["max_seconds"]:
+            if not search_decision and time.monotonic() - started >= budgets["max_seconds"]:
                 raise RuntimeError("QA time budget exhausted before retrieval")
-            result = ({"status": "no_matches", "matches": [], "reason": "explicit_empty_archive_plumbing_check"} if search is None else
-                search.search(question, query, local[observation_id]["image_path"] if observation_id else None, pool,
-                              arguments["limit"], exposed=evidence, on_call=account, deadline=started + budgets["max_seconds"]))
+            if search is None:
+                result = {"status": "no_matches", "matches": [],
+                          "reason": "explicit_empty_archive_plumbing_check"}
+            else:
+                image = local[observation_id]["image_path"] if observation_id else None
+                result = search.search(question, query, image, worker, arguments["limit"],
+                                       exposed=evidence, on_call=account,
+                                       deadline=started + budgets["max_seconds"])
             if policy is not None:
                 result = controls.select(result, search.records, policy, arguments["limit"])
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             tool = {"arguments": arguments, "error": str(exc), "status": "error"}
             tools.append(tool)
             write_json(out / f"retrieval-{rounds:02d}.json", tool)
+            costs.pop("pending_retrieval", None)
             journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition,
                           name="archive_search", status="error", error=str(exc))
             raise RuntimeError("Archive retrieval failed: " + str(exc)) from exc
@@ -780,6 +818,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         tool = {"arguments": arguments, "result": result}
         tools.append(tool)
         write_json(out / f"retrieval-{rounds:02d}.json", tool)
+        costs.pop("pending_retrieval", None)
         journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition, name="archive_search", status=result["status"])
         persist()
 
@@ -898,6 +937,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             finally:
                 write_json(out / f"reply-{costs['qwen_requests']:03d}.json", parsing)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        if "pending_retrieval" in costs:
+            costs["incomplete"] = True
         result = {"status": "error", "decision": None, "answer": None, "error": f"{type(exc).__name__}: {exc}"}
     persist()
     result.update(question_id=question["question_id"], task=question["task"], condition=condition,

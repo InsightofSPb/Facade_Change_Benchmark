@@ -652,13 +652,21 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
             number += 1
         if name not in paths:
             run.issues.append({**key, "reason": "missing_call", "call_index": index})
+            if D in run.contract and entry.get("pending"):
+                require(entry["role"] == "jina" and name.endswith("-jina.json"),
+                        "call_role_mismatch")
+                rows.append({**key, "call_index": index, "role": "jina", "reused": reused,
+                             "status": UNKNOWN, "pending": True})
+                embedded.append((index, None))
             continue
         path = paths[name]
         call = run.read(path, entry.get("sha256"))
         role, response, request = call["role"], call["response"], call["request"]
         require(role in {"qwen", "jina"} and name.endswith("-" + role + ".json")
                 and entry.get("role", role) == role, "call_role_mismatch")
-        if entry:
+        if D in run.contract and entry.get("pending"):
+            require(role == "jina" and entry["request"] == request, "pending_request_mismatch")
+        elif entry:
             require(entry["usage"] == response.get("usage", {}), "call_usage_mismatch")
         row = {**key, "call_index": index, "role": role, "reused": reused,
                "call_sha256": run.fingerprints.files[str(path.resolve())],
@@ -734,7 +742,7 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
     return rows, requests, dispatched, embedded
 
 
-def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reused):
+def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reused, measured):
     """Tool records establish execution independently of text or subsequent generation."""
     mode = key["condition"]
     logged = {i: tool for i, tool in enumerate(exposure.get("tools", []), 1)}
@@ -744,6 +752,22 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
         require(tool == logged.get(number, tool), "retrieval_log_mismatch")
         logged[number] = tool
     count = ledger.get("retrieval_rounds")
+    if D in run.contract and not reused:
+        if count is not None:
+            require(count >= max(logged, default=0), "retrieval_count_mismatch")
+        count = measured["retrieval_calls"]
+        if measured.get("retrieval_blocked") and logged:
+            version = run.contract[D]["version"]
+            require(set(logged) == {1} and runner.policy.legacy_timeout(version, [logged[1]]),
+                    "unexpected_blocked_search")
+            logged.clear()
+        pending = ledger.get("pending_retrieval")
+        if pending:
+            if 1 in logged:
+                require(logged[1]["arguments"] == pending, "different_pending_search")
+            else:
+                logged[1] = {"arguments": pending, "status": UNKNOWN}
+                run.issues.append({**key, "reason": "missing_retrieval_log"})
     if count is not None:
         require(count >= max(logged, default=0), "retrieval_count_mismatch")
         if count != len(logged):
@@ -767,7 +791,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
                 embedded.remove(hits[0])
             else:
                 run.issues.append({**key, "reason": "unbound_jina_call", "round": number})
-        if D in run.contract and tool.get("error"):
+        if D in run.contract and (tool.get("error") or tool.get("status") == UNKNOWN):
             # Failed embeddings have a call ledger but no successful result envelope.
             indices.extend(i for i, _ in embedded)
             embedded.clear()
@@ -818,6 +842,8 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
                        "status": status, "reason": tool.get("error") or result.get("reason"),
                        "delivered": state(bool(matches) if "matches" in result or status == "error" else None),
                        "returned_ids": list(matches)})
+        if D in run.contract and status == UNKNOWN:
+            rounds[-1]["returned_ids"] = None
         if runner.comparison(run.contract):
             rounds[-1].update(query=args["query"], query_image_id=args["observation_id"],
                               policy=result.get("policy"))
@@ -1093,10 +1119,18 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
     dispatched = case["started"]
     needed = case["search_needed"]
     outcome = UNKNOWN
-    if rounds:
+    blocked = case["costs"].get("retrieval_blocked")
+    if decision and decision["budget_blocked"]:
+        blocked = "archive_record_limit"
+    if blocked:
+        require(dispatched == NO and not rounds and not any(c["role"] == "jina" for c in calls),
+                "unexpected_search_dispatch")
+        outcome = "budget_blocked"
+        case["search_block_reason"] = blocked
+    elif rounds:
         outcome = rounds[0]["status"]
-    elif dispatched == NO and decision:
-        outcome = "budget_blocked" if decision["budget_blocked"] else "local_only"
+    elif dispatched == NO and decision and decision["action"] in ("local", "abstain"):
+        outcome = "local_only"
     case.update(task=q["task"], search_decision=decision, search_dispatched=dispatched,
                 search_outcome=outcome, answer_decision=saved.get("decision"), error=saved.get("error"),
                 citations=(saved.get("answer") or {}).get("citations"),
@@ -1108,7 +1142,7 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
         case["avoidable_search"] = state(dispatched == YES) if needed == NO else NA
     if dispatched == NO:
         case["hit_at_k"] = NA
-    if outcome == "error":
+    if outcome in ("error", UNKNOWN):
         case["verified_delivery"] = UNKNOWN
 
 
@@ -1169,13 +1203,14 @@ def trace_case(run, q, mode, label, available):
             run.issues.append({**key, "reason": "resume_source_unavailable"})
     else:
         ledger = costs
-    measured = factual.costs.case_costs(saved or {"status": status}, folder, run.read)
+    measured = factual.costs.case_costs(saved or {"status": status}, folder, run.read,
+                                       policy_version=run.contract.get(D, {}).get("version"))
     for issue in measured["issues"]:
         run.issues.append({**key, "reason": "cost_issue", "detail": issue})
     calls, requests, actions, embedded = model_calls(
         run, q, mode, folder, ledger, messages, final, reused)
     rounds, hits, count = search_rounds(
-        run, key, folder, exposure, ledger, actions, embedded, reused)
+        run, key, folder, exposure, ledger, actions, embedded, reused, measured)
     for hit in hits:
         if available:
             require(available[hit["evidence_id"]]["eligible"] == hit["eligible"],
@@ -1201,7 +1236,7 @@ def trace_case(run, q, mode, label, available):
                                        or not controls.reviewed_corpus(label)):
         support_label = None
     evidence = list(evidence_rows(run, key, requests, exposure.get("evidence", {}),
-                                  {name for r in rounds for name in r["returned_ids"]},
+                                  {name for r in rounds for name in (r["returned_ids"] or [])},
                                   citations, support_label, available))
     qwen = [c for c in calls if c["role"] == "qwen"]
     unavailable = saved.get("control_unavailable")
@@ -1212,7 +1247,7 @@ def trace_case(run, q, mode, label, available):
         complete = True
     if D in run.contract and status == "error" and ledger.get("qwen_requests") == 0 and not qwen:
         # A recorded pre-generation failure is not a missing answer request.
-        complete = True
+        complete = not any(c.get("pending") for c in calls)
     if not complete:
         run.issues.append({**key, "reason": "incomplete_qwen_trace"})
     stages = dict.fromkeys(STEPS, NA)

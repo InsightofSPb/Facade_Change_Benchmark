@@ -180,8 +180,10 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
             for condition in conditions:
                 result = results.get((identifier, condition), {"status": "missing", "answer": None, "costs": {"incomplete": True}})
                 folder = root / "questions" / identifier / condition
-                cost_rows.append({"question_id": identifier, "condition": condition, "status": result.get("status", "missing"),
-                                  "costs": costs.case_costs(result, folder, read_cost)})
+                version = contract.get(runner.policy.D, {}).get("version")
+                measured = costs.case_costs(result, folder, read_cost, policy_version=version)
+                cost_rows.append({"question_id": identifier, "condition": condition,
+                                  "status": result.get("status", "missing"), "costs": measured})
                 if costs_only:
                     continue
                 exposed = read_saved(folder / "exposure.json", fingerprints, root, hashes)["evidence"] if (folder / "exposure.json").is_file() else {}

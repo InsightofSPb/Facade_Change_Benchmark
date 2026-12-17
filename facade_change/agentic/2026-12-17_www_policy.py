@@ -9,7 +9,13 @@ from ..history_features import digest
 from ..io import read_json, sha256
 
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
-VERSION = "2026-12-17-v1"
+VERSION = "2026-12-17-v2"
+LEGACY_VERSION = "2026-12-17-v1"
+# Read-only replay of the reviewed e96704b implementation. New plans always use VERSION.
+_LEGACY_SHA256 = {
+    "2026-12-17_www_policy.py": "48478d6c4e17dea62ac015b1e6984479d35611d893958a8af10986fe4aad7013",
+    "2026-11-15_www_runner.py": "052b6967b33270c0a2dc47b9f371d957411a437f1aff0e3468e8e6f46caa80e9",
+}
 D = "policy_d"
 MODES = (controls.PLUS, D)
 
@@ -26,6 +32,34 @@ _LOCAL = re.compile(
     r"|\b(?:among|only(?: among| from| using| use| in)?) (?:the )?(?:two )?"
     r"(?:supplied|shown|provided|local) (?:local )?(?:observations|photos|images)\b"
 )
+_PROHIBITION = re.compile(
+    r"\b(?:не ищи(?:те)? (?:в |по )?архив\w*|не (?:проверяй(?:те)?|открывай(?:те)?) архив\w*"
+    r"|do not search in (?:the )?archive|don['’]t search (?:in )?(?:the )?archive"
+    r"|(?:только|исключительно) (?:по |на |из )?(?:двум|двух|два) "
+    r"(?:предоставленн|показанн|приложенн)\w* (?:снимк|фото|наблюдени|изображени)\w*)\b"
+)
+_REQUEST = re.compile(
+    r"\b(?:(?:проверь(?:те)?|ищи(?:те)?|поищи(?:те)?) (?:в )?архив\w*"
+    r"|(?:check|search|consult) (?:in )?(?:the )?archive)\b"
+)
+
+
+def local_scope(text, version):
+    """An explicit archive request can follow a description of the supplied photos."""
+    text = " ".join(text.casefold().split())
+    negations = ("не ", "not ", "не только ", "not only ")
+    current = version == VERSION
+    if current and any(not text[:m.start()].endswith(negations)
+                       for m in _PROHIBITION.finditer(text)):
+        return True
+    requested = current and _REQUEST.search(text)
+    for match in _LOCAL.finditer(text):
+        if text[:match.start()].endswith(negations):
+            continue
+        if requested and match.group().startswith(("среди ", "among ")):
+            continue
+        return True
+    return False
 
 
 def decide(task, local_only, compared, common_pixels, record_limit):
@@ -43,19 +77,17 @@ def decide(task, local_only, compared, common_pixels, record_limit):
     return "search", "open_archive_task"
 
 
-def choice(mode, question, prepared, protocol):
+def choice(mode, question, prepared, protocol, *, version=None):
     limit = protocol["max_archive_records"]
     if mode == controls.PLUS:
         return {"initiator": "code", "intent": "search", "action": "search",
                 "reason": "fixed_plus", "budget_blocked": not limit}
-    text = " ".join(question["question"].casefold().split())
-    negations = ("не ", "not ", "не только ", "not only ")
-    local_only = any(not text[:m.start()].endswith(negations) for m in _LOCAL.finditer(text))
-    inputs = {"task": question["task"], "local_only": local_only,
+    version = version or VERSION
+    inputs = {"task": question["task"], "local_only": local_scope(question["question"], version),
               "compared": prepared["compared_observations"],
               "common_pixels": prepared["common_pixels"], "record_limit": limit}
     action, reason = decide(**inputs)
-    return {"version": VERSION, "initiator": "code", "inputs": inputs, "action": action,
+    return {"version": version, "initiator": "code", "inputs": inputs, "action": action,
             "intent": "search" if action == "skip" else action, "reason": reason,
             "budget_blocked": action == "skip"}
 
@@ -72,20 +104,32 @@ def freeze(contract, questions, preparations):
 
 def verify_policy(contract, questions):
     policy = contract[D]
-    for source in (__file__, controls.__file__):
-        if contract["implementation_sha256"].get(Path(source).name) != sha256(source):
-            raise ValueError("Different B+/D implementation")
+    expected = {Path(controls.__file__).name: sha256(controls.__file__)}
+    if policy["version"] == LEGACY_VERSION:
+        expected.update(_LEGACY_SHA256)
+    else:
+        expected[Path(__file__).name] = sha256(__file__)
+    if any(contract["implementation_sha256"].get(k) != v for k, v in expected.items()):
+        raise ValueError("Different B+/D implementation")
     queries = [controls.query_policy(q, contract["protocol"]["max_query_chars"]) for q in questions]
-    if (policy["version"] != VERSION or digest(queries) != policy["policy_sha256"]
+    if (policy["version"] not in (VERSION, LEGACY_VERSION)
+            or digest(queries) != policy["policy_sha256"]
             or set(policy["decisions"]) != {q["question_id"] for q in questions}):
         raise ValueError("Different B+/D policy or cohort")
 
 
 def checked_choice(contract, mode, question, prepared):
-    decision = choice(mode, question, prepared, contract["protocol"])
+    decision = choice(mode, question, prepared, contract["protocol"],
+                      version=contract[D]["version"])
     if mode == D and digest(decision) != contract[D]["decisions"][question["question_id"]]:
         raise ValueError("Decision differs from the frozen D policy")
     return decision
+
+
+def legacy_timeout(version, tools):
+    """Only v1 wrote this pre-dispatch time check as a failed archive call."""
+    return (version == LEGACY_VERSION and len(tools) == 1
+            and tools[0].get("error") == "QA time budget exhausted before retrieval")
 
 
 def read_plan(path, contract, fingerprints):
