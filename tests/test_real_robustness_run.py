@@ -486,6 +486,8 @@ class PairRunTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Optional torch dependency is unavailable")
 class LayerRunTests(unittest.TestCase):
+    weights = (.125, .125, .25, .5)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -508,6 +510,21 @@ class LayerRunTests(unittest.TestCase):
         # Both half-epsilons would be lost by sequential float32 additions to 1.
         self.assertEqual(scores[0, 1], (1 + 2 * half_eps) / 4)
         self.assertTrue(np.isnan(scores[0, 2]))
+        weighted = dict(row, **runner._weighted_spec(self.weights))
+        self.assertEqual(runner._mean_scores(sources, weighted, support)[0, 0], .65625)
+        quarters = dict(row, **runner._weighted_spec([.25] * 4))
+        final = dict(row, **runner._weighted_spec([0, 0, 0, 1]))
+        np.testing.assert_array_equal(runner._mean_scores(sources, quarters, support), scores)
+        np.testing.assert_array_equal(runner._mean_scores(sources, final, support), sources[-1][1])
+        # Forming these products in float32 would give 0.10000001.
+        decimal = dict(row, **runner._weighted_spec([.1, .2, .3, .4]))
+        constant = [(unit, np.where(support, .1, np.nan).astype("f4")) for unit, _ in sources]
+        self.assertEqual(runner._mean_scores(constant, decimal, support)[0, 0], np.float32(.1))
+        with self.assertRaisesRegex(ValueError, "specification"):
+            runner._mean_scores(sources, dict(weighted, weights=quarters["weights"]), support)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            bad = dict(sources[0][0], variant="block_5")
+            runner._mean_scores([(bad, sources[0][1]), *sources[1:]], final, support)
         for key in row:
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "identity"):
                 runner._mean_scores(sources, {**row, key: "different"}, support)
@@ -517,6 +534,26 @@ class LayerRunTests(unittest.TestCase):
         for invalid in (np.zeros((1, 2), "f4"), np.array([[0, np.inf, np.nan]], "f4")):
             with self.assertRaisesRegex(ValueError, "support"):
                 runner._mean_scores([(sources[0][0], invalid), *sources[1:]], row, support)
+
+    def test_layer_weights_rejected_before_scoring_and_never_rescaled(self):
+        close = [.125, .125, .25, .5 + 5e-13]
+        spec = runner._weighted_spec(close)
+        self.assertEqual(spec["weights"], close)
+        self.assertNotEqual(spec["variant"], runner._weighted_spec(self.weights)["variant"])
+        invalid = ([], [1, 0, 0], [1, 0, 0, 0, 0], [0, -.1, .2, .9],
+                   [0, 0, 0, np.inf], [np.nan, 0, 0, 1], [.25] * 3 + [.25000000001])
+        with patch.object(runner, "_cpu_run", side_effect=AssertionError):
+            for values in invalid:
+                with self.subTest(values=values), self.assertRaises(runner.LayerWeightError):
+                    runner.compare_layers(self.out, controls_run=self.controls,
+                                          layer_weights=values)
+            flag = ["--layer-weights", "1", "0", "0", "0"]
+            for args in [flag * 2, *[["--layer-weights", *map(str, v)] for v in invalid]]:
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    real_robustness.main(["compare-layers", "--controls-run", str(self.controls),
+                                          "--out", str(self.out), *args])
+        self.assertFalse(self.out.exists())
 
     def test_mean_cli_reuses_maps_and_freezes_its_own_threshold(self):
         import torch
@@ -559,10 +596,6 @@ class LayerRunTests(unittest.TestCase):
         self.assertEqual((calibration["split"], calibration["hypothesis"],
                           calibration["condition"]), ("val", "H0", "shift_0"))
         self.assertEqual(choice["h0_pixel_fpr"], calibration["fp"] / 1499)
-        with np.load(self.out / calibration["artifact_path"]) as data:
-            stable = np.sort(data["scores"][data["labels"] == 0])
-            allowed = int(.05 * len(stable))
-            self.assertEqual(choice["threshold"], stable[-1 - allowed])
         means = [r for r in summary["per_pair"] if r["variant"] == mean["variant"]]
         self.assertEqual(len(means), 6)
         for row in [calibration, *means]:
@@ -585,8 +618,12 @@ class LayerRunTests(unittest.TestCase):
                 blocks.append((unit["block_index"], data["scores"]))
         self.assertEqual([index for index, _ in blocks], [2, 5, 8, 11])
         expected = np.mean([a for _, a in blocks], axis=0, dtype=np.float64).astype(np.float32)
+        self._check_saved_scores(row, expected)
+
+    def _check_saved_scores(self, row, expected):
         with np.load(self.out / row["artifact_path"]) as data:
             scores, support = data["scores"], data["support"]
+            self.assertEqual(scores.dtype, np.float32)
             np.testing.assert_array_equal(scores, expected)
             np.testing.assert_array_equal(np.isfinite(scores), support)
             self.assertTrue(np.isnan(scores[~support]).all())
@@ -595,6 +632,9 @@ class LayerRunTests(unittest.TestCase):
             hits = scores > np.float32(row["threshold"])
             np.testing.assert_array_equal(hits, data["prediction"])
             stable = data["labels"] == 0
+            if row["cohort"] == "calibration":
+                values = np.sort(expected[stable])
+                self.assertEqual(values[-1 - int(.05 * len(values))], row["threshold"])
             self.assertEqual((row["fp"], row["negative_pixels"]),
                              (hits[stable].sum(), stable.sum()))
             self.assertEqual(row["fpr"], hits[stable].mean())
@@ -604,6 +644,99 @@ class LayerRunTests(unittest.TestCase):
             else:
                 self.assertIsNone(row["recall_small"])
                 self.assertIsNone(row["average_precision"])
+
+    def test_weighted_cli_preserves_controls_and_freezes_one_independent_cutoff(self):
+        runner.controls(self.controls, synthetic=True)
+        before = tree_hashes(self.controls)
+        mean = self.root / "mean"
+        control = runner.compare_layers(mean, controls_run=self.controls, include_mean=True)
+        original = tree_hashes(mean)
+        model = runner._layer_fixture_backbone()
+        with patch.object(runner, "_layer_fixture_backbone", return_value=model), patch.object(
+                model, "forward_features", wraps=model.forward_features) as forward:
+            real_robustness.main(["compare-layers", "--controls-run", str(self.controls),
+                                  "--include-mean", "--layer-weights", *map(str, self.weights),
+                                  "--out", str(self.out)])
+        self.assertEqual(forward.call_count, 14)
+        run = read_json(self.out / "run.json")
+        summary = read_json(self.out / "summary.json")
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(summary["parity"], control["parity"])
+        self.assertEqual(len(summary["extractions"]), 7)
+        self.assertEqual(len(summary["per_pair"]), 36)
+        self.assertEqual(len(list((self.out / "maps").glob("*.npz"))), 42)
+        spec = run["config"]["weighted"]
+        self.assertEqual(spec["weights"], list(self.weights))
+        self.assertEqual(spec["input_blocks"], [2, 5, 8, 11])
+        self.assertEqual(spec["weight_source"], "user_supplied")
+        self.assertEqual(spec["weight_purpose"], "fixed_diagnostic")
+        frozen = read_json(self.out / "thresholds.json")
+        self.assertEqual(len(frozen), 6)
+        self.assertEqual(frozen[:-1], read_json(mean / "thresholds.json"))
+        for path in (mean / "maps").glob("*.npz"):
+            with np.load(path) as a, np.load(self.out / "maps" / path.name) as b:
+                np.testing.assert_array_equal(a["scores"], b["scores"])
+                np.testing.assert_array_equal(a["prediction"], b["prediction"])
+        weighted = frozen[-1]
+        self.assertEqual(weighted["variant"], spec["variant"])
+        source, = weighted["source_unit_ids"]
+        calibration = read_json(self.out / "units" / f"{source}.json")
+        self.assertEqual((calibration["split"], calibration["hypothesis"],
+                          calibration["condition"]), ("val", "H0", "shift_0"))
+        choice, = weighted["choices"]
+        self.assertLessEqual(choice["h0_pixel_fpr"], .05)
+        self.assertEqual(choice["h0_pixel_fpr"], calibration["fp"] / 1499)
+        cases = [r for r in summary["per_pair"] if r["variant"] == spec["variant"]]
+        self.assertEqual(len(cases), 6)
+        for row in [calibration, *cases]:
+            self.assertTrue(all(row[k] == v for k, v in spec.items()))
+            self.assertEqual(row["torch_cpu_capability"],
+                             run["environment"]["torch_cpu_capability"])
+            self.assertGreaterEqual(row["aggregation_seconds"], 0)
+            self.assertEqual((row["operator"], row["threshold"], row["calibration_unit_id"]),
+                             (">", choice["threshold"], source))
+            self._check_weighted_map(row)
+
+        # Withhold only evaluation labels, after the unchanged inputs have been authenticated.
+        score = runner._score_layers
+
+        def unlabelled(store, scorer, meta, inputs, frozen, summary):
+            if meta["cohort"] == "matrix":
+                inputs = dict(inputs, labels=np.full_like(inputs["labels"], 255),
+                              evaluable=np.zeros_like(inputs["support"]))
+            score(store, scorer, meta, inputs, frozen, summary)
+
+        hidden = self.root / "unlabelled"
+        with patch.object(runner, "_score_layers", unlabelled):
+            result = runner.compare_layers(hidden, controls_run=self.controls,
+                                           layer_weights=self.weights)
+        self.assertEqual(result["status"], "completed_with_failures")
+        self.assertEqual(read_json(hidden / "thresholds.json"), frozen)
+        self.assertEqual(len(result["per_pair"]), 36)
+        for row in result["per_pair"]:
+            self.assertEqual(row["reason"], "empty_evaluation_support")
+            path = row["artifact_path"]
+            with np.load(hidden / path) as a, np.load(self.out / path) as b:
+                np.testing.assert_array_equal(a["scores"], b["scores"])
+        self.assertEqual(tree_hashes(self.controls), before)
+        self.assertEqual(tree_hashes(mean), original)
+
+    def _check_weighted_map(self, row):
+        maps = []
+        for i, unit_id in enumerate(row["input_unit_ids"]):
+            block = read_json(self.out / "units" / f"{unit_id}.json")
+            self.assertEqual(block["block_index"], (2, 5, 8, 11)[i])
+            self.assertEqual(block["extraction_id"], row["extraction_id"])
+            path = self.out / block["artifact_path"]
+            self.assertEqual(sha256(path), row["input_artifact_sha256"][i])
+            with np.load(path) as data:
+                maps.append(data["scores"])
+                self.assertEqual(prep.array_sha256(maps[-1]), row["input_scores_sha256"][i])
+        self.assertEqual(len(maps), 4)
+        # Independent binary-fraction calculation on the saved maps, no production reducer.
+        a, b, c, d = np.asarray(maps, dtype=np.float64)
+        expected = ((a + b + 2 * c + 4 * d) / 8).astype(np.float32)
+        self._check_saved_scores(row, expected)
 
     def test_cli_frozen_controls_and_shared_extraction(self):
         runner.controls(self.controls, synthetic=True)
@@ -672,9 +805,46 @@ class LayerRunTests(unittest.TestCase):
         row = next(r for r in controls["per_pair"] if r["condition"] == "shift_1")
         with (self.controls / row["artifact_path"]).open("ab") as stream:
             stream.write(b"changed")
-        with patch.object(runner, "_layer_fixture_backbone", side_effect=AssertionError), \
-                self.assertRaisesRegex(ValueError, "Hash mismatch"):
-            runner.compare_layers(self.out, controls_run=self.controls)
+        for weights in (None, self.weights):
+            with patch.object(runner, "_layer_fixture_backbone", side_effect=AssertionError), \
+                    self.assertRaisesRegex(ValueError, "Hash mismatch"):
+                runner.compare_layers(self.root / f"tampered-{bool(weights)}",
+                                      controls_run=self.controls, layer_weights=weights)
+
+    def test_zero_weight_and_ignored_label_still_require_geometric_support(self):
+        from facade_change.methods.dinov2 import DINOv2Scorer
+
+        runner.controls(self.controls, synthetic=True)
+        original = DINOv2Scorer.compare_layers
+        weights = (.25, 0, .25, .5)
+
+        def missing(scorer, *args, **kwargs):
+            maps, reference = original(scorer, *args, **kwargs)
+            if missing.enabled:
+                maps[5][1, 1] = np.nan
+            missing.enabled = True
+            return maps, reference
+
+        missing.enabled = False  # Leave calibration complete on the first run.
+        with patch.object(DINOv2Scorer, "compare_layers", missing):
+            summary = runner.compare_layers(self.out, controls_run=self.controls,
+                                            layer_weights=weights)
+            failed = self.root / "bad-calibration"
+            with self.assertRaisesRegex(ValueError, "complete clean synthetic VAL H0"):
+                runner.compare_layers(failed, controls_run=self.controls, layer_weights=weights)
+        self.assertEqual(read_json(failed / "run.json")["status"], "failed")
+        self.assertFalse((failed / "thresholds.json").exists())
+        self.assertEqual(summary["status"], "completed_with_failures")
+        missing_maps = [r for r in summary["per_pair"] if "block_index" not in r]
+        self.assertEqual(len(missing_maps), 12)
+        for row in missing_maps:
+            self.assertEqual(row["status"], "unavailable")
+            self.assertIn("block_5", row["reason"])
+            self.assertNotIn("artifact_path", row)
+            self.assertIsNone(row["fpr"])
+        for row in summary["per_pair"]:
+            if row.get("block_index") == 5:
+                self.assertEqual((row["lost_geometric_pixels"], row["lost_valid_pixels"]), (1, 0))
 
     def test_missing_coverage_is_reported_without_shrinking_the_denominator(self):
         from facade_change.methods.dinov2 import DINOv2Scorer
@@ -761,9 +931,10 @@ class LayerRunTests(unittest.TestCase):
             return result
 
         with patch.object(runner, "_layer_fixture_backbone", return_value=model), patch.object(
-                model, "forward_features", corrupt_final), self.assertRaisesRegex(
+                model, "forward_features", corrupt_final), patch.object(
+                runner, "_mean_scores", side_effect=AssertionError), self.assertRaisesRegex(
                 ValueError, "parity failed"):
-            runner.compare_layers(self.out, controls_run=self.controls)
+            runner.compare_layers(self.out, controls_run=self.controls, layer_weights=self.weights)
         self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
         self.assertFalse((self.out / "maps").exists())
         events = [json.loads(s) for s in (self.out / "events.jsonl").read_text().splitlines()]
@@ -788,7 +959,10 @@ class LayerRunTests(unittest.TestCase):
     def test_mocked_local_mean_no_threshold_and_label_independence(self):
         self._check_mocked_local(include_mean=True)
 
-    def _check_mocked_local(self, include_mean):
+    def test_mocked_local_weights_imply_mean_without_threshold_or_label_access(self):
+        self._check_mocked_local(include_mean=False, weights=self.weights)
+
+    def _check_mocked_local(self, include_mean, weights=None):
         import torch
 
         source, snapshot, adapter, frames, records, _ = prepare_fixture(self.root)
@@ -802,6 +976,8 @@ class LayerRunTests(unittest.TestCase):
         torch.save(model.state_dict(), first["checkpoint_path"])
         maps = []
         flags = ["--include-mean"] if include_mean else []
+        if weights:
+            flags.extend(["--layer-weights", *map(str, weights)])
         for i, args in enumerate((first, second)):
             out = self.root / f"mocked-{i}"
             with patch("torch.hub.load", return_value=model), patch.object(
@@ -819,9 +995,12 @@ class LayerRunTests(unittest.TestCase):
             self.assertEqual(contract["model"]["checkpoint"]["sha256"],
                              sha256(first["checkpoint_path"]))
             self.assertTrue(contract["model"]["sources"]["python_tree_sha256"])
-            self.assertEqual(len(summary["per_pair"]), 5 if include_mean else 4)
-            if include_mean:
-                self.assertEqual(summary["per_pair"][-1]["variant"], "mean_2_5_8_11")
+            expected = 6 if weights else (5 if include_mean else 4)
+            self.assertEqual(len(summary["per_pair"]), expected)
+            if include_mean or weights:
+                self.assertEqual(summary["per_pair"][4]["variant"], "mean_2_5_8_11")
+            if weights:
+                self.assertEqual(summary["per_pair"][5]["weights"], list(weights))
             for row in summary["per_pair"]:
                 self.assertEqual(row["threshold_reason"], "no_authorised_frozen_threshold")
                 self.assertIsNone(row["threshold"])

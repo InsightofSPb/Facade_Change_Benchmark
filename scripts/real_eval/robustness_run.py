@@ -9,6 +9,8 @@ import copy
 import hashlib
 import importlib
 import json
+import math
+from numbers import Real
 import os
 from pathlib import Path
 import subprocess
@@ -27,6 +29,7 @@ ALLOWED_METHODS = frozenset((*DEFAULT_METHODS, "msdzip_mod256"))
 TASKS = (("H1", "original"), ("H1", "exposure"), ("H1", "shadow"), ("H0", "exposure"), ("H0", "shadow"))
 NATIVE_METHODS = frozenset({"geoscd", "anychange"})
 _MEAN_BLOCKS = (2, 5, 8, 11)
+_WEIGHT_SUM_ATOL = 1e-12
 _RUNTIME_METADATA = {"worker_stderr_log", "gpu_preflight", "last_padding", "configured_options",
                      "temporal_origin_audit", "device", "worker_python"}
 _INFERENCE_FILES = {"method_worker.py", "io.py", "geoscd_full.py", "2026-10-04_msdzip_h0.py",
@@ -870,8 +873,33 @@ def _layer_fixture_backbone():
     return Substitute()
 
 
+class LayerWeightError(ValueError):
+    """Invalid run-wide diagnostic vector, detected before any scoring."""
+
+
+def _weighted_spec(weights):
+    """Freeze the supplied binary64 values without rescaling or fitting them."""
+    if not isinstance(weights, (list, tuple, np.ndarray)) or np.ndim(weights) != 1:
+        raise LayerWeightError("--layer-weights requires one ordered vector")
+    values = tuple(weights)
+    if (len(values) != len(_MEAN_BLOCKS)
+            or any(isinstance(w, bool) or not isinstance(w, Real) or not 0 <= w < math.inf
+                   for w in values)):
+        raise LayerWeightError("--layer-weights requires four finite nonnegative weights")
+    if (max(values) > 1 + _WEIGHT_SUM_ATOL
+            or abs(math.fsum(values) - 1) > _WEIGHT_SUM_ATOL):
+        raise LayerWeightError(f"--layer-weights must sum to 1 within {_WEIGHT_SUM_ATOL}")
+    spec = dict(input_blocks=list(_MEAN_BLOCKS), weights=[float(w) for w in values],
+                aggregation="weighted_sum", accumulator_dtype="float64",
+                weight_source="user_supplied", weight_purpose="fixed_diagnostic",
+                weight_sum_atol=_WEIGHT_SUM_ATOL)
+    fingerprint = digest(spec)
+    return dict(spec, weight_spec_sha256=fingerprint,
+                variant=f"weighted_2_5_8_11_{fingerprint[:16]}")
+
+
 def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
-                   source_root=None, checkpoint_path=None, include_mean=False):
+                   source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None):
     """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
@@ -888,10 +916,12 @@ def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
                   baseline_run=str(root), pair_id=pair_id, substitute=synthetic, device="cpu",
                   indices=list(COMPARISON_BLOCKS), parity_atol=1e-6, methods=["dinov2"],
                   conditions=["shift_0", "shift_1", "shadow"] if synthetic else ["original"])
-    if include_mean:
+    if include_mean or layer_weights is not None:
         config.update(task="CD-004", include_mean=True,
                       mean=dict(variant="mean_2_5_8_11", input_blocks=list(_MEAN_BLOCKS),
                                 weights=[0.25] * 4, accumulator_dtype="float64"))
+    if layer_weights is not None:
+        config.update(task="CD-005", weighted=_weighted_spec(layer_weights))
     if synthetic:
         config.update(seed=42, fpr_target=.05, substitute_version="rgb_patch_mean_tanh_v1")
     else:
@@ -973,9 +1003,10 @@ def _run_layers(store, fp, contract, _x1):
             try:
                 _score_layers(store, scorer, meta, inputs, frozen, summary)
             except (ValueError, RuntimeError) as exc:
-                if config.get("include_mean"):
-                    store.event("mean_unavailable", pair_id=meta["pair_id"],
-                                condition=meta["condition"], reason=str(exc))
+                for name in ("mean", "weighted"):
+                    if name in config:
+                        store.event(f"{name}_unavailable", pair_id=meta["pair_id"],
+                                    condition=meta["condition"], reason=str(exc))
                 raise
         if not config["substitute"]:
             if _source_provenance(config["source_root"]) != scorer.metadata["sources"]:
@@ -1033,49 +1064,66 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary):
         saved = _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
         sources.append((saved, maps[index]))
 
-    if not config.get("include_mean"):
-        return
-    spec = config["mean"]
-    row = unit_row(spec["variant"], spec)
-    row["input_unit_ids"] = [unit["unit_id"] for unit, _ in sources]
-    started = time.perf_counter()
-    try:
-        scores = _mean_scores(sources, row, support)
-    except ValueError as exc:
-        if meta["cohort"] == "calibration":
-            # As for each block, evaluation cannot proceed without its frozen VAL point.
-            raise
-        row.update(status="unavailable", reason=str(exc), average_precision=None)
-        if config["substitute"]:
-            row.update(fp=None, fpr=None, recall_small=None)
-        summary["reason"] = row["reason"]
-        store.event("mean_unavailable", pair_id=row["pair_id"], condition=row["condition"],
-                    reason=row["reason"])
-        summary["per_pair"].append(row)
-        return
-    row.update(aggregation_seconds=time.perf_counter() - started,
-               scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
-    output = _validated_output(dict(scores=scores), support, "dinov2")
-    _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+    for name in ("mean", "weighted"):
+        if name not in config:
+            continue
+        spec = config[name]
+        row = unit_row(spec.get("weight_spec_sha256", spec["variant"]), spec)
+        row["input_unit_ids"] = [unit["unit_id"] for unit, _ in sources]
+        if name == "weighted":
+            row["input_artifact_sha256"] = [unit["artifact_sha256"] for unit, _ in sources]
+            row["input_scores_sha256"] = [array_sha256(a) for _, a in sources]
+            row["torch_cpu_capability"] = store.record["environment"]["torch_cpu_capability"]
+        started = time.perf_counter()
+        try:
+            scores = _mean_scores(sources, row, support)
+        except ValueError as exc:
+            if meta["cohort"] == "calibration":
+                # As for each block, evaluation cannot proceed without its frozen VAL point.
+                raise
+            row.update(status="unavailable", reason=str(exc), average_precision=None)
+            if config["substitute"]:
+                row.update(fp=None, fpr=None, recall_small=None)
+            summary["reason"] = row["reason"]
+            store.event(f"{name}_unavailable", pair_id=row["pair_id"],
+                        condition=row["condition"], reason=row["reason"])
+            summary["per_pair"].append(row)
+            continue
+        row.update(aggregation_seconds=time.perf_counter() - started,
+                   scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
+        output = _validated_output(dict(scores=scores), support, "dinov2")
+        _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
 
 
 def _mean_scores(sources, row, support):
-    """Use only the four native continuous maps from this exact extraction."""
+    """Combine four native maps on G, checking coverage even for zero weights."""
     if tuple(unit.get("block_index") for unit, _ in sources) != _MEAN_BLOCKS:
         raise ValueError("Missing or out-of-order mean inputs")
     if not support.any():
         raise ValueError("Empty geometric support for layer mean")
     identity = ("run_id", "pair_id", "condition", "extraction_id", "input_sha256",
                 "padding", "patch_grid_hw")
+    weights = None
+    if "weight_spec_sha256" in row or row.get("aggregation") == "weighted_sum":
+        weights = row["weights"]
+        if any(row.get(k) != v for k, v in _weighted_spec(weights).items()):
+            raise ValueError("Weighted input specification changed")
     total = np.zeros(support.shape, dtype=np.float64)
-    for unit, scores in sources:
-        if any(unit.get(key) != row[key] for key in identity):
-            raise ValueError(f"{unit['variant']}: mismatched mean input identity or geometry")
+    for i, (unit, scores) in enumerate(sources):
+        if (unit.get("variant") != f"block_{_MEAN_BLOCKS[i]}"
+                or any(unit.get(key) != row[key] for key in identity)):
+            raise ValueError(f"block_{_MEAN_BLOCKS[i]}: mismatched input identity or geometry")
         if not np.array_equal(np.isfinite(scores), support):
             raise ValueError(f"{unit['variant']}: incomplete or mismatched geometric support")
         validate_output(dict(scores=scores), support, "dinov2")
-        total += scores
-    return (total / 4).astype(np.float32)
+        if weights is None:
+            total += scores
+        else:
+            # Force a binary64 product even when NumPy treats the scalar as float32.
+            total += np.multiply(scores, weights[i], dtype=np.float64)
+    if weights is None:
+        total /= 4
+    return total.astype(np.float32)
 
 
 def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
