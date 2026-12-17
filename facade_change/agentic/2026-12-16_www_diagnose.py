@@ -101,6 +101,10 @@ def run_record(folder, kind, fingerprints, issues):
     for name, expected in sorted(record.get("artifact_sha256", {}).items()):
         path = (folder / name).resolve()
         require(not Path(name).is_absolute() and folder in path.parents, "artifact_outside_run")
+        if (kind == "www_task_qa" and "diagnostic" in record.get("config", {})
+                and name == "input_hashes.json"):
+            # Checked separately so a damaged plan link cannot erase intact calls.
+            continue
         if path.is_file():
             check_file(path, expected, fingerprints, "artifact_hash_mismatch")
         else:
@@ -214,15 +218,29 @@ def saved_inference(root, fingerprints, issues):
     for name in ("config.json", "request.json"):
         if (root / name).is_file():
             require(read(root / name, public=False) == contract, "run_config_mismatch")
-    links = (read(root / "input_hashes.json", public=False)
-             if (root / "input_hashes.json").is_file() else {})
+    links = {}
+    inputs = root / "input_hashes.json"
+    if inputs.is_file():
+        try:
+            links = read(inputs, public=False)
+            require(isinstance(links, dict), "invalid_inference_input_hashes")
+        except INPUT_ERRORS:
+            if "diagnostic" not in contract:
+                raise
+            links = {}
+            issues.append({"reason": "invalid_diagnostic_input_hashes"})
     if not record and not links:
         issues.append({"reason": "missing_inference_input_hashes"})
     if links:
         require(contract["questions_sha256"] in links.values(), "input_questions_hash_mismatch")
         if contract.get("archive_index_sha256"):
             require(contract["archive_index_sha256"] in links.values(), "input_index_hash_mismatch")
-    check_links(links, fingerprints, issues, "inference")
+    trace_links = links
+    if "diagnostic" in contract:
+        private = {str(folder / name) for folder in controls.plan_inputs(links)
+                   for name in ("run.json", controls.BINDING)}
+        trace_links = {p: h for p, h in links.items() if p not in private}
+    check_links(trace_links, fingerprints, issues, "inference")
     path = root / "questions.json"
     frozen = contract["questions_sha256"]
     if fingerprints.add(path) != frozen:
@@ -237,8 +255,8 @@ def saved_inference(root, fingerprints, issues):
         raise Missing("no_questions")
     if "diagnostic" in contract:
         source = Path(controls.__file__)
-        require(contract["implementation_sha256"].get(source.name) == sha256(source),
-                "different_diagnostic_implementation")
+        if contract["implementation_sha256"].get(source.name) != sha256(source):
+            issues.append({"reason": "different_diagnostic_implementation"})
         limit = contract["protocol"]["max_query_chars"]
         policies = [controls.query_policy(q, limit) for q in questions.values()]
         require(digest(policies) == contract["diagnostic"]["policy_sha256"],
@@ -362,8 +380,19 @@ def private_document(path, kind, run_kind, run):
 
 def checked_plan(run, plan_path, launch):
     """Validate frozen membership before looking at any scored rows."""
-    plan, config = private_document(plan_path, "www_cohort_plan", "www_cohort_freeze", run)
     contract = run.contract
+    if "diagnostic" in contract:
+        try:
+            controls.verify_plan_link(run.root, run.record, plan_path.parent, run.fingerprints,
+                                      private_plan=plan_path)
+        except FileNotFoundError as exc:
+            raise Missing("missing_diagnostic_plan_link") from exc
+        except ValueError as exc:
+            raise Conflict("different_diagnostic_plan") from exc
+        source = Path(controls.__file__)
+        require(contract["implementation_sha256"].get(source.name) == sha256(source),
+                "different_diagnostic_implementation")
+    plan, config = private_document(plan_path, "www_cohort_plan", "www_cohort_freeze", run)
     require(plan["execution_contract"]["conditions"] == contract["conditions"], "different_conditions")
     require(plan["execution_contract"]["archive_index_sha256"] == contract["archive_index_sha256"],
             "different_archive_index")
@@ -418,9 +447,6 @@ def checked_plan(run, plan_path, launch):
         require(digest(selected) == contract["diagnostic"]["selection_sha256"],
                 "different_oracle_selection")
         run.selection = selected
-        if run.links and (plan_path.parent / "run.json").is_file():
-            path = plan_path.parent / "run.json"
-            require(run.links.get(str(path)) == sha256(path), "different_diagnostic_plan")
     inventory = qa.read_bound(linked_path(sources, plan["inventory_sha256"], "inventory"),
                               run.fingerprints, plan["inventory_sha256"])
     require(inventory.get("identity_source") == identities.source, "different_inventory_identity")

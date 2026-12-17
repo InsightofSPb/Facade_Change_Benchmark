@@ -944,11 +944,14 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         selected = controls.read_binding(diagnostic, contract, public["questions"], fingerprints)
     if resume_from:
         old = Path(resume_from).expanduser().resolve()
-        if read_json(old / "run.json").get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
+        previous = read_json(old / "run.json")
+        if previous.get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
             raise ValueError("Do not resume from an active run")
         _verify_recorded_artifacts(old, fingerprints.files)
         if read_json(old / "contract.json") != contract:
             raise ValueError("Resume corpus/questions/prompt/model/config/protocol changed; use a fresh run without incompatible reuse")
+        if diagnostic is not None:
+            controls.verify_plan_link(old, previous, Path(diagnostic).expanduser().resolve().parent, fingerprints)
     journal = new_run(out, contract, "www_task_qa", progress)
     factory = pool_factory or ModelPool
     results, sections = [], []
@@ -956,6 +959,9 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
     try:
         write_json(journal.out / "contract.json", contract)
         write_json(journal.out / "questions.json", public)
+        if diagnostic is not None:
+            # Keep the plan manifest even if a worker fails before the final input snapshot.
+            write_json(journal.out / "input_hashes.json", fingerprints.files)
         with factory({r: config["models"][r] for r in ("qwen", "jina") if r in config["models"]}, journal.out / "workers",
                      gpu_mode=config["gpu_mode"], timeout=config["worker_timeout"], cache_dir=config["cache_root"]) as pool:
             pool.progress = progress
@@ -986,7 +992,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                 for condition in case_conditions:
                     destination = base / condition
                     journal.event("mode_started", case_id=question["question_id"], mode=condition)
-                    prior = Path(resume_from) / "questions" / question["question_id"] / condition if resume_from else None
+                    prior = old / "questions" / question["question_id"] / condition if resume_from else None
                     cached = read_json(prior / "result.json") if prior and (prior / "result.json").is_file() else None
                     if cached and cached["status"] in {"completed", "abstained"}:
                         source_costs = cached.get("source_costs", cached["costs"])

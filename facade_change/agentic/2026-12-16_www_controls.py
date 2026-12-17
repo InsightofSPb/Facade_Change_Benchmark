@@ -163,21 +163,66 @@ def freeze(contract, questions, selected):
                               "selection_sha256": digest(selected)}
 
 
-def read_binding(path, contract, questions, fingerprints):
-    """Read only the narrow projection and its terminal RunStore manifest."""
-    path = Path(path).expanduser().resolve()
-    manifest = path.parent / "run.json"
-    fingerprints.add(manifest)
+def plan_manifest(folder, fingerprints):
+    """The completed manifest binds both the private cohort and the narrow projection."""
+    manifest = folder / "run.json"
+    manifest_sha = fingerprints.add(manifest)
     plan = read_json(manifest)
+    artifacts = plan.get("artifact_sha256", {})
     if (plan.get("kind") != "www_cohort_freeze" or plan["status"] != "completed"
-            or path.name != BINDING or plan["config_sha256"] != digest(plan["config"])):
+            or plan["config_sha256"] != digest(plan["config"])
+            or not artifacts.get("plan.private.json") or not artifacts.get(BINDING)
+            or not plan["config"].get("answers_sha256") or not plan["config"].get("inventory_sha256")):
         raise ValueError("Expected the diagnostic binding of a completed plan")
+    return plan, manifest_sha
+
+
+def read_binding(path, contract, questions, fingerprints):
+    """Inference reads only the narrow projection and its terminal RunStore manifest."""
+    path = Path(path).expanduser().resolve()
+    if path.name != BINDING:
+        raise ValueError("Expected the diagnostic binding of a completed plan")
+    plan, _ = plan_manifest(path.parent, fingerprints)
     fingerprints.add(path, plan["artifact_sha256"][BINDING])
     selected = read_json(path)
     freeze(contract, questions, selected)
     if plan["config"]["execution_contract_sha256"] != digest(contract):
         raise ValueError("Diagnostic inputs or policy differ from the frozen plan")
     return selected
+
+
+def plan_inputs(links):
+    """Only the two plan inputs belong to offline quality, independent of call traces."""
+    return {Path(name).parent for name in links if Path(name).name == BINDING}
+
+
+def verify_plan_link(root, record, folder, fingerprints, *, private_plan=None):
+    """Require the original, artifact-bound input snapshot even for partial runs."""
+    expected = record.get("artifact_sha256", {}).get("input_hashes.json")
+    if not expected:
+        raise FileNotFoundError("Missing diagnostic plan link")
+    fingerprints.add(root / "input_hashes.json", expected)
+    links = read_json(root / "input_hashes.json")
+    originals = plan_inputs(links)
+    if not originals:
+        raise FileNotFoundError("Missing diagnostic plan link")
+    if len(originals) != 1:
+        raise ValueError("Ambiguous diagnostic plan link")
+    original, = originals
+    if not links.get(str(original / "run.json")):
+        raise FileNotFoundError("Missing diagnostic plan manifest link")
+    plan, manifest_sha = plan_manifest(folder, fingerprints)
+    if (links[str(original / "run.json")] != manifest_sha
+            or links[str(original / BINDING)] != plan["artifact_sha256"][BINDING]):
+        raise ValueError("Diagnostic execution used a different frozen plan")
+    if (record.get("kind") != "www_task_qa" or record.get("config_sha256") != digest(record["config"])
+            or record["config_sha256"] != plan["config"]["execution_contract_sha256"]):
+        raise ValueError("Diagnostic execution contract differs from the frozen plan")
+    if private_plan is not None:
+        if private_plan != folder / "plan.private.json":
+            raise ValueError("Expected the private artifact of the completed diagnostic plan")
+        fingerprints.add(folder / BINDING, plan["artifact_sha256"][BINDING])
+        fingerprints.add(private_plan, plan["artifact_sha256"]["plan.private.json"])
 
 
 def unavailable(search, question, binding, protocol):

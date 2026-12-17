@@ -400,10 +400,8 @@ def score(questions_path, answers_path, run_path, plan_path, out):
         if (digest(selection) != contract["diagnostic"]["selection_sha256"]
                 or record["config"] != contract):
             raise ValueError("Diagnostic binding differs from the frozen execution")
-        if (root / "input_hashes.json").is_file():
-            links = qa.read_bound(root / "input_hashes.json", fingerprints)
-            if links.get(str(plan_root / "run.json")) != sha256(plan_root / "run.json"):
-                raise ValueError("Diagnostic execution used a different frozen plan")
+        runner.controls.verify_plan_link(root, record, plan_root, fingerprints,
+                                         private_plan=Path(plan_path).resolve())
     members, questions, identities = checked_cohort(
         questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints)
     identity_source = contract.get("identity_source")

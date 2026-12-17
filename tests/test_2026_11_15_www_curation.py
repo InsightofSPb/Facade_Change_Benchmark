@@ -701,10 +701,12 @@ class DiagnosticControlsTest(unittest.TestCase):
             self.assertEqual(requests[mode]["messages"][:2], requests[b]["messages"][:2])
             for key in ("max_images", "max_input_tokens", "max_new_tokens"):
                 self.assertEqual(requests[mode][key], requests[b][key])
+        private_hashes = (sha256(root / "plan/run.json"), sha256(root / "public/answers.private.json"))
         for path in questions.glob("*/*/calls/*.json"):
             request = json.dumps(read_json(path)["request"]).lower()
             for word in ("never_send", "oracle", "selection_sha256", "verified_useful",
-                         "supporting_evidence", "search_needed", "confirmed_stability", "text_span"):
+                         "supporting_evidence", "search_needed", "confirmed_stability", "text_span",
+                         *private_hashes):
                 self.assertNotIn(word, request)
         self.assertNotIn("b-in", json.dumps(requests[b]))
         for mode in (b, plus):
@@ -772,26 +774,19 @@ class DiagnosticControlsTest(unittest.TestCase):
         runner = demo.runner
         b, plus, oracle = runner.controls.MODES
         config = read_json(root / "config.json")
-        inventory = root / "inventory/inventory.json"
         options = dict(archive_index=root / "index/index.json", synthetic=True,
                        protocol=read_json(root / "protocol.json"))
         for variant in ("answer", "selection"):
             new = self.root / variant
-            new.mkdir()
             review = read_json(root / "decisions.json")
             label = review["decisions"][0]["label"]
             if variant == "answer":
                 label.update(reference_answer="DIFFERENT_PRIVATE_ANSWER", search_needed=False)
             else:
                 label.update(supporting_evidence_ids=["b-in", "c-copy"], oracle_evidence_id="c-copy")
-            write_json(new / "decisions.json", review)
-            qa.review(root / "candidates.json", new / "decisions.json", new / "review",
-                      reviewed_gallery_only=True)
-            qa.export(new / "review/reviewed.json", new / "public")
+            self.freeze(new, review=review)
             questions = new / "public/questions.json"
             answers = new / "public/answers.private.json"
-            self.assertEqual(sha256(questions), sha256(root / "public/questions.json"))
-            metrics.plan(questions, answers, inventory, config, new / "plan", diagnostic=True, **options)
             binding = new / "plan" / runner.controls.BINDING
             before = root / "inference"
             after = new / "inference"
@@ -819,6 +814,159 @@ class DiagnosticControlsTest(unittest.TestCase):
             write_json(binding, {})
             with self.assertRaisesRegex(ValueError, "Hash mismatch"):
                 runner.run(questions, config, new / "tampered", **inference)
+
+    def freeze(self, target, *, review=None):
+        source = self.root / "original"
+        public = source / "public"
+        if review is not None:
+            target.mkdir()
+            write_json(target / "decisions.json", review)
+            qa.review(source / "candidates.json", target / "decisions.json", target / "review",
+                      reviewed_gallery_only=True)
+            public = target / "public"
+            qa.export(target / "review/reviewed.json", public)
+            self.assertEqual(sha256(public / "questions.json"), sha256(source / "public/questions.json"))
+        metrics.plan(public / "questions.json", public / "answers.private.json",
+                     source / "inventory/inventory.json", read_json(source / "config.json"), target / "plan",
+                     archive_index=source / "index/index.json", protocol=read_json(source / "protocol.json"),
+                     diagnostic=True, synthetic=True)
+
+    def two_plans(self):
+        original, revised = self.root / "original", self.root / "revised"
+        self.example(original)
+        review = read_json(original / "decisions.json")
+        label = next(d["label"] for d in review["decisions"] if d["question_id"] == "text")
+        label["acceptable_structured_answers"][0]["date_interval"] = {
+            "start": "2009", "end": "2009", "precision": "year", "uncertain": False}
+        self.freeze(revised, review=review)
+        binding = demo.runner.controls.BINDING
+        self.assertEqual(sha256(original / "plan" / binding), sha256(revised / "plan" / binding))
+        self.assertNotEqual(sha256(original / "public/answers.private.json"),
+                            sha256(revised / "public/answers.private.json"))
+        return original, revised
+
+    def execute(self, plan, out, resume=None):
+        source = self.root / "original"
+
+        def pool(*args, **kwargs):
+            links = read_json(out / "input_hashes.json")
+            manifest = plan / "plan/run.json"
+            self.assertEqual(links[str(manifest)], sha256(manifest))
+            return ControlPool(*args, **kwargs)
+
+        demo.runner.run(plan / "public/questions.json", read_json(source / "config.json"), out,
+                        archive_index=source / "index/index.json", protocol=read_json(source / "protocol.json"),
+                        diagnostic=plan / "plan" / demo.runner.controls.BINDING, resume_from=resume,
+                        synthetic=True, pool_factory=pool)
+
+    def stop_before_failure(self, plan, exception):
+        original = demo.runner._condition
+        out = self.root / exception.__name__
+
+        def stop(question, *args, **kwargs):
+            if question["question_id"] == "failure":
+                raise exception("synthetic stop")
+            return original(question, *args, **kwargs)
+
+        with patch.object(demo.runner, "_condition", side_effect=stop), self.assertRaises(exception):
+            self.execute(plan, out)
+        return out
+
+    def assess(self, plan, run, tag, *, saved_metrics=None):
+        frozen = plan / "plan/plan.private.json"
+        if saved_metrics is None:
+            out = self.root / (tag + "-metrics")
+            metrics.score(plan / "public/questions.json", plan / "public/answers.private.json", run, frozen, out)
+            saved_metrics = out / "metrics.private.json"
+        audit = self.root / (tag + "-audit")
+        diagnostic.diagnose(run, audit, plan=frozen, metrics=saved_metrics)
+        return read_json(audit / "diagnosis.private.json")
+
+    def test_changed_scoring_key_blocks_resume(self):
+        original, revised = self.two_plans()
+        with self.assertRaisesRegex(ValueError, "different frozen plan"):
+            self.execute(revised, revised / "resume", original / "inference")
+        self.assertFalse((revised / "resume").exists())
+        self.execute(revised, revised / "fresh")
+        for mode in demo.runner.controls.MODES[:2]:
+            path = Path("questions/text") / mode / "retrieval-01.json"
+            before, after = (read_json(root / path) for root in (original / "inference", revised / "fresh"))
+            self.assertEqual(before["arguments"], after["arguments"])
+            for key in ("ranking", "matches", "policy", "policy_excluded"):
+                self.assertEqual(before["result"].get(key), after["result"].get(key))
+
+    def test_terminal_runs_keep_original_plan(self):
+        original, revised = self.two_plans()
+        for error, status in ((KeyboardInterrupt, "interrupted"), (RuntimeError, "failed")):
+            with self.subTest(status=status):
+                run = self.stop_before_failure(original, error)
+                self.assertEqual(read_json(run / "run.json")["status"], status)
+                report = self.assess(original, run, status)
+                self.assertEqual(report["summary"]["quality_status"], "available")
+                self.assertEqual(report["summary"]["trace_status"], "partial")
+                self.assertEqual([r["correct"] for r in report["cases"] if r["question_id"] == "text"],
+                                 [True] * 3)
+                with self.assertRaisesRegex(ValueError, "different frozen plan"):
+                    self.assess(revised, run, status + "-wrong")
+                with self.assertRaisesRegex(ValueError, "different frozen plan"):
+                    self.execute(revised, revised / status, run)
+                wrong = self.assess(revised, run, status + "-revised",
+                                    saved_metrics=self.root / (status + "-metrics/metrics.private.json"))
+                self.assertEqual(wrong["summary"]["quality_status"], "incompatible")
+                self.assertIn("different_diagnostic_plan", wrong["summary"]["reasons"])
+                self.assertEqual(wrong["summary"]["trace_status"], "partial")
+                self.assertFalse(wrong.get("pairs"))
+                self.assertTrue(all(r["correct"] is None and r["verified_delivery"] == "unknown"
+                                    for r in wrong["cases"]))
+
+    def test_same_plan_continuation_preserves_costs(self):
+        original = self.root / "original"
+        self.example(original)
+        partial = self.stop_before_failure(original, KeyboardInterrupt)
+        after = self.root / "continuation"
+        self.execute(original, after, partial)
+        report = self.assess(original, after, "continued")
+        self.assertEqual((report["summary"]["quality_status"], report["summary"]["trace_status"]),
+                         ("available", "available"))
+        self.assertEqual([r["correct"] for r in report["cases"] if r["question_id"] == "text"], [True] * 3)
+        cached = [r for r in report["costs"] if r["reused_result"]]
+        self.assertEqual(len(cached), 15)
+        for row in cached:
+            previous = partial / "questions" / row["question_id"] / row["condition"] / "result.json"
+            self.assertEqual(row["source_costs"], read_json(previous)["costs"])
+            self.assertEqual((row["retrieval_calls"], row["result_cache_hits"]), (0, 1))
+            self.assertTrue(all(role["requests"] == 0 for role in row["roles"].values()))
+
+    def test_missing_plan_link_preserves_trace(self):
+        original = self.root / "original"
+        baseline = self.example(original)
+        for variant in ("missing", "damaged", "unbound"):
+            with self.subTest(variant=variant):
+                run = self.root / variant
+                shutil.copytree(original / "inference", run)
+                links = run / "input_hashes.json"
+                if variant == "damaged":
+                    write_json(links, {})
+                else:
+                    record = read_json(run / "run.json")
+                    del record["artifact_sha256"]["input_hashes.json"]
+                    write_json(run / "run.json", record)
+                    if variant == "missing":
+                        links.unlink()
+                with self.assertRaises((FileNotFoundError, ValueError)):
+                    self.execute(original, self.root / (variant + "-resume"), run)
+                with self.assertRaises((FileNotFoundError, ValueError)):
+                    self.assess(original, run, variant + "-score")
+                report = self.assess(original, run, variant,
+                                     saved_metrics=original / "score/metrics.private.json")
+                self.assertEqual(report["summary"]["trace_status"], "available")
+                self.assertNotEqual(report["summary"]["quality_status"], "available")
+                if variant != "damaged":
+                    self.assertIn("missing_diagnostic_plan_link", report["summary"]["reasons"])
+                self.assertEqual(report["calls"], baseline["calls"])
+                self.assertFalse(report.get("pairs"))
+                self.assertTrue(all(r["correct"] is None and r["verified_delivery"] == "unknown"
+                                    for r in report["cases"]))
 
     def test_public_scope_and_capture_precision(self):
         control = demo.runner.controls
