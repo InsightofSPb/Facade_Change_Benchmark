@@ -1137,7 +1137,12 @@ def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
             if variant in frozen:
                 raise ValueError("Duplicate layer calibration")
             result = _clean_calibration(row, arrays, config["fpr_target"])
-            frozen[variant] = dict(result, **spec, substitute=True)
+            threshold = result.copy()
+            for key, value in dict(spec, substitute=True).items():
+                # The calibrator's aggregation describes FPR across facades.
+                field = "map_aggregation" if key == "aggregation" else key
+                threshold.setdefault(field, value)
+            frozen[variant] = threshold
             label = (dict(block_index=spec["block_index"]) if "block_index" in spec
                      else dict(variant=variant))
             store.event("threshold_frozen", source_unit_id=row["unit_id"],

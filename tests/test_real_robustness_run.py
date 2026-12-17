@@ -683,6 +683,13 @@ class LayerRunTests(unittest.TestCase):
         calibration = read_json(self.out / "units" / f"{source}.json")
         self.assertEqual((calibration["split"], calibration["hypothesis"],
                           calibration["condition"]), ("val", "H0", "shift_0"))
+        with np.load(self.out / calibration["artifact_path"], allow_pickle=False) as arrays:
+            expected = runner._clean_calibration(calibration, arrays, .05)
+        for key, value in expected.items():
+            self.assertEqual(weighted[key], value, key)
+        self.assertEqual(weighted["map_aggregation"], "weighted_sum")
+        self.assertEqual(spec["aggregation"], "weighted_sum")
+        self.assertNotIn("map_aggregation", spec)
         choice, = weighted["choices"]
         self.assertLessEqual(choice["h0_pixel_fpr"], .05)
         self.assertEqual(choice["h0_pixel_fpr"], calibration["fp"] / 1499)
