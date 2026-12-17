@@ -1118,16 +1118,14 @@ class PolicyPool(demo.SyntheticPool):
         return reply
 
 
-class PolicyDTest(unittest.TestCase):
-    plus, rule = demo.runner.policy.MODES
-
+class PolicyFixture:
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    @staticmethod
-    def inputs(root, records=1, images=1):
+    @classmethod
+    def inputs(cls, root, records=1, images=1):
         from PIL import Image
 
         _, package, config = demo.fixture(root / "fixture")
@@ -1143,6 +1141,9 @@ class PolicyDTest(unittest.TestCase):
         early = {**photo, "evidence_id": "early", "building_id": "b0", "view_id": "b0-view",
                  "assets": [{**photo["assets"][0], "path": early_image.name, "sha256": sha256(early_image)}],
                  "observation_date": {**photo["observation_date"], **date}}
+        paired_e = cls.flag == "policy_e"
+        if paired_e:
+            early.update(publisher=None, source_text=None)
         doc = {**photo, "record_type": "document", "title": "Title", "publisher": None,
                "assets": [], "access_status": "metadata_only", "source_text": "proof" + "." * 55 + "proof"}
         source["records"] += [early, {**early, "evidence_id": "other", "view_id": "other-view"}]
@@ -1155,12 +1156,15 @@ class PolicyDTest(unittest.TestCase):
         corpus = root / "archive/corpus.json"
         early = next(r for r in read_json(corpus)["records"] if r["evidence_id"] == "early")
         candidates, decisions = [], []
-        for region, qid, need in (
+        tasks = [
             ("change", "local", False), ("overlap", "needed", True), ("occluded", "zero", None),
             ("earliest", "earlier", True), ("earliest", "restricted", False),
             ("error", "document", False), ("missing", "short", None), ("stable", "empty", True),
             ("unsupported", "tool-failure", True), ("unsupported", "answer-failure", True),
-        ):
+        ]
+        if paired_e:
+            tasks.append(("earliest", "photo", True))
+        for region, qid, need in tasks:
             row = copy.deepcopy(next(r for r in original["candidates"] if r["region_id"] == region))
             row["question_id"] = qid
             label = {"assessment": "confirmed_stability", "observability": "visible", "events": [],
@@ -1177,7 +1181,15 @@ class PolicyDTest(unittest.TestCase):
                 # No annotation from the original grid belongs to this procedural case.
                 row.update(annotation_evidence={}, annotation_previews=[])
                 label.update(assessment="insufficient_evidence", limitations=["zero overlap"])
+            elif qid == "photo":
+                support = "early"
+                row.update(task="archival_qa", question="Что видно на архивном снимке?")
+                label.update(assessment="archival_fact", acceptable_structured_answers=[
+                    {"decision": "supported", "observation_ids": [], "date_interval": None}])
             elif qid == "earlier":
+                if paired_e:
+                    row["question"] = ("Среди показанных наблюдений нет снимков до 2009 года. "
+                                       "Проверь архив. Есть ли более раннее свидетельство повреждения?")
                 support = "early"
                 label.update(assessment="earliest_presence", earliest_observation_id=support,
                              onset="unknown", present_by_interval=date, earliest_archive={
@@ -1186,7 +1198,8 @@ class PolicyDTest(unittest.TestCase):
                                  **{k: row[k] for k in ("building_id", "view_id", "region_id")},
                                  "match_basis": "PRIVATE_MATCH"})
             elif qid == "restricted":
-                row["question"] = "Когда заметно повреждение среди показанных локальных наблюдений?"
+                row["question"] = ("Когда впервые видно повреждение на этих снимках? Не ищи в архиве."
+                                   if paired_e else "Когда заметно повреждение среди показанных локальных наблюдений?")
                 obs = row["observations"][0]
                 label.update(assessment="earliest_presence", onset="unknown", present_by=obs["date"],
                              earliest_observation_id=obs["observation_id"])
@@ -1201,6 +1214,8 @@ class PolicyDTest(unittest.TestCase):
                     start = 60 if qid == "short" else 0
                     answer = {"decision": "supported", "observation_ids": [],
                               "date_interval": {**date, "uncertain": False}}
+                    if paired_e:
+                        answer["date_interval"] = None
                     label.update(assessment="archival_fact",
                                  supporting_text_spans={support: [start, start + 5]},
                                  acceptable_structured_answers=[answer])
@@ -1222,6 +1237,112 @@ class PolicyDTest(unittest.TestCase):
         qa.export(root / "review/reviewed.json", root / "public")
         demo.archive.index_archive(corpus, config, root / "index", text_chars=40,
                                    synthetic=True, pool_factory=demo.SyntheticPool)
+
+    def prepare_plans(self):
+        original, revised = self.root / "original", self.root / "revised"
+        self.inputs(original)
+        self.config = read_json(original / "config.json")
+        self.options = dict(archive_index=original / "index/index.json", synthetic=True,
+                            protocol=read_json(original / "protocol.json"))
+        revised.mkdir()
+        decisions = read_json(original / "decisions.json")
+        for row in decisions["decisions"]:
+            label = row["label"]
+            label.update(reference_answer="ALTERNATE_PRIVATE_KEY", search_needed=False)
+            if row["question_id"] == "document":
+                label["acceptable_structured_answers"][0]["date_interval"] = None
+        write_json(revised / "decisions.json", decisions)
+        qa.review(original / "candidates.json", revised / "decisions.json", revised / "review",
+                  reviewed_gallery_only=True)
+        qa.export(revised / "review/reviewed.json", revised / "public")
+        questions = "public/questions.json"
+        self.assertEqual(sha256(original / questions), sha256(revised / questions))
+        self.assertNotEqual(sha256(original / "public/answers.private.json"),
+                            sha256(revised / "public/answers.private.json"))
+        for root in (original, revised):
+            metrics.plan(root / "public/questions.json", root / "public/answers.private.json",
+                         original / "inventory/inventory.json", self.config, root / "plan",
+                         **{self.flag: True}, **self.options)
+        return original, revised
+
+    def execute(self, root, out, resume=None):
+        def factory(*args, **kwargs):
+            before = read_json(out / "run.json")["policy_plan"]
+            self.assertEqual(before["sha256"], sha256(root / "plan/run.json"))
+            links = read_json(out / "input_hashes.json")
+            self.assertEqual(links[before["path"]], before["sha256"])
+            self.assertFalse(any("answers.private" in k or "oracle.private" in k for k in links))
+            return PolicyPool(*args, **kwargs)
+
+        demo.runner.run(root / "public/questions.json", self.config, out, resume_from=resume,
+                        pool_factory=factory, **{self.flag: root / "plan/run.json"}, **self.options)
+
+    def score(self, root, run, name):
+        out = self.root / name
+        metrics.score(root / "public/questions.json", root / "public/answers.private.json", run,
+                      root / "plan/plan.private.json", out)
+        return out / "metrics.private.json"
+
+    def inspect_pair(self, root, run, trace="available"):
+        metrics_file = self.score(root, run, run.name + "-score")
+        out = self.root / (run.name + "-costs")
+        metrics.factual.audit(run, out, costs_only=True)
+        costs = read_json(out / "costs.private.json")
+        audit = self.root / (run.name + "-audit")
+        summary = diagnostic.diagnose(run, audit, plan=root / "plan/plan.private.json",
+                                      metrics=metrics_file)
+        self.assertEqual((summary["quality_status"], summary["trace_status"]), ("available", trace))
+        data = read_json(audit / "diagnosis.private.json")
+        reported = {(r["question_id"], r["condition"]): r for r in data["costs"]}
+        cases = {(r["question_id"], r["condition"]): r for r in data["cases"]}
+        for row in costs["cases"]:
+            key = row["question_id"], row["condition"]
+            cost = row["costs"]
+            self.assertEqual(cost, {k: reported[key][k] for k in cost})
+            self.assertEqual(cases[key]["new_searches"], cost["retrieval_calls"])
+        group, = summary["groups"]
+        for mode, totals in costs["conditions"].items():
+            self.assertEqual(totals["retrieval_calls"],
+                             group["trace"][mode]["new_searches_observed"])
+        return cases, reported, group["search_decisions"], data["searches"]
+
+    def test_private_changes_and_policy_binding(self):
+        original, revised = self.prepare_plans()
+        run = original / "inference"
+        other = revised / "inference"
+        with patch.object(qa, "_checked_label", side_effect=AssertionError("private labels at inference")):
+            self.execute(original, run)
+            self.execute(revised, other)
+        self.assertEqual(read_json(run / "contract.json"), read_json(other / "contract.json"))
+        for path in (run / "questions").glob("*/*/exposure.json"):
+            left, right = (read_json(p / path.relative_to(run)) for p in (run, other))
+            self.assertEqual(left["search_decision"], right["search_decision"])
+            self.assertEqual(left.get("evidence_check"), right.get("evidence_check"))
+            self.assertEqual([t["arguments"] for t in left["tools"]],
+                             [t["arguments"] for t in right["tools"]])
+        for path in (other / "questions").glob("*/*/calls/*.json"):
+            left = read_json(run / path.relative_to(other))["request"]
+            right = read_json(path)["request"]
+            self.assertNotIn("PRIVATE_", json.dumps(right))
+            for request in (left, right):
+                request.pop("timeout_seconds", None)
+            self.assertEqual(left, right)
+        with self.assertRaisesRegex(ValueError, "different frozen plan"):
+            self.execute(revised, revised / "resume", run)
+        self.assertFalse((revised / "resume").exists())
+        with self.assertRaisesRegex(ValueError, "different frozen plan"):
+            self.score(revised, run, "wrong")
+        module = demo.runner.template if self.flag == "policy_e" else demo.runner.policy
+        with patch.object(module, "VERSION", "different-rule"):
+            with self.assertRaisesRegex(ValueError, "matching completed frozen plan"):
+                self.execute(original, original / "changed", run)
+            with self.assertRaises(ValueError):
+                self.score(original, run, "changed-score")
+
+
+class PolicyDTest(PolicyFixture, unittest.TestCase):
+    plus, rule = demo.runner.policy.MODES
+    flag = "policy_d"
 
     @staticmethod
     def example(root, records=1, images=1):
@@ -1356,74 +1477,6 @@ class PolicyDTest(unittest.TestCase):
                                  ("yes", "no"))
                 self.assertEqual((row["hit_at_k"], row["verified_delivery"]), ("yes", "no"))
                 self.assertNotIn("early", row["citations"])
-
-    def prepare_plans(self):
-        original, revised = self.root / "original", self.root / "revised"
-        self.inputs(original)
-        self.config = read_json(original / "config.json")
-        self.options = dict(archive_index=original / "index/index.json", synthetic=True,
-                            protocol=read_json(original / "protocol.json"))
-        revised.mkdir()
-        decisions = read_json(original / "decisions.json")
-        for row in decisions["decisions"]:
-            label = row["label"]
-            label.update(reference_answer="ALTERNATE_PRIVATE_KEY", search_needed=False)
-            if row["question_id"] == "document":
-                label["acceptable_structured_answers"][0]["date_interval"] = None
-        write_json(revised / "decisions.json", decisions)
-        qa.review(original / "candidates.json", revised / "decisions.json", revised / "review",
-                  reviewed_gallery_only=True)
-        qa.export(revised / "review/reviewed.json", revised / "public")
-        questions = "public/questions.json"
-        self.assertEqual(sha256(original / questions), sha256(revised / questions))
-        self.assertNotEqual(sha256(original / "public/answers.private.json"),
-                            sha256(revised / "public/answers.private.json"))
-        for root in (original, revised):
-            metrics.plan(root / "public/questions.json", root / "public/answers.private.json",
-                         original / "inventory/inventory.json", self.config, root / "plan",
-                         policy_d=True, **self.options)
-        return original, revised
-
-    def execute(self, root, out, resume=None):
-        def factory(*args, **kwargs):
-            before = read_json(out / "run.json")["policy_plan"]
-            self.assertEqual(before["sha256"], sha256(root / "plan/run.json"))
-            links = read_json(out / "input_hashes.json")
-            self.assertEqual(links[before["path"]], before["sha256"])
-            self.assertFalse(any("answers.private" in k or "oracle.private" in k for k in links))
-            return PolicyPool(*args, **kwargs)
-
-        demo.runner.run(root / "public/questions.json", self.config, out, resume_from=resume,
-                        policy_d=root / "plan/run.json", pool_factory=factory, **self.options)
-
-    def score(self, root, run, name):
-        out = self.root / name
-        metrics.score(root / "public/questions.json", root / "public/answers.private.json", run,
-                      root / "plan/plan.private.json", out)
-        return out / "metrics.private.json"
-
-    def inspect_pair(self, root, run, trace="available"):
-        metrics_file = self.score(root, run, run.name + "-score")
-        out = self.root / (run.name + "-costs")
-        metrics.factual.audit(run, out, costs_only=True)
-        costs = read_json(out / "costs.private.json")
-        audit = self.root / (run.name + "-audit")
-        summary = diagnostic.diagnose(run, audit, plan=root / "plan/plan.private.json",
-                                      metrics=metrics_file)
-        self.assertEqual((summary["quality_status"], summary["trace_status"]), ("available", trace))
-        data = read_json(audit / "diagnosis.private.json")
-        reported = {(r["question_id"], r["condition"]): r for r in data["costs"]}
-        cases = {(r["question_id"], r["condition"]): r for r in data["cases"]}
-        for row in costs["cases"]:
-            key = row["question_id"], row["condition"]
-            cost = row["costs"]
-            self.assertEqual(cost, {k: reported[key][k] for k in cost})
-            self.assertEqual(cases[key]["new_searches"], cost["retrieval_calls"])
-        group, = summary["groups"]
-        for mode, totals in costs["conditions"].items():
-            self.assertEqual(totals["retrieval_calls"],
-                             group["trace"][mode]["new_searches_observed"])
-        return cases, reported, group["search_decisions"], data["searches"]
 
     def test_interrupted_embedding_preserves_dispatch_and_resume(self):
         root, _ = self.prepare_plans()
@@ -1565,32 +1618,6 @@ class PolicyDTest(unittest.TestCase):
         legacy = metrics.factual.costs.case_costs({"status": "missing"}, folder, read_json,
                                                   policy_version=demo.runner.policy.LEGACY_VERSION)
         self.assertIsNone(legacy["retrieval_calls"])
-
-    def test_private_changes_and_policy_binding(self):
-        original, revised = self.prepare_plans()
-        run = original / "inference"
-        other = revised / "inference"
-        with patch.object(qa, "_checked_label", side_effect=AssertionError("private labels at inference")):
-            self.execute(original, run)
-            self.execute(revised, other)
-        self.assertEqual(read_json(run / "contract.json"), read_json(other / "contract.json"))
-        for path in (run / "questions").glob("*/*/exposure.json"):
-            left, right = (read_json(p / path.relative_to(run)) for p in (run, other))
-            self.assertEqual(left["search_decision"], right["search_decision"])
-            self.assertEqual([t["arguments"] for t in left["tools"]],
-                             [t["arguments"] for t in right["tools"]])
-        for path in (other / "questions").glob("*/*/calls/*.json"):
-            self.assertNotIn("ALTERNATE_PRIVATE_KEY", json.dumps(read_json(path)["request"]))
-        with self.assertRaisesRegex(ValueError, "different frozen plan"):
-            self.execute(revised, revised / "resume", run)
-        self.assertFalse((revised / "resume").exists())
-        with self.assertRaisesRegex(ValueError, "different frozen plan"):
-            self.score(revised, run, "wrong")
-        with patch.object(demo.runner.policy, "VERSION", "different-rule"):
-            with self.assertRaisesRegex(ValueError, "matching completed frozen plan"):
-                self.execute(original, original / "changed", run)
-            with self.assertRaises(ValueError):
-                self.score(original, run, "changed-score")
 
     def test_partial_plan_identity_and_resume_costs(self):
         original, revised = self.prepare_plans()
@@ -1765,6 +1792,329 @@ class PolicyDTest(unittest.TestCase):
             metrics.plan(root / "doc-export/questions.json", root / "doc-export/answers.private.json",
                          root / "inventory/inventory.json", config, root / "bad-plan",
                          archive_index=root / "changed-index/index.json", policy_d=True, synthetic=True)
+
+
+class PolicyETest(PolicyFixture, unittest.TestCase):
+    rule, template = demo.runner.template.MODES
+    flag = "policy_e"
+
+    @classmethod
+    def example(cls, root, records=1, images=0):
+        root = Path(root).resolve()
+        cls.inputs(root, records, images)
+        return comparison_cli(root, "--policy-e", root / "plan/run.json", PolicyPool)
+
+    @staticmethod
+    def request(folder):
+        path, = (folder / "calls").glob("*-qwen.json")
+        request = read_json(path)["request"]
+        request.pop("timeout_seconds")
+        return request
+
+    def test_pair(self):
+        root = self.root / "pair"
+        with patch.object(demo.runner.controls, "selection", side_effect=AssertionError("Oracle used")):
+            data = self.example(root)
+        self.assertEqual(data["summary"]["trace_status"], "available", data.get("issues"))
+        self.assertEqual(data["summary"]["quality_status"], "available", data.get("issues"))
+        contract = read_json(root / "inference/contract.json")
+        self.assertEqual(contract, read_json(root / "plan/plan.private.json")["execution_contract"])
+        self.assertEqual(contract[self.rule]["version"], "2026-12-17-v2")
+        self.assertEqual(contract[self.template], demo.runner.template.specification())
+        with patch.dict(demo.runner.template.NODES, check="changed predicate"):
+            self.assertFalse(demo.runner.valid_conditions(contract))
+        with patch.dict(contract["implementation_sha256"], {Path(demo.runner.__file__).name: "0" * 64}):
+            self.assertFalse(demo.runner.valid_conditions(contract))
+        path = Path(demo.runner.template.__file__)
+        self.assertEqual(contract["implementation_sha256"][path.name], sha256(path))
+        self.assertEqual(contract["conditions"], [self.rule, self.template])
+        self.assertFalse((root / "plan" / demo.runner.controls.BINDING).exists())
+        pair, = data["pairs"]
+        self.assertEqual((pair["first"], pair["second"]), (self.rule, self.template))
+        self.assertEqual((pair["planned_questions"], pair["independent_buildings"]), (11, 7))
+        group, = data["summary"]["groups"]
+        self.assertEqual(group["new_calls_e_minus_d"], {"jina": 0, "qwen": 0})
+        for mode in (self.rule, self.template):
+            trace = group["trace"][mode]
+            self.assertEqual((trace["new_searches_observed"], trace["technical_errors"]), (7, 2))
+            self.assertEqual([trace["roles"][role]["requests"] for role in ("jina", "qwen")], [11, 10])
+            self.assertEqual(group["quality"][mode]["questions"], 11)
+        self.assertEqual(len(data["cases"]), 22)
+        cases = {(r["question_id"], r["condition"]): r for r in data["cases"]}
+        questions = root / "inference/questions"
+        for qid in {r["question_id"] for r in data["cases"]}:
+            d, e = (cases[qid, m] for m in (self.rule, self.template))
+            for field in ("search_decision", "search_dispatched", "returned_ids", "planned_ids",
+                          "attempted_ids", "executed_ids", "delivered_image_ids", "delivered_passage_ids"):
+                self.assertEqual(d[field], e[field], (qid, field))
+            folders = [questions / qid / m for m in (self.rule, self.template)]
+            if d["search_dispatched"] == "yes":
+                logs = [read_json(p / "retrieval-01.json") for p in folders]
+                self.assertEqual(logs[0]["arguments"], logs[1]["arguments"])
+                for key in ("policy", "base_ranking", "ranking", "matches", "excluded", "policy_excluded"):
+                    self.assertEqual(*(log.get("result", {}).get(key) for log in logs))
+            else:
+                self.assertIn(qid, ("local", "needed", "zero", "restricted"))
+            if qid == "tool-failure":
+                self.assertEqual(e["required_steps"], ["route", "search"])
+                self.assertEqual(e["completed_steps"], ["route"])
+                self.assertIsNone(e["executed_ids"])
+                continue
+            left, right = map(self.request, folders)
+            if qid in ("photo", "earlier", "empty"):
+                self.assertEqual((d["final_action"], e["final_action"]), ("allow_answer", "abstain_only"))
+                block = right["messages"][-1]["content"][0]
+                control = json.loads(block["text"])
+                self.assertEqual(control.pop("required_decisions"), ["insufficient_data", "incomparable"])
+                self.assertTrue(control.pop("selected_abstention_reason"))
+                block["text"] = json.dumps(control, ensure_ascii=False)
+                self.assertEqual(e["status"], "abstained")
+            self.assertEqual(left, right, qid)
+            if qid == "answer-failure":
+                self.assertTrue(e["attempted_ids"])
+                self.assertEqual((e["matched"], e["delivered"]), ("yes", "unknown"))
+                for field in ("executed_ids", "delivered_image_ids", "delivered_passage_ids", "cited_ids"):
+                    self.assertIsNone(e[field])
+                self.assertNotIn("delivery", e["completed_steps"])
+            else:
+                self.assertEqual(e["required_steps"], e["completed_steps"])
+        photo = cases["photo", self.template]
+        self.assertEqual((photo["matched"], photo["delivered"]), ("yes", "no"))
+        self.assertEqual(photo["delivered_title_ids"], ["early"])
+        self.assertNotIn("early", photo["delivered_image_ids"])
+        self.assertIn("early", photo["executed_ids"])
+        self.assertEqual(cases["photo", self.rule]["answer_decision"], "supported")
+        self.assertEqual(photo["evidence_check"]["usable_ids"], [])
+        self.assertEqual(cases["earlier", self.template]["evidence_check"]["requirement"], "dated_archive_photo")
+        self.assertEqual(cases["restricted", self.template]["answer_decision"], "earliest_presence")
+        self.assertEqual(cases["zero", self.template]["final_action"], "abstain_only")
+        self.assertEqual(cases["local", self.template]["answer_decision"], "no_change")
+        self.assertEqual(cases["empty", self.template]["returned_ids"], [])
+        doc = cases["document", self.template]
+        self.assertEqual((doc["matched"], doc["delivered"]), ("yes", "yes"))
+        self.assertEqual(doc["delivered_passage_ids"], doc["cited_ids"])
+        self.assertEqual((doc["answer_decision"], doc["correct"]), ("supported", True))
+        self.assertEqual(cases["short", self.template]["verified_delivery"], "no")
+        self.assertEqual(cases["short", self.template]["final_action"], "allow_answer")
+        steps = [s for s in data["steps"] if s["question_id"] == "document" and s["condition"] == self.template]
+        self.assertEqual([s["node"] for s in steps], list(demo.runner.template.NODES))
+        self.assertEqual(steps[1]["call_indices"], [0, 1])
+        self.assertEqual(steps[4]["call_indices"], [2])
+        for s in steps:
+            self.assertTrue(s["predicate"] and s["reason"] and s["input_ids"] and s["evidence_ids"])
+
+    def test_same_candidate_with_and_without_pixels(self):
+        root, _ = self.prepare_plans()
+        shown = self.root / "shown"
+        self.execute(root, shown)
+        cases, _, _, _ = self.inspect_pair(root, shown)
+        hidden = self.root / "hidden"
+        self.options["protocol"]["max_archive_images"] = 0
+        masked = self.root / "masked"
+        masked.mkdir()
+        shutil.copytree(root / "public", masked / "public")
+        metrics.plan(masked / "public/questions.json", masked / "public/answers.private.json",
+                     root / "inventory/inventory.json", self.config, masked / "plan",
+                     policy_e=True, **self.options)
+        self.execute(masked, hidden)
+        for qid in ("photo", "earlier"):
+            folders = [run / "questions" / qid / self.template for run in (shown, hidden)]
+            logs = [read_json(p / "retrieval-01.json") for p in folders]
+            self.assertEqual(logs[0]["arguments"], logs[1]["arguments"])
+            self.assertEqual(logs[0]["result"]["ranking"], logs[1]["result"]["ranking"])
+            self.assertEqual(logs[1]["result"]["ranking"][0]["evidence_id"], "early")
+            excluded = {r["evidence_id"]: r["reason"] for r in logs[1]["result"]["excluded"]}
+            for name in ("fixture-archive-b1", "other"):
+                self.assertEqual(excluded[name], "different_building_or_view")
+            for folder, visible in zip(folders, (True, False)):
+                messages = self.request(folder)["messages"]
+                meta, images = demo.runner.template.request_blocks(messages)
+                self.assertEqual("early" in images, visible)
+                self.assertEqual(meta["early"]["source_excerpt"], "Explicit synthetic source")
+                self.assertEqual(meta["early"]["image_exposed"], visible)
+                control = json.loads(messages[-1]["content"][0]["text"])
+                self.assertEqual("required_decisions" in control, not visible)
+            row = cases[qid, self.template]
+            self.assertIn("early", row["delivered_image_ids"])
+            self.assertEqual(row["cited_ids"], ["early"])
+            self.assertEqual(row["status"], "completed")
+        earlier = shown / "questions/earlier" / self.template
+        date = read_json(earlier / "result.json")["answer"]["date_interval"]
+        self.assertEqual((date["start"], date["end"], date["precision"]), ("2005-03", "2005-03", "month"))
+        exposure = read_json(earlier / "exposure.json")
+        messages = self.request(earlier)["messages"]
+        prepared = read_json(earlier.parent / "preparation.json")
+        record = exposure["evidence"]["early"]
+        record["observation_date"] = dict(start=None, end=None, precision="unknown", basis=None)
+        block = messages[2]["content"][1]
+        block["text"] = json.dumps({**json.loads(block["text"]), "observation_date": record["observation_date"]})
+        check = demo.runner.template.check(prepared["question"], prepared, exposure["search_decision"],
+                                           exposure["evidence"], messages)
+        self.assertEqual((check["photo_ids"], check["action"]), (["early"], "abstain_only"))
+        self.assertEqual(check["dated_photo_ids"], [])
+
+    def test_passage_and_photo_claims_require_the_right_source(self):
+        root = self.root / "requests"
+        self.inputs(root)
+        search = demo.archive.ArchiveSearch(root / "index/index.json", read_json(root / "config.json"),
+                                            Fingerprints(), synthetic=True)
+        doc, blocks = demo.runner._expose_archive(search, {"evidence_id": "doc-b5"}, 0)
+        question = {"task": "archival_qa", "question": "What does the document say?"}
+        prep = {"compared_observations": [], "common_pixels": 0}
+        messages = [{"role": "user", "content": blocks}]
+        evidence = {"doc-b5": doc}
+        check = demo.runner.template.check(question, prep, {}, evidence, messages)
+        self.assertEqual(check["usable_ids"], ["doc-b5"])
+        with self.assertRaisesRegex(ValueError, "required content"):
+            demo.runner.template.validate({"decision": "supported", "status": "completed",
+                                           "citations": ["other"]}, check)
+        photo = {**question, "question": "What is visible in the photograph?"}
+        self.assertEqual(demo.runner.template.check(photo, prep, {}, evidence, messages)["action"],
+                         "abstain_only")
+        blocks[0]["text"] = json.dumps({**json.loads(blocks[0]["text"]), "source_excerpt": doc["title"]})
+        check = demo.runner.template.check(question, prep, {}, evidence, messages)
+        self.assertEqual((check["passage_ids"], check["action"]), ([], "abstain_only"))
+
+    def test_future_availability(self):
+        self.inputs(self.root)
+        search = demo.archive.ArchiveSearch(self.root / "index/index.json", read_json(self.root / "config.json"),
+                                            Fingerprints(), synthetic=True)
+        questions = read_json(self.root / "public/questions.json")["questions"]
+        question = next(q for q in questions if q["question_id"] == "photo")
+        search.records["early"]["available_at"] = "2030"
+        with self.assertRaisesRegex(ValueError, "within the frozen corpus cutoff"):
+            demo.archive.validate_package(search.corpus, search.root, Fingerprints())
+        allowed, excluded = search.eligible(question)
+        self.assertNotIn("early", allowed)
+        self.assertIn({"evidence_id": "early", "reason": "after_knowledge_cutoff"}, excluded)
+
+    def test_blocked_and_empty_search(self):
+        root, _ = self.prepare_plans()
+        run = self.root / "timed"
+        original = demo.runner._condition
+
+        def condition(q, mode, *args, **kwargs):
+            if q["question_id"] == "earlier":
+                path = run / "questions/earlier" / mode / "fixed_query_policy.json"
+                clock = SimpleNamespace(monotonic=lambda: self.config["budgets"]["max_seconds"]
+                                        if path.is_file() else 0.)
+                with patch.object(demo.runner, "time", clock), patch.object(
+                        args[4], "search", side_effect=AssertionError("dispatch after deadline")):
+                    return original(q, mode, *args, **kwargs)
+            return original(q, mode, *args, **kwargs)
+
+        with patch.object(demo.runner, "_condition", side_effect=condition):
+            self.execute(root, run)
+        cases, costs, _, searches = self.inspect_pair(root, run)
+        self.assertFalse(any(r["question_id"] == "earlier" for r in searches))
+        for mode in (self.rule, self.template):
+            row = cases["earlier", mode]
+            self.assertEqual((row["search_block_reason"], row["new_searches"]), ("time_budget_exhausted", 0))
+            self.assertEqual(row["required_steps"], ["route", "search"])
+            self.assertEqual(costs["earlier", mode]["roles"]["jina"]["requests"], 0)
+            self.assertEqual(costs["empty", mode]["retrieval_calls"], 1)
+            self.assertEqual(cases["empty", mode]["search_outcome"], "no_matches")
+        blocked = self.example(self.root / "blocked", records=0)
+        self.assertFalse(blocked["searches"])
+        for case in blocked["cases"]:
+            self.assertEqual(case["new_searches"], 0)
+            if case["condition"] == self.template and case["task"] == "archival_qa":
+                self.assertEqual(case["final_action"], "abstain_only")
+                self.assertEqual(case["search_block_reason"], "archive_record_limit")
+
+    def test_interruption_and_resume(self):
+        root, revised = self.prepare_plans()
+        original = demo.runner._condition
+        key = "earlier", self.template
+        for interrupted in ("jina", "qwen"):
+            run = self.root / ("pending-" + interrupted)
+            ledger = run / "questions/earlier" / self.template / "costs.json"
+
+            def condition(q, mode, *args, **kwargs):
+                if (q["question_id"], mode) != key:
+                    return original(q, mode, *args, **kwargs)
+                call = args[5].call
+
+                def stop(role, request):
+                    if role != interrupted:
+                        return call(role, request)
+                    snapshot = read_json(ledger)
+                    self.assertTrue(snapshot["incomplete"])
+                    self.assertEqual(snapshot["calls"][-1]["request"], request)
+                    raise KeyboardInterrupt
+
+                with patch.object(args[5], "call", side_effect=stop):
+                    return original(q, mode, *args, **kwargs)
+
+            with patch.object(demo.runner, "_condition", side_effect=condition), self.assertRaises(KeyboardInterrupt):
+                self.execute(root, run)
+            self.assertEqual(read_json(run / "run.json")["status"], "interrupted")
+            cases, costs, _, _ = self.inspect_pair(root, run, trace="partial")
+            row = cases[key]
+            self.assertEqual((row["search_dispatched"], row["new_searches"]), ("yes", 1))
+            self.assertEqual(row["verified_delivery"], "unknown")
+            self.assertIsNone(row["executed_ids"])
+            self.assertIsNone(row["delivered_image_ids"])
+            self.assertTrue(costs[key]["incomplete"])
+            role = costs[key]["roles"][interrupted]
+            self.assertEqual((role["requests"], role["incomplete_requests"]), (1, 1))
+            if interrupted == "qwen":
+                self.assertEqual(row["returned_ids"], ["early"])
+                self.assertIn("early", row["attempted_ids"])
+                self.assertNotIn("delivery", row["completed_steps"])
+                continue
+            self.assertIsNone(row["returned_ids"])
+            self.assertEqual(row["search_outcome"], "unknown")
+            self.assertEqual(row["completed_steps"], ["route"])
+            self.assertEqual(costs[key]["retrieval_status_counts"], {"unknown": 1})
+            with self.assertRaisesRegex(ValueError, "different frozen plan"):
+                self.execute(revised, self.root / "wrong", run)
+            with self.assertRaisesRegex(ValueError, "different frozen plan"):
+                self.score(revised, run, "wrong-score")
+            before = sha256(ledger)
+            resumed = self.root / "resumed"
+            self.execute(root, resumed, run)
+            cases, costs, _, _ = self.inspect_pair(root, resumed)
+            self.assertEqual(before, sha256(ledger))
+            self.assertEqual(sum(c["reused"] for c in cases.values()), 7)
+            self.assertEqual(cases[key]["new_searches"], 1)
+            self.assertEqual(cases[key]["verified_delivery"], "yes")
+            cached = "earlier", self.rule
+            self.assertEqual((cases[cached]["original_searches"], cases[cached]["new_searches"]), (1, 0))
+            self.assertEqual(costs[cached]["source_costs"],
+                             read_json(run / "questions/earlier" / self.rule / "costs.json"))
+            for name in ("qwen", "jina"):
+                self.assertEqual(costs[cached]["roles"][name]["requests"], 0)
+
+    def test_disallowed_answer_retained(self):
+        class IgnoresConstraint(PolicyPool):
+            def call(self, role, payload):
+                response = super().call(role, payload)
+                if role == "qwen" and payload["geometry"]["question_id"] == "photo":
+                    answer = json.loads(response["text"])
+                    answer.update(decision="supported", citations=["early"], limitations=[])
+                    response["text"] = json.dumps(answer)
+                return response
+
+        root = self.root / "noncompliant"
+        self.inputs(root, images=0)
+        data = comparison_cli(root, "--policy-e", root / "plan/run.json", IgnoresConstraint)
+        key = "photo", self.template
+        case, = [r for r in data["cases"] if (r["question_id"], r["condition"]) == key]
+        self.assertEqual((case["status"], case["correct"]), ("error", False))
+        self.assertIsNone(case["answer_decision"])
+        self.assertIn("invalid_reply_limit", case["error"])
+        self.assertIn("validate", case["required_steps"])
+        self.assertNotIn("validate", case["completed_steps"])
+        calls = [r for r in data["calls"] if (r["question_id"], r["condition"]) == key and r["role"] == "qwen"]
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all("selected abstention" in c["saved_rejection"] for c in calls))
+        self.assertFalse((root / "inference/questions/photo" / self.template / "final_raw.json").exists())
+        group, = data["summary"]["groups"]
+        self.assertEqual(group["quality"][self.template]["outcome_counts"]["error"], 3)
+        self.assertEqual(group["quality"][self.template]["questions"], 11)
+        self.assertEqual(data["pairs"][0]["planned_questions"], 11)
+        self.assertEqual(group["new_calls_e_minus_d"], {"jina": 0, "qwen": 1})
 
 
 class DiagnosisQualityTests(unittest.TestCase):
