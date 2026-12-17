@@ -12,6 +12,7 @@ from functools import lru_cache
 import hashlib
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -359,16 +360,93 @@ class _SAM3Segmenter(_BaseSegmenter):
                          "prompt_texts": [prompt for row in self.vocabulary for prompt in row["prompts"]],
                          "checkpoint_loading": loading, "downloads": False}
 
-    def _predict(self, rgb):
+    @contextmanager
+    def _image(self, rgb):
         import torch
         from PIL import Image
         autocast = (torch.autocast(device_type="cuda", dtype=torch.bfloat16)
                     if self.device.startswith("cuda") and self.config.get("precision", "bfloat16") == "bfloat16"
                     else nullcontext())
         with torch.inference_mode(), autocast:
-            state = self.processor.set_image(Image.fromarray(rgb))
+            yield self.processor.set_image(Image.fromarray(rgb))
+
+    def _predict(self, rgb):
+        with self._image(rgb) as state:
             return sam3_queries(self.processor, state, self.vocabulary, rgb.shape[:2],
                                 mask_threshold=float(self.config.get("mask_threshold", .5)))
+
+    def refine_boxes(self, rgb, batch):
+        """Use the image detector's positive geometric prompts, without class text."""
+        try:
+            inspect.signature(self.processor.add_geometric_prompt).bind(
+                box=[.5, .5, 1., 1.], label=True, state={})
+            inspect.signature(self.processor.reset_all_prompts).bind({})
+        except (AttributeError, TypeError, ValueError) as error:
+            raise NotImplementedError(
+                "SAM3 requires add_geometric_prompt(box, label, state) and reset_all_prompts"
+            ) from error
+        image = self._image(rgb) if batch["boxes"] else nullcontext()
+        with image as state:
+            return sam3_box_queries(self.processor, state, self.vocabulary, rgb.shape[:2], batch)
+
+
+def _sam3_instances(output, shape, *, geometric=False):
+    confidence = _numpy(output["scores"]).astype(np.float32, copy=False)
+    if geometric:
+        boxes = _numpy(output["boxes"])
+        if (confidence.ndim != 1 or boxes.shape != (len(confidence), 4)
+                or not np.isfinite(boxes).all()):
+            raise ValueError("Malformed SAM3 geometric instance scores or boxes")
+    confidence = confidence.reshape(-1)
+    # Upstream calls this masks_logits but it is post-sigmoid probability.
+    probability = _numpy(output["masks_logits"]).astype(np.float32, copy=False)
+    if probability.ndim == 4 and probability.shape[1] == 1:
+        probability = probability[:, 0]
+    if probability.shape != (len(confidence), *shape):
+        raise ValueError("SAM3 mask probability shape differs from native RGB grid")
+    if any(not np.isfinite(v).all() or np.any(v < 0) or np.any(v > 1)
+           for v in (probability, confidence)):
+        raise ValueError("SAM3 processor scores/masks_logits are not probabilities in [0,1]")
+    return confidence, probability
+
+
+def sam3_box_queries(processor, state, vocabulary, shape, batch):
+    """Aggregate on each native ROI immediately, before mutable state is reused."""
+    height, width = shape
+    names = [item["name"] for item in vocabulary]
+    scores = np.zeros((len(names), height, width), np.float32)
+    counts = np.zeros((len(batch["boxes"]), 2), np.int32)
+    prompts, masks = [], []
+    for index, box in enumerate(batch["boxes"]):
+        x0, y0, x1, y1 = box["xyxy"]
+        # Sam3Processor.add_geometric_prompt expects normalized CXCYWH.
+        prompt = [(x0 + x1) / (2 * width), (y0 + y1) / (2 * height),
+                  (x1 - x0) / width, (y1 - y0) / height]
+        prompts.append(prompt)
+        processor.reset_all_prompts(state)
+        try:
+            output = processor.add_geometric_prompt(box=prompt, label=True, state=state)
+            confidence, probability = _sam3_instances(output, shape, geometric=True)
+            counts[index, 0] = len(confidence)
+            if len(confidence):
+                values = confidence[:, None, None] * probability[:, y0:y1, x0:x1]
+                accepted = (values > 0) & (values >= batch["confidence"])
+                keep = accepted.any(axis=(1, 2))
+                counts[index, 1] = keep.sum()
+                # Each accepted instance starts on a byte boundary, in prompt order.
+                for mask in accepted[keep]:
+                    masks.append(np.packbits(mask))
+                roi = scores[box["channel"], y0:y1, x0:x1]
+                np.maximum(roi, values.max(axis=0), out=roi)
+        finally:
+            processor.reset_all_prompts(state)
+    packed = np.concatenate(masks) if masks else np.empty(0, np.uint8)
+    return {"scores": scores, "class_names": names,
+            "score_kind": "max_instance_score_times_mask_probability",
+            "extra_arrays": {"prompt_counts": counts, "accepted_masks": packed},
+            "metadata": {"prompt_texts": [], "text_used": False, "positive_boxes": True,
+                         "normalized_cxcywh": prompts,
+                         "score": "max(instance_score * mask_probability) inside each box"}}
 
 
 def sam3_queries(processor, state, vocabulary, shape, mask_threshold=.5):
@@ -386,16 +464,7 @@ def sam3_queries(processor, state, vocabulary, shape, mask_threshold=.5):
             prompts.append(prompt)
             processor.reset_all_prompts(state)
             output = processor.set_text_prompt(prompt=prompt, state=state)
-            confidence = _numpy(output["scores"]).astype(np.float32).reshape(-1)
-            # Upstream calls this masks_logits but it is post-sigmoid probability.
-            probability = _numpy(output["masks_logits"]).astype(np.float32)
-            if probability.ndim == 4 and probability.shape[1] == 1:
-                probability = probability[:, 0]
-            if probability.shape != (len(confidence), height, width):
-                raise ValueError("SAM3 mask probability shape differs from native RGB grid")
-            if (not np.isfinite(probability).all() or np.any(probability < 0) or np.any(probability > 1)
-                    or not np.isfinite(confidence).all() or np.any(confidence < 0) or np.any(confidence > 1)):
-                raise ValueError("SAM3 processor scores/masks_logits are not probabilities in [0,1]")
+            confidence, probability = _sam3_instances(output, shape)
             if len(confidence):
                 scores[channel] = np.maximum(scores[channel], (confidence[:, None, None] * probability).max(0))
                 boxes = _numpy(output["boxes"]).astype(np.float32)

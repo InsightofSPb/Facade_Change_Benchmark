@@ -91,6 +91,22 @@ class SemanticAdaptersTests(unittest.TestCase):
         extended = adapters.sam3_queries(MutableProcessor(), {}, VOCAB, (2, 3))
         np.testing.assert_array_equal(narrow["scores"][0], extended["scores"][0])
 
+    def test_bad_geometric_response_clears_processor_state(self):
+        processor = MutableProcessor()
+        state = {}
+        batch = dict(confidence=.5, boxes=[dict(channel=0, name='CRACK', xyxy=[2, 1, 3, 2])])
+
+        def malformed(box, label, state):
+            state['prompt'] = box
+            return dict(scores=np.ones(1), masks_logits=np.ones((1, 1, 3, 2)),
+                        boxes=np.zeros((1, 4)))
+
+        processor.add_geometric_prompt = malformed
+        with self.assertRaisesRegex(ValueError, 'native RGB grid'):
+            adapters.sam3_box_queries(processor, state, VOCAB, (2, 3), batch)
+        self.assertNotIn('prompt', state)
+        self.assertFalse(processor.seen)
+
     def test_sam3_rejects_actual_logits_misnamed_probability(self):
         processor = MutableProcessor()
         native = processor.set_text_prompt
@@ -766,6 +782,66 @@ class SingleFrameCommandTests(unittest.TestCase):
                          ['not_implemented'])
 
 
+class ComponentStock(adapters._BaseSegmenter):
+    """One native LPOSS output with a hole in coverage and competing components."""
+
+    def __init__(self, config, vocabulary):
+        self.metadata = dict(class_names=[v['name'] for v in vocabulary])
+
+    def _predict(self, rgb):
+        scores = np.full((3, 4, 7), 1 / 3, np.float32)
+        for channel, pixels in (
+                (1, [(1, 2), (1, 3), (1, 4), (2, 4), (3, 6), (2, 1)]),
+                (2, [(0, x) for x in range(1, 6)] + [(1, 5), (2, 5), (2, 0), (3, 1)])):
+            for y, x in pixels:
+                scores[:, y, x] = .05
+                scores[channel, y, x] = .9
+        covered = np.ones(rgb.shape[:2], bool)
+        covered[2, 1] = False  # high score without LPOSS coverage
+        return dict(scores=scores, class_names=self.metadata['class_names'],
+                    score_kind='vocabulary_softmax_uncalibrated',
+                    extra_arrays=dict(covered=covered))
+
+
+class BoxProcessor:
+    """CPU substitute for the image processor inside the isolated SAM3 worker."""
+
+    def set_image(self, image):
+        assert image.size == (7, 4) and image.mode == 'RGB'
+        return {'backbone_out': {}}
+
+    def reset_all_prompts(self, state):
+        state.pop('prompt', None)
+
+    @staticmethod
+    def instances(masks, scores):
+        return dict(scores=np.array(scores, np.float32), masks_logits=masks,
+                    boxes=np.zeros((len(scores), 4), np.float32))
+
+    def set_text_prompt(self, prompt, state):
+        assert 'prompt' not in state
+        state['prompt'] = prompt
+        return self.instances(np.empty((0, 1, 4, 7)), [])
+
+    def add_geometric_prompt(self, box, label, state):
+        assert 'prompt' not in state and label is True
+        state['prompt'] = box
+        if box == [.5, .5, 3 / 7, .5]:
+            masks = np.zeros((2, 1, 4, 7), np.float32)
+            masks[:, 0, 1, 3] = 1
+            masks[0, 0, 2, 3] = 1
+            masks[0, 0, 1, 0] = 1  # outside the box
+            masks[0, 0, 1, 2] = .4  # below threshold
+            return self.instances(masks, [.8, .9])
+        if box == [6.5 / 7, 3.5 / 4, 1 / 7, .25]:
+            return self.instances(np.empty((0, 1, 4, 7)), [])
+        if box == [.5, 1.5 / 4, 5 / 7, .75]:
+            return self.instances(np.ones((1, 1, 4, 7)), [.8])
+        if box == [.5 / 7, 2.5 / 4, 1 / 7, .25]:
+            return self.instances(np.full((1, 1, 4, 7), .1), [.9])
+        raise AssertionError(f'Unexpected geometric prompt {box}')
+
+
 class FrameComparisonTests(unittest.TestCase):
     """Prepared native frame through the CLI, substituting only inference."""
 
@@ -890,7 +966,7 @@ class FrameComparisonTests(unittest.TestCase):
         return dict(class_names=names, scores=scores, score_kind=s1.SCORES[kind],
                     metadata=metadata, extra_arrays=extras, elapsed_seconds=.01)
 
-    def compare(self, name, *, split='val', image_id=2, code=0, predict=None):
+    def compare(self, name, *, split='val', image_id=2, code=0, predict=None, cap=None):
         out = self.root / name
         config = self.root / 'semantic.json'
         atomic_json(config, self.config)
@@ -898,19 +974,196 @@ class FrameComparisonTests(unittest.TestCase):
                 '--dataset', str(self.root / 'dataset.json'),
                 '--split', split, '--image-id', str(image_id), '--out', str(out),
                 '--valid-mask', str(self.root / 'valid.npy')]
+        if cap is not None:
+            args.extend(['--refine-lposs', str(cap)])
         with patch.object(routes.SemanticPool, 'predict', autospec=True,
                           side_effect=predict or self.predict), \
-                patch.object(routes.SemanticPool, 'release') as release, \
+                patch.object(routes.SemanticPool, 'release', autospec=True,
+                             side_effect=routes.SemanticPool.release) as release, \
                 patch.object(routes, 'Runner', side_effect=AssertionError), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
             result = routes.main(args)
         self.assertEqual(result, code, errors.getvalue())
         run = read_json(out / 'run.json')
-        self.assertEqual(run['task'], 'S1-002')
+        self.assertEqual(run['task'], 'S1-002' if cap is None else 'S1-003')
         self.assertEqual(run['config_revision'], digest(read_json(out / 'resolved_config.json')))
         for path, checksum in run['artifact_sha256'].items():
             self.assertEqual(sha256(out / path), checksum)
         return run, release.call_count
+
+    def refine(self, name, *, code=0, cap=2, capability=True):
+        script = """
+import os
+from scripts.real_eval import semantic_adapters as adapters, semantic_worker as worker
+from tests.test_semantic_adapters import BoxProcessor, ComponentStock
+
+def init(self, config, vocabulary):
+    self.processor = BoxProcessor()
+    self.config, self.vocabulary, self.device = config, vocabulary, 'cpu'
+    self.metadata = {'pid': os.getpid(), 'class_names': [v['name'] for v in vocabulary]}
+
+adapters._SAM3Segmenter.__init__ = init
+adapters._StockSegmenter = ComponentStock
+""" + ('' if capability else 'BoxProcessor.add_geometric_prompt = None\n') + 'worker.main()'
+        launch = s1.remote._worker_launch
+        predict = routes.SemanticPool.predict
+
+        def fixture_worker(config):
+            exe, root, env, command = launch(config)
+            if config['kind'] in ('sam3', 'stock_lposs'):
+                command = [str(exe), '-s', '-B', '-u', '-c', script]
+            return exe, root, env, command
+
+        def substitute(pool, config, vocabulary, rgb):
+            if config['kind'] == 'dino_semantic':
+                return self.predict(pool, config, vocabulary, rgb)
+            self.calls.append((config['kind'], vocabulary, hash_array(rgb)))
+            return predict(pool, config, vocabulary, rgb)
+
+        methods = self.config['segmenters']
+        methods['sam3']['confidence'] = .5
+        if 'lposs_stock' in methods:
+            methods['lposs_stock']['confidence'] = methods['lposs_stock']['confidence'] or .6
+        with patch.object(s1.remote, '_worker_launch', fixture_worker):
+            run, _ = self.compare(name, cap=cap, predict=substitute, code=code)
+        out = self.root / name
+        units = [read_json(out / 'units' / (key + '.json')) for key in run['units']]
+        return run, {unit['segmenter']: unit for unit in units}
+
+    def test_lposs_to_sam3_native_boxes_and_counterfactual_labels(self):
+        run, units = self.refine('boxes')
+        out = self.root / 'boxes'
+        self.assertEqual((run['status'], run['records']), ('completed', 4))
+        self.assertEqual([c[0] for c in self.calls], ['dino_semantic', 'stock_lposs', 'sam3'])
+        self.assertEqual((run['grid']['known_pixels'], run['grid']['unknown_label_pixels'],
+                          run['grid']['invalid_known_pixels']), (22, 4, 2))
+        report = read_json(out / 'metrics.json')
+        self.assertEqual(report['common_class_ids'], [17, 42])
+        prompts = read_json(out / 'proposals.json')
+        self.assertEqual(prompts['lposs_sha256'], units['lposs_stock']['artifact_sha256'])
+        self.assertEqual(prompts['rgb_sha256'], hash_array(self.rgb))
+        self.assertEqual([(c['class_id'], c['candidates'], c['selected'], c['accepted_masks'],
+                           c['discarded']['proposal_cap']) for c in prompts['classes']],
+                         [(57, 0, 0, 0, 0), (42, 2, 2, 2, 0), (17, 3, 2, 1, 1)])
+        self.assertEqual([(p['class_id'], p['xyxy'], p['rejection']) for p in prompts['boxes']],
+                         [(42, [2, 1, 5, 3], None), (42, [6, 3, 7, 4], 'no_instances'),
+                          (17, [1, 0, 6, 3], None), (17, [0, 2, 1, 3], 'no_positive_mask_in_box')])
+        refined = units[s1.REFINED]
+        self.assertEqual((refined['covered_pixels'], refined['uncovered_known_pixels']), (17, 6))
+        self.assertEqual(refined['lposs_elapsed_seconds'], units['lposs_stock']['elapsed_seconds'])
+        self.assertGreaterEqual(refined['elapsed_seconds'], 0)
+        cache = Cache(out / 'cache')
+
+        def native(unit):
+            marker = read_json(cache.root / 'records' / (unit['cache_key'] + '.json'))
+            arrays, verified = cache.get(marker['spec'])
+            self.assertEqual(verified['artifact_sha256'], unit['artifact_sha256'])
+            return arrays, verified['metadata']['method_metadata']
+
+        arrays, geometric = native(refined)
+        standalone, text = native(units['sam3'])
+        self.assertEqual(text['pid'], geometric['pid'])
+        self.assertFalse(standalone['predictions'].any())
+        self.assertFalse(geometric['text_used'])
+        self.assertEqual(geometric['prompt_texts'], [])
+        self.assertEqual(geometric['normalized_cxcywh'][1], [6.5 / 7, .875, 1 / 7, .25])
+        expected = np.zeros((3, 4, 7), bool)
+        expected[1, 1:3, 3] = True
+        expected[2, :3, 1:6] = True
+        np.testing.assert_array_equal(arrays['predictions'], expected)
+        # Two 2x3 DEFECT masks, one 3x5 ELEMENT mask, each byte-aligned.
+        np.testing.assert_array_equal(arrays['extra__accepted_masks'], [72, 64, 255, 254])
+        self.assertEqual([p['mask_bytes'] for p in prompts['boxes']],
+                         [[0, 2], [2, 2], [2, 4], [4, 4]])
+        entry = read_json(cache.root / 'records' / (refined['cache_key'] + '.json'))
+        damaged = arrays['extra__accepted_masks'].copy()
+        damaged[0] = 64  # Remove a positive pixel while preserving the byte count.
+        with self.assertRaisesRegex(ValueError, 'disagree with predictions'):
+            s1._prompt_results(entry['spec']['refinement'],
+                               dict(arrays, extra__accepted_masks=damaged), entry['metadata'])
+        self.assertAlmostEqual(arrays['scores'][1, 1, 3], .9)
+        self.assertTrue(arrays['predictions'][2, 2, 1])  # valid black pixel
+        self.assertTrue(arrays['class_covered'][1, 3, 6])  # unknown label
+        element, defect, other = refined['metrics']
+        keys = ('tp', 'fp', 'fn', 'fn_outside_boxes', 'fn_inside_boxes', 'valid_pixels')
+        self.assertEqual([element[k] for k in keys], [15, 0, 7, 6, 1, 22])
+        self.assertEqual([defect[k] for k in keys], [1, 1, 1, 1, 0, 22])
+        self.assertEqual((defect['f1'], defect['iou'], other['f1']), (.5, 1 / 3, None))
+        pair, = [r for r in report['paired_differences']
+                 if r['baseline'] == 'lposs_stock' and r['class_id'] == 42]
+        self.assertEqual((pair['delta_tp'], pair['delta_fp'], pair['delta_fn']), (0, -2, 0))
+        self.assertAlmostEqual(pair['delta_f1'], 1 / 6)
+        self.assertAlmostEqual(pair['delta_iou'], 2 / 15)
+        self.assertAlmostEqual(pair['delta_coverage_fraction'], -15 / 22)
+
+        self.coco['annotations'].pop()
+        self.coco['annotations'][0]['segmentation'] = [[0, 0, 7, 0, 7, 4, 0, 4]]
+        atomic_json(self.root / 'coco.json', self.coco)
+        changed, repeated = self.refine('relabel')
+        self.assertNotEqual(changed['input_cache_key'], run['input_cache_key'])
+        self.assertEqual(changed['grid']['known_pixels'], 26)
+        self.assertEqual(repeated[s1.REFINED]['metrics'][1]['fn'], 0)
+        self.assertEqual(read_json(self.root / 'relabel/proposals.json'), prompts)
+        for method, unit in units.items():
+            self.assertEqual(repeated[method]['cache_key'], unit['cache_key'])
+            self.assertEqual(repeated[method]['artifact_sha256'], unit['artifact_sha256'])
+
+    def test_refinement_no_proposals_keeps_all_misses(self):
+        self.config['segmenters']['lposs_stock']['confidence'] = .99
+        run, units = self.refine('empty')
+        self.assertEqual((run['status'], run['records']), ('completed', 4))
+        unit = units[s1.REFINED]
+        self.assertEqual((unit['selected_proposals'], unit['covered_pixels']), (0, 0))
+        self.assertEqual((unit['metrics'][0]['fn'], unit['metrics'][1]['fn']), (22, 2))
+        self.assertEqual(read_json(self.root / 'empty/proposals.json')['boxes'], [])
+
+    def test_refinement_needs_no_dino_and_preserves_standalone_hashes(self):
+        self.config['segmenters']['dino_semantic']['confidence'] = .25
+        _, controls = self.refine('plain', cap=None, code=2)
+        self.assertFalse((self.root / 'plain/proposals.json').exists())
+        run, units = self.refine('no-dino', code=2)
+        self.assertEqual((run['status'], run['records']), ('incomplete', 3))
+        self.assertIn('0.5', run['reason']['dino_semantic'])
+        self.assertEqual(units[s1.REFINED]['accepted_masks'], 3)
+        for method in ('lposs_stock', 'sam3'):
+            self.assertEqual(units[method]['artifact_sha256'], controls[method]['artifact_sha256'])
+            self.assertEqual(units[method]['cache_key'], controls[method]['cache_key'])
+
+    def test_missing_lposs_cannot_become_an_empty_proposal_success(self):
+        del self.config['segmenters']['lposs_stock']
+        with patch.object(routes.SemanticPool, 'refine_boxes') as refine:
+            run, _ = self.compare('no-stock', cap=2, code=2)
+        self.assertIn('LPOSS', run['reason'][s1.REFINED])
+        self.assertEqual(run['records'], 2)
+        refine.assert_not_called()
+
+    def test_invalid_box_response_is_not_published(self):
+        def stale(pool, config, vocabulary, rgb, batch):
+            native = self.predict(pool, config, vocabulary, rgb)
+            native['metadata'].update(proposals_sha256='0' * 64, text_used=False,
+                                      prompt_texts=[], positive_boxes=True)
+            return native
+
+        with patch.object(routes.SemanticPool, 'refine_boxes', autospec=True, side_effect=stale):
+            run, _ = self.compare('bad-response', cap=2, code=1)
+        self.assertIn('does not match', run['reason'][s1.REFINED])
+        self.assertEqual((run['records'], run['status']), (3, 'incomplete'))
+        self.assertEqual(read_json(self.root / 'bad-response/proposals.json')['status'], 'failed')
+
+    def test_missing_geometric_method_preserves_standalones(self):
+        run, units = self.refine('unsupported', code=2, capability=False)
+        self.assertEqual(set(units), {'dino_semantic', 'lposs_stock', 'sam3'})
+        self.assertIn('add_geometric_prompt', run['reason'][s1.REFINED])
+        self.assertEqual(read_json(self.root / 'unsupported/proposals.json')['status'], 'blocked')
+
+    def test_invalid_refinement_cap_fails_before_inference(self):
+        for cap in (0, -1, 17):
+            with self.subTest(cap=cap):
+                with self.assertRaises(SystemExit) as exc:
+                    self.compare(f'cap-{cap}', cap=cap)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertFalse((self.root / f'cap-{cap}').exists())
+        self.assertFalse(self.calls)
 
     def assert_dino_blocked(self, name, reason):
         run, calls = self.compare(name, code=2)

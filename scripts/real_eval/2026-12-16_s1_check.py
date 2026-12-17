@@ -52,7 +52,7 @@ PLAN = (
     (8, 'RNS + SAM3', None, 'few_shot', 'No SAM3 replacement in RNS'),
     (9, 'YOLOE → SAM3', None, 'predicted_box', 'No YOLOE or box bridge to SAM3'),
     (10, 'Multiple heads', None, 'fixed', 'Multiple channels of a linear head are not separate heads'),
-    (11, 'LPOSS → SAM3', None, 'predicted_component', 'No component bridge to SAM3'),
+    (11, 'LPOSS → SAM3', None, 'predicted_component', 's1-compare --refine-lposs only'),
     (12, 'GLA-CLIP', None, 'text', 'No GLA-CLIP adapter'),
     (13, 'Selective grid refinement', None, 'grid_disagreement', 'No selective refinement policy'),
     (13, 'RNS support selection', None, 'few_shot', 'No RNS support selector'),
@@ -220,6 +220,8 @@ def inventory(config, variants, vocabulary_key):
         registered = kind in adapters.KINDS
         default = dict(status='registered' if registered else 'not_implemented',
                        reason='No segmenter configured' if registered else limitation)
+        if number == 11:
+            default['status'] = 'opt_in'
         for name, check in (matches or {None: default}).items():
             control = None
             if number == 13:
@@ -548,6 +550,7 @@ COMPARISON = (
     ('S1.5', 'lposs_stock', 'stock_lposs'),
     ('S1.7', 'sam3', 'sam3'),
 )
+REFINED = 'lposs_sam3'
 WORKER_OPTIONS = {
     DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
            'crop_size', 'crop_stride'},
@@ -715,16 +718,92 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
     return checks
 
 
-def _native_prediction(pool, check, rgb, run):
-    """The predictor receives exactly one RGB, frozen adapter settings and fixed text."""
+def refinement_policy(cap):
+    return dict(max_per_class=cap, connectivity=4, order='vocabulary, -area, y0, x0, y1, x1',
+                coordinates='native half-open xyxy', text_used=False,
+                mask_encoding='numpy.packbits per accepted ROI mask, C order, big bit order',
+                combination='classwise max inside positive boxes, zero elsewhere')
+
+
+def _proposal_batch(cache, parent, check, policy, rgb_sha256):
+    """Read only this invocation's verified native LPOSS prediction and coverage."""
+    import cv2
+
+    spec = parent['spec']
+    if (spec['rgb'] != rgb_sha256 or spec['model']['config']['kind'] != 'stock_lposs'
+            or spec['vocabulary'] != check['vocabulary']):
+        raise ValueError('LPOSS result does not match RGB, model or vocabulary')
+    saved = cache.get(spec, names=['predictions', 'covered'])
+    if not saved or saved[1]['artifact_sha256'] != parent['artifact_sha256']:
+        raise ValueError('LPOSS parent artifact changed')
+    arrays, record = saved
+    boxes, classes = [], []
+    for row, mask in zip(check['head'], arrays['predictions']):
+        covered = (mask & arrays['covered']).astype(np.uint8)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(
+            covered, connectivity=policy['connectivity'])
+        # Skip background. Sort the component table before limiting allocation of prompts.
+        x, y, w, h, area = stats[1:].T
+        order = np.lexsort((w, h, x, y, -area))
+        selected = order[:policy['max_per_class']]
+        classes.append(dict(class_id=row['category_id'], name=row['name'],
+                            candidates=len(order), selected=len(selected),
+                            discarded=dict(proposal_cap=len(order) - len(selected))))
+        for i in selected:
+            coords = [int(x[i]), int(y[i]), int(x[i] + w[i]), int(y[i] + h[i])]
+            boxes.append(dict(channel=row['channel'], name=row['name'], xyxy=coords))
+    batch = dict(rgb_sha256=rgb_sha256, lposs_sha256=record['artifact_sha256'],
+                 confidence=check['confidence'], boxes=boxes)
+    evidence = dict(policy=policy, lposs_cache_key=record['cache_key'],
+                    proposals_sha256=digest(batch), classes=classes, **batch)
+    return batch, evidence
+
+
+def _box_coverage(batch, native, shape):
+    """Require one accounted-for response per prompt, including empty responses."""
+    metadata = native['metadata']
+    boxes, extras = batch['boxes'], native['extra_arrays']
+    counts, masks = extras.get('prompt_counts'), extras.get('accepted_masks')
+    if (metadata.get('proposals_sha256') != digest(batch)
+            or metadata.get('text_used') is not False or metadata.get('prompt_texts') != []
+            or metadata.get('positive_boxes') is not True):
+        raise ValueError('SAM3 response does not match the geometric prompts')
+    if (set(extras) != {'prompt_counts', 'accepted_masks'} or counts.dtype != np.int32
+            or counts.shape != (len(boxes), 2) or np.any(counts < 0)
+            or np.any(counts[:, 1] > counts[:, 0]) or masks.dtype != np.uint8 or masks.ndim != 1):
+        raise ValueError('Expected per-box SAM3 counts and accepted masks')
+    coverage = np.zeros_like(native['scores'], dtype=bool)
+    height, width = shape
+    prompts = metadata['normalized_cxcywh']
+    if len(prompts) != len(boxes):
+        raise ValueError('Unexpected number of SAM3 prompts')
+    for box, prompt in zip(boxes, prompts):
+        x0, y0, x1, y1 = box['xyxy']
+        cx, cy, w, h = prompt
+        restored = [(cx - w / 2) * width, (cy - h / 2) * height,
+                    (cx + w / 2) * width, (cy + h / 2) * height]
+        if not np.allclose(restored, box['xyxy'], rtol=0, atol=1e-6):
+            raise ValueError('SAM3 prompt does not round-trip to its native box')
+        coverage[box['channel'], y0:y1, x0:x1] = True
+    if np.any(native['scores'], where=~coverage):
+        raise ValueError('SAM3 scores outside the requested class boxes')
+    return coverage
+
+
+def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
+    """Only the opt-in operation can receive verified LPOSS boxes."""
     checked = check['preflight']
     bound = adapters.asset_fingerprint(checked)
     options = dict(checked['config'], s1_assets_sha256=bound)
     try:
-        native = pool.predict(options, check['vocabulary'], rgb.copy())
+        if batch is None:
+            native = pool.predict(options, check['vocabulary'], rgb.copy())
+        else:
+            native = pool.refine_boxes(options, check['vocabulary'], rgb.copy(), batch)
         run['inference_performed'] = True
     finally:
-        pool.release()
+        if not keep_worker:
+            pool.release()
 
     shape = rgb.shape[:2]
     worker.validate_prediction(native, shape)
@@ -736,6 +815,7 @@ def _native_prediction(pool, check, rgb, run):
     names = [c['name'] for c in check['head']]
     if native['class_names'] != names or metadata.get('class_names', names) != names:
         raise ValueError('Native class order differs from the declared head or vocabulary')
+    class_coverage = None
     if check['kind'] == DINO:
         audit = metadata.get('checkpoint_origin_audit', {})
         if audit.get('current_manifest') != checked['files']['current_manifest']:
@@ -749,12 +829,16 @@ def _native_prediction(pool, check, rgb, run):
                        'export_probabilities', 'output_kind'}
         metadata = {k: v for k, v in metadata.items() if k not in pair_fields}
         metadata.update(method=DINO, score=native['score_kind'])
+    elif batch is not None:
+        class_coverage = _box_coverage(batch, native, shape)
     elif 'prompt_texts' in metadata:
         texts = [text for row in check['vocabulary'] for text in row['prompts']]
         if metadata['prompt_texts'] != texts:
             raise ValueError('Worker prompts differ from the frozen vocabulary')
     extras = native.get('extra_arrays', {})
     covered = native.get('covered', extras.get('covered'))
+    if class_coverage is not None:
+        covered = class_coverage.any(axis=0)
     if covered is None:
         covered = np.ones(shape, bool)
     if not isinstance(covered, np.ndarray) or covered.dtype != bool or covered.shape != shape:
@@ -765,6 +849,8 @@ def _native_prediction(pool, check, rgb, run):
     if check['kind'] == 'sam3':
         predicted &= scores > 0
     arrays = dict(scores=scores, predictions=predicted, covered=covered)
+    if class_coverage is not None:
+        arrays['class_covered'] = class_coverage
     arrays.update({worker.EXTRA_PREFIX + key: value for key, value in extras.items()})
     return arrays, dict(method_metadata=metadata, class_names=names,
                         init_seconds=metadata.get('init_seconds'),
@@ -773,21 +859,111 @@ def _native_prediction(pool, check, rgb, run):
                         peak_memory_bytes=metadata.get('peak_memory_bytes'))
 
 
-def _save_native(check, arrays, metadata, cache, run):
+def _save_native(check, arrays, metadata, cache, run, refinement=None):
     # Native exports do not depend on GT or on which other models are available.
     spec = dict(stage='segmentation_native', schema='S1-002', code=run['source_sha256'],
                 rgb=run['rgb_sha256'], model=check['preflight'],
                 vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                 decision_rule=check['decision_rule'], confidence=check['confidence'])
+    if refinement is not None:
+        spec.update(schema='S1-003', refinement=refinement)
     return cache.put(spec, arrays, metadata)
+
+
+def _prompt_results(evidence, arrays, meta):
+    """Keep empty and rejected prompts distinct, alongside the original proposal list."""
+    classes = [dict(c, accepted_masks=0, rejected_prompts=0) for c in evidence['classes']]
+    prompts = []
+    normalized = meta['method_metadata']['normalized_cxcywh']
+    counts = arrays['extra__prompt_counts']
+    masks = arrays['extra__accepted_masks']
+    union = np.zeros_like(arrays['predictions'])
+    offset = 0
+    for box, coords, (instances, accepted) in zip(evidence['boxes'], normalized, counts):
+        entry = classes[box['channel']]
+        reason = None
+        start = offset
+        if accepted:
+            x0, y0, x1, y1 = box['xyxy']
+            pixels = (x1 - x0) * (y1 - y0)
+            stride = (pixels + 7) // 8
+            offset += int(accepted) * stride
+            packed = masks[start:offset].reshape(int(accepted), stride)
+            padding = (1 << (stride * 8 - pixels)) - 1
+            if np.any(packed[:, -1] & padding) or not packed.any(axis=1).all():
+                raise ValueError('Invalid padding or empty accepted SAM3 mask')
+            merged = np.unpackbits(np.bitwise_or.reduce(packed), count=pixels)
+            union[box['channel'], y0:y1, x0:x1] |= merged.reshape(y1 - y0, x1 - x0).astype(bool)
+        else:
+            reason = 'no_instances' if not instances else 'no_positive_mask_in_box'
+            entry['rejected_prompts'] += 1
+        entry['accepted_masks'] += int(accepted)
+        prompts.append(dict(box, class_id=entry['class_id'], normalized_cxcywh=coords,
+                            instances=int(instances), accepted_masks=int(accepted),
+                            mask_bytes=[start, offset], rejection=reason))
+    if offset != masks.size or not np.array_equal(union, arrays['predictions']):
+        raise ValueError('SAM3 accepted masks disagree with predictions')
+    return dict(evidence, classes=classes, boxes=prompts, status='completed')
+
+
+def _class_coverage(rows, names, arrays, frame):
+    """Diagnostics only, after prediction. Coverage never restricts the metric support."""
+    for row in rows:
+        if row['status'] != 'evaluated':
+            continue
+        channel = names.index(row['class_name'])
+        covered = arrays['covered']
+        if 'class_covered' in arrays:
+            covered = arrays['class_covered'][channel]
+            target = (frame['packed'] & (1 << row['channel'])) != 0
+            missed = frame['valid'] & target & ~arrays['predictions'][channel]
+            row.update(fn_outside_boxes=int((missed & ~covered).sum()),
+                       fn_inside_boxes=int((missed & covered).sum()))
+        count = int((covered & frame['valid']).sum())
+        row.update(covered_pixels=int(covered.sum()), covered_known_pixels=count,
+                   coverage_fraction=count / row['valid_pixels'])
+
+
+def _paired_differences(metrics):
+    refined = {r['class_id']: r for r in metrics
+               if r['segmenter'] == REFINED and r['status'] == 'evaluated'}
+    pairs = []
+    for row in metrics:
+        other = refined.get(row['class_id'])
+        if not other or row['segmenter'] == REFINED or row['status'] != 'evaluated':
+            continue
+        pair = dict(baseline=row['segmenter'], baseline_unit_id=row['unit_id'],
+                    refined_unit_id=other['unit_id'], class_id=row['class_id'],
+                    class_name=row['class_name'], valid_pixels=row['valid_pixels'])
+        for field in ('tp', 'fp', 'fn', 'f1', 'iou', 'coverage_fraction'):
+            pair['delta_' + field] = (None if None in (other[field], row[field])
+                                      else other[field] - row[field])
+        pairs.append(pair)
+    return pairs
 
 
 def compare_frame(out, cache, run, event, variants, vocabulary_key):
     config = run['config']
     frame = _selected_frame(config['selection'], cache, run)
-    known = frame['valid']
+    policy = config['selection'].get('refine_lposs')
     checks = _compare_preflight(config, run['categories'], run['dataset_provenance'],
                                 variants, vocabulary_key)
+    if policy:
+        run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
+                           invalid_known_pixels=int(((frame['packed'] != 0)
+                                                     & ~frame['support']).sum()))
+        checks[REFINED] = dict(checks['sam3'], plan='S1.11', policy=policy,
+                               spatial_protocol=dict(protocol='whole RGB, positive boxes'),
+                               decision_rule='max in class boxes, score > 0 and >= confidence')
+        stock = checks['lposs_stock']
+        if stock['status'] != 'resources_checked':
+            checks[REFINED].update(status='unavailable', reason='LPOSS: ' + stock['reason'])
+    with remote.SemanticPool(log_dir=out / 'logs') as pool:
+        return _compare_methods(out, cache, run, event, pool, frame, checks)
+
+
+def _compare_methods(out, cache, run, event, pool, frame, checks):
+    policy = checks.get(REFINED, {}).get('policy')
     blocked = {name: c['reason'] for name, c in checks.items()
                if c['status'] != 'resources_checked'}
     atomic_json(out / 'preflight.json', dict(segmenters=checks, blocked=blocked))
@@ -795,7 +971,8 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
     if sha256(run['input_config']['path']) != run['input_config']['sha256']:
         raise ValueError('Input config changed during preflight')
 
-    pool = remote.SemanticPool(log_dir=out / 'logs')
+    known = frame['valid']
+    parent = None
     coverage, metrics, supported = [], [], []
     run.update(units=[], comparison_complete=False)
     for name, check in checks.items():
@@ -805,21 +982,49 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
         coverage.append(result)
         if name in blocked:
             continue
+        if name == REFINED and parent is None:
+            result.update(reason='No verified native stock LPOSS result')
+            continue
         event('method_started', segmenter=name)
         started = time.monotonic()
+        batch, evidence = None, None
         try:
-            arrays, meta = _native_prediction(pool, check, frame['rgb'], run)
+            if name == REFINED:
+                batch, evidence = _proposal_batch(cache, parent, check, policy, run['rgb_sha256'])
+                result.update(proposal_seconds=time.monotonic() - started,
+                              lposs_elapsed_seconds=parent['elapsed_seconds'],
+                              lposs_sha256=parent['artifact_sha256'],
+                              proposals_sha256=evidence['proposals_sha256'],
+                              selected_proposals=len(batch['boxes']))
+            reuse = name == 'sam3' and policy is not None and parent is not None
+            arrays, meta = _native_prediction(pool, check, frame['rgb'], run,
+                                              batch=batch, keep_worker=reuse)
+            if evidence is not None:
+                prompts = _prompt_results(evidence, arrays, meta)
+                atomic_json(out / 'proposals.json', prompts)
+                classes = prompts['classes']
+                result.update(accepted_masks=sum(c['accepted_masks'] for c in classes),
+                              rejected_prompts=sum(c['rejected_prompts'] for c in classes))
         except Exception as error:
-            result.update(status='failed', reason=f'{type(error).__name__}: {error}',
+            unsupported = name == REFINED and isinstance(error, NotImplementedError)
+            result.update(status='blocked' if unsupported else 'failed',
+                          reason=f'{type(error).__name__}: {error}',
                           wall_seconds=time.monotonic() - started)
-            event('method_failed', segmenter=name, reason=result['reason'])
+            if evidence is not None:
+                atomic_json(out / 'proposals.json', dict(evidence, status=result['status'],
+                                                        reason=result['reason']))
+            event('method_' + result['status'], segmenter=name, reason=result['reason'])
             continue
         if hash_array(frame['rgb']) != run['rgb_sha256']:
             raise ValueError('Source RGB changed during inference')
-        native = _save_native(check, arrays, meta, cache, run)
+        native = _save_native(check, arrays, meta, cache, run, evidence)
+        if policy and name == 'lposs_stock':
+            parent = native
         rows = report.segmentation_metrics(
             arrays['scores'], arrays['predictions'], meta['class_names'],
             frame['packed'], known, run['categories'], run['category_to_channel'])
+        if policy:
+            _class_coverage(rows, meta['class_names'], arrays, frame)
         supported.append({r['class_id'] for r in rows if r['status'] == 'evaluated'})
         covered = arrays['covered']
         result.update(status='completed', covered_pixels=int(covered.sum()),
@@ -852,9 +1057,11 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
     run['comparison_complete'] = bool(common) and len(supported) == len(checks)
     report._write_csv(out / 'coverage.csv', coverage)
     report._write_csv(out / 'per_unit.csv', metrics)
-    atomic_json(out / 'metrics.json', dict(comparison_complete=run['comparison_complete'],
-                                           common_class_ids=common, methods=coverage,
-                                           classes=metrics))
+    summary = dict(comparison_complete=run['comparison_complete'], common_class_ids=common,
+                   methods=coverage, classes=metrics)
+    if policy:
+        summary.update(grid=run['grid'], paired_differences=_paired_differences(metrics))
+    atomic_json(out / 'metrics.json', summary)
     if run['comparison_complete']:
         return 'completed', 0
     run['reason'] = {r['segmenter']: r['reason'] for r in coverage if r['reason']} or (

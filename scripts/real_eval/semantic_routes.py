@@ -36,6 +36,7 @@ from .semantic_geometry import regions, semantic_prediction, stitch, target_unio
 from .semantic_remote import SemanticPool, preflight_remote
 from .semantic_report import change_metrics, render_report, segmentation_metrics
 from .semantic_timing import estimate
+from .semantic_worker import MAX_BOXES_PER_CLASS
 
 SCHEMA = '2026-10-18-semantic-routes-v1'
 ROUTES = ('change_first', 'semantic_first_gate', 'semantic_first_rerun')
@@ -1028,6 +1029,9 @@ def _s1_check(args):
                 Path(__file__).with_name('semantic_remote.py'))
             config['selection'] = dict(dataset=args.dataset, split=args.split,
                                        image_id=args.image_id, valid_mask=args.valid_mask)
+            if args.refine_lposs is not None:
+                run['task'] = 'S1-003'
+                config['selection']['refine_lposs'] = s1.refinement_policy(args.refine_lposs)
         run.update(run_record('semantic_routes', config), config_revision=digest(config))
         atomic_json(out / 'resolved_config.json', config)
         atomic_json(out / 'run.json', run)
@@ -1088,6 +1092,9 @@ def main(argv=None):
     compare.add_argument('--split', required=True, choices=('train', 'val'))
     compare.add_argument('--image-id', required=True, help='Точный ID снимка в выбранном split')
     compare.add_argument('--valid-mask', help='Дополнительная маска валидности bool[H,W] в .npy')
+    compare.add_argument('--refine-lposs', type=int, metavar='MAX_PER_CLASS',
+                         choices=range(1, MAX_BOXES_PER_CLASS + 1),
+                         help=f'Добавить S1.11, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
     compare.add_argument('--out', required=True, help='Новый каталог сравнения')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)

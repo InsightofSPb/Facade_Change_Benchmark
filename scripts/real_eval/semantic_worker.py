@@ -1,7 +1,7 @@
 """Isolated semantic inference protocol: native uint8 RGB in, class maps out.
 
-Model imports happen only after init. No GT, labels or support archive fields
-are accepted; geometric support remains in the parent evaluator.
+Model imports happen only after init. Ordinary predict accepts RGB alone.
+Only refine_boxes accepts LPOSS prompts. Evaluator arrays stay in the parent.
 """
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from pathlib import Path
 import numpy as np
 
 from facade_change.methods.remote import _json_value
-from scripts.real_eval.robustness_common import atomic_npz, sha256
+from scripts.real_eval.robustness_common import atomic_npz, digest, sha256
+from scripts.real_eval.semantic_cache import hash_array
 
 
 EXTRA_PREFIX = "extra__"
+MAX_BOXES_PER_CLASS = 16
 
 
 def validate_rgb(rgb):
@@ -29,6 +31,42 @@ def validate_rgb(rgb):
             or rgb.shape[2] != 3 or min(rgb.shape[:2]) < 1):
         raise ValueError("Semantic inference requires native uint8 H,W,3 RGB")
     return rgb
+
+
+def validate_proposals(batch, rgb, vocabulary):
+    """Only native, positive, class-bound LPOSS boxes can cross this boundary."""
+    if not isinstance(batch, dict) or set(batch) != {
+            "rgb_sha256", "lposs_sha256", "confidence", "boxes"}:
+        raise ValueError("Unexpected LPOSS proposal fields")
+    height, width = validate_rgb(rgb).shape[:2]
+    if batch["rgb_sha256"] != hash_array(rgb):
+        raise ValueError("Stale proposal RGB binding")
+    if (not isinstance(batch["lposs_sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", batch["lposs_sha256"])):
+        raise ValueError("Invalid LPOSS parent hash")
+    threshold = batch["confidence"]
+    if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
+        raise ValueError("Invalid refinement confidence")
+    if not isinstance(batch["boxes"], list):
+        raise ValueError("Expected a list of LPOSS proposals")
+    counts = [0] * len(vocabulary)
+    for box in batch["boxes"]:
+        if not isinstance(box, dict) or set(box) != {"channel", "name", "xyxy"}:
+            raise ValueError("Unexpected box fields")
+        channel = box["channel"]
+        if (type(channel) is not int or not 0 <= channel < len(counts)
+                or box["name"] != vocabulary[channel]["name"]):
+            raise ValueError("Box class differs from the frozen vocabulary")
+        counts[channel] += 1
+        if counts[channel] > MAX_BOXES_PER_CLASS:
+            raise ValueError("Too many LPOSS boxes for one class")
+        coords = box["xyxy"]
+        if (not isinstance(coords, list) or len(coords) != 4
+                or any(type(value) is not int for value in coords)):
+            raise ValueError("Expected four integer XYXY coordinates")
+        x0, y0, x1, y1 = coords
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError("Empty or out-of-bounds native box")
 
 
 def validate_prediction(result, shape):
@@ -103,7 +141,7 @@ def serve(requests, responses):
     segmenter, worker_environment, init_seconds = None, None, None
     try:
         for line in requests:
-            request_id, close = None, False
+            request_id, operation, close = None, None, False
             try:
                 request = json.loads(line)
                 if not isinstance(request, dict):
@@ -116,15 +154,20 @@ def serve(requests, responses):
                     if segmenter is not None:
                         raise ValueError("Worker already initialized; close before changing model")
                     started = time.perf_counter()
-                    segmenter = _make_segmenter(request["config"], request["vocabulary"])
+                    config, vocabulary = request["config"], request["vocabulary"]
+                    segmenter = _make_segmenter(config, vocabulary)
                     _synchronize()
                     init_seconds = time.perf_counter() - started
                     worker_environment = _environment()
                     payload = {"metadata": {**segmenter.metadata,
                                             "worker_environment": worker_environment,
                                             "init_seconds": init_seconds}}
-                elif operation == "predict":
-                    if set(request) != {"id", "operation", "input_path", "output_path"}:
+                elif operation in ("predict", "refine_boxes"):
+                    fields = {"id", "operation", "input_path", "output_path"}
+                    if operation == "refine_boxes":
+                        if set(request) != fields | {"proposals"}:
+                            raise ValueError("Unexpected refine_boxes fields")
+                    elif set(request) != fields:
                         raise ValueError("Predict accepts only RGB archive paths")
                     if segmenter is None:
                         raise ValueError("Worker is not initialized")
@@ -132,9 +175,17 @@ def serve(requests, responses):
                         if archive.files != ["rgb"]:
                             raise ValueError("Semantic input archive must contain only rgb")
                         rgb = validate_rgb(archive["rgb"].copy())
+                    if operation == "refine_boxes":
+                        if config.get("kind") != "sam3":
+                            raise ValueError("Only SAM3 accepts LPOSS boxes")
+                        batch = request["proposals"]
+                        validate_proposals(batch, rgb, vocabulary)
+                        if not callable(getattr(segmenter, "refine_boxes", None)):
+                            raise NotImplementedError("SAM3 worker lacks geometric prompt support")
                     _synchronize()
                     started = time.perf_counter()
-                    result = segmenter.predict(rgb)
+                    result = (segmenter.predict(rgb) if operation == "predict"
+                              else segmenter.refine_boxes(rgb, batch))
                     _synchronize()
                     elapsed = time.perf_counter() - started
                     validate_prediction(result, rgb.shape[:2])
@@ -145,11 +196,15 @@ def serve(requests, responses):
                     metadata = {**segmenter.metadata, **result.get("metadata", {}),
                                 "worker_environment": worker_environment,
                                 "init_seconds": init_seconds}
+                    if operation == "refine_boxes":
+                        metadata["proposals_sha256"] = digest(batch)
                     if "softmax_scale" in result:
                         metadata["softmax_scale"] = result["softmax_scale"]
                     payload = {"class_names": result["class_names"],
                                "score_kind": result["score_kind"], "metadata": metadata,
                                "elapsed_seconds": elapsed}
+                    # Free potentially large text-instance arrays before the next box batch.
+                    del arrays, result, rgb
                 elif operation == "close":
                     if set(request) != {"id", "operation"}:
                         raise ValueError("Unexpected close fields")
@@ -163,8 +218,11 @@ def serve(requests, responses):
                                      default=_json_value, allow_nan=False)
             except Exception as error:
                 traceback.print_exc(file=sys.stderr)
-                encoded = json.dumps({"id": request_id, "ok": False,
-                                      "error": f"{type(error).__name__}: {error}"})
+                reason = f"{type(error).__name__}: {error}"
+                if operation == "refine_boxes" and isinstance(error, NotImplementedError):
+                    encoded = json.dumps({"id": request_id, "ok": True, "blocked": reason})
+                else:
+                    encoded = json.dumps({"id": request_id, "ok": False, "error": reason})
             responses.write(encoded + "\n")
             responses.flush()
             if close:
