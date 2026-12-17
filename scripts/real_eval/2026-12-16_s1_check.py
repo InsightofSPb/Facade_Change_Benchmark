@@ -658,7 +658,7 @@ def _project_head(rows, categories):
     return head
 
 
-def _compare_preflight(config, categories, variants, vocabulary_key):
+def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
     checks = {}
     for plan, name, kind in COMPARISON:
         check = dict(plan=plan, kind=kind, status='unavailable')
@@ -673,17 +673,30 @@ def _compare_preflight(config, categories, variants, vocabulary_key):
             spec = dict(spec, variants=[variant])
             spec.setdefault('device', config.get('device', 'cpu' if kind == DINO else 'cuda:0'))
             if kind == DINO:
-                spec.setdefault('confidence', .5)
+                if spec.get('confidence', .5) != .5:
+                    raise ValueError('S1.0 requires dino_semantic.confidence=0.5. '
+                                     'Remove the override or set it to 0.5')
+                declared = spec.get('current_manifest')
+                manifest_sha = dataset['sha256']['manifest']
+                if declared is not None and sha256(Path(declared).expanduser()) != manifest_sha:
+                    raise ValueError('current_manifest SHA-256 differs from the selected dataset')
+                spec.update(confidence=.5, current_manifest=dataset['paths']['manifest'])
             check.update(_inspect(spec, kind, config, variants, vocabulary_key,
                                   resolve=_resolve_worker))
             if check['status'] != 'resources_checked':
                 continue
             if kind == DINO:
+                checked = check['preflight']
+                if checked['files']['current_manifest']['sha256'] != manifest_sha:
+                    raise ValueError('current_manifest changed since frame selection')
                 origin = check['origin']
                 for key, expected in DINO_PROCESSING.items():
                     if origin['model'].get(key) != expected:
                         raise ValueError(f'Unverified training preprocessing: {key}')
                 rows, vocabulary = origin['categories'], []
+                # Without this the scorer infers the full ontology from current_manifest.
+                checked['config']['expected_categories'] = [
+                    dict(id=row['id'], name=row['name']) for row in rows]
                 rule = 'independent sigmoid >= confidence'
                 spatial = dict(protocol=origin['spatial_protocol'], crop_size=origin['crop_size'],
                                crop_stride=origin['crop_stride'])
@@ -724,6 +737,9 @@ def _native_prediction(pool, check, rgb, run):
     if native['class_names'] != names or metadata.get('class_names', names) != names:
         raise ValueError('Native class order differs from the declared head or vocabulary')
     if check['kind'] == DINO:
+        audit = metadata.get('checkpoint_origin_audit', {})
+        if audit.get('current_manifest') != checked['files']['current_manifest']:
+            raise ValueError('DINO audit current_manifest differs from the selected dataset')
         origin = check['origin']
         for field in ('categories', 'category_to_channel', 'crop_size', 'crop_stride'):
             if metadata[field] != origin[field]:
@@ -770,7 +786,8 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
     config = run['config']
     frame = _selected_frame(config['selection'], cache, run)
     known = frame['valid']
-    checks = _compare_preflight(config, run['categories'], variants, vocabulary_key)
+    checks = _compare_preflight(config, run['categories'], run['dataset_provenance'],
+                                variants, vocabulary_key)
     blocked = {name: c['reason'] for name, c in checks.items()
                if c['status'] != 'resources_checked'}
     atomic_json(out / 'preflight.json', dict(segmenters=checks, blocked=blocked))

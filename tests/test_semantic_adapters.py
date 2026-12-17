@@ -835,6 +835,20 @@ class FrameComparisonTests(unittest.TestCase):
                            change_methods=dict(semantic_dino={}), prepared='never-open')
         self.calls = []
 
+    def bind_training_image(self, **identity):
+        image = read_json(self.root / 'manifest.json')['images'][0]
+        folder = self.root / 'training'
+        train = folder / 'manifest.json'
+        atomic_json(train, dict(images=[dict(image, image_id=88, split='train', **identity)]))
+        record = read_json(folder / 'run.json')
+        recipe = record['config']
+        recipe['training_image_ids'] = [88]
+        recipe['dataset_provenance']['paths']['manifest'] = str(train)
+        recipe['dataset_provenance']['sha256']['manifest'] = sha256(train)
+        atomic_json(folder / 'config.json', recipe)
+        record['artifact_sha256']['config.json'] = sha256(folder / 'config.json')
+        atomic_json(folder / 'run.json', record)
+
     def predict(self, pool, config, vocabulary, rgb):
         kind = config['kind']
         self.calls.append((kind, vocabulary, hash_array(rgb)))
@@ -843,7 +857,14 @@ class FrameComparisonTests(unittest.TestCase):
         ones = np.ones_like(hit)
         extras = {}
         if kind == 'dino_semantic':
+            scorer = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
             training = read_json(self.root / 'training/config.json')
+            current = config.get('current_manifest')
+            expected = config.get('expected_categories')
+            if current and expected is None:
+                expected = read_json(current).get('categories')
+            scorer._category_mapping(training, expected)
+            metadata['checkpoint_origin_audit'] = scorer._training_origin(training, current)
             metadata.update(categories=training['categories'], crop_size=config['crop_size'],
                             crop_stride=config['crop_stride'],
                             category_to_channel=training['category_to_channel'])
@@ -891,6 +912,130 @@ class FrameComparisonTests(unittest.TestCase):
             self.assertEqual(sha256(out / path), checksum)
         return run, release.call_count
 
+    def assert_dino_blocked(self, name, reason):
+        run, calls = self.compare(name, code=2)
+        self.assertEqual((run['status'], run['records'], calls), ('incomplete', 2, 2))
+        self.assertFalse(run['comparison_complete'])
+        self.assertIn(reason, run['reason']['dino_semantic'])
+        self.assertEqual([c[0] for c in self.calls], ['stock_lposs', 'sam3'])
+
+    @staticmethod
+    def checkpoint_audit(out, unit):
+        record = read_json(out / 'cache/records' / (unit['cache_key'] + '.json'))
+        return record['metadata']['method_metadata']['checkpoint_origin_audit']
+
+    def test_checkpoint_audit_uses_selected_manifest(self):
+        self.bind_training_image()
+        selected = self.root / 'manifest.json'
+        duplicate = self.root / 'copy.json'
+        duplicate.write_bytes(selected.read_bytes())
+        dino = self.config['segmenters']['dino_semantic']
+        for name, path in [('omitted', None), ('matching', selected), ('copy', duplicate)]:
+            with self.subTest(name=name):
+                if path:
+                    dino['current_manifest'] = str(path)
+                run, _ = self.compare(name)
+                out = self.root / name
+                check = read_json(out / 'preflight.json')['segmenters']['dino_semantic']
+                worker = check['preflight']
+                self.assertEqual(worker['config'].get('current_manifest'), str(selected))
+                unit = read_json(out / 'units' / (run['units'][0] + '.json'))
+                audit = self.checkpoint_audit(out, unit)
+                self.assertEqual(audit['current_manifest'], worker['files']['current_manifest'])
+                self.assertEqual(audit['current_manifest']['sha256'],
+                                 run['dataset_provenance']['sha256']['manifest'])
+                self.assertTrue(audit['known_checkpoint_train_holdout_overlap'])
+                self.assertFalse(audit['checkpoint_train_holdout_identity_disjointness_verified'])
+                match = dict(image_id=2, building_id='a',
+                             matched_on=['building_id', 'view_id', 'sha256'])
+                self.assertEqual(audit['train_overlap_by_current_split']['val'], [match])
+                self.assertTrue(audit['warnings'])
+
+    def test_disjoint_training_with_subset_head(self):
+        self.bind_training_image(building_id='b', view_id='other', sha256='c' * 64)
+        manifest = self.root / 'manifest.json'
+        atomic_json(manifest, dict(read_json(manifest), categories=self.coco['categories']))
+        run, _ = self.compare('disjoint')
+        unit = read_json(self.root / 'disjoint/units' / (run['units'][0] + '.json'))
+        audit = self.checkpoint_audit(self.root / 'disjoint', unit)
+        self.assertTrue(audit['checkpoint_train_holdout_identity_disjointness_verified'])
+        self.assertFalse(audit['known_checkpoint_train_holdout_overlap'])
+        self.assertEqual(unit['metrics'][2]['status'], 'unsupported_class')
+
+    def test_train_match_is_a_valid_diagnostic(self):
+        self.write_split('train')
+        self.bind_training_image()
+        run, _ = self.compare('train', split='train')
+        unit = read_json(self.root / 'train/units' / (run['units'][0] + '.json'))
+        audit = self.checkpoint_audit(self.root / 'train', unit)
+        matches = audit['train_overlap_by_current_split']['train']
+        self.assertEqual([row['image_id'] for row in matches], [2])
+        self.assertFalse(audit['known_checkpoint_train_holdout_overlap'])
+
+    def test_stale_current_manifest_blocks_only_dino(self):
+        self.bind_training_image()
+        stale = self.root / 'stale.json'
+        atomic_json(stale, dict(images=[dict(image_id=99, split='val', building_id='b',
+                                             view_id='other', sha256='c' * 64)]))
+        self.config['segmenters']['dino_semantic']['current_manifest'] = str(stale)
+        self.assert_dino_blocked('stale', 'current_manifest')
+
+    def test_manifest_change_after_selection_blocks_only_dino(self):
+        self.bind_training_image()
+        preflight = s1.remote.preflight_remote
+
+        def replace_manifest(options):
+            if options['kind'] == 'dino_semantic':
+                atomic_json(self.root / 'manifest.json', dict(images=[dict(image_id=99)]))
+            return preflight(options)
+
+        with patch.object(s1.remote, 'preflight_remote', replace_manifest):
+            self.assert_dino_blocked('changed', 'current_manifest')
+
+    def test_mismatched_worker_audit_is_not_published(self):
+        self.bind_training_image()
+
+        def changed_during_activation(pool, config, vocabulary, rgb):
+            result = self.predict(pool, config, vocabulary, rgb)
+            if config['kind'] == 'dino_semantic':
+                # The worker hashed the right file, then the scorer saw different bytes.
+                current = self.root / 'manifest.json'
+                changed = dict(image_id=99, split='val', building_id='b')
+                atomic_json(current, dict(images=[changed]))
+                scorer = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
+                training = read_json(self.root / 'training/config.json')
+                result['metadata']['checkpoint_origin_audit'] = scorer._training_origin(
+                    training, current)
+            return result
+
+        run, _ = self.compare('drift', code=1, predict=changed_during_activation)
+        self.assertEqual((run['status'], run['records']), ('incomplete', 2))
+        self.assertIn('current_manifest', run['reason']['dino_semantic'])
+
+    def test_frozen_confidence_and_generic_inventory(self):
+        def constant(pool, config, vocabulary, rgb):
+            result = self.predict(pool, config, vocabulary, rgb)
+            if config['kind'] == 'dino_semantic':
+                result['scores'][0].fill(.30)
+            return result
+
+        for name in ('lposs_stock', 'sam3'):
+            self.config['segmenters'][name]['variants'] = ['domain']
+        for name, value in [('omitted', .25), ('explicit', .5)]:
+            if name == 'explicit':
+                self.config['segmenters']['dino_semantic']['confidence'] = .5
+            inventory = s1.inventory(self.config, routes.variants, routes.vocabulary_key)
+            self.assertFalse(inventory['blocked'])
+            self.assertEqual(inventory['segmenters']['dino_semantic']['confidence'], value)
+            run, _ = self.compare(name, predict=constant)
+            unit = read_json(self.root / name / 'units' / (run['units'][0] + '.json'))
+            self.assertEqual(unit['confidence'], .5)
+            self.assertEqual([unit['metrics'][1][k] for k in ('tp', 'fp', 'fn')], [0, 0, 2])
+
+    def test_conflicting_confidence_blocks_only_dino(self):
+        self.config['segmenters']['dino_semantic']['confidence'] = .25
+        self.assert_dino_blocked('override', 'confidence=0.5')
+
     def test_native_comparison_and_counterfactual_labels(self):
         run, released = self.compare('first')
         self.assertEqual((run['status'], run['records'], released), ('completed', 3, 3))
@@ -915,6 +1060,10 @@ class FrameComparisonTests(unittest.TestCase):
         self.assertTrue(source['valid'][2, 1])  # black defect
         self.assertFalse(source['valid'][:, 6].any())  # unknown
         units = [read_json(first / 'units' / (key + '.json')) for key in run['units']]
+        audit = self.checkpoint_audit(first, units[0])
+        self.assertFalse(audit['training_manifest_verified'])
+        self.assertFalse(audit['checkpoint_train_holdout_identity_disjointness_verified'])
+        self.assertTrue(audit['warnings'])
         dino, stock, sam = [arrays(u['cache_key']) for u in units]
         self.assertEqual(dino['predictions'].shape, (2, 4, 7))
         self.assertTrue(dino['predictions'][:, 1, 3].all())

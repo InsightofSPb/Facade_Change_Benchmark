@@ -42,9 +42,21 @@ python -s -B -m scripts.real_eval.semantic_routes s1-check --synthetic --out run
 
 | План и ключ в segmenters | Обязательные ресурсы и сверка SHA-256 | Решение на исходной сетке |
 |---|---|---|
-| S1.0 · `dino_semantic` | `kind=dino_semantic`, `variants=["fixed"]`. Именно `training_run` из объявления замороженной головы. По `run.json` сверяются `config.json`, `summary.json`, `best.pth`, backbone из `config.checkpoint`, дерево Python DINOv2, обработка и ID каналов. | ViT-S/14, четыре последние карты, BN и свёртка 1×1. Независимый sigmoid, по умолчанию порог 0,5. Край кропа дополняется, за каждую точку отвечает один кроп по середине перекрытия. |
+| S1.0 · `dino_semantic` | `kind=dino_semantic`, `variants=["fixed"]`. Именно `training_run` из объявления замороженной головы. По `run.json` сверяются `config.json`, `summary.json`, `best.pth`, backbone из `config.checkpoint`, дерево Python DINOv2, обработка и ID каналов. | ViT-S/14, четыре последние карты, BN и свёртка 1×1. Независимый sigmoid с фиксированным порогом 0,50. Край кропа дополняется, за каждую точку отвечает один кроп по середине перекрытия. |
 | S1.5 · `lposs_stock` | `kind=stock_lposs`, локальные `source_root`, `model_config`, `clip_checkpoint`, `dino_source_root` с `hubconf.py`, `dino_checkpoint`. Проверьте оба веса, YAML и оба дерева исходников. | Весь RGB. Некалиброванный softmax по словарю с записанным `softmax_scale`. Только победитель при score ≥ порогу. |
 | S1.7 · `sam3` | `kind=sam3`, локальные `checkpoint`, пакет SAM3 и словарь токенизатора `bpe_path`. Сверьте веса, BPE и код пакета. Для отдельного checkout задайте `source_root` и явный путь BPE. | Весь RGB, независимые текстовые запросы. Максимум произведения уверенности экземпляра и вероятности маски. Score должен быть положительным и ≥ порогу. Без детекций маска поддерживаемого класса пуста. |
+
+В `segmenters.dino_semantic` явно задайте `"confidence": 0.5`. Тогда
+`s1-check --preflight` и `s1-compare` покажут 0,50. Без этого поля общая
+опись S1-001 показывает `semantic.confidence` (по умолчанию 0,25), а
+`s1-compare` применяет 0,50 из рецепта головы. Любое другое явное значение
+у DINO блокирует S1.0 до предсказания. Пороги текстовых методов сохраняются.
+
+Поле `segmenters.dino_semantic.current_manifest` можно опустить. Для аудита
+TRAIN из checkpoint команда `s1-compare` передаёт worker путь к манифесту
+выбранного `--dataset`. Явный путь допустим при совпадении SHA-256, включая
+побайтовую копию. Расхождение блокирует только DINO. При успешных LPOSS и
+SAM3 останутся две записи, код 2, `incomplete` и `comparison_complete=false`.
 
 Укажите `crop_size` и `crop_stride` головы по индексу обучения.
 При наличии `dataset.json` обучения команда восстанавливает геометрию по
@@ -108,6 +120,14 @@ warp, GT или указаний на целевые области. Для го
   `covered[H,W]` и массивы `extra__*`, включая исходные экземпляры SAM3.
   Список `head` связывает канал с ID, точным именем и битом prepared.
   Порядок выхода сверяется с головой или фиксированным словарём.
+- Для DINO сверьте `dataset_provenance.paths.manifest` и
+  `dataset_provenance.sha256.manifest` в `run.json` с
+  `segmenters.dino_semantic.preflight.files.current_manifest` в `preflight.json`.
+  Аудит worker лежит в `cache/records/<cache_key>.json` по пути
+  `metadata.method_metadata.checkpoint_origin_audit`. Проверьте `current_manifest`,
+  `train_overlap_by_current_split` и `warnings`. Совпадение TRAIN с VAL допускает
+  диагностику, но исключает вывод о независимости. При неизвестном происхождении
+  TRAIN независимость также не подтверждена. Совпадение внутри TRAIN допустимо.
 - `metrics.json` и `per_unit.csv` содержат поклассовые TP, FP, FN, F1 и IoU.
   Сравнивайте строки `comparable=true` на пересечении `common_class_ids`
   успешно выполненных методов. У `unsupported_class` метрики пусты.
