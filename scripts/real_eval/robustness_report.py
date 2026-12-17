@@ -420,7 +420,11 @@ def final_layer_parity(scores, reference, support, tolerance):
     """Compare on common finite pixels and require both maps to cover all of G."""
     actual = np.isfinite(scores)
     expected = np.isfinite(reference)
-    shared = support & actual & expected
+    if actual.shape == expected.shape == support.shape:
+        shared = support & actual & expected
+    else:
+        # There is no common native grid. Still emit the failed parity diagnostic.
+        shared = np.zeros_like(support)
     error = float(np.max(np.abs(scores[shared] - reference[shared]))) if shared.any() else None
     passed = (np.array_equal(actual, support) and np.array_equal(expected, support)
               and error is not None and error <= tolerance)
