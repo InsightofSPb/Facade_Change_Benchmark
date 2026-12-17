@@ -21,6 +21,7 @@ A, B, C = runner.CONDITIONS
 controls = runner.controls
 PLUS, ORACLE = controls.PLUS, controls.ORACLE
 D = runner.policy.D
+E = runner.template.E
 YES, NO, UNKNOWN, NA = "yes", "no", "unknown", "not_applicable"
 STEPS = ("allowed", "proposed", "accepted", "started", "delivered")
 CELLS = ("both_correct", "first_only", "second_only", "both_wrong")
@@ -481,6 +482,7 @@ def checked_quality(run, frozen, report_path):
     report, config = private_document(report_path, "www_metrics", "www_offline_metrics", run)
     require(report.get("diagnostic") == contract.get("diagnostic"), "different_diagnostic_policy")
     require(report.get(D) == contract.get(D), "different_search_policy")
+    require(report.get(E) == contract.get(E), "different_evidence_template")
     scored = unique(report["cases"], lambda r: (r["question_id"], r["condition"]), "score_case")
     expected = {(q, c) for q in run.questions for c in contract["conditions"]}
     require(not set(scored) - expected, "different_score_cohort_or_conditions")
@@ -557,31 +559,13 @@ def contrasts(rows, contract, protocol):
     return totals, pairs
 
 
-def request_blocks(messages):
-    metadata, images = {}, {}
-    for message in messages:
-        if message["role"] != "user":
-            continue
-        for block in message["content"]:
-            if block["type"] == "image" and block.get("evidence_id"):
-                images[block["evidence_id"]] = block["path"]
-            elif block["type"] == "text":
-                try:
-                    value = json.loads(block["text"])
-                except ValueError:
-                    continue
-                if isinstance(value, dict) and value.get("evidence_id"):
-                    metadata[value["evidence_id"]] = value
-    return metadata, images
-
-
-def qwen_action(call, reply, control, condition):
+def qwen_action(response, reply, control, condition):
     """A present-day transport parse can locate a proposal, never a historical dispatch."""
     choice = condition == C and control.get("stage") == "choose_action"
     allowed = control.get("allowed_action")
     saved = (reply or {}).get("normalized_action")
     error = (reply or {}).get("validation_error")
-    raw = call["response"].get("text")
+    raw = response.get("text")
     parsed = current = None
     if isinstance(raw, str):
         try:
@@ -617,7 +601,7 @@ def qwen_action(call, reply, control, condition):
             "source_call_sha256": (reply or {}).get("source_call_sha256")}
 
 
-def model_calls(run, q, mode, folder, ledger, messages, final, reused):
+def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure):
     """Join by source bytes, checking both the Qwen ordinal and the mixed-role call index."""
     key = {"question_id": q["question_id"], "condition": mode}
     entries = unique(ledger.get("calls", []), lambda e: Path(e["artifact"]).name, "cost_call")
@@ -650,38 +634,39 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
         entry = entries.get(name, {})
         if name.endswith("-qwen.json"):
             number += 1
+        pending = D in run.contract and entry.get("pending")
+        path = folder / "calls" / name
         if name not in paths:
             run.issues.append({**key, "reason": "missing_call", "call_index": index})
-            if D in run.contract and entry.get("pending"):
-                require(entry["role"] == "jina" and name.endswith("-jina.json"),
-                        "call_role_mismatch")
-                rows.append({**key, "call_index": index, "role": "jina", "reused": reused,
-                             "status": UNKNOWN, "pending": True})
-                embedded.append((index, None))
-            continue
-        path = paths[name]
-        call = run.read(path, entry.get("sha256"))
-        role, response, request = call["role"], call["response"], call["request"]
+            if not pending:
+                continue
+            role, request, response = entry["role"], entry["request"], {}
+        else:
+            call = run.read(path, entry.get("sha256"))
+            role, response, request = call["role"], call["response"], call["request"]
         require(role in {"qwen", "jina"} and name.endswith("-" + role + ".json")
                 and entry.get("role", role) == role, "call_role_mismatch")
-        if D in run.contract and entry.get("pending"):
-            require(role == "jina" and entry["request"] == request, "pending_request_mismatch")
+        if pending:
+            require((role == "jina" or E in run.contract) and entry["request"] == request,
+                    "pending_request_mismatch")
         elif entry:
             require(entry["usage"] == response.get("usage", {}), "call_usage_mismatch")
         row = {**key, "call_index": index, "role": role, "reused": reused,
-               "call_sha256": run.fingerprints.files[str(path.resolve())],
-               "status": response.get("status"), "cache_hit": response.get("cache_hit"),
+               "call_sha256": run.fingerprints.files.get(str(path.resolve())),
+               "status": response.get("status", UNKNOWN), "cache_hit": response.get("cache_hit"),
                "retries": response.get("usage", {}).get("retries"),
                "attempts": [a.get("status") for a in response.get("usage", {}).get("attempts", [])]}
+        if name not in paths:
+            row["pending"] = True
         if role == "jina":
             rows.append(row)
-            embedded.append((index, digest(fields(call, "request", "response"))))
+            embedded.append((index, digest(fields(call, "request", "response")) if name in paths else None))
             continue
         geometry = request.get("geometry", {})
         if runner.comparison(run.contract):
             relative = path.relative_to(run.root).as_posix()
             recorded = run.record.get("artifact_sha256", {}).get(relative)
-            if not (recorded or entry.get("sha256") or name in replies):
+            if not (recorded or entry.get("sha256") or name in replies or pending):
                 run.issues.append({**key, "reason": "unbound_request", "call_index": index})
                 continue
             require("www_contract_sha256" in geometry, "missing_request_contract")
@@ -690,6 +675,8 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
                     and geometry["question_id"] == q["question_id"] and geometry["frame"] == q["frame"],
                     "request_contract_mismatch")
         blocks = request["messages"]
+        if mode == E:
+            runner.template.verify_request(q, run.prepared[q["question_id"]], exposure, blocks)
         initial = json.loads(blocks[1]["content"][0]["text"])
         for k in ("question_id", "question", "task", "task_dates", "building_id", "view_id",
                   "region_id", "knowledge_cutoff", "task_mode"):
@@ -725,12 +712,12 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused):
         elif response.get("status") == "ok":
             run.issues.append({**key, "reason": "missing_reply", "call_index": index})
         row.update(qwen_number=ordinal or (number if entries else None),
-                   **qwen_action(call, reply, control, mode))
+                   **qwen_action(response, reply, control, mode))
         if run.fragment and (not reply or "www_contract_sha256" not in geometry):
             run.issues.append({**key, "reason": "unbound_fragment_call", "call_index": index})
             continue
         rows.append(row)
-        metadata, images = request_blocks(blocks)
+        metadata, images = runner.template.request_blocks(blocks)
         if selected:
             local = {o["observation_id"] for o in q["observations"]}
             require(set(images) & local == set(selected), "unplanned_local_photo")
@@ -774,7 +761,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
             run.issues.append({**key, "reason": "missing_retrieval_log"})
     if mode in (A, ORACLE):
         require(not count and not logged and not embedded, "unexpected_search_without_retrieval")
-    if mode in (B, PLUS, D) and runner.comparison(run.contract):
+    if mode in (B, PLUS, D, E) and runner.comparison(run.contract):
         require((not count or count == 1) and set(logged) <= {1}, "unexpected_fixed_round_count")
     rounds, candidates = [], []
     for number, tool in sorted(logged.items()):
@@ -808,7 +795,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
                         "different_fixed_query_image")
             protocol = run.contract["protocol"]
             require(limit == protocol["max_archive_records"], "different_fixed_limit")
-            if mode in (PLUS, D):
+            if mode in (PLUS, D, E):
                 question = run.questions[key["question_id"]]
                 expected = controls.query_policy(question, protocol["max_query_chars"])
                 require(expected["query"] == args["query"], "policy_query_mismatch")
@@ -818,7 +805,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
                     require(text["texts"] == [args["query"]]
                             and image["image_paths"] == [local[args["observation_id"]]],
                             "different_search_inputs")
-            if mode in (PLUS, D) and result:
+            if mode in (PLUS, D, E) and result:
                 raw = result["base_ranking"]
                 base = by_evidence(raw)
                 base_rank = {name: i for i, name in enumerate(base, 1)}
@@ -837,13 +824,15 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
             require(list(matches) == list(ranked)[:limit], "ranking_cutoff_mismatch")
         status = "error" if tool.get("error") else result.get("status", tool.get("status"))
         rounds.append({**key, "round": number, "reused": reused,
-                       "initiator": "code" if mode in (B, PLUS, D) else "agent",
+                       "initiator": "code" if mode in (B, PLUS, D, E) else "agent",
                        "action_call_index": source, "jina_call_indices": indices, "limit": limit,
                        "status": status, "reason": tool.get("error") or result.get("reason"),
                        "delivered": state(bool(matches) if "matches" in result or status == "error" else None),
                        "returned_ids": list(matches)})
         if D in run.contract and status == UNKNOWN:
             rounds[-1]["returned_ids"] = None
+        if E in run.contract and status == "error":
+            rounds[-1].update(returned_ids=None, delivered=UNKNOWN)
         if runner.comparison(run.contract):
             rounds[-1].update(query=args["query"], query_image_id=args["observation_id"],
                               policy=result.get("policy"))
@@ -858,7 +847,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
                                "ranked": state(name in ranked if "ranking" in result or name in excluded else None),
                                "returned": state(name in matches if "matches" in result else None),
                                "reason": reason, "score": ranked.get(name, {}).get("score")})
-            if mode in (PLUS, D):
+            if mode in (PLUS, D, E):
                 candidates[-1].update(base_rank=base_rank.get(name),
                                       policy_exclusion=policy_excluded.get(name, {}).get("reason"),
                                       score=base.get(name, {}).get("score"))
@@ -922,6 +911,9 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
         verified = bool(path and image_hash and Path(path).is_file())
         if verified:
             check_file(path, image_hash, run.fingerprints, "evidence_image_hash_mismatch")
+            if E in run.contract and original:
+                assets = runner.archive.image_assets(original)
+                require(assets and image_hash == assets[0]["sha256"], "different_display_asset")
         omitted = record.get("omitted_image_assets")
         omission = "archive_image_limit" if omitted and not path and limit == shown else None
         support = YES if name in known else UNKNOWN
@@ -955,8 +947,7 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
             if source and not is_local and excerpt is not None:
                 prefix, _ = runner.archive.source_excerpt(source, len(excerpt))
                 require(excerpt == prefix, "requested_excerpt_mismatch")
-                header = "\n".join(source[k] for k in ("title", "publisher") if source.get(k))
-                body = bool(excerpt[len(header):].strip())
+                body = runner.template.has_passage(source, excerpt)
             yield {**base, "origin": origin or meta.get("origin"), "call_index": index,
                    "request_ok": state(ok) if index is not None else UNKNOWN,
                    "metadata": state(name in metadata) if ok else UNKNOWN,
@@ -1109,7 +1100,7 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
     mode, qid = case["condition"], q["question_id"]
     decision = exposure.get("search_decision")
     if decision is not None:
-        expected = runner.policy.checked_choice(run.contract, mode, q, run.prepared[qid])
+        expected = runner.search_choice(run.contract, mode, q, run.prepared[qid])
         require(decision == expected, "different_search_decision")
         if expected["action"] != "search" or expected["budget_blocked"]:
             require(not rounds and not any(c["role"] == "jina" for c in calls)
@@ -1144,6 +1135,98 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
         case["hit_at_k"] = NA
     if outcome in ("error", UNKNOWN):
         case["verified_delivery"] = UNKNOWN
+
+
+def template_trace(case, exposure, calls, requests, evidence, prepared, rounds):
+    """Replay only public decisions and measured calls. Missing delivery is not a negative."""
+    key = fields(case, "question_id", "condition", "reused")
+    mode = case["condition"]
+    decision = case["search_decision"]
+    check = exposure.get("evidence_check")
+    selected = prepared.get("selected_observations")
+    records = exposure.get("evidence", {})
+    planned = list(records) if records else None
+    steps = []
+
+    def step(node, inputs, action, result, ids, reason, indices=(), *, complete=True):
+        steps.append({**key, "node": node, "predicate": runner.template.NODES[node],
+                      "input_ids": inputs, "action": action, "result": result, "evidence_ids": ids,
+                      "reason": reason, "call_indices": list(indices), "complete": complete})
+
+    def delivered(field):
+        if not any(ok for _, _, ok in requests.values()):
+            return None
+        rows = [r for r in evidence if r["request_ok"] == YES]
+        if any(r[field] == UNKNOWN and r["record_sent"] == YES for r in rows):
+            return None
+        return sorted({r["evidence_id"] for r in rows if r[field] == YES})
+
+    attempted = sorted({name for meta, images, _ in requests.values() for name in set(meta) | set(images)})
+    executed = delivered("record_sent")
+    pixels, passages = delivered("image"), delivered("document_text")
+    titles = delivered("photo_title")
+    content = None if pixels is None or passages is None else sorted(set(pixels + passages))
+    case.update(planned_ids=planned, attempted_ids=attempted if requests or case["calls_complete"] else None,
+                executed_ids=executed, delivered_image_ids=pixels, delivered_passage_ids=passages,
+                delivered_title_ids=titles, cited_ids=case["citations"], evidence_check=check,
+                final_action=UNKNOWN, steps=steps)
+    # Legacy delivered counts matched tool records. D/E can verify archive payloads too.
+    case["matched"] = case["delivered"]
+    for search in rounds:
+        search["matched"] = search["delivered"]
+        returned = search["returned_ids"]
+        payload = None if returned is None or content is None else sorted(set(returned) & set(content))
+        search["delivered_ids"] = payload
+        search["delivered"] = case["delivered"] = state(payload)
+    route = decision["action"] if decision else UNKNOWN
+    step("route", selected, "apply_d", route, selected, decision["reason"] if decision else UNKNOWN,
+         complete=bool(decision))
+    if decision and decision["intent"] == "search":
+        outcome = case["search_outcome"]
+        reason = case.get("search_block_reason") or outcome
+        step("search", selected[-1:] if selected else None, route, outcome, case["returned_ids"],
+             reason, [r["call_index"] for r in calls if r["role"] == "jina"],
+             complete=outcome in ("ok", "no_matches", "budget_blocked"))
+        if outcome in (UNKNOWN, "error") or reason == "time_budget_exhausted":
+            return
+    if not decision:
+        return
+    step("context", (selected or []) + (case["returned_ids"] or []), "select_blocks",
+         "selected" if planned else UNKNOWN, planned, "check" if mode == E else "generate",
+         complete=bool(planned))
+    if mode == E:
+        step("check", planned, check["requirement"] if check else UNKNOWN,
+             check["action"] if check else UNKNOWN, check["usable_ids"] if check else None,
+             check["reason"] if check else UNKNOWN, complete=bool(check))
+        if not check:
+            return
+        case["final_action"] = check["action"]
+    else:
+        case["final_action"] = "abstain_only" if route == "abstain" else "allow_answer"
+    qwen = [r for r in calls if r["role"] == "qwen"]
+    indices = [r["call_index"] for r in qwen]
+    confirmed = [i for i, (_, _, ok) in requests.items() if ok]
+    result = qwen[-1]["status"] if qwen else UNKNOWN
+    step("generate", planned, case["final_action"], result, case["attempted_ids"],
+         "verify_request" if confirmed else case["error"] or result, indices, complete=result == "ok")
+    if not indices:
+        return
+    step("delivery", attempted, "verify_blocks", "verified" if content is not None else UNKNOWN,
+         content, "validate_reply" if confirmed else result, indices, complete=content is not None)
+    if confirmed:
+        valid = case["status"] in ("completed", "abstained")
+        step("validate", executed, "validate_answer", case["answer_decision"] or case["status"],
+             case["citations"], case["error"] or case["status"], confirmed, complete=valid)
+
+
+def branch_counts(rows):
+    counts = {}
+    for action in sorted({r["final_action"] for r in rows}):
+        subset = [r for r in rows if r["final_action"] == action]
+        counts[action] = {"questions": len(subset)}
+        for field in ("required_steps", "completed_steps"):
+            counts[action][field] = dict(Counter(node for r in subset for node in r[field]))
+    return counts
 
 
 def policy_summary(rows, scored):
@@ -1208,7 +1291,7 @@ def trace_case(run, q, mode, label, available):
     for issue in measured["issues"]:
         run.issues.append({**key, "reason": "cost_issue", "detail": issue})
     calls, requests, actions, embedded = model_calls(
-        run, q, mode, folder, ledger, messages, final, reused)
+        run, q, mode, folder, ledger, messages, final, reused, exposure)
     rounds, hits, count = search_rounds(
         run, key, folder, exposure, ledger, actions, embedded, reused, measured)
     for hit in hits:
@@ -1240,7 +1323,8 @@ def trace_case(run, q, mode, label, available):
                                   citations, support_label, available))
     qwen = [c for c in calls if c["role"] == "qwen"]
     unavailable = saved.get("control_unavailable")
-    complete = bool(qwen) and len(qwen) == ledger.get("qwen_requests")
+    complete = (bool(qwen) and len(qwen) == ledger.get("qwen_requests")
+                and not any(c.get("pending") for c in qwen))
     if unavailable:
         require(mode == ORACLE and status == "missing" and not calls
                 and ledger.get("qwen_requests") == 0, "invalid_unavailable_control")
@@ -1270,7 +1354,7 @@ def trace_case(run, q, mode, label, available):
             "calls_complete": complete, "search_configured": NA if mode in (A, ORACLE) else state(
                 bool(run.contract.get("archive_index_sha256"))),
             "search_policy": {A: NA, B: "before_generation", C: "model_choice",
-                              PLUS: "fixed_public_policy", ORACLE: "provided_source", D: "code"}[mode],
+                              PLUS: "fixed_public_policy", ORACLE: "provided_source", D: "code", E: "code"}[mode],
             **stages, "new_searches": 0 if reused else count if count is not None else len(rounds) or None,
             "original_searches": count if reused else None, "retrieval_logs": len(rounds),
             "resumed_from": saved.get("resumed_from") or costs.get("resumed_from"),
@@ -1287,6 +1371,10 @@ def trace_case(run, q, mode, label, available):
         case["archive_text_presentation"] = archive_stage("document_text")
         case["archive_title_presentation"] = archive_stage("photo_title")
         policy_trace(run, case, q, exposure, rounds, calls, saved)
+    if E in run.contract:
+        template_trace(case, exposure, calls, requests, evidence, run.prepared[qid], rounds)
+        case["required_steps"] = [s["node"] for s in case["steps"]]
+        case["completed_steps"] = [s["node"] for s in case["steps"] if s["complete"]]
     return case, calls, rounds, hits, evidence
 
 
@@ -1419,6 +1507,8 @@ def analyze(run, plan_path, report_path, launch, tables):
                     row.update(presentation=UNKNOWN, archive_presentation=UNKNOWN,
                                archive_image_presentation=UNKNOWN)
                     continue
+                if E in contract:
+                    tables["steps"].extend(case.pop("steps"))
                 traces.append(case)
                 row.update({k: v for k, v in case.items() if k not in ("costs", "status")})
                 tables["costs"].append({**key, **case["costs"]})
@@ -1438,12 +1528,15 @@ def analyze(run, plan_path, report_path, launch, tables):
                 for mode in modes:
                     subset = [r for r in traces if r["condition"] == mode]
                     summaries[mode] = policy_summary(subset, scored)
+                    if E in contract:
+                        summaries[mode]["branches"] = branch_counts(subset)
                     summaries[mode]["by_task"] = {
                         task: policy_summary([r for r in subset if r["task"] == task], scored)
                         for task in sorted({r["task"] for r in subset})}
-                plus, rule = (group_summary["trace"][m] for m in modes)
-                group_summary["new_calls_d_minus_plus"] = {
-                    role: rule["roles"][role]["requests"] - plus["roles"][role]["requests"]
+                first, second = (group_summary["trace"][m] for m in modes)
+                delta = "new_calls_e_minus_d" if E in contract else "new_calls_d_minus_plus"
+                group_summary[delta] = {
+                    role: second["roles"][role]["requests"] - first["roles"][role]["requests"]
                     for role in ("jina", "qwen")}
         if scored:
             rows = [scored[qid, m] for qid in ids for m in contract["conditions"]]
@@ -1489,6 +1582,8 @@ def analyze(run, plan_path, report_path, launch, tables):
         tables["source"].update(models=contract["config"]["models"], diagnostic=contract["diagnostic"])
     if D in contract:
         tables["source"].update(models=contract["config"]["models"], policy_d=contract[D])
+    if E in contract:
+        tables["source"][E] = contract[E]
     return {"status": status, "quality_status": quality, "trace_status": trace,
             "planned_questions": len(run.questions), "groups": groups,
             "synthetic_fixture": contract.get("synthetic_fixture")}
