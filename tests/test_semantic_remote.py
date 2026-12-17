@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from scripts.real_eval.semantic_cache import hash_array
+from scripts.real_eval.robustness_common import digest
 from scripts.real_eval.semantic_remote import SemanticPool, preflight_remote
 from scripts.real_eval.semantic_worker import serve, validate_prediction
 
@@ -126,6 +127,20 @@ class SemanticPoolTests(unittest.TestCase):
         for stale in (self.rgb + 1, self.rgb.reshape(7, 4, 3)):
             with self.assertRaisesRegex(ValueError, "Stale proposal RGB"):
                 self.pool.refine_boxes({"kind": "sam3"}, [{"name": "wall"}], stale, batch)
+        self.assertEqual(self.popen.call_count, 0)
+
+    def test_detector_batch_rejects_cross_source_and_stale_bindings(self):
+        vocab = [dict(name="wall", prompts=["brick wall"])]
+        batch = dict(rgb_sha256=hash_array(self.rgb), yoloe_sha256="a" * 64,
+                     yoloe_cache_key="b" * 64, vocabulary_sha256=digest(vocab),
+                     confidence=.5, boxes=[dict(channel=0, name="wall", xyxy=[0, 0, 1, 1])])
+        for changed, reason in [
+                (dict(batch, lposs_sha256="d" * 64), "proposal fields"),
+                (dict(batch, vocabulary_sha256="0" * 64), "vocabulary"),
+                (dict(batch, yoloe_cache_key="bad"), "parent hash"),
+                (dict(batch, rgb_sha256=hash_array(self.rgb + 1)), "Stale proposal RGB")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                self.pool.refine_boxes({"kind": "sam3"}, vocab, self.rgb, changed)
         self.assertEqual(self.popen.call_count, 0)
 
 

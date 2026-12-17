@@ -1,7 +1,7 @@
 """Isolated semantic inference protocol: native uint8 RGB in, class maps out.
 
 Model imports happen only after init. Ordinary predict accepts RGB alone.
-Only refine_boxes accepts LPOSS prompts. Evaluator arrays stay in the parent.
+Only refine_boxes accepts predicted prompts. Evaluator arrays stay in the parent.
 """
 from __future__ import annotations
 
@@ -34,21 +34,29 @@ def validate_rgb(rgb):
 
 
 def validate_proposals(batch, rgb, vocabulary):
-    """Only native, positive, class-bound LPOSS boxes can cross this boundary."""
-    if not isinstance(batch, dict) or set(batch) != {
-            "rgb_sha256", "lposs_sha256", "confidence", "boxes"}:
-        raise ValueError("Unexpected LPOSS proposal fields")
+    """The two source contracts are mutually exclusive."""
+    common = {"rgb_sha256", "confidence", "boxes"}
+    if not isinstance(batch, dict):
+        raise ValueError("Unexpected proposal fields")
+    if set(batch) == common | {"lposs_sha256"}:
+        hashes = ["lposs_sha256"]
+    elif set(batch) == common | {"yoloe_sha256", "yoloe_cache_key", "vocabulary_sha256"}:
+        if batch["vocabulary_sha256"] != digest(vocabulary):
+            raise ValueError("Stale YOLOE vocabulary binding")
+        hashes = ["yoloe_sha256", "yoloe_cache_key"]
+    else:
+        raise ValueError("Unexpected proposal fields")
     height, width = validate_rgb(rgb).shape[:2]
     if batch["rgb_sha256"] != hash_array(rgb):
         raise ValueError("Stale proposal RGB binding")
-    if (not isinstance(batch["lposs_sha256"], str)
-            or not re.fullmatch("[0-9a-f]{64}", batch["lposs_sha256"])):
-        raise ValueError("Invalid LPOSS parent hash")
+    for key in hashes:
+        if not isinstance(batch[key], str) or not re.fullmatch("[0-9a-f]{64}", batch[key]):
+            raise ValueError(f"Invalid parent hash: {key}")
     threshold = batch["confidence"]
     if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
         raise ValueError("Invalid refinement confidence")
     if not isinstance(batch["boxes"], list):
-        raise ValueError("Expected a list of LPOSS proposals")
+        raise ValueError("Expected a list of proposals")
     counts = [0] * len(vocabulary)
     for box in batch["boxes"]:
         if not isinstance(box, dict) or set(box) != {"channel", "name", "xyxy"}:
@@ -59,7 +67,7 @@ def validate_proposals(batch, rgb, vocabulary):
             raise ValueError("Box class differs from the frozen vocabulary")
         counts[channel] += 1
         if counts[channel] > MAX_BOXES_PER_CLASS:
-            raise ValueError("Too many LPOSS boxes for one class")
+            raise ValueError("Too many boxes for one class")
         coords = box["xyxy"]
         if (not isinstance(coords, list) or len(coords) != 4
                 or any(type(value) is not int for value in coords)):
@@ -162,7 +170,7 @@ def serve(requests, responses):
                     payload = {"metadata": {**segmenter.metadata,
                                             "worker_environment": worker_environment,
                                             "init_seconds": init_seconds}}
-                elif operation in ("predict", "refine_boxes"):
+                elif operation in ("predict", "refine_boxes", "detect_boxes"):
                     fields = {"id", "operation", "input_path", "output_path"}
                     if operation == "refine_boxes":
                         if set(request) != fields | {"proposals"}:
@@ -171,40 +179,51 @@ def serve(requests, responses):
                         raise ValueError("Predict accepts only RGB archive paths")
                     if segmenter is None:
                         raise ValueError("Worker is not initialized")
+                    if (operation == "detect_boxes") != (config.get("kind") == "yoloe"):
+                        raise ValueError("Only a YOLOE worker can serve detect_boxes")
                     with np.load(request["input_path"], allow_pickle=False) as archive:
                         if archive.files != ["rgb"]:
                             raise ValueError("Semantic input archive must contain only rgb")
                         rgb = validate_rgb(archive["rgb"].copy())
                     if operation == "refine_boxes":
                         if config.get("kind") != "sam3":
-                            raise ValueError("Only SAM3 accepts LPOSS boxes")
+                            raise ValueError("Only SAM3 accepts predicted boxes")
                         batch = request["proposals"]
                         validate_proposals(batch, rgb, vocabulary)
                         if not callable(getattr(segmenter, "refine_boxes", None)):
                             raise NotImplementedError("SAM3 worker lacks geometric prompt support")
                     _synchronize()
                     started = time.perf_counter()
-                    result = (segmenter.predict(rgb) if operation == "predict"
-                              else segmenter.refine_boxes(rgb, batch))
+                    if operation == "detect_boxes":
+                        arrays, details = segmenter.detect_boxes(rgb)
+                    else:
+                        result = (segmenter.predict(rgb) if operation == "predict"
+                                  else segmenter.refine_boxes(rgb, batch))
+                        details = result.get("metadata", {})
                     _synchronize()
                     elapsed = time.perf_counter() - started
-                    validate_prediction(result, rgb.shape[:2])
-                    arrays = {"scores": result["scores"],
-                              **{EXTRA_PREFIX + name: value
-                                 for name, value in result.get("extra_arrays", {}).items()}}
-                    atomic_npz(Path(request["output_path"]), arrays)
-                    metadata = {**segmenter.metadata, **result.get("metadata", {}),
+                    metadata = {**segmenter.metadata, **details,
                                 "worker_environment": worker_environment,
                                 "init_seconds": init_seconds}
-                    if operation == "refine_boxes":
-                        metadata["proposals_sha256"] = digest(batch)
-                    if "softmax_scale" in result:
-                        metadata["softmax_scale"] = result["softmax_scale"]
-                    payload = {"class_names": result["class_names"],
-                               "score_kind": result["score_kind"], "metadata": metadata,
-                               "elapsed_seconds": elapsed}
+                    payload = {"metadata": metadata, "elapsed_seconds": elapsed}
+                    if operation == "detect_boxes":
+                        from scripts.real_eval.semantic_adapters import yoloe
+                        yoloe.validate(arrays, metadata, rgb, vocabulary)
+                    else:
+                        validate_prediction(result, rgb.shape[:2])
+                        arrays = {"scores": result["scores"],
+                                  **{EXTRA_PREFIX + name: value
+                                     for name, value in result.get("extra_arrays", {}).items()}}
+                        if operation == "refine_boxes":
+                            metadata["proposals_sha256"] = digest(batch)
+                        if "softmax_scale" in result:
+                            metadata["softmax_scale"] = result["softmax_scale"]
+                        payload.update(class_names=result["class_names"],
+                                       score_kind=result["score_kind"])
+                        del result
+                    atomic_npz(Path(request["output_path"]), arrays)
                     # Free potentially large text-instance arrays before the next box batch.
-                    del arrays, result, rgb
+                    del arrays, rgb
                 elif operation == "close":
                     if set(request) != {"id", "operation"}:
                         raise ValueError("Unexpected close fields")

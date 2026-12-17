@@ -115,9 +115,14 @@ class SemanticPool(RemotePool):
     def predict(self, config, vocabulary, rgb):
         return self._infer(config, vocabulary, rgb, "predict")
 
+    def detect_boxes(self, config, vocabulary, rgb):
+        if config.get("kind") != "yoloe":
+            raise ValueError("detect_boxes requires a YOLOE worker")
+        return self._infer(config, vocabulary, rgb, "detect_boxes")
+
     def refine_boxes(self, config, vocabulary, rgb, proposals):
         if config.get("kind") != "sam3":
-            raise ValueError("Only SAM3 accepts LPOSS boxes")
+            raise ValueError("Only SAM3 accepts predicted boxes")
         validate_proposals(proposals, rgb, vocabulary)
         return self._infer(config, vocabulary, rgb, "refine_boxes", proposals=proposals)
 
@@ -139,9 +144,6 @@ class SemanticPool(RemotePool):
                     if len(archive.files) != len(set(archive.files)):
                         raise ValueError("Worker returned duplicate NPZ arrays")
                     arrays = {name: archive[name].copy() for name in archive.files}
-            if "scores" not in arrays or any(name != "scores" and not name.startswith(EXTRA_PREFIX)
-                                              for name in arrays):
-                raise ValueError("Worker returned unexpected semantic arrays")
             elapsed = response.get("elapsed_seconds")
             if (isinstance(elapsed, bool) or not isinstance(elapsed, (float, int))
                     or not math.isfinite(elapsed) or elapsed < 0):
@@ -149,6 +151,15 @@ class SemanticPool(RemotePool):
             if not isinstance(response.get("metadata"), dict):
                 raise ValueError("Worker returned invalid semantic metadata")
             metadata = {**self.metadata, **response["metadata"]}
+            if operation == "detect_boxes":
+                from scripts.real_eval.semantic_adapters import yoloe
+                yoloe.validate(arrays, metadata, rgb, vocabulary)
+                return arrays, dict(method_metadata=metadata, elapsed_seconds=float(elapsed),
+                                    init_seconds=metadata["init_seconds"],
+                                    request_elapsed_seconds=time.perf_counter() - started)
+            if "scores" not in arrays or any(name != "scores" and not name.startswith(EXTRA_PREFIX)
+                                              for name in arrays):
+                raise ValueError("Worker returned unexpected semantic arrays")
             result = {"scores": arrays["scores"], "class_names": response.get("class_names"),
                       "score_kind": response.get("score_kind"),
                       "extra_arrays": {name[len(EXTRA_PREFIX):]: value
