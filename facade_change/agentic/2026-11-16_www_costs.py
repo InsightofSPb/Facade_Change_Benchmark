@@ -1,7 +1,10 @@
 """Measured saved WWW costs by model role; no inference and no quality ranking."""
 from collections import Counter
+import importlib
 import math
 from pathlib import Path
+
+policy = importlib.import_module(".2026-12-17_www_policy", __package__)
 
 FIELDS = ("input_tokens", "output_tokens", "model_calls", "elapsed_seconds", "images", "cache_hits", "retries", "worker_starts", "model_loads")
 
@@ -17,7 +20,7 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
-def case_costs(result, folder, read):
+def case_costs(result, folder, read, *, policy_version=None):
     """Use call artifacts plus ledger fallbacks, counting technical attempts only once."""
     ledger_path = folder / "costs.json"
     ledger = read(ledger_path) if ledger_path.is_file() else result.get("costs", {})
@@ -50,7 +53,9 @@ def case_costs(result, folder, read):
                 issues.append("saved_call_absent_from_cost_ledger:" + name)
         else:
             response, role, usage = {}, entry.get("role"), entry.get("usage", {})
-            issues.append("missing_call_artifact_using_recorded_usage:" + name)
+            reason = ("pending_request" if entry.get("pending")
+                      else "missing_call_artifact_using_recorded_usage")
+            issues.append(reason + ":" + name)
         if role not in roles:
             issues.append("unknown_model_role:" + str(role))
             continue
@@ -83,17 +88,36 @@ def case_costs(result, folder, read):
         trace.append({"artifact": str(paths.get(name, folder / "calls" / name)), "role": role,
             "status": response.get("status", "unknown"), "error": response.get("error"),
             "usage": usage, "source_usage": source, "incomplete": incomplete})
-    retrieval = []
-    for path in sorted(folder.glob("retrieval-*.json")):
-        tool = read(path)
-        retrieval.append("error" if tool.get("error") else tool.get("result", {}).get("status", "unknown"))
+    tools = [read(path) for path in sorted(folder.glob("retrieval-*.json"))]
     searches = ledger.get("retrieval_rounds")
+    blocked = ledger.get("retrieval_blocked")
+    exposure = {}
+    if policy_version and not tools and (searches or result.get("status") == "missing"):
+        path = folder / "exposure.json"
+        exposure = read(path) if path.is_file() else {}
+        tools = exposure.get("tools", [])
+    if policy.legacy_timeout(policy_version, tools) and not roles["jina"]["requests"]:
+        blocked, searches, tools = "time_budget_exhausted", 0, []
+    retrieval = ["error" if tool.get("error") else tool.get("result", {}).get("status", "unknown")
+                 for tool in tools]
+    if ledger.get("pending_retrieval") and not retrieval:
+        retrieval.append("unknown")
+        issues.append("missing_retrieval_result")
     if not number(searches):
         searches = len(retrieval)
         issues.append("retrieval_count_inferred_from_saved_tool_files")
     elif searches != len(retrieval):
         issues.append("retrieval_ledger_and_artifact_count_differ")
         searches = max(searches, len(retrieval))
+    if policy_version and not searches and not blocked and result.get("status") == "missing":
+        decision = exposure.get("search_decision")
+        if roles["jina"]["requests"]:
+            searches = 1
+            issues.append("dispatch_inferred_from_call")
+        elif not decision or (decision["action"] == "search" and not decision["budget_blocked"]):
+            # No decision yet, or a v1 zero saved before waiting for the worker.
+            searches = None
+            issues.append("unknown_search_dispatch")
     if number(ledger.get("qwen_requests")) and ledger["qwen_requests"] != roles["qwen"]["requests"]:
         issues.append("qwen_request_ledger_and_observed_call_count_differ")
     for field in FIELDS:
@@ -105,6 +129,7 @@ def case_costs(result, folder, read):
         elapsed = None
         issues.append("case_elapsed_time_not_measured")
     return {"roles": roles, "retrieval_calls": searches, "retrieval_status_counts": dict(Counter(retrieval)),
+        **({"retrieval_blocked": blocked} if blocked else {}),
         "elapsed_seconds": elapsed, "reused_result": False, "result_cache_hits": 0,
         "incomplete": bool(issues or ledger.get("incomplete") or any(r["incomplete_requests"] for r in roles.values()) or result.get("status") == "missing"),
         "issues": issues, "calls": trace,
@@ -124,7 +149,8 @@ def aggregate(rows, conditions):
                     else:
                         roles[role][field] += values[field]
         result[condition] = {"rows": len(subset), "status_counts": dict(Counter(r["status"] for r in subset)),
-            "roles": roles, "retrieval_calls": sum(r["costs"]["retrieval_calls"] for r in subset),
+            "roles": roles,
+            "retrieval_calls": sum(r["costs"]["retrieval_calls"] or 0 for r in subset),
             "elapsed_seconds_observed": sum(r["costs"]["elapsed_seconds"] or 0 for r in subset),
             "elapsed_seconds_missing_rows": sum(r["costs"]["elapsed_seconds"] is None for r in subset),
             "incomplete_rows": sum(r["costs"]["incomplete"] for r in subset),
