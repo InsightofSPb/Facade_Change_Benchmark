@@ -91,7 +91,7 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
         if tuple(conditions) != runner.CONDITIONS or archive is None:
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = runner.controls.MODES
-        selected = runner.controls.selection(public["questions"], labels, archive.records)
+        selected = runner.controls.selection(public["questions"], labels, archive)
     contract = runner.execution_contract(questions_path, config, archive.sha256 if archive else None,
                                          conditions, protocol, budgets, synthetic, identities.source, condition_major)
     if diagnostic:
@@ -321,6 +321,8 @@ def structured_case(question, condition, label, result, member, physical_buildin
         # request. Only diagnose joins the actual top K, copies and call bytes.
         row.update(known_archive_support_count=None, known_support_hits=None,
                    known_cited_support_hits=None, control_unavailable=result.get("control_unavailable"))
+        if runner.controls.reviewed_corpus(label) is None:
+            row["known_support_exhaustive"] = None
     return row
 
 

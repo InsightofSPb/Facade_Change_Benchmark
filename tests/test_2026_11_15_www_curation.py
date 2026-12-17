@@ -519,7 +519,7 @@ class DiagnosticControlsTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     @staticmethod
-    def inputs(root):
+    def inputs(root, *, alternative=False):
         from PIL import Image
 
         _, package, config = demo.fixture(root / "fixture")
@@ -540,6 +540,8 @@ class DiagnosticControlsTest(unittest.TestCase):
                      "supporting_evidence_ids": [name]}
             if qid == "window":
                 label["search_needed"] = True
+                if alternative:
+                    label.update(supporting_evidence_ids=["b-in", "c-copy"], oracle_evidence_id="b-in")
             if qid in ("text", "short"):
                 row.update(task="archival_qa", question="Что сообщает документ?")
                 label.update(assessment="archival_fact", acceptable_structured_answers=[
@@ -551,14 +553,11 @@ class DiagnosticControlsTest(unittest.TestCase):
                               "status": "approved", "private_notes": "NEVER_SEND_NOTES", "label": label})
         candidates = root / "candidates.json"
         write_json(candidates, {**source, "candidates": questions})
-        write_json(root / "decisions.json", {"candidate_sha256": sha256(candidates), "decisions": decisions})
         write_json(root / "audit.json", {"kind": "www_exposure_audit", "buildings": [
             {"building_id": b, "cohort": "development", "reason": "synthetic"}
             for b in sorted({r["building_id"] for r in questions})]})
         curation.inventory(root / "fixture/inputs/histories", root / "inventory",
                            candidates_path=candidates, exposure_path=root / "audit.json")
-        qa.review(candidates, root / "decisions.json", root / "review", reviewed_gallery_only=True)
-        qa.export(root / "review/reviewed.json", root / "public")
         data = read_json(package)
         photo, = data["records"]
 
@@ -584,7 +583,12 @@ class DiagnosticControlsTest(unittest.TestCase):
              "assets": [asset(4)]},
         ]
         write_json(package.parent / "diagnostic.json", data)
-        demo.archive.import_archive(package.parent / "diagnostic.json", root / "archive")
+        imported = demo.archive.import_archive(package.parent / "diagnostic.json", root / "archive")
+        for decision in decisions:
+            decision["label"]["archive_corpus_sha256"] = imported["corpus_sha256"]
+        write_json(root / "decisions.json", {"candidate_sha256": sha256(candidates), "decisions": decisions})
+        qa.review(candidates, root / "decisions.json", root / "review", reviewed_gallery_only=True)
+        qa.export(root / "review/reviewed.json", root / "public")
         demo.archive.index_archive(root / "archive/corpus.json", config, root / "index",
                                    text_chars=40, synthetic=True, pool_factory=ControlPool)
 
@@ -667,12 +671,16 @@ class DiagnosticControlsTest(unittest.TestCase):
         for mode in (b, plus, oracle):
             self.assertEqual(cases["failure", mode]["verified_delivery"], "unknown")
             self.assertTrue(cases["failure", mode]["technical_error"])
+            text = cases["text", mode]
+            self.assertEqual((text["verified_delivery"], text["support_cited"]), ("yes", "yes"))
+        for mode in (plus, oracle):
+            photo = cases["window", mode]
+            self.assertEqual((photo["verified_delivery"], photo["support_cited"]), ("yes", "yes"))
         self.assertEqual(cases["window", oracle]["hit_at_k"], "not_applicable")
         self.assertIsNone(cases["window", oracle]["first_known_rank"])
         self.assertEqual(cases["absent", plus]["hit_at_k"], "unknown")
         self.assertEqual(cases["short", plus]["verified_delivery"], "no")
         self.assertEqual(cases["short", plus]["support_cited"], "yes")
-        self.assertEqual(cases["text", oracle]["verified_delivery"], "yes")
         blind = read_json(root / "score/blind-review.private.json")
         failed = [r for r in blind["cases"] if r["execution_status"] == "error"]
         self.assertEqual([r["evidence"] for r in failed], [[], [], []])
@@ -701,12 +709,13 @@ class DiagnosticControlsTest(unittest.TestCase):
             self.assertEqual(requests[mode]["messages"][:2], requests[b]["messages"][:2])
             for key in ("max_images", "max_input_tokens", "max_new_tokens"):
                 self.assertEqual(requests[mode][key], requests[b][key])
-        private_hashes = (sha256(root / "plan/run.json"), sha256(root / "public/answers.private.json"))
+        private_hashes = (sha256(root / "plan/run.json"), sha256(root / "public/answers.private.json"),
+                          sha256(root / "archive/corpus.json"))
         for path in questions.glob("*/*/calls/*.json"):
             request = json.dumps(read_json(path)["request"]).lower()
             for word in ("never_send", "oracle", "selection_sha256", "verified_useful",
                          "supporting_evidence", "search_needed", "confirmed_stability", "text_span",
-                         *private_hashes):
+                         "archive_corpus_sha256", *private_hashes):
                 self.assertNotIn(word, request)
         self.assertNotIn("b-in", json.dumps(requests[b]))
         for mode in (b, plus):
@@ -815,7 +824,7 @@ class DiagnosticControlsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Hash mismatch"):
                 runner.run(questions, config, new / "tampered", **inference)
 
-    def freeze(self, target, *, review=None):
+    def freeze(self, target, *, review=None, index=None):
         source = self.root / "original"
         public = source / "public"
         if review is not None:
@@ -828,7 +837,7 @@ class DiagnosticControlsTest(unittest.TestCase):
             self.assertEqual(sha256(public / "questions.json"), sha256(source / "public/questions.json"))
         metrics.plan(public / "questions.json", public / "answers.private.json",
                      source / "inventory/inventory.json", read_json(source / "config.json"), target / "plan",
-                     archive_index=source / "index/index.json", protocol=read_json(source / "protocol.json"),
+                     archive_index=index or source / "index/index.json", protocol=read_json(source / "protocol.json"),
                      diagnostic=True, synthetic=True)
 
     def two_plans(self):
@@ -940,7 +949,7 @@ class DiagnosticControlsTest(unittest.TestCase):
     def test_missing_plan_link_preserves_trace(self):
         original = self.root / "original"
         baseline = self.example(original)
-        for variant in ("missing", "damaged", "unbound"):
+        for variant in ("missing", "damaged", "unbound", "no-manifest-link"):
             with self.subTest(variant=variant):
                 run = self.root / variant
                 shutil.copytree(original / "inference", run)
@@ -949,7 +958,13 @@ class DiagnosticControlsTest(unittest.TestCase):
                     write_json(links, {})
                 else:
                     record = read_json(run / "run.json")
-                    del record["artifact_sha256"]["input_hashes.json"]
+                    if variant == "no-manifest-link":
+                        values = read_json(links)
+                        del values[str(original / "plan/run.json")]
+                        write_json(links, values)
+                        record["artifact_sha256"]["input_hashes.json"] = sha256(links)
+                    else:
+                        del record["artifact_sha256"]["input_hashes.json"]
                     write_json(run / "run.json", record)
                     if variant == "missing":
                         links.unlink()
@@ -967,6 +982,82 @@ class DiagnosticControlsTest(unittest.TestCase):
                 self.assertFalse(report.get("pairs"))
                 self.assertTrue(all(r["correct"] is None and r["verified_delivery"] == "unknown"
                                     for r in report["cases"]))
+
+    def reject_replacement(self, name):
+        source, changed = self.root / "original", self.root / "replacement"
+        self.inputs(source, alternative=name == "c-copy")
+        write_json(source / "protocol.json", {"max_archive_records": 1, "max_archive_images": 1})
+        config = read_json(source / "config.json")
+        reviewed = sha256(source / "archive/corpus.json")
+        decisions = read_json(source / "decisions.json")["decisions"]
+        self.assertTrue(all(d["label"]["archive_corpus_sha256"] == reviewed for d in decisions))
+        self.assertNotIn(reviewed, (source / "public/questions.json").read_text())
+        self.freeze(source)
+        binding = read_json(source / "plan" / demo.runner.controls.BINDING)
+        self.assertEqual(binding["window"]["evidence_id"], "b-in")
+        self.assertEqual(binding["text"]["text_span"], [0, 5])
+
+        shutil.copytree(source / "fixture", changed / "fixture")
+        path = changed / "fixture/diagnostic.json"
+        data = read_json(path)
+        records = {row["evidence_id"]: row for row in data["records"]}
+        if name == "doc-full":
+            body = records[name]["source_text"]
+            self.assertEqual(body[:5], "proof")
+            records[name]["source_text"] = "noise" + body[5:]
+        else:
+            records[name]["assets"] = records["a-old"]["assets"]
+        write_json(path, data)
+        demo.archive.import_archive(path, changed / "archive")
+        demo.archive.index_archive(changed / "archive/corpus.json", config, changed / "index",
+                                   text_chars=40, synthetic=True, pool_factory=ControlPool)
+        old, new = (read_json(p / "archive/record_hashes.json") for p in (source, changed))
+        self.assertEqual(old.keys(), new.keys())
+        self.assertEqual([k for k in old if old[k] != new[k]], [name])
+        with self.assertRaisesRegex(ValueError, "Reviewed support .* corpus hashes differ"):
+            self.freeze(changed, index=changed / "index/index.json")
+        self.assertFalse((changed / "plan").exists())
+
+    def test_replaced_document_rejected(self):
+        self.reject_replacement("doc-full")
+
+    def test_replaced_photo_rejected(self):
+        self.reject_replacement("b-in")
+
+    def test_replaced_alternative_rejected(self):
+        self.reject_replacement("c-copy")
+
+    def test_missing_review_provenance_stays_unknown(self):
+        original, legacy = self.root / "original", self.root / "legacy"
+        baseline = self.example(original)
+        review = read_json(original / "decisions.json")
+        for row in review["decisions"]:
+            if row["question_id"] in ("text", "window"):
+                del row["label"]["archive_corpus_sha256"]
+                row["label"]["known_support_exhaustive"] = True
+        self.freeze(legacy, review=review)
+        self.execute(legacy, legacy / "inference")
+        report = self.assess(legacy, legacy / "inference", "legacy")
+        self.assertEqual(report["summary"]["quality_status"], "available")
+        b, plus, oracle = demo.runner.controls.MODES
+        cases = {(r["question_id"], r["condition"]): r for r in report["cases"]}
+        for qid in ("text", "window"):
+            self.assertEqual(cases[qid, oracle]["control_unavailable"], "missing_review_provenance")
+            self.assertEqual(cases[qid, oracle]["qwen_calls_logged"], 0)
+            for mode in (b, plus, oracle):
+                row = cases[qid, mode]
+                self.assertIsNone(row["known_eligible_supports"])
+                self.assertIsNone(row["known_support_exhaustive"])
+                self.assertEqual((row["verified_delivery"], row["support_cited"]), ("unknown", "unknown"))
+                self.assertEqual(row["hit_at_k"], "not_applicable" if mode == oracle else "unknown")
+            for table in ("evidence", "candidates"):
+                rows = [r for r in report[table] if r["question_id"] == qid]
+                self.assertEqual({r["known_support"] for r in rows}, {"unknown"})
+        self.assertEqual(cases["window", plus]["search_needed"], "yes")
+        self.assertEqual(cases["wrong", plus]["verified_delivery"], "yes")
+        self.assertEqual(report["searches"], baseline["searches"])
+        group, = report["summary"]["groups"]
+        self.assertEqual(group["support"][plus]["hit_at_k_denominator"], 3)
 
     def test_public_scope_and_capture_precision(self):
         control = demo.runner.controls

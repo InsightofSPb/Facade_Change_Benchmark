@@ -443,7 +443,7 @@ def checked_plan(run, plan_path, launch):
         questions, answers, public, labels, plan, run.record, contract, run.fingerprints)
     require(cohort == run.questions, "different_public_questions")
     if "diagnostic" in contract:
-        selected = controls.selection(public["questions"], labels, archive.records)
+        selected = controls.selection(public["questions"], labels, archive)
         require(digest(selected) == contract["diagnostic"]["selection_sha256"],
                 "different_oracle_selection")
         run.selection = selected
@@ -931,11 +931,12 @@ def support_path(run, case, label, available, rounds, hits, evidence, requests, 
     """Join reviewed support with logged top K and successful requests, in that order."""
     mode = case["condition"]
     oracle = mode == ORACLE
-    case.update(search_needed=state((label or {}).get("search_needed")),
-                known_eligible_supports=None, first_known_rank=None,
+    case.update(known_eligible_supports=None, first_known_rank=None,
                 hit_at_k=NA if oracle else UNKNOWN, verified_delivery=UNKNOWN,
                 support_cited=UNKNOWN, verified_supports=None)
     if not oracle:
+        for hit in hits:
+            hit["known_support"] = UNKNOWN
         case["k"] = run.contract["protocol"]["max_archive_records"]
         case["returned_ids"] = rounds[0]["returned_ids"] if rounds and rounds[0]["status"] in (
             "ok", "no_matches") else None
@@ -1102,9 +1103,14 @@ def trace_case(run, q, mode, label, available):
             rounds, hits, count = [], [], None
     answer = saved.get("answer") or {}
     citations = answer.get("citations")
+    # Keep the independent search-need judgment. An unbound ID cannot label
+    # even an exact duplicate, a cited item or an exhaustive negative.
+    support_label = label
+    if "diagnostic" in run.contract and label and run.selection[qid] is None:
+        support_label = None
     evidence = list(evidence_rows(run, key, requests, exposure.get("evidence", {}),
                                   {name for r in rounds for name in r["returned_ids"]},
-                                  citations, label, available))
+                                  citations, support_label, available))
     qwen = [c for c in calls if c["role"] == "qwen"]
     unavailable = saved.get("control_unavailable")
     complete = bool(qwen) and len(qwen) == ledger.get("qwen_requests")
@@ -1143,9 +1149,10 @@ def trace_case(run, q, mode, label, available):
             "archive_image_presentation": archive_stage("image"),
             "costs": measured}
     if "diagnostic" in run.contract:
+        case["search_needed"] = state((label or {}).get("search_needed"))
         case["control_unavailable"] = unavailable
         case["physical_building_id"] = run.identities.physical(q["building_id"]) if run.identities else None
-        support_path(run, case, label, available, rounds, hits, evidence, requests, citations)
+        support_path(run, case, support_label, available, rounds, hits, evidence, requests, citations)
     return case, calls, rounds, hits, evidence
 
 

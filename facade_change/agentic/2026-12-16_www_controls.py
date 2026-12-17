@@ -117,20 +117,34 @@ def contains_span(record, excerpt, span):
             and excerpt[offset + start:offset + end] == record["source_text"][start:end])
 
 
-def selection(questions, labels, records):
+def reviewed_corpus(label):
+    """Use only the approved review revision, including the existing earliest binding."""
+    return label.get("archive_corpus_sha256", (label.get("earliest_archive") or {}).get("corpus_sha256"))
+
+
+def selection(questions, labels, search):
     """Called offline only. Project reviewed sources, never answers or search need."""
     selected = {}
+    records = search.records
     for q in questions:
         qid = q["question_id"]
         label = labels[qid]
         local = {o["observation_id"] for o in q["observations"]}
         ids = [k for k in label.get("supporting_evidence_ids", []) if k not in local]
+        if "search_needed" in label and type(label["search_needed"]) is not bool:
+            raise ValueError("Only an independent boolean search_needed label is allowed")
+        # The imported corpus binds every alternative, its source_text and the
+        # hashes of its image assets. Never infer this digest from the active index.
+        reviewed = reviewed_corpus(label)
+        if reviewed is not None and reviewed != search.index["corpus_sha256"]:
+            raise ValueError("Reviewed support and the frozen archive corpus hashes differ")
         name = label.get("oracle_evidence_id", ids[0] if len(ids) == 1 else None)
         if label.get("archival_status") != "verified_useful" or name not in ids:
             raise ValueError("Diagnostic requires a unique reviewed archive support "
                              "or explicit reviewed oracle_evidence_id among verified supports")
-        if "search_needed" in label and type(label["search_needed"]) is not bool:
-            raise ValueError("Only an independent boolean search_needed label is allowed")
+        if reviewed is None:
+            selected[qid] = None
+            continue
         spans = label.get("supporting_text_spans", {})
         if not isinstance(spans, dict) or set(spans) - set(ids):
             raise ValueError("Text offsets must name reviewed archive sources")
@@ -154,7 +168,7 @@ def freeze(contract, questions, selected):
     if not contract["archive_index_sha256"] or set(selected) != {q["question_id"] for q in questions}:
         raise ValueError("Diagnostic requires a frozen archive and the same reviewed cohort")
     for row in selected.values():
-        if set(row) != {"evidence_id", "record_sha256", "asset_sha256", "text_span"}:
+        if row is not None and set(row) != {"evidence_id", "record_sha256", "asset_sha256", "text_span"}:
             raise ValueError("Expected only the reviewed source binding")
     limit = contract["protocol"]["max_query_chars"]
     policies = [query_policy(q, limit) for q in questions]
@@ -226,6 +240,8 @@ def verify_plan_link(root, record, folder, fingerprints, *, private_plan=None):
 
 
 def unavailable(search, question, binding, protocol):
+    if binding is None:
+        return "missing_review_provenance"
     name = binding["evidence_id"]
     record = search.records.get(name)
     if record is None:
