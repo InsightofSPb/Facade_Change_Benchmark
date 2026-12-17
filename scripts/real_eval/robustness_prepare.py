@@ -14,7 +14,9 @@ from tqdm import tqdm
 from facade_change.augmentations import apply_nuisance, render_state
 from facade_change.saved_geometry import FrameSampler
 from . import real_gt_metrics
-from .robustness_common import atomic_json, atomic_npz, digest, read_json, safe_path, sha256
+from .robustness_common import (CONDITIONS, SCHEMA_VERSION, atomic_json, atomic_npz,
+                                digest, load_pair, load_prepared, load_selection,
+                                read_json, safe_path, sha256)
 
 CONDITION_SPECS = [
     {"id": "exposure", "kind": "exposure", "gain": .75},
@@ -365,6 +367,77 @@ def prepare(run_path, snapshot_path, out_path, repo_path=None, boundary_toleranc
         raise
 
 
+def reviewed_pair(prepared, selection, pair_id, fingerprints, *, fixture=False):
+    """Resolve just one reviewed transition. The source unit owns its split."""
+    path = Path(prepared).expanduser().resolve()
+    fingerprints.add(path / "manifest.json" if path.is_dir() else path)
+    fingerprints.add(selection)
+    root, manifest = load_prepared(path)
+    _, selected = load_selection(selection, root, manifest)
+    pair = next((p for p in selected if p["pair_id"] == pair_id), None)
+    if pair is None or pair.get("status") != "ready":
+        raise ValueError("Expected one explicitly reviewed ready pair")
+    for key in ("source_unit_id", "building_id", "sequence_id"):
+        if not isinstance(pair.get(key), str) or not pair[key].strip():
+            raise ValueError(f"Missing prepared {key}")
+    if type(pair.get("frame")) is not int or pair["frame"] < 1:
+        raise ValueError("Expected a PREVIOUS transition")
+    records = manifest.get("source_records")
+    if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+        raise ValueError("Expected source_records from prepare")
+    matches = [r for r in records if r.get("unit_id") == pair["source_unit_id"]]
+    if len(matches) != 1:
+        raise ValueError("Missing or ambiguous source_unit_id")
+    source = matches[0]
+    domain, split = ("synthetic", "train") if fixture else ("real", "val")
+    expected = dict(domain=domain, split=split, method="rgb_diff", variant="frozen",
+                    mode="previous", target="step_event", status="completed",
+                    building_id=pair["building_id"], sequence_id=pair["sequence_id"],
+                    frame=pair["frame"])
+    for key, value in expected.items():
+        if (source.get(key) != value or type(source[key]) is not type(value)
+                or (key != "status" and pair.get(key, value) != value)):
+            raise ValueError(f"Prepared pair disagrees with required source {key}")
+    fingerprints.add(safe_path(root, pair["artifact_path"]), pair["artifact_sha256"])
+    arrays = load_pair(root, pair)
+    meta = {key: source[key] for key in ("domain", "split", "building_id", "sequence_id",
+                                         "frame", "mode", "target")}
+    meta.update(pair_id=pair_id, source_unit_id=source["unit_id"],
+                artifact_sha256=pair["artifact_sha256"], label_source="annotation_set_transition",
+                boundary_tolerance=manifest.get("boundary_tolerance"))
+    inputs = {k: arrays[k] for k in ("reference", "source", "support", "labels",
+                                     "reference_bits", "source_bits")}
+    return meta, inputs
+
+
+def write_local_fixture(root, reference, source):
+    """A synthetic gallery selection with independently derived bitset labels."""
+    support = np.ones(reference.shape[:2], bool)
+    old = np.ones(support.shape, np.uint16)
+    new = old.copy()
+    old[1, 2] = 0
+    new[3:5, 14:16] = 3
+    arrays = dict(reference=reference, source=source, support=support,
+                  reference_bits=old, source_bits=new,
+                  labels=real_gt_metrics.derive_labels(old, new, support, 2))
+    for spec in CONDITION_SPECS:
+        arrays[spec["id"]] = apply_nuisance(source, support, spec)["rgb"]
+    transition = dict(building_id="fixture-local", sequence_id="fixture-local-view", frame=1)
+    unit = dict(unit_id="fixture-rgb", domain="synthetic", split="train",
+                method="rgb_diff", variant="frozen", mode="previous", target="step_event",
+                status="completed", **transition)
+    pair = dict(pair_id="local-A", source_unit_id=unit["unit_id"], status="ready",
+                artifact_path="pairs/local-A.npz", **transition)
+    pair["artifact_sha256"] = atomic_npz(root / pair["artifact_path"], arrays)
+    manifest = root / "manifest.json"
+    atomic_json(manifest, dict(schema_version=SCHEMA_VERSION, kind="real_robustness_prepared",
+                              conditions=list(CONDITIONS), source_records=[unit], pairs=[pair],
+                              boundary_tolerance=0, scope="synthetic fixture only"))
+    atomic_json(root / "reviewed_selection.json",
+                dict(schema_version=SCHEMA_VERSION, kind="real_robustness_selection",
+                     reviewed=True, manifest_sha256=sha256(manifest), pair_ids=[pair["pair_id"]]))
+
+
 # CD-001 uses whole, already aligned transitions, independent of gallery selection.
 CONTROL_SHAPE = (32, 48)
 CONTROL_SPECS = [
@@ -535,6 +608,7 @@ def history_control(meta, pair, clean):
 
 def prepare_controls(out, seed, passport, doc, external):
     """Freeze original inputs once, including overlap-free single-grid targets."""
+    write_local_fixture(out / "fixture/local", external["reference"], external["source"])
     pairs, cases, tracks = [], [], []
     for meta, pair in synthetic_pairs(seed):
         specs = CONTROL_SPECS[:1]
@@ -561,8 +635,10 @@ def prepare_controls(out, seed, passport, doc, external):
                 artifact_sha256=sha256(passport),
                 artifact_path=str(passport.relative_to(out)))
     pairs.append(meta)
+    # This generated control is unoccluded by construction. A passport alone
+    # gives no such guarantee in preflight or single-pair scoring.
     cases.append((meta, dict(external, small_change=external["target"] == 1,
-                             true_visibility=external["support"].copy()),
+                             true_visibility=np.ones_like(external["support"])),
                   dict(id="original", kind="identity")))
     common = [t["pair_id"] for t in tracks if t["status"] == "comparable"]
     history = dict(tracks=tracks, total=len(tracks), comparable=len(common),

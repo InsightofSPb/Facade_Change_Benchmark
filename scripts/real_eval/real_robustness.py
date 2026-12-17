@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU review -> explicit selected GPU run -> CPU frozen-threshold report."""
+"""Reviewed robustness runs, CPU controls, X1 preflight and single-pair diagnostics."""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,14 @@ def main(argv=None):
     mode.add_argument('--preflight', action='store_true', help='Только проверка входов, без прогнозов')
     controls.add_argument('--passport', help='Локальный паспорт X1 для --preflight')
     controls.add_argument('--out', required=True, help='Новый каталог')
+    pair = sub.add_parser('score-pair', help='CPU: RGB-DIFF и SSIM на одной исходной паре')
+    route = pair.add_mutually_exclusive_group(required=True)
+    route.add_argument('--prepared', help='Каталог prepare с манифестом VAL / PREVIOUS')
+    route.add_argument('--passport', help='Одна пара X1 (пока только синтетический пример)')
+    pair.add_argument('--selection', help='Проверенный выбор из галереи для --prepared')
+    pair.add_argument('--pair-id', required=True, help='Точный ID выбранной пары')
+    pair.add_argument('--fixture-run', help='Только для примеров из controls --synthetic')
+    pair.add_argument('--out', required=True, help='Новый отдельный каталог')
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo))
@@ -50,6 +58,15 @@ def main(argv=None):
         result = controls(args.out, synthetic=args.synthetic, passport=args.passport)
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'real_run_ready': result['x1']['real_run_ready']}, ensure_ascii=False))
+    elif args.command == 'score-pair':
+        if (args.prepared is None) != (args.selection is None):
+            parser.error('--prepared и --selection нужны вместе')
+        from scripts.real_eval.robustness_run import score_pair
+        result = score_pair(args.out, pair_id=args.pair_id, prepared=args.prepared,
+                            selection=args.selection, passport=args.passport,
+                            fixture_run=args.fixture_run)
+        print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
+                          'pair_id': result['pair']['pair_id'], 'route': result['mode']}))
     elif args.command == 'prepare':
         from scripts.real_eval.robustness_prepare import prepare
         result = prepare(args.run, args.snapshot, args.out, repo_path=args.repo or repo,
