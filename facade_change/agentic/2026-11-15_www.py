@@ -32,7 +32,11 @@ def parser():
     run.add_argument("--config", required=True)
     run.add_argument("--archive-index")
     run.add_argument("--allow-empty-archive", action="store_true")
-    run.add_argument("--conditions", nargs="+", choices=module("runner").CONDITIONS, default=module("runner").CONDITIONS)
+    modes = run.add_mutually_exclusive_group()
+    modes.add_argument("--conditions", nargs="+", choices=module("runner").CONDITIONS,
+                       default=module("runner").CONDITIONS)
+    modes.add_argument("--diagnostic", metavar="ORACLE_BINDING",
+                       help="B/B+/Oracle only, using the answer-free binding from plan --diagnostic")
     run.add_argument("--protocol", help="Optional frozen JSON evidence limits, not model settings")
     run.add_argument("--resume-from")
     run.add_argument("--identity-map")
@@ -103,7 +107,11 @@ def parser():
     plan.add_argument("--protocol")
     plan.add_argument("--identity-map")
     plan.add_argument("--include-reviewed", action="store_true", help="Freeze all eligible approved RGB QA cases, preserving unknown exposure")
-    plan.add_argument("--conditions", nargs="+", choices=module("runner").CONDITIONS, default=module("runner").CONDITIONS)
+    modes = plan.add_mutually_exclusive_group()
+    modes.add_argument("--conditions", nargs="+", choices=module("runner").CONDITIONS,
+                       default=module("runner").CONDITIONS)
+    modes.add_argument("--diagnostic", action="store_true",
+                       help="Freeze B/B+/Oracle only on reviewed known-source questions")
     plan.add_argument("--condition-major", action="store_true")
     score = commands.add_parser("score", help="Offline primary metrics, qa localization, known-support and blind review")
     score.add_argument("--questions", required=True)
@@ -124,7 +132,7 @@ def parser():
     audit.add_argument("--questions", help="Default: the saved run/questions.json")
     audit.add_argument("--candidates", help="Exact original candidates, only with --handoff")
     audit.add_argument("--handoff", help="Optional original human target text; never automatic factual judgments")
-    costs = commands.add_parser("costs", help="Saved A/B/C costs by Qwen/Jina role; no inference or image reads")
+    costs = commands.add_parser("costs", help="Saved costs by Qwen/Jina role; no inference or image reads")
     costs.add_argument("--run", required=True)
     costs.add_argument("--questions")
     diagnose = commands.add_parser("diagnose", help="Offline paired outcomes and evidence in saved WWW calls")
@@ -153,7 +161,8 @@ def main(argv=None):
                 result = module("runner").run(args.questions, load_config(args.config), args.out,
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive, conditions=args.conditions,
                     protocol=read_json(args.protocol) if args.protocol else None, resume_from=args.resume_from, progress=progress,
-                    identity_map=args.identity_map, condition_major=args.condition_major)
+                    identity_map=args.identity_map, condition_major=args.condition_major,
+                    diagnostic=args.diagnostic)
             elif args.action == "inventory":
                 result = module("curation").inventory(args.histories, args.out, candidates_path=args.candidates,
                     exposure_path=args.exposure_audit, addresses_path=args.addresses, identity_map=args.identity_map,
@@ -195,6 +204,7 @@ def main(argv=None):
             elif args.action == "plan":
                 result = module("evaluation").plan(args.questions, args.answers, args.inventory, load_config(args.config), args.out,
                     include_reviewed=args.include_reviewed, conditions=args.conditions, condition_major=args.condition_major,
+                    diagnostic=args.diagnostic,
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive,
                     protocol=read_json(args.protocol) if args.protocol else None, identity_map=args.identity_map)
             elif args.action == "score":
