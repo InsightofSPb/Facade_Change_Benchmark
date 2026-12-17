@@ -805,7 +805,26 @@ def _detect_yoloe(pool, cache, check, rgb, code):
                   detector_elapsed_seconds=meta['elapsed_seconds'],
                   detector_request_seconds=meta['request_elapsed_seconds'],
                   proposal_seconds=time.monotonic() - started)
-    return batch, evidence, record
+    return batch, evidence, record, saved
+
+
+def _verify_yoloe_parent(cache, parent, batch, check, rgb_sha256, proposals_sha256):
+    """Bind the pending SAM3 request to the original detector commit."""
+    spec = parent['spec']
+    if (spec['rgb'] != rgb_sha256 or batch['rgb_sha256'] != rgb_sha256
+            or spec['vocabulary'] != check['vocabulary']
+            or batch['vocabulary_sha256'] != digest(check['vocabulary'])):
+        raise ValueError('YOLOE parent or batch differs from the RGB or ordered vocabulary')
+    if (batch['yoloe_cache_key'] != parent['cache_key']
+            or batch['yoloe_sha256'] != parent['artifact_sha256']
+            or digest(batch) != proposals_sha256):
+        raise ValueError('YOLOE batch differs from the original parent or proposal digest')
+    verified = cache.inspect(spec)
+    if verified is None:
+        raise ValueError('YOLOE parent cache entry is missing or corrupt')
+    if (verified['cache_key'] != parent['cache_key']
+            or verified['artifact_sha256'] != parent['artifact_sha256']):
+        raise ValueError('YOLOE parent cache key or artifact SHA-256 changed')
 
 
 def _proposal_batch(cache, parent, check, policy, rgb_sha256):
@@ -1083,7 +1102,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
         event('method_started', segmenter='yoloe')
         try:
             detection = _detect_yoloe(pool, cache, yoloe, frame['rgb'], run['source_sha256'])
-            _, _, record = detection
+            _, _, record, _ = detection
             run['inference_performed'] = True
             atomic_json(out / 'yoloe_detections.json', record)
             event('method_completed', segmenter='yoloe', cache_key=record['yoloe_cache_key'])
@@ -1120,7 +1139,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
                               lposs_elapsed_seconds=parent['elapsed_seconds'],
                               lposs_sha256=parent['artifact_sha256'])
             elif name == YOLOE_REFINED:
-                batch, evidence, record = detection
+                batch, evidence, record, detector_parent = detection
                 result.update({k: record[k] for k in (
                     'proposal_seconds', 'detector_elapsed_seconds', 'detector_init_seconds',
                     'detector_request_seconds', 'yoloe_sha256', 'yoloe_cache_key')})
@@ -1129,6 +1148,9 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
                               selected_proposals=len(batch['boxes']))
             reuse = ((name == 'sam3' and policy is not None and parent is not None)
                      or (name in ('sam3', REFINED) and detection is not None))
+            if name == YOLOE_REFINED:
+                _verify_yoloe_parent(cache, detector_parent, batch, check, run['rgb_sha256'],
+                                     record['proposals_sha256'])
             arrays, meta = _native_prediction(pool, check, frame['rgb'], run,
                                               batch=batch, keep_worker=reuse)
             if evidence is not None:

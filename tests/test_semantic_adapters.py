@@ -1242,7 +1242,74 @@ adapters.yoloe._load = ScriptedYOLOE
         for method, original in units.items():
             self.assertEqual(original['cache_key'], repeated[method]['cache_key'])
             self.assertEqual(original['artifact_sha256'], repeated[method]['artifact_sha256'])
-        self.assertEqual(sent, read_json(self.root / 'relabel-both/yoloe_proposals.json'))
+        for filename in ('proposals.json', 'yoloe_proposals.json'):
+            self.assertEqual(sha256(out / filename), sha256(self.root / 'relabel-both' / filename))
+
+    @staticmethod
+    def _detector_paths(out):
+        key = read_json(out / 'yoloe_detections.json')['yoloe_cache_key']
+        marker = out / 'cache/records' / (key + '.json')
+        return marker, out / 'cache' / read_json(marker)['artifact_path']
+
+    def _assert_yoloe_parent_failure(self, name, change):
+        out = self.root / name
+        pool = s1.remote.SemanticPool
+        predict, refine = pool.predict, pool.refine_boxes
+
+        def during_text(worker, config, vocabulary, rgb):
+            if config['kind'] == 'sam3':
+                change(*self._detector_paths(out))
+            return predict(worker, config, vocabulary, rgb)
+
+        with patch.object(pool, 'predict', during_text), \
+                patch.object(pool, 'refine_boxes', autospec=True, side_effect=refine) as send:
+            run, units = self.refine(name, cap=2, yoloe_cap=2, code=1)
+        send.assert_called_once()
+        self.assertIn('lposs_sha256', send.call_args.args[-1])
+        self.assertEqual((run['status'], run['comparison_complete'], run['records']),
+                         ('incomplete', False, 4))
+        self.assertEqual(set(units), {'dino_semantic', 'lposs_stock', 'sam3', s1.REFINED})
+        failed = read_json(out / 'yoloe_proposals.json')
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('YOLOE parent', failed['reason'])
+        self.assertEqual(run['reason'], {s1.YOLOE_REFINED: failed['reason']})
+        original = read_json(out / 'yoloe_detections.json')
+        for key in ('yoloe_cache_key', 'yoloe_sha256', 'proposals_sha256'):
+            self.assertEqual(failed[key], original[key])
+        summary = read_json(out / 'metrics.json')
+        self.assertFalse(summary['comparison_complete'])
+        self.assertEqual({r['segmenter'] for r in summary['classes']}, set(units))
+        self.assertEqual(set(summary['box_union_localization_controls']), {s1.REFINED})
+        self.assertEqual(summary['yoloe_paired_differences'], [])
+        self.assertTrue(summary['paired_differences'])
+
+    def test_yoloe_rejects_replaced_parent(self):
+        self.prepare_yoloe()
+        self.refine('one', cap=2, yoloe_cap=1)
+        source_marker, source = self._detector_paths(self.root / 'one')
+
+        def swap(marker, archive):
+            self.assertNotEqual(sha256(source), sha256(archive))
+            archive.write_bytes(source.read_bytes())
+
+        def swap_and_rehash(marker, archive):
+            # Even a self-consistent replacement must differ from the original write.
+            swap(marker, archive)
+            original, replacement = read_json(marker), read_json(source_marker)
+            original.update(artifact_sha256=sha256(archive), arrays=replacement['arrays'])
+            atomic_json(marker, original)
+
+        self._assert_yoloe_parent_failure('two', swap)
+        self._assert_yoloe_parent_failure('rehashed', swap_and_rehash)
+
+    def test_yoloe_rejects_missing_parent(self):
+        self.prepare_yoloe()
+
+        def remove_parent(marker, archive):
+            archive.unlink()
+            marker.unlink()
+
+        self._assert_yoloe_parent_failure('missing-parent', remove_parent)
 
     def test_yoloe_only_empty_keeps_every_miss(self):
         self.prepare_yoloe()
