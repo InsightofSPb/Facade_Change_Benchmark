@@ -55,6 +55,8 @@ def main(argv=None):
     layers.add_argument('--pair-id', help='Проверенный ID для --pair-run')
     layers.add_argument('--source-root', help='Локальный каталог DINOv2 с hubconf.py')
     layers.add_argument('--checkpoint-path', help='Локальный checkpoint ViT-S/14')
+    layers.add_argument('--include-mean', action='store_true',
+                        help='Добавить среднее карт 2, 5, 8, 11 после сверки блока 11')
     layers.add_argument('--out', required=True, help='Новый отдельный каталог')
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
@@ -83,7 +85,8 @@ def main(argv=None):
         from scripts.real_eval.robustness_run import compare_layers
         result = compare_layers(args.out, controls_run=args.controls_run, pair_run=args.pair_run,
                                 pair_id=args.pair_id, source_root=args.source_root,
-                                checkpoint_path=args.checkpoint_path)
+                                checkpoint_path=args.checkpoint_path,
+                                include_mean=args.include_mean)
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'substitute': result['substitute'], 'parity': result['parity']}))
     elif args.command == 'prepare':
