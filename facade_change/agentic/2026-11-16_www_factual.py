@@ -188,7 +188,7 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
                 blind_id = digest([salt, identifier, condition])[:16]
                 row, item, section, trace = blind_case(question, result, exposed, folder, journal.out, fingerprints, blind_id,
                     root=root, hashes=hashes, target=targets.get(identifier),
-                    successful_only="diagnostic" in contract)
+                    successful_only=runner.comparison(contract))
                 rows.append(row)
                 items.append(item)
                 sections.append(section)
