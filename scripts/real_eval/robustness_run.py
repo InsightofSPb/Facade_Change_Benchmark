@@ -520,9 +520,13 @@ def control_output(scorer, inputs):
     else:
         scores = np.full(support.shape, np.nan, np.float32)
     output = dict(scores=scores)
-    method = scorer.metadata["method"]
     if scorer.metadata["output_kind"] == "native_mask":
         output["native_prediction"] = scorer.native_prediction
+    return _validated_output(output, support, scorer.metadata["method"])
+
+
+def _validated_output(output, support, method):
+    scores = output["scores"]
     try:
         validate_output(output, support, method)
     except ValueError:
@@ -535,11 +539,25 @@ def control_output(scorer, inputs):
     return dict(output, method_support=np.isfinite(scores))
 
 
+def _clean_calibration(record, arrays, fpr_target):
+    reports = importlib.import_module("facade_change.research.2026-10-14_temporal_reports")
+    if (record["cohort"] != "calibration" or record["condition"] != "shift_0"
+            or record["split"] != "val" or record["hypothesis"] != "H0"
+            or not np.array_equal(arrays["method_support"], arrays["support"])):
+        raise ValueError("Need one complete clean synthetic VAL H0 control per method")
+    selection = dict(record, building_id=record["group_id"], arm="clean")
+    result = reports.calibrate_thresholds(
+        [dict(record=selection, arrays=arrays)], fpr_targets=(fpr_target,))
+    if result["status"] != "calibrated":
+        raise ValueError("Missing synthetic VAL H0 calibration")
+    return dict(result, method=record["method"], variant=record["variant"],
+                mode=record["mode"], target=record["target"], nuisances=["shift_0"])
+
+
 def _control_maps(store, cases):
     from facade_change.methods.registry import make_method
     from .robustness_report import control_metrics, control_tables
 
-    reports = importlib.import_module("facade_change.research.2026-10-14_temporal_reports")
     rows, calibration = [], []
     config = store.record["config"]
     for method in config["methods"]:
@@ -558,17 +576,11 @@ def _control_maps(store, cases):
             arrays = {**inputs, **control_output(scorer, inputs)}
             seconds = time.perf_counter() - start
             if cohort == "calibration" and kind == "score":
-                if (fixed is not None or condition != "shift_0" or pair["split"] != "val"
-                        or not np.array_equal(arrays["method_support"], inputs["support"])):
-                    raise ValueError("Need one complete clean synthetic VAL H0 control per method")
-                selection = dict(record, building_id=pair["group_id"], arm="clean")
-                result = reports.calibrate_thresholds(
-                    [dict(record=selection, arrays=arrays)], fpr_targets=(config["fpr_target"],))
-                if result["status"] != "calibrated":
-                    raise ValueError("Missing synthetic VAL H0 calibration")
+                if fixed is not None:
+                    raise ValueError("Duplicate synthetic calibration")
+                result = _clean_calibration(record, arrays, config["fpr_target"])
                 fixed = result["choices"][0]["threshold"]
-                calibration.append(dict(result, method=method, variant="frozen", mode="previous",
-                                        target="step_event", nuisances=["shift_0"]))
+                calibration.append(result)
                 store.event("threshold_frozen", method=method, threshold=fixed, source_unit_id=unit_id)
             if kind == "native_mask":
                 threshold, operator, origin = None, "native", "author_native"
