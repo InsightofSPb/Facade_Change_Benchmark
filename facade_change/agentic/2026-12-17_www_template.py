@@ -11,7 +11,7 @@ from ..io import sha256
 policy = importlib.import_module(".2026-12-17_www_policy", __package__)
 E = "policy_e"
 MODES = (policy.D, E)
-VERSION = "2026-12-17-v1"
+VERSION = "2026-12-17-v2"
 NODES = {
     "route": "verified local preparation and D v2",
     "search": "search intent, one round if time and record budgets permit",
@@ -22,6 +22,11 @@ NODES = {
     "validate": "successful reply, schema and admissible citations",
 }
 PHOTO = re.compile(r"\b(?:фото\w*|снимок|снимк\w*|изображени\w*|кадр\w*|photos?|photographs?|images?|pictures?)\b")
+PHOTO_EXCLUSION = re.compile(
+    r"\b(?:не\s+используй(?:те)?|без(?:\s+использования)?|"
+    r"(?:(?:do\s+not|don['’]t)\s+use|without(?:\s+using)?)(?:\s+(?:the|any))?)\s+"
+    + PHOTO.pattern
+)
 DOCUMENT = re.compile(r"\b(?:документ\w*|текст\w*|отрыв\w*|documents?|text|passage)\b")
 ARCHIVE = re.compile(r"\b(?:архив\w*|archiv\w*)\b")
 ABSTAIN = ["insufficient_data", "incomparable"]
@@ -37,7 +42,8 @@ LIMITATIONS = {
 
 def specification():
     return {"version": VERSION, "route": policy.VERSION, "nodes": dict(NODES),
-            "public_terms": {"photo": PHOTO.pattern, "document": DOCUMENT.pattern, "archive": ARCHIVE.pattern},
+            "public_terms": {"photo": PHOTO.pattern, "photo_exclusion": PHOTO_EXCLUSION.pattern,
+                             "document": DOCUMENT.pattern, "archive": ARCHIVE.pattern},
             "requirements": list(LIMITATIONS), "abstention_decisions": list(ABSTAIN)}
 
 
@@ -80,9 +86,11 @@ def requirement(question, decision):
         if not decision["inputs"]["local_only"] and ARCHIVE.search(text):
             return "dated_archive_photo"
         return "dated_photo"
-    if PHOTO.search(text):
+    # Scope each exclusion to its own photo term. Other positive photo mentions still need pixels.
+    remaining, excluded = PHOTO_EXCLUSION.subn(" ", text)
+    if PHOTO.search(remaining):
         return "archive_photo"
-    if DOCUMENT.search(text):
+    if excluded or DOCUMENT.search(remaining):
         return "document_passage"
     return "archive_content"
 
