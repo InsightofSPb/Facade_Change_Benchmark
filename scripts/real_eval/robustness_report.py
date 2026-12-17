@@ -329,6 +329,41 @@ def _html(out, summary, classes):
     (out / 'report.html').write_text('\n'.join(content), encoding='utf-8')
 
 
+def _coverage(arrays, eligible):
+    support, method = arrays["support"], arrays["method_support"]
+    return dict(geometric_pixels=int(support.sum()), method_pixels=int(method.sum()),
+                lost_geometric_pixels=int((support & ~method).sum()),
+                lost_valid_pixels=int((eligible & ~method).sum()),
+                valid_pixels=int(eligible.sum()), available_fraction=float(eligible.mean()))
+
+
+def pair_metrics(arrays, threshold):
+    """Project diagnostics on a fixed grid, without assuming known visibility."""
+    from .real_gt_calibration import average_precision
+
+    labels, scores = arrays["labels"], arrays["scores"]
+    eligible = arrays["evaluable"]
+    if not np.array_equal(eligible, labels != 255) or np.any(eligible & ~arrays["support"]):
+        raise ValueError("Evaluation mask differs from supported known labels")
+    row = _coverage(arrays, eligible)
+    if threshold is None:
+        row["threshold_reason"] = "no_authorised_frozen_threshold"
+    if row["lost_geometric_pixels"] or not row["valid_pixels"]:
+        reason = ("incomplete_method_support" if row["lost_geometric_pixels"]
+                  else "empty_evaluation_support")
+        return dict(row, status="unavailable", reason=reason, average_precision=None), None
+    ap = average_precision(scores[eligible], labels[eligible])
+    row.update(status="completed", average_precision=ap)
+    if ap is None:
+        row["average_precision_reason"] = "no_changed_pixels"
+    if threshold is None:
+        return row, None
+    if type(threshold) not in (int, float) or not np.isfinite(threshold):
+        raise ValueError("Invalid frozen threshold")
+    prediction = scores > np.float32(threshold)
+    return dict(row, **metrics.evaluate_mask(prediction, labels)), prediction
+
+
 def control_metrics(arrays, output_kind, threshold, operator):
     """Score one full reference grid. A method cannot select its own denominator."""
     support, visible = arrays["support"], arrays["true_visibility"]
@@ -337,14 +372,10 @@ def control_metrics(arrays, output_kind, threshold, operator):
     if (not np.array_equal(eligible, labels != 255)
             or not np.array_equal(arrays["target"][eligible], labels[eligible])):
         raise ValueError("Control labels differ from the fixed G/V/K target")
-    method = arrays["method_support"]
-    missing = support & ~method
-    row = dict(geometric_pixels=int(support.sum()), visible_pixels=int((support & visible).sum()),
-               known_pixels=int(arrays["known"].sum()), method_pixels=int(method.sum()),
-               lost_geometric_pixels=int(missing.sum()), lost_valid_pixels=int((eligible & ~method).sum()),
-               valid_pixels=int(eligible.sum()), available_fraction=float(eligible.mean()),
+    row = dict(_coverage(arrays, eligible), visible_pixels=int((support & visible).sum()),
+               known_pixels=int(arrays["known"].sum()),
                small_pixels=int((eligible & arrays["small_change"]).sum()))
-    if missing.any():
+    if row["lost_geometric_pixels"]:
         return dict(row, status="unavailable", reason="incomplete_method_support",
                     **dict.fromkeys(("tp", "fp", "fn", "tn", *METRICS, "recall_small")))
     if output_kind == "native_mask":

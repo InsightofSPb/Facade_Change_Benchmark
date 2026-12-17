@@ -29,6 +29,7 @@ from .store import _id, reject_forbidden, temporal_value
 
 qa = importlib.import_module(".2026-11-10_questions", __package__)
 archive = importlib.import_module(".2026-11-15_www_archive", __package__)
+controls = importlib.import_module(".2026-12-16_www_controls", __package__)
 CONDITIONS = ("photos_only", "fixed_retrieval", "bounded_agentic_retrieval")
 TASKS = {"earliest_evidence", "temporal_change", "archival_qa"}
 PROTOCOL = {"max_local_images": 6, "max_archive_records": 4, "max_archive_images": 2,
@@ -109,6 +110,18 @@ def stage_system(condition, stage):
     if condition != "bounded_agentic_retrieval":
         return SYSTEM
     return ACTION_SYSTEM if stage == "choose_action" else FINAL_SYSTEM
+
+
+def valid_conditions(contract):
+    modes = contract["conditions"]
+    if "diagnostic" in contract:
+        binding = contract["diagnostic"]
+        return (tuple(modes) == controls.MODES and bool(contract["archive_index_sha256"])
+                and isinstance(binding, dict)
+                and set(binding) == {"policy_sha256", "selection_sha256"}
+                and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                        for v in binding.values()))
+    return bool(modes) and len(set(modes)) == len(modes) and set(modes) <= set(CONDITIONS)
 
 
 def protocol_config(config, overrides=None):
@@ -562,7 +575,7 @@ def _expose_archive(search, match, remaining_images):
 
 
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
-               protocol, budgets, out, contract_sha, journal):
+               protocol, budgets, out, contract_sha, journal, *, oracle=None):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -602,7 +615,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         available_rounds = (max(0, protocol["max_retrieval_rounds"] - rounds)
                             if stage == "choose_action" and search is not None else 0)
         can_search = bool(available_rounds and remaining_records)
-        state = ("unavailable" if search is None else "not_searched" if not tools else
+        state = ("unavailable" if search is None else "not_searched" if not tools and not archive_ids else
                  "records_returned" if archive_ids else "no_matches")
         allowed_action = "final"
         if stage == "choose_action":
@@ -686,8 +699,30 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                               "source_usage": response.get("source_usage"), "provenance": response.get("provenance", {})})
         persist()
 
-    def retrieve(query, observation_id, fixed=False):
-        nonlocal rounds, archive_images
+    def present(matches, status):
+        nonlocal archive_images
+        blocks = []
+        for match in matches:
+            record, content = _expose_archive(search, match, protocol["max_archive_images"] - archive_images)
+            if condition == controls.ORACLE:
+                reason = controls.missing_content(record, content, oracle)
+                if reason:
+                    return reason
+                if len(local) + bool(record.get("image_path")) > budgets["max_total_images"]:
+                    return "total_image_limit"
+            if record["evidence_id"] in local:
+                raise ValueError("Archive/local evidence ID collision; no implicit aliases")
+            evidence[record["evidence_id"]] = record
+            archive_images += bool(record.get("image_path"))
+            blocks.extend(content)
+        header = {"retrieval_status": status, "returned_evidence_ids": [r["evidence_id"] for r in matches],
+                  "scope": "Результаты этого запроса и фильтров, не доказательство полноты архива"}
+        messages.append({"role": "user", "content": [
+            {"type": "text", "text": json.dumps(header, ensure_ascii=False)}, *blocks]})
+        return None
+
+    def retrieve(query, observation_id, fixed=False, policy=None):
+        nonlocal rounds
         if (not isinstance(query, str) or not query.strip() or len(query) > protocol["max_query_chars"]
                 or observation_id is not None and observation_id not in local):
             raise ValueError("Retrieval needs a bounded question-specific query and an optional shown local observation ID")
@@ -706,6 +741,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             result = ({"status": "no_matches", "matches": [], "reason": "explicit_empty_archive_plumbing_check"} if search is None else
                 search.search(question, query, local[observation_id]["image_path"] if observation_id else None, pool,
                               arguments["limit"], exposed=evidence, on_call=account, deadline=started + budgets["max_seconds"]))
+            if policy is not None:
+                result = controls.select(result, search.records, policy, arguments["limit"])
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             tool = {"arguments": arguments, "error": str(exc), "status": "error"}
             tools.append(tool)
@@ -713,20 +750,10 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition,
                           name="archive_search", status="error", error=str(exc))
             raise RuntimeError("Archive retrieval failed: " + str(exc)) from exc
-        blocks = []
-        for match in result["matches"]:
-            record, content = _expose_archive(search, match, protocol["max_archive_images"] - archive_images)
-            if record["evidence_id"] in local:
-                raise ValueError("Archive/local evidence ID collision; no implicit aliases")
-            evidence[record["evidence_id"]] = record
-            archive_images += bool(record.get("image_path"))
-            blocks.extend(content)
+        present(result["matches"], result["status"])
         tool = {"arguments": arguments, "result": result}
         tools.append(tool)
         write_json(out / f"retrieval-{rounds:02d}.json", tool)
-        messages.append({"role": "user", "content": [{"type": "text", "text": json.dumps({"retrieval_status": result["status"],
-            "returned_evidence_ids": [r["evidence_id"] for r in result["matches"]],
-            "scope": "Результаты этого запроса и фильтров, не доказательство полноты архива"}, ensure_ascii=False)}, *blocks]})
         journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition, name="archive_search", status=result["status"])
         persist()
 
@@ -742,6 +769,19 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             write_json(out / "fixed_query_policy.json", {"original_characters": original_length, "used_characters": len(query),
                                                          "policy": "bounded question prefix + preserved building and required dates"})
             retrieve(query, prepared["selected_observations"][-1], fixed=True)
+        elif condition == controls.PLUS:
+            policy = controls.query_policy(question, protocol["max_query_chars"])
+            write_json(out / "fixed_query_policy.json", policy)
+            retrieve(policy["query"], prepared["selected_observations"][-1], fixed=True, policy=policy)
+        elif condition == controls.ORACLE:
+            reason = controls.unavailable(search, question, oracle, protocol)
+            if not reason:
+                reason = present([{"evidence_id": oracle["evidence_id"]}], "ok")
+            if reason:
+                result = {"status": "missing", "decision": None, "answer": None,
+                          "control_unavailable": reason}
+            else:
+                persist()
         while result is None:
             if stage == "choose_action" and (
                 rounds >= protocol["max_retrieval_rounds"] or
@@ -875,11 +915,15 @@ def execution_contract(path, config, archive_sha, conditions, protocol, budgets,
 
 def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=False, conditions=CONDITIONS,
         protocol=None, resume_from=None, pool_factory=None, synthetic=False, progress=None, identity_map=None,
-        condition_major=False):
+        condition_major=False, diagnostic=None):
     path = Path(questions_path).expanduser().resolve()
     public = public_questions(path)
-    if not public["questions"] or not conditions or len(set(conditions)) != len(conditions) or set(conditions) - set(CONDITIONS):
+    if not public["questions"] or not valid_conditions({"conditions": conditions}):
         raise ValueError("Use a nonempty frozen question cohort and distinct WWW conditions")
+    if diagnostic is not None:
+        if tuple(conditions) != CONDITIONS or not archive_index:
+            raise ValueError("Use --diagnostic with a frozen index and without --conditions")
+        conditions = controls.MODES
     protocol, budgets = protocol_config(config, protocol)
     if "qwen" not in config["models"]:
         raise ValueError("The pinned Qwen answer model is required")
@@ -896,13 +940,19 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                 raise ValueError("Archive/local evidence ID collision; fix the public source IDs before inference")
     contract = execution_contract(path, config, search.sha256 if search else None, conditions, protocol, budgets,
                                   synthetic, identities.source, condition_major)
+    if diagnostic is not None:
+        selected = controls.read_binding(diagnostic, contract, public["questions"], fingerprints)
     if resume_from:
         old = Path(resume_from).expanduser().resolve()
-        if read_json(old / "run.json").get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
+        previous = read_json(old / "run.json")
+        if previous.get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
             raise ValueError("Do not resume from an active run")
         _verify_recorded_artifacts(old, fingerprints.files)
         if read_json(old / "contract.json") != contract:
             raise ValueError("Resume corpus/questions/prompt/model/config/protocol changed; use a fresh run without incompatible reuse")
+        if diagnostic is not None:
+            controls.verify_plan_link(old, previous, Path(diagnostic).expanduser().resolve().parent, fingerprints)
+            resume_from = old
     journal = new_run(out, contract, "www_task_qa", progress)
     factory = pool_factory or ModelPool
     results, sections = [], []
@@ -910,6 +960,9 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
     try:
         write_json(journal.out / "contract.json", contract)
         write_json(journal.out / "questions.json", public)
+        if diagnostic is not None:
+            # Keep the plan manifest even if a worker fails before the final input snapshot.
+            write_json(journal.out / "input_hashes.json", fingerprints.files)
         with factory({r: config["models"][r] for r in ("qwen", "jina") if r in config["models"]}, journal.out / "workers",
                      gpu_mode=config["gpu_mode"], timeout=config["worker_timeout"], cache_dir=config["cache_root"]) as pool:
             pool.progress = progress
@@ -956,8 +1009,11 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                             "resumed_from": result["resumed_from"]})
                         write_json(destination / "result.json", result)
                     else:
-                        result = _condition(question, condition, prepared, local, common, support_record, search, pool, config,
-                                            protocol, budgets, destination, digest(contract), journal)
+                        kwargs = ({"oracle": selected[question["question_id"]]}
+                                  if condition == controls.ORACLE else {})
+                        result = _condition(
+                            question, condition, prepared, local, common, support_record, search, pool,
+                            config, protocol, budgets, destination, digest(contract), journal, **kwargs)
                     results.append(result)
                     journal.event("mode_completed", case_id=question["question_id"], mode=condition, status=result["status"],
                                   decision=result["decision"], error=result.get("error"), limitations=(result.get("answer") or {}).get("limitations"))
@@ -998,6 +1054,11 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
             "count_unit": "question-condition", "scoring": "unscored_inference; private approved labels are offline only",
             "archive_records": len(search.records) if search else 0, "comparison_scope": "retrieval_comparison_pending_scoring" if search and search.records else "plumbing_no_archive",
             "synthetic_fixture": synthetic, "report_path": str(journal.out / "gallery.html")}
+        if diagnostic is not None:
+            summary["outcome_counts"]["missing"] = counts["missing"]
+            summary["unavailable_controls"] = dict(Counter(
+                r["control_unavailable"] for r in results if r.get("control_unavailable")))
+            summary["comparison_scope"] = "diagnostic_known_sources"
         write_json(journal.out / "summary.json", summary)
         complete_run(journal, summary["status"], summary=summary)
         return summary

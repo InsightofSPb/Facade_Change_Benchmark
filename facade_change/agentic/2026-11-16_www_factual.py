@@ -38,7 +38,8 @@ def read_saved(path, fingerprints, root, hashes, *, public_evidence=True):
     return value
 
 
-def blind_case(question, result, exposed, folder, out, fingerprints, blind_id, *, root, hashes=None, target=None):
+def blind_case(question, result, exposed, folder, out, fingerprints, blind_id, *, root, hashes=None,
+               target=None, successful_only=False):
     hashes = hashes or {}
     metadata, requested_images, issues, raw_responses, calls = {}, {}, [], [], []
     for path in sorted((folder / "calls").glob("*-qwen.json")):
@@ -47,6 +48,9 @@ def blind_case(question, result, exposed, folder, out, fingerprints, blind_id, *
         response = call.get("response", {})
         if isinstance(response.get("text"), str):
             raw_responses.append(response["text"])
+        if successful_only and response.get("status") != "ok":
+            issues.append("unsuccessful_request; presentation unknown")
+            continue
         for message in call.get("request", {}).get("messages", []):
             if message.get("role") != "user":
                 continue
@@ -130,7 +134,7 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
     fingerprints.add(questions_path, contract["questions_sha256"])
     public = runner.public_questions(questions_path)
     conditions = contract["conditions"]
-    if len(set(conditions)) != len(conditions) or not set(conditions) <= set(runner.CONDITIONS):
+    if not runner.valid_conditions(contract):
         raise ValueError("Unknown/duplicate frozen conditions")
     questions = {q["question_id"]: q for q in public["questions"]}
     targets = {}
@@ -183,7 +187,8 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
                 exposed = read_saved(folder / "exposure.json", fingerprints, root, hashes)["evidence"] if (folder / "exposure.json").is_file() else {}
                 blind_id = digest([salt, identifier, condition])[:16]
                 row, item, section, trace = blind_case(question, result, exposed, folder, journal.out, fingerprints, blind_id,
-                    root=root, hashes=hashes, target=targets.get(identifier))
+                    root=root, hashes=hashes, target=targets.get(identifier),
+                    successful_only="diagnostic" in contract)
                 rows.append(row)
                 items.append(item)
                 sections.append(section)

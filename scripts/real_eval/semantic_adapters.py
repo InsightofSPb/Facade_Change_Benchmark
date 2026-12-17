@@ -562,14 +562,30 @@ class _FineTunedSegmenter(_BaseSegmenter):
                 "class_names": self.class_names, "score_kind": "native_exclusive_probability", "extra_arrays": {}}
 
 
+def asset_fingerprint(checked):
+    """Bind the isolated worker to the files and code checked before activation."""
+    assets = {k: checked[k] for k in ("files", "sources", "implementation_version")}
+    return hashlib.sha256(json.dumps(assets, sort_keys=True).encode()).hexdigest()
+
+
 def make_segmenter(config, vocabulary):
     checked = preflight(config)
     if not checked["ok"]:
         raise RuntimeError("Segmentation preflight failed: " + "; ".join(checked["errors"]))
     cfg = checked["config"]
+    gpu = None
+    if "s1_assets_sha256" in cfg:
+        if asset_fingerprint(checked) != cfg["s1_assets_sha256"]:
+            raise ValueError("S1 model or source changed after preflight")
+        # The DINO scorer already runs this guard in its own interpreter.
+        if cfg["kind"] != "dino_semantic" and cfg["device"] != "cpu":
+            from facade_change.segmentation.train import gpu_preflight
+            gpu = gpu_preflight(cfg["device"])
     classes = {"dino_semantic": _DinoSegmenter, "semantic_dino": _DinoSegmenter,
                "sam3": _SAM3Segmenter, "stock_maskclip": _StockSegmenter,
                "stock_lposs": _StockSegmenter, "finetuned_maskclip": _FineTunedSegmenter}
     adapter = classes[cfg["kind"]](cfg, vocabulary)
+    if gpu is not None:
+        adapter.metadata["gpu_preflight"] = gpu
     adapter.metadata["provenance"] = checked
     return adapter

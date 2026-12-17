@@ -591,15 +591,10 @@ def _control_maps(store, cases):
 
 def controls(out_path, *, synthetic, passport=None):
     """Use the project's RunStore for a new CPU diagnostic or read-only X1 check."""
-    import resource
-    from facade_change.history_features import Fingerprints
     from . import robustness_prepare as prep
 
     if type(synthetic) is not bool or synthetic == (passport is not None):
         raise ValueError("Choose synthetic controls or X1 preflight with one passport")
-    x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
-    temporal = importlib.import_module("facade_change.2026-10-14_temporal_experiment")
-    started = time.perf_counter()
     mode = "synthetic" if synthetic else "preflight"
     config = dict(task="CD-001", mode=mode, device="cpu", methods=[], seed=None,
                   passport=None if synthetic else str(Path(passport).expanduser().resolve()),
@@ -611,52 +606,78 @@ def controls(out_path, *, synthetic, passport=None):
                       date_source="procedural ticks t0..t3", category_to_channel={"element": 0, "defect": 1},
                       matrix_shape_hw=list(prep.CONTROL_SHAPE), conditions=prep.CONTROL_SPECS,
                       small_change_yx=[[10, 12], [34, 36]], calibration="clean synthetic VAL H0")
+    return _cpu_run(out_path, config, "real_robustness_controls", _run_controls)
+
+
+def _run_controls(store, fp, contract, x1):
+    from . import robustness_prepare as prep
+
+    config, out = store.record["config"], store.out
+    mode, passport = config["mode"], config["passport"]
+    synthetic = mode == "synthetic"
+    if synthetic:
+        passport = x1.write_fixture(out / "fixture")
+    readiness, external = x1.read_pair(Path(passport), fp)
+    pairs, cases, history = [], [], None
+    if synthetic:
+        readiness["visibility"] = "known_unoccluded_fixture"
+        pairs, cases, history = prep.prepare_controls(
+            out, config["seed"], passport, readiness["passport"], external)
+    else:
+        readiness["visibility"] = "unknown"
+        readiness["unknown_fields"].append("visibility")
+    store.contract(dict(contract, pairs=pairs, x1=readiness, history=history))
+    summary = dict(mode=mode, x1=readiness, no_model_inference=not synthetic)
+    if synthetic:
+        summary.update(history=history, **_control_maps(store, cases))
+        for pair in pairs:
+            if sha256(out / pair["artifact_path"]) != pair["artifact_sha256"]:
+                raise ValueError("Changed original control input")
+    incomplete = any(
+        row["status"] != "completed" and not (
+            row["cohort"] == "diagnostic" and row["pair_id"] == "D"
+            and row["condition"] == "fully_hidden" and row["status"] == "unavailable"
+            and row["reason"] == "empty_evaluation_support"
+        )
+        for key in ("per_pair", "diagnostics") for row in summary.get(key, [])
+    )
+    if incomplete:
+        summary["reason"] = "incomplete_control_coverage"
+    return summary
+
+
+def _cpu_run(out_path, config, kind, operation):
+    """Use one append-only RunStore lifecycle for checks, controls and single pairs."""
+    import resource
+    from facade_change.history_features import Fingerprints
+
+    x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
+    temporal = importlib.import_module("facade_change.2026-10-14_temporal_experiment")
+    started = time.perf_counter()
+    mode = config["mode"]
     store = temporal.RunStore(out_path, config)
     out = store.out
+    fp = Fingerprints()
     try:
-        store.record.update(kind="real_robustness_controls", real_run_ready=False)
-        atomic_json(out / "run.json", store.record)
-        fp = Fingerprints()
+        store.record.update(kind=kind)
+        if mode != "local":
+            store.record["real_run_ready"] = False
         scripts = ("real_robustness.py", "robustness_common.py", "robustness_report.py",
                    "real_gt_metrics.py", "robustness_run.py", "robustness_prepare.py",
-                   Path(x1.__file__).name)
+                   "real_gt_calibration.py", Path(x1.__file__).name)
         sources = {name: sha256(Path(__file__).with_name(name)) for name in scripts}
-        if synthetic:
-            passport = x1.write_fixture(out / "fixture")
-        readiness, external = x1.read_pair(passport, fp)
-        pairs, cases, history = [], [], None
-        if synthetic:
-            readiness["visibility"] = "known_unoccluded_fixture"
-            pairs, cases, history = prep.prepare_controls(
-                out, config["seed"], passport, readiness["passport"], external)
-        else:
-            readiness["visibility"] = "unknown"
-            readiness["unknown_fields"].append("visibility")
-        store.contract(dict(config=config, code_sha256=sources, inputs=fp.files, pairs=pairs,
-                            x1=readiness, history=history))
-        summary = dict(mode=mode, x1=readiness, no_model_inference=not synthetic)
-        if synthetic:
-            summary.update(history=history, **_control_maps(store, cases))
-            store.records()  # Authenticate saved NPZs before declaring success.
-            for pair in pairs:
-                if sha256(out / pair["artifact_path"]) != pair["artifact_sha256"]:
-                    raise ValueError("Changed original control input")
+        store.record["code_sha256"] = sources
+        atomic_json(out / "run.json", store.record)
+        contract = dict(config=config, code_sha256=sources, inputs=fp.files)
+        summary = operation(store, fp, contract, x1)
+        store.records()  # Authenticate saved NPZs before declaring success.
         fp.verify()
-        incomplete = any(
-            row["status"] != "completed" and not (
-                row["cohort"] == "diagnostic" and row["pair_id"] == "D"
-                and row["condition"] == "fully_hidden" and row["status"] == "unavailable"
-                and row["reason"] == "empty_evaluation_support"
-            )
-            for key in ("per_pair", "diagnostics") for row in summary.get(key, [])
-        )
+        incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=peak if sys.platform == "darwin" else peak * 1024)
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
-        if incomplete:
-            summary["reason"] = "incomplete_control_coverage"
         atomic_json(out / "summary.json", summary)
         artifacts = {str(p.relative_to(out)): sha256(p) for p in sorted(out.rglob("*"))
                      if p.is_file() and p.name not in ("run.json", "events.jsonl", ".run.lock")}
@@ -664,7 +685,148 @@ def controls(out_path, *, synthetic, passport=None):
         return summary
     except BaseException as exc:
         store.finish("interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
-                     error=f"{type(exc).__name__}: {exc}")
+                     inputs=fp.files, error=f"{type(exc).__name__}: {exc}")
         raise
     finally:
         store.close()
+
+
+def _fixture_thresholds(request, fp, environment):
+    """Reuse the two CD-001 operating points, never a free-form threshold file."""
+    root = Path(request["fixture_run"])
+    methods = request["methods"]
+    fp.add(root / "run.json")
+    run = read_json(root / "run.json")
+    config = run["config"]
+    if (run["kind"] != "real_robustness_controls" or run["status"] != "completed"
+            or config.get("mode") != "synthetic" or config.get("fpr_target") != .05
+            or config.get("dataset") != "CD-001-procedural-v1"):
+        raise ValueError("Expected a completed CD-001 synthetic controls run")
+    for name in ("methods/rgb.py", "methods/base.py", "methods/registry.py"):
+        if run["environment"]["source_sha256"][name] != environment["source_sha256"][name]:
+            raise ValueError(f"Fixture scorer changed since calibration: {name}")
+
+    if request["mode"] == "x1":
+        fp.add(request["passport"], run["artifact_sha256"]["fixture/x1-passport.json"])
+    else:
+        path = Path(request["prepared"])
+        fp.add(path / "manifest.json" if path.is_dir() else path,
+               run["artifact_sha256"]["fixture/local/manifest.json"])
+
+    def checked(relative, expected=None):
+        path = safe_path(root, relative)
+        checksum = fp.add(path, run["artifact_sha256"][relative])
+        if expected is not None and checksum != expected:
+            raise ValueError("Calibration map differs from unit marker")
+        return path
+
+    calibration = read_json(checked("thresholds.json"))
+    frozen = {}
+    for item in calibration:
+        method = item["method"]
+        if (method not in methods or method in frozen or item["status"] != "calibrated"
+                or item["selection_domain"] != "synthetic" or item["selection_split"] != "val"
+                or item["selection_arm"] != "clean" or item["nuisances"] != ["shift_0"]
+                or item["prediction_rule"] != "score > threshold"):
+            raise ValueError("Expected one clean synthetic VAL H0 threshold per method")
+        unit_id, = item["source_unit_ids"]
+        choice, = item["choices"]
+        threshold = choice["threshold"]
+        unit = read_json(checked(f"units/{unit_id}.json"))
+        expected = dict(unit_id=unit_id, method=method, status="completed", split="val",
+                        domain="synthetic", cohort="calibration", hypothesis="H0",
+                        condition="shift_0", operator=">", threshold=threshold)
+        if (any(unit.get(k) != v for k, v in expected.items())
+                or choice["fpr_target"] != .05 or not 0 <= choice["h0_pixel_fpr"] <= .05
+                or type(threshold) not in (int, float) or not 0 <= threshold <= 1):
+            raise ValueError("Invalid frozen synthetic control")
+        checked(unit["artifact_path"], unit["artifact_sha256"])
+        frozen[method] = dict(threshold=threshold, operator=">", fpr_target=.05,
+                              threshold_source="clean_synthetic_VAL_H0",
+                              calibration_unit_id=unit_id, calibration_run_id=run["run_id"])
+    if set(frozen) != set(methods):
+        raise ValueError("Missing frozen fixture threshold")
+    return frozen
+
+
+def score_pair(out_path, *, pair_id, prepared=None, selection=None, passport=None,
+               fixture_run=None):
+    """Explicit CPU smoke check on one reviewed VAL pair or generated fixture."""
+    if ((prepared is None) == (passport is None)
+            or (prepared is None) != (selection is None)):
+        raise ValueError("Choose prepared + selection or one X1 passport")
+    paths = dict(prepared=prepared, selection=selection, passport=passport,
+                 fixture_run=fixture_run)
+    config = dict(task="CD-002", mode="local" if prepared is not None else "x1",
+                  pair_id=pair_id, device="cpu", methods=["rgb_diff", "ssim"],
+                  coordinates="native reference [y,x]", signal="original aligned uint8 RGB")
+    for key, path in paths.items():
+        config[key] = str(Path(path).expanduser().resolve()) if path is not None else None
+    out = Path(out_path).expanduser().resolve()
+    for key in ("prepared", "fixture_run"):
+        if config[key] is not None:
+            root = Path(config[key])
+            if root.is_file():
+                root = root.parent
+            if root == out or root in out.parents:
+                raise ValueError("Keep the score output separate from the input run")
+    return _cpu_run(out_path, config, "real_robustness_pair", _score_pair)
+
+
+def _score_pair(store, fp, contract, x1):
+    from facade_change.methods.registry import make_method
+    from .robustness_prepare import reviewed_pair
+    from .robustness_report import pair_metrics
+
+    config = store.record["config"]
+    mode, pair_id = config["mode"], config["pair_id"]
+    fixture = config["fixture_run"] is not None
+    summary = dict(mode=mode, scope="project_pair_diagnostics", official_score=None,
+                   visibility="unknown")
+    if mode == "local":
+        pair, inputs = reviewed_pair(config["prepared"], config["selection"], pair_id,
+                                     fp, fixture=fixture)
+    else:
+        report, inputs = x1.read_pair(config["passport"], fp)
+        doc = report["passport"]
+        if doc["pair_id"] != pair_id:
+            raise ValueError("Selected pair_id differs from X1 passport")
+        if not fixture:
+            raise ValueError("Real X1 blocked: official_protocol_unverified, "
+                             "split_membership_unverified. Use controls --preflight")
+        report["visibility"] = "unknown"
+        report["unknown_fields"].append("visibility")
+        summary["x1"] = report
+        pair = {k: doc[k] for k in ("pair_id", "group_id", "group_unit", "split", "dataset")}
+        pair.update(domain="synthetic", label_source="x1_change_mask",
+                    artifact_sha256=fp.files[config["passport"]])
+    frozen = {}
+    if fixture:
+        x1.require_fixture(inputs, summary.get("x1", {}).get("passport"))
+        frozen = _fixture_thresholds(config, fp, store.record["environment"])
+    inputs["evaluable"] = inputs["support"] & (inputs["labels"] != 255)
+    summary.update(pair=pair, shape_hw=list(inputs["support"].shape),
+                   input_sha256=payload_sha256(inputs))
+    store.contract(dict(contract, **summary, operating_points=frozen))
+    summary["per_pair"] = []
+    for method in config["methods"]:
+        scorer = make_method(method)
+        start = time.perf_counter()
+        arrays = dict(inputs, **control_output(scorer, inputs))
+        elapsed = time.perf_counter() - start
+        point = frozen.get(method, dict(threshold=None))
+        diagnostics, prediction = pair_metrics(arrays, point["threshold"])
+        if prediction is not None:
+            arrays["prediction"] = prediction
+        if diagnostics["status"] != "completed":
+            summary["reason"] = diagnostics["reason"]
+        record = dict(unit_id=digest([mode, pair_id, method])[:32], method=method,
+                      scope=summary["scope"], visibility=summary["visibility"],
+                      pair_id=pair_id, domain=pair["domain"], split=pair["split"], route=mode,
+                      input_sha256=summary["input_sha256"], output_kind="score",
+                      source_artifact_sha256=pair["artifact_sha256"], **point, **diagnostics)
+        saved = store.save_unit(dict(record, method_metadata=scorer.metadata,
+                                     elapsed_seconds=elapsed), arrays)
+        summary["per_pair"].append(dict(record, artifact_path=saved["artifact_path"],
+                                        artifact_sha256=saved["artifact_sha256"]))
+    return summary
