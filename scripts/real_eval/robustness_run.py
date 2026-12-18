@@ -1271,6 +1271,69 @@ _BATCH_WEIGHTS = (.125, .125, .25, .5)
 _BATCH_KIND = "real_robustness_pairs"
 
 
+def _separate_batch_output(out, path):
+    if path == out or path in out.parents or out in path.parents:
+        raise ValueError("Keep batch outputs separate from inputs and previous runs")
+
+
+def _batch_history(out, previous, config):
+    """Check the whole chain before RunStore can create a directory or lock."""
+    from facade_change.history_features import Fingerprints
+
+    fp = Fingerprints()
+    visited = set()
+    inherited = {}
+    current, expected = previous, None
+    while True:
+        _separate_batch_output(out, current)
+        if current in visited:
+            raise ValueError("Cyclic batch history")
+        visited.add(current)
+        fp.add(safe_path(current, "run.json"), expected)
+        run = read_json(current / "run.json")
+        if (run["kind"] != _BATCH_KIND or run["run_id"] != current.name
+                or run["status"] not in ("completed", "completed_with_failures", "interrupted")
+                or run["config"] != config):
+            raise ValueError("Incompatible batch history")
+        for name in ("request.json", "summary.json", "experiment_contract.json"):
+            digest = run["artifact_sha256"].get(name)
+            if not isinstance(digest, str):
+                raise ValueError(f"Missing batch history hash for {name}")
+            fp.add(safe_path(current, name), digest)
+        saved = read_json(current / "summary.json")
+        if (saved["run_id"] != current.name or saved["status"] != run["status"]
+                or [row["pair_id"] for row in saved["pairs"]] != config["pair_ids"]):
+            raise ValueError("Changed batch history index")
+
+        # Each borrowed pair must come from the same origin in its immediate
+        # predecessor, eventually reaching the run that produced it.
+        borrowed = {}
+        for row in saved["pairs"]:
+            pair_id = row["pair_id"]
+            if not isinstance(row.get("origin"), str) or not Path(row["origin"]).is_absolute():
+                raise ValueError("Invalid child origin")
+            origin = Path(row["origin"]).resolve()
+            _separate_batch_output(out, origin)
+            if (pair_id in inherited
+                    and (origin != inherited[pair_id] or row["status"] != "completed")):
+                raise ValueError("Mismatched child origin")
+            if row["reused"] is True and origin not in visited:
+                borrowed[pair_id] = origin
+            elif row["reused"] is not False or origin != current:
+                raise ValueError("Mismatched child origin")
+        if "resume_from" not in saved:
+            if borrowed:
+                raise ValueError("Missing batch history for reused pairs")
+            return previous, fp.files
+        link = saved["resume_from"]
+        if (not isinstance(link, dict) or not isinstance(link.get("path"), str)
+                or not Path(link["path"]).is_absolute()
+                or not isinstance(link.get("run_sha256"), str)):
+            raise ValueError("Invalid batch history link")
+        current, expected = Path(link["path"]).resolve(), link["run_sha256"]
+        inherited = borrowed
+
+
 def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpoint_path,
                 layer_weights, layer_head, resume_from=None):
     """Run the two reviewed local owners with one fixed nine-map specification."""
@@ -1293,15 +1356,15 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
             raise ValueError("Expected prepared directory or manifest.json")
         root = root.parent
     manifest = read_json(root / "manifest.json")
-    for path in (root, source, previous, Path(manifest["source_run"]).resolve(),
+    for path in (root, source, Path(manifest["source_run"]).resolve(),
                  Path(manifest["snapshot"]).resolve()):
-        if path is not None and (path == out or path in out.parents or out in path.parents):
-            raise ValueError("Keep batch outputs separate from inputs and previous runs")
+        _separate_batch_output(out, path)
     config = dict(task="CD-007", mode="local", device="cpu", prepared=str(root),
                   selection=str(selection), pair_ids=list(pair_ids), source_root=str(source),
                   checkpoint_path=str(checkpoint), indices=list(_MEAN_BLOCKS), parity_atol=1e-6,
                   mean=_mean_spec(), weighted=weighted, head=_head_spec(), include_mean=True)
-    return _cpu_run(out, config, _BATCH_KIND, partial(_run_pairs, previous=previous))
+    history = _batch_history(out, previous, config) if previous is not None else None
+    return _cpu_run(out, config, _BATCH_KIND, partial(_run_pairs, history=history))
 
 
 def _check_batch_sequences(requests):
@@ -1715,17 +1778,18 @@ def _finish_pairs(store, index):
     return artifacts
 
 
-def _resume_pairs(previous, store, fp, contract, index):
+def _resume_pairs(history, store, fp, contract, index):
     """Verify the full reuse set before scoring any retries. Leave the source untouched."""
-    run_sha = fp.add(previous / "run.json")
+    previous, fingerprints = history
+    for name, expected in fingerprints.items():
+        fp.add(name, expected)
+    run_sha = fingerprints[str(safe_path(previous, "run.json"))]
     run = read_json(previous / "run.json")
     if (run["kind"] != _BATCH_KIND or run["run_id"] != previous.name
             or run["status"] not in ("completed", "completed_with_failures", "interrupted")
             or any(run[k] != store.record[k] for k in
                    ("config", "config_sha256", "environment", "code_sha256"))):
         raise ValueError("Incompatible batch run, request, code or environment")
-    for name in ("request.json", "summary.json", "experiment_contract.json"):
-        fp.add(previous / name, run["artifact_sha256"][name])
     saved = read_json(previous / "summary.json")
     if (read_json(previous / "request.json") != run["config"]
             or read_json(previous / "experiment_contract.json") != contract
@@ -1750,7 +1814,7 @@ def _resume_pairs(previous, store, fp, contract, index):
         store.event("pair_reused", pair_id=case["pair_id"], origin=case["origin"])
 
 
-def _run_pairs(store, fp, contract, _x1, *, previous):
+def _run_pairs(store, fp, contract, _x1, *, history):
     from facade_change.methods.base import file_provenance
     from facade_change.methods.dinov2 import _source_provenance
 
@@ -1770,8 +1834,8 @@ def _run_pairs(store, fp, contract, _x1, *, previous):
     index = dict(mode="local", substitute=False, scope="reviewed_val_previous",
                  threshold_reason="no_authorised_frozen_threshold", variants=names, pairs=pairs,
                  stable_quantiles="linear interpolation at (n - 1) * q", run_id=store.out.name)
-    if previous is not None:
-        _resume_pairs(previous, store, fp, contract, index)
+    if history is not None:
+        _resume_pairs(history, store, fp, contract, index)
     try:
         for case in pairs:
             if case["reused"]:

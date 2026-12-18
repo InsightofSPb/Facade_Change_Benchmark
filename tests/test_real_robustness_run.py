@@ -1760,6 +1760,60 @@ class BatchPairTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(tree_hashes(self.out), before)
 
+    def test_resume_history_is_read_only_across_generations(self):
+        a, b, c = (self.root / name for name in ("first", "second", "third"))
+        runner.score_pairs(a, **self.options)
+        original = tree_hashes(a)
+        with patch.object(self.model, "forward_features",
+                          wraps=self.model.forward_features) as calls:
+            runner.score_pairs(b, resume_from=a, **self.options)
+            saved = tree_hashes(b)
+            for previous in (a, b):
+                with self.subTest(previous=previous), \
+                        self.assertRaisesRegex(ValueError, "Keep batch outputs separate"):
+                    self._cli(a / "nested", "--resume-from", str(previous))
+                self.assertFalse((a / "nested").exists())
+                self.assertEqual(tree_hashes(a), original)
+                self.assertEqual(tree_hashes(b), saved)
+            result = runner.score_pairs(c, resume_from=b, **self.options)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["work"]["reused"], 2)
+            self.assertEqual(result["work"]["backbone_passes"], 0)
+            self.assertTrue(all(p["origin"] == str(a) for p in result["pairs"]))
+            # B is still protected even when C links both pairs directly to A.
+            with self.assertRaisesRegex(ValueError, "Keep batch outputs separate"):
+                runner.score_pairs(b / "nested", resume_from=c, **self.options)
+            self.assertFalse((b / "nested").exists())
+            self.assertEqual(tree_hashes(a), original)
+            self.assertEqual(tree_hashes(b), saved)
+            calls.assert_not_called()
+
+    def test_resume_rejects_invalid_history_before_output_creation(self):
+        a, b = self.root / "first", self.root / "second"
+        runner.score_pairs(a, **self.options)
+        runner.score_pairs(b, resume_from=a, **self.options)
+        summary = read_json(b / "summary.json")
+        for change, reason in (("cycle", "Cyclic batch history"), ("hash", "Hash mismatch"),
+                               ("origin", "Mismatched child origin")):
+            with self.subTest(change=change):
+                altered = copy.deepcopy(summary)
+                if change == "cycle":
+                    altered["resume_from"]["path"] = str(b)
+                elif change == "hash":
+                    altered["resume_from"]["run_sha256"] = "0" * 64
+                else:
+                    altered["pairs"][0]["origin"] = str(self.root / "unrelated")
+                atomic_json(b / "summary.json", altered)
+                marker = read_json(b / "run.json")
+                marker["artifact_sha256"]["summary.json"] = sha256(b / "summary.json")
+                atomic_json(b / "run.json", marker)
+                dest = self.root / change
+                before = tree_hashes(a), tree_hashes(b)
+                with self.assertRaisesRegex(ValueError, reason):
+                    runner.score_pairs(dest, resume_from=b, **self.options)
+                self.assertFalse(dest.exists())
+                self.assertEqual((tree_hashes(a), tree_hashes(b)), before)
+
     def test_resume_rejects_stale_inputs_code_model_or_child_before_scoring(self):
         result = runner.score_pairs(self.out, **self.options)
         first = result["pairs"][0]
