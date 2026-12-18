@@ -427,6 +427,7 @@ def final_layer_parity(scores, reference, support, tolerance):
         shared = np.zeros_like(support)
     error = float(np.max(np.abs(scores[shared] - reference[shared]))) if shared.any() else None
     passed = (np.array_equal(actual, support) and np.array_equal(expected, support)
+              and np.isnan(scores[~support]).all() and np.isnan(reference[~support]).all()
               and error is not None and error <= tolerance)
     return dict(passed=passed, max_abs_error=error, atol=tolerance,
                 geometric_pixels=int(support.sum()), shared_pixels=int(shared.sum()),
@@ -444,3 +445,56 @@ def layer_metrics(arrays, threshold):
         if row["recall_small"] is None:
             row["recall_small_reason"] = row.get("reason", "no_small_changed_pixels")
     return row, prediction
+
+
+def batch_map_metrics(arrays):
+    """Describe the saved continuous map on its original evaluation grid."""
+    row, _ = pair_metrics(arrays, None)
+    stable = arrays["evaluable"] & (arrays["labels"] == 0)
+    row.update(positive_pixels=int((arrays["labels"] == 1).sum()),
+               stable_pixels=int(stable.sum()), stable_scores=None)
+    if row["status"] == "completed" and stable.any():
+        # Linear interpolation at (n - 1) * q, including NumPy versions before 1.22.
+        median, p95, p99 = np.quantile(arrays["scores"][stable], [.5, .95, .99])
+        row["stable_scores"] = dict(median=float(median), p95=float(p95), p99=float(p99))
+    return row
+
+
+def batch_comparisons(pairs, names):
+    """Compare the same complete cases, averaging pairs within each building first."""
+    groups = defaultdict(list)
+    for pair in pairs:
+        groups[pair["building_id"]].append(pair)
+
+    def mean(values):
+        return float(np.mean(values)) if values else None
+
+    buildings = []
+    for building, cases in groups.items():
+        matched = [p for p in cases if p["status"] == "completed"]
+        positive = [p for p in matched if p["maps"]["rgb_diff"]["positive_pixels"]]
+        stable = [p for p in matched if p["maps"]["rgb_diff"]["stable_pixels"]]
+        maps = {}
+        for name in names:
+            maps[name] = dict(
+                mean_ap=mean([p["maps"][name]["average_precision"] for p in positive]),
+                mean_stable_median=mean([p["maps"][name]["stable_scores"]["median"]
+                                         for p in stable]))
+        buildings.append(dict(
+            building_id=building, requested=len(cases), pair_count=len(matched),
+            pair_ids=[p["pair_id"] for p in matched], ap_pair_count=len(positive),
+            ap_pair_ids=[p["pair_id"] for p in positive], stable_pair_count=len(stable),
+            maps=maps))
+    contributing = [b for b in buildings if b["ap_pair_count"]]
+    comparisons = {}
+    for name in names:
+        values = [b["maps"][name]["mean_ap"] for b in contributing]
+        deltas = [v - b["maps"]["rgb_diff"]["mean_ap"] for v, b in zip(values, contributing)]
+        comparisons[name] = dict(building_mean_ap=mean(values), delta_ap_vs_rgb_diff=mean(deltas))
+    return dict(buildings=buildings, maps=comparisons,
+                building_count=sum(b["pair_count"] > 0 for b in buildings),
+                pair_count=sum(b["pair_count"] for b in buildings),
+                stable_building_count=sum(b["stable_pair_count"] > 0 for b in buildings),
+                stable_pair_count=sum(b["stable_pair_count"] for b in buildings),
+                ap_building_count=len(contributing),
+                ap_pair_count=sum(b["ap_pair_count"] for b in buildings))

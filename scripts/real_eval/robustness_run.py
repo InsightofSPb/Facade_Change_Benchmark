@@ -662,9 +662,15 @@ def _run_controls(store, fp, contract, x1):
     return summary
 
 
-def _cpu_run(out_path, config, kind, operation):
-    """Use one append-only RunStore lifecycle for checks, controls and single pairs."""
+def _peak_rss_bytes():
     import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
+def _cpu_run(out_path, config, kind, operation):
+    """Use one append-only RunStore lifecycle for local CPU diagnostics."""
     from facade_change.history_features import Fingerprints
 
     x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
@@ -690,9 +696,8 @@ def _cpu_run(out_path, config, kind, operation):
         fp.verify()
         incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
-                    process_peak_rss_bytes=peak if sys.platform == "darwin" else peak * 1024)
+                    process_peak_rss_bytes=_peak_rss_bytes())
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
         atomic_json(out / "summary.json", summary)
         artifacts = {str(p.relative_to(out)): sha256(p) for p in sorted(out.rglob("*"))
@@ -1015,6 +1020,14 @@ def _layer_baselines(config, fp, cases, rows, hashes):
     return baselines
 
 
+def _torch_cpu_environment():
+    import torch
+
+    capability = getattr(getattr(torch.backends, "cpu", None), "get_cpu_capability", None)
+    return dict(torch_version=str(torch.__version__),
+                torch_cpu_capability=capability() if capability else None)
+
+
 def _run_layers(store, fp, contract, _x1):
     from facade_change.methods.dinov2 import _source_provenance
     from facade_change.methods.registry import make_method
@@ -1033,12 +1046,7 @@ def _run_layers(store, fp, contract, _x1):
         scorer = make_method("dinov2", source_root=config["source_root"], device="cpu",
                              checkpoint_path=config["checkpoint_path"])
     try:
-        import torch
-
-        capability = getattr(getattr(torch.backends, "cpu", None), "get_cpu_capability", None)
-        store.record["environment"].update(
-            torch_version=str(torch.__version__),
-            torch_cpu_capability=capability() if capability else None)
+        store.record["environment"].update(_torch_cpu_environment())
         if not config["substitute"]:
             fp.add(config["checkpoint_path"], scorer.metadata["checkpoint"]["sha256"])
         specs = scorer.layer_specs(config["indices"])
@@ -1091,13 +1099,14 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head
     parity = final_layer_parity(maps[config["indices"][-1]], reference, support,
                                 config["parity_atol"])
     parity.update(pair_id=meta["pair_id"], condition=meta["condition"])
-    store.event("final_layer_parity", **parity)
+    cost = dict(extraction_id=extraction, pair_id=meta["pair_id"], condition=meta["condition"],
+                backbone_passes=2, elapsed_seconds=elapsed,
+                process_peak_rss_bytes=_peak_rss_bytes())
+    store.event("final_layer_parity", **parity, extraction=cost)
     if not parity["passed"]:
         raise ValueError(f"DINOv2 final layer parity failed: {parity}")
     summary["parity"].append(parity)
-    summary["extractions"].append(dict(extraction_id=extraction, pair_id=meta["pair_id"],
-                                       condition=meta["condition"], backbone_passes=2,
-                                       elapsed_seconds=elapsed))
+    summary["extractions"].append(cost)
     padding = scorer.metadata["last_padding"]
     grid = [n // 14 for n in padding["padded_shape"]]
     payload = payload_sha256(inputs)
