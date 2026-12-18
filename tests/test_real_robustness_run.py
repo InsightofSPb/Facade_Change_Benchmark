@@ -1257,6 +1257,218 @@ class LayerRunTests(unittest.TestCase):
                                   "--passport", "x1.json", "--out", "unused"])
 
 
+@unittest.skipUnless(importlib.util.find_spec("torch"), "Optional torch dependency is unavailable")
+class BatchPairTests(unittest.TestCase):
+    """Generated VAL transitions with a mocked local backbone, never real-model evidence."""
+
+    def setUp(self):
+        import torch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source, self.snapshot, self.adapter, self.frames, self.records, _ = prepare_fixture(
+            self.root)
+        self.model = runner._layer_fixture_backbone()
+        self.model.register_buffer("fixture", torch.ones(1))
+        self.dino = self.root / "mock-dino"
+        self.dino.mkdir()
+        (self.dino / "hubconf.py").write_text("# offline mock")
+        self.checkpoint = self.root / "mock.pth"
+        torch.save(self.model.state_dict(), self.checkpoint)
+        hub = patch("torch.hub.load", return_value=self.model)
+        hub.start()
+        self.addCleanup(hub.stop)
+        self.out = self.root / "mock-batch"
+        self.options = self._prepared("prepared")
+
+    def _prepared(self, name):
+        root = self.root / name
+        with contextlib.redirect_stdout(io.StringIO()):
+            manifest = prep.prepare(self.source, self.snapshot, root, input_adapter=self.adapter)
+        ids = [p["pair_id"] for p in manifest["pairs"]
+               if p["source_unit_id"] in ("rgb-0-1", "rgb-1-2")]
+        self.assertEqual(len(ids), 2)
+        selection = root / "reviewed_selection.json"
+        atomic_json(selection, dict(schema_version=1, reviewed=True, pair_ids=ids,
+                                    manifest_sha256=sha256(root / "manifest.json")))
+        return dict(prepared=root, selection=selection, pair_ids=ids, source_root=self.dino,
+                    checkpoint_path=self.checkpoint, layer_weights=LayerRunTests.weights,
+                    layer_head="diagnostic")
+
+    def test_two_mocked_chains_match_all_nine_maps(self):
+        originals = []
+        for i, pair_id in enumerate(self.options["pair_ids"]):
+            rgb, layers = self.root / f"rgb-{i}", self.root / f"layers-{i}"
+            baseline = runner.score_pair(rgb, pair_id=pair_id, prepared=self.options["prepared"],
+                                         selection=self.options["selection"])
+            comparison = runner.compare_layers(
+                layers, pair_run=rgb, pair_id=pair_id, source_root=self.dino,
+                checkpoint_path=self.checkpoint, layer_weights=LayerRunTests.weights,
+                layer_head="diagnostic")
+            originals.append([(rgb, r) for r in baseline["per_pair"]] +
+                             [(layers, r) for r in comparison["per_pair"]])
+        with patch.object(self.model, "forward_features",
+                          wraps=self.model.forward_features) as calls:
+            result = runner.score_pairs(self.out, **self.options)
+        self.assertEqual(calls.call_count, 4)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["work"]["backbone_passes"], 4)
+        self.assertEqual(set(result["work"]["separate_map_seconds"]),
+                         set(result["variants"][:2] + result["variants"][-3:]))
+        self.assertEqual(len(result["pairs"]), 2)
+        for i, case in enumerate(result["pairs"]):
+            self.assertEqual(case["pair_id"], self.options["pair_ids"][i])
+            self.assertEqual(len(case["maps"]), 9)
+            for root, row in originals[i]:
+                name = row.get("variant", row["method"])
+                item = case["maps"][name]
+                self.assertEqual(item["unit_id"], row["unit_id"])
+                self.assertEqual(item["input_sha256"], row["input_sha256"])
+                self.assertEqual(item["threshold_reason"], "no_authorised_frozen_threshold")
+                self.assertFalse({"fp", "fn", "tp", "fpr", "tn"} & item.keys())
+                source = root / row["artifact_path"]
+                with np.load(source) as a, np.load(item["artifact_path"]) as b:
+                    self.assertNotIn("prediction", b)
+                    for key in ("scores", "support", "evaluable", "labels", "method_support"):
+                        np.testing.assert_array_equal(a[key], b[key])
+                    y, x = b["labels"], b["scores"]
+                    np.testing.assert_array_equal(np.isfinite(x), b["support"])
+                    np.testing.assert_array_equal(b["evaluable"], b["support"] & (y != 255))
+                    self.assertEqual(item["positive_pixels"], (y == 1).sum())
+                    self.assertEqual(item["valid_pixels"], (y != 255).sum())
+                    self.assertEqual(item["stable_pixels"], (y == 0).sum())
+                    for field, q in (("median", .5), ("p95", .95), ("p99", .99)):
+                        self.assertEqual(item["stable_scores"][field], np.quantile(x[y == 0], q))
+                    if i == 1:
+                        if name == "rgb_diff":
+                            self.assertLess(np.unique(x[y == 0]).size, item["stable_pixels"])
+                        self.assertIsNone(item["average_precision"])
+                        self.assertEqual(item["average_precision_reason"], "no_changed_pixels")
+                    else:
+                        ap = np.mean([y[(x >= s) & (y != 255)].mean() for s in x[y == 1]])
+                        self.assertAlmostEqual(item["average_precision"], ap)
+        self.assertEqual(result["matched"]["pair_count"], 2)
+        self.assertEqual(result["matched"]["building_count"], 2)
+        self.assertEqual(result["matched"]["ap_pair_count"], 1)
+        self.assertEqual(result["matched"]["ap_building_count"], 1)
+        self.assertEqual(result["matched"]["stable_pair_count"], 2)
+        positive = result["pairs"][0]["maps"]
+        for name, row in result["matched"]["maps"].items():
+            self.assertEqual(row["building_mean_ap"], positive[name]["average_precision"])
+            self.assertEqual(row["delta_ap_vs_rgb_diff"], positive[name]["average_precision"]
+                             - positive["rgb_diff"]["average_precision"])
+
+    def _cli(self, out, *extra):
+        opts = self.options
+        with contextlib.redirect_stdout(io.StringIO()):
+            real_robustness.main([
+                "score-pairs", "--prepared", str(opts["prepared"]),
+                "--selection", str(opts["selection"]), "--pair-ids", *opts["pair_ids"],
+                "--source-root", str(self.dino), "--checkpoint-path", str(self.checkpoint),
+                "--layer-weights", *map(str, opts["layer_weights"]), "--layer-head", "diagnostic",
+                "--out", str(out), *extra])
+
+    def test_rejects_bad_requests_before_scoring_and_preserves_broad_defaults(self):
+        ids = self.options["pair_ids"]
+        with patch.object(runner, "score_pair", side_effect=AssertionError), \
+                patch.object(runner, "compare_layers", side_effect=AssertionError):
+            invalid = [dict(pair_ids=[]), dict(pair_ids=ids * 2),
+                       dict(pair_ids=[ids[0], "unreviewed"]), dict(layer_head=None),
+                       dict(layer_weights=[.25] * 4)]
+            for i, changes in enumerate(invalid):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    runner.score_pairs(self.root / f"bad-{i}", **dict(self.options, **changes))
+            for flags in (("--passport", "x1"), ("--fixture-run", "controls"),
+                          ("--pair-ids", ids[0]), ("--layer-head", "diagnostic")):
+                with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    self._cli(self.out, *flags)
+        with patch.object(runner, "run", return_value={}) as broad, \
+                contextlib.redirect_stdout(io.StringIO()):
+            real_robustness.main(["run", "--prepared", "p", "--selection", "s", "--out", "out"])
+        broad.assert_called_once_with("p", "s", "out", methods=None, geoscd_run=None,
+                                      resume=False, retry_failed=False, device=None)
+        self.assertEqual(runner.DEFAULT_METHODS, ("rgb_diff", "ssim", "lpips", "dinov2",
+                                                 "semantic_dino", "anychange", "geoscd",
+                                                 "msdzip_abs"))
+
+    def test_preflight_all_pairs_before_any_owner(self):
+        import shutil
+
+        for change in ("test", "view", "time", "unit", "pair", "payload", "selection", "source"):
+            with self.subTest(change=change), patch.object(runner, "score_pair",
+                                                           side_effect=AssertionError):
+                root = self.root / f"bad-{change}"
+                shutil.copytree(self.options["prepared"], root)
+                path = root / "manifest.json"
+                manifest = read_json(path)
+                selection = root / "reviewed_selection.json"
+                doc = read_json(selection)
+                pair = next(r for r in manifest["pairs"] if r["pair_id"] == doc["pair_ids"][1])
+                if change == "test":
+                    pair["split"] = "test"
+                elif change == "view":
+                    pair["view_id"] = ""
+                elif change == "time":
+                    pair["source_year"] = pair["reference_year"]
+                elif change == "unit":
+                    pair["source_unit_id"] = "rgb-0-1"
+                elif change == "pair":
+                    pair["pair_id"] = doc["pair_ids"][1] = "pair-stale"
+                elif change == "payload":
+                    artifact = root / pair["artifact_path"]
+                    with np.load(artifact) as saved:
+                        data = dict(saved)
+                    data["source"][0, 0, 0] ^= 1
+                    pair["artifact_sha256"] = atomic_npz(artifact, data)
+                elif change == "selection":
+                    doc["reviewed"] = False
+                elif change == "source":
+                    manifest["source_records"][0]["artifact_sha256"] = "0" * 64
+                atomic_json(path, manifest)
+                doc["manifest_sha256"] = sha256(path)
+                atomic_json(selection, doc)
+                atomic_json(root / "run.json", dict(read_json(root / "run.json"),
+                                                    manifest_sha256=doc["manifest_sha256"]))
+                opts = dict(self.options, prepared=root, selection=selection,
+                            pair_ids=doc["pair_ids"])
+                with self.assertRaises(ValueError):
+                    runner.score_pairs(self.root / f"out-{change}", **opts)
+
+    def test_labels_only_change_metrics_and_stable_summaries_can_be_missing(self):
+        before = runner.score_pairs(self.out, **self.options)
+        self.frames[(self.records[0]["sequence_id"], 1)]["packed"][:] = 2
+        after = runner.score_pairs(self.root / "relabeled", **self._prepared("changed"))
+        a, b = before["pairs"][0], after["pairs"][0]
+        self.assertEqual(a["input_sha256"], b["input_sha256"])
+        for name, row in a["maps"].items():
+            other = b["maps"][name]
+            self.assertEqual(row["scores_sha256"], other["scores_sha256"])
+            self.assertEqual(other["stable_pixels"], 0)
+            self.assertIsNone(other["stable_scores"])
+            self.assertNotEqual(row["positive_pixels"], other["positive_pixels"])
+
+    def test_empty_evaluable_pair_stops_before_layers_and_keeps_other_pair(self):
+        self.frames[(self.records[0]["sequence_id"], 1)]["packed"][:] = 0
+        self.options = self._prepared("empty")
+        with patch.object(runner, "compare_layers", wraps=runner.compare_layers) as layers, \
+                self.assertRaises(SystemExit) as caught:
+            self._cli(self.out)
+        self.assertNotEqual(caught.exception.code, 0)
+        self.assertEqual(layers.call_count, 1)
+        result = read_json(self.out / "summary.json")
+        self.assertEqual(result["status"], "completed_with_failures")
+        self.assertEqual(result["matched"]["pair_count"], 1)
+        first, second = result["pairs"]
+        self.assertEqual(second["status"], "completed")
+        self.assertEqual(len(first["maps"]), 2)
+        for row in first["maps"].values():
+            self.assertEqual(row["reason"], "empty_evaluation_support")
+            self.assertEqual(row["valid_pixels"], 0)
+            self.assertIsNone(row["average_precision"])
+
+
 class ControlRunTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
