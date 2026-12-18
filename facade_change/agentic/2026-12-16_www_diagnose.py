@@ -520,7 +520,7 @@ def checked_quality(run, frozen, report_path):
     return scored
 
 
-def contrasts(rows, contract, protocol):
+def contrasts(rows, contract, protocol, *, comparisons=None):
     """Score totals retain missing rows. The auxiliary intersection is descriptive."""
     conditions = contract["conditions"]
     cases = unique(rows, lambda r: (r["question_id"], r["condition"]), "pair_key")
@@ -529,7 +529,7 @@ def contrasts(rows, contract, protocol):
     totals = {c: evaluation.aggregate([cases[q, c] for q in ids], diagnostic=runner.comparison(contract))
               for c in conditions}
     pairs = []
-    for a, b in evaluation.contrasts_for(contract):
+    for a, b in evaluation.contrasts_for(contract) if comparisons is None else comparisons:
         comparison = evaluation.paired_comparison(rows, totals, contract, a, b, protocol)
         pair = {"first": a, "second": b, "planned_questions": len(ids), **comparison}
         pairs.append(pair)

@@ -2377,6 +2377,513 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
         self.assertEqual((totals["questions"], totals["technical_errors"]), (11, 3))
 
 
+class InterventionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.workflow = importlib.import_module("facade_change.agentic.2026-12-18_www_interventions")
+        self.plan = self.workflow.plan
+        self.fixture = importlib.import_module("facade_change.agentic.2026-12-18_www_intervention_fixture")
+        for guard in (patch("socket.socket.connect"), patch("socket.create_connection"),
+                      patch.object(demo.runner, "ModelPool"), patch.object(demo.archive, "ModelPool")):
+            blocked = guard.start()
+            blocked.side_effect = AssertionError("unexpected live provider")
+            self.addCleanup(guard.stop)
+            self.addCleanup(blocked.assert_not_called)
+
+    def cli(self, out, *args, status=0):
+        import contextlib
+        import io
+
+        www = importlib.import_module("facade_change.agentic.2026-11-15_www")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = www.main(["interventions", "--quiet", "--out", str(out), *map(str, args)])
+        self.assertEqual(code, status, stderr.getvalue() or stdout.getvalue())
+        if not stdout.getvalue():
+            self.assertTrue(stderr.getvalue().strip())
+            return stderr.getvalue()
+        return json.loads(stdout.getvalue())
+
+    def prepare(self):
+        path = self.fixture.fixture(self.root / "source")
+        self.workflow.prepare(path, self.root / "plan")
+        return self.plan.reference(self.root / "plan/run.json")
+
+    def spec_variant(self, source, name, spec):
+        """Rebind only the synthetic spec. The reviewed archive projection stays identical."""
+        path = self.root / (name + ".json")
+        write_json(path, spec)
+        approval = read_json(source.with_suffix(".approval.json"))
+        write_json(path.with_suffix(".approval.json"), {**approval, "spec_sha256": sha256(path)})
+        return path
+
+    def compare(self, path, name, *, pool=None):
+        root = self.root / name
+        self.cli(root / "plan", "--spec", path)
+        link = self.plan.reference(root / "plan/run.json")
+        self.workflow.execute(link, root / "execution", fixture=pool or self.fixture.ScriptedPool)
+        self.cli(root / "report", "--readback", root / "execution/run.json")
+        report = read_json(root / "report/results.private.json")
+        self.assertEqual(report["summary"]["eligible"], 12)
+        return report, read_json(root / "plan/plan.private.json")
+
+    def copy_fixture(self, reviewed):
+        protocol = demo.runner.protocol_config
+
+        def capacity(config, overrides=None):
+            return protocol(config, {**(overrides or {}), "max_local_images": 3})
+
+        def add_copy(path, data):
+            data = copy.deepcopy(data)
+            if path.name == "candidates.json":
+                photos = data["candidates"][0]["observations"]
+                target = next(o for o in photos if o["date"] == "2009")
+                photos.append({**target, "observation_id": "copy-2009"})
+            elif path.name == "decisions.json" and reviewed:
+                data["decisions"][0]["label"]["equivalent_observation_ids"] = ["copy-2009"]
+            elif path.name == "cases.json":
+                case = data["cases"][0]
+                case["sources"]["copy-2009"] = dict(case["sources"][case["local_target"]])
+            write_json(path, data)
+
+        with patch.object(self.fixture, "write_json", add_copy), \
+                patch.object(demo.runner, "protocol_config", capacity):
+            return self.fixture.fixture(self.root / "source")
+
+    def test_reviewed_exact_copy_explicit_and_implicit(self):
+        source = self.copy_fixture(reviewed=True)
+        parent = read_json(source.parent / "score/metrics.private.json")
+        self.assertTrue(parent["cases"][0]["correct"])
+        spec = read_json(source)
+        for name in ("Original", "Restored"):
+            spec["cases"][0]["rubrics"][name]["claims"]["copy-2009"] = "2009"
+        explicit = self.spec_variant(source, "expanded", spec)
+        for path, folder in ((source, "implicit"), (explicit, "explicit")):
+            with self.subTest(folder=folder):
+                report, plan = self.compare(path, folder)
+                cells = {c["condition"]: c for c in plan["cells"] if c["question_id"] == "q0"}
+                rows = {r["condition"]: r for r in report["rows"] if r["question_id"] == "q0"}
+                for name in ("Original", "Restored"):
+                    label = cells[name]["score_label"]
+                    self.assertEqual(label["earliest_observation_id"], "earliest-2009")
+                    self.assertEqual(label["equivalent_observation_ids"], ["copy-2009"])
+                    row = rows[name]
+                    self.assertTrue(row["correct"])
+                    self.assertFalse(row["unsupported"])
+                    self.assertEqual(row["observation_ids"], ["copy-2009"])
+                    self.assertEqual(row["cited_ids"], ["copy-2009"])
+                    self.assertEqual((row["citations"], row["valid_citations"]), (1, 1))
+                    self.assertEqual(row["target_id"], "earliest-2009")
+                    self.assertEqual(row["target_cited"], "no")
+                    final = row["calls"][-1]["call_index"]
+                    sent = {d["evidence_id"]: d for d in row["delivery"]
+                            if d["call_index"] == final}
+                    for key in ("copy-2009", "earliest-2009"):
+                        self.assertEqual(sent[key]["image"], "yes")
+                        self.assertEqual(sent[key]["image_sha256"], row["asset_sha256"])
+                    self.assertEqual(sent["copy-2009"]["cited"], "yes")
+                    self.assertEqual(sent["earliest-2009"]["cited"], "no")
+                for name in ("Relocated", "Removed", "Distractor", "Oracle"):
+                    self.assertEqual(cells[name]["local"], ["earliest-2015"])
+                    self.assertNotIn("copy-2009", json.dumps(cells[name]["score_label"]))
+                    delivered = {d["evidence_id"] for d in rows[name]["delivery"]}
+                    self.assertNotIn("copy-2009", delivered)
+                for name in ("Relocated", "Oracle"):
+                    self.assertEqual(rows[name]["cited_ids"], ["cq0"])
+                    self.assertEqual(rows[name]["target_image"], "yes")
+                rec = report["summary"]["recovery"]
+                counts = rec["original_correct"], rec["changed"], rec["recovered"]
+                self.assertEqual(counts, (2, 2, 2))
+                self.assertEqual(rec["after_appropriate_refusal"], 1)
+                self.assertTrue(rows["Removed"]["legitimate_abstention"])
+
+    def test_family_alone_cannot_authorize_a_copy(self):
+        source = self.copy_fixture(reviewed=False)
+        spec = read_json(source)
+        for name in ("Original", "Restored"):
+            spec["cases"][0]["rubrics"][name]["claims"]["copy-2009"] = "2009"
+        path = self.spec_variant(source, "unreviewed", spec)
+        error = self.cli(self.root / "blocked", "--spec", path, status=2)
+        self.assertIn("unsupported_claim_date_or_refusal", error)
+        spec["cases"][0]["sources"]["copy-2009"]["family"] = "different"
+        path = self.spec_variant(source, "misclassified", spec)
+        error = self.cli(self.root / "wrong-family", "--spec", path, status=2)
+        self.assertIn("ambiguous_duplicate_bytes", error)
+
+    def tied_specs(self, date, precision):
+        def add_tie(path, data):
+            if path.name == "package.json":
+                record = next(r for r in data["records"] if r["evidence_id"] == "bq1")
+                record["observation_date"].update(start=date, end=date, precision=precision)
+            elif path.name == "cases.json":
+                case = data["cases"][1]
+                case["sources"]["bq1"]["detail"] = case["detail"]
+                case["alternatives"].append("bq1")
+                for name, rubric in case["rubrics"].items():
+                    if name in ("Removed", "Distractor"):
+                        rubric["claims"].clear()
+                    rubric["claims"]["bq1"] = date
+            write_json(path, data)
+
+        with patch.object(self.fixture, "write_json", add_tie):
+            source = self.fixture.fixture(self.root / "source")
+        reverse = read_json(source)
+        for rubric in reverse["cases"][1]["rubrics"].values():
+            rubric["claims"] = dict(reversed(list(rubric["claims"].items())))
+        self.assertEqual(reverse, read_json(source))
+        path = self.spec_variant(source, "reversed", reverse)
+        self.assertNotEqual(sha256(path), sha256(source))
+        return source, path
+
+    def test_mixed_precision_earliest_tie_fails_before_execution(self):
+        specs = self.tied_specs("2009-12-31", "day")
+        reasons = []
+        blocked = AssertionError("inference")
+        with patch.object(self.fixture.ScriptedPool, "call", side_effect=blocked):
+            for n, path in enumerate(specs):
+                out = self.root / f"reject-{n}"
+                message = self.cli(out, "--spec", path, "--plan-only", status=2)
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "failed")
+                reasons.append(record["error"])
+                self.assertIn("incompatible_earliest_intervals", message)
+                self.assertIn("2009-12-31", message)
+                self.assertFalse((out / "plan.private.json").exists())
+                self.assertFalse(list(out.rglob("calls")))
+        self.assertEqual(reasons[0], reasons[1])
+
+    def test_same_precision_ties_preserve_each_permitted_id(self):
+        results = []
+        for n, path in enumerate(self.tied_specs("2009", "year")):
+            report, plan = self.compare(path, f"tie-{n}")
+            rows = {r["condition"]: r for r in report["rows"] if r["question_id"] == "q1"}
+            for name in ("Original", "Relocated", "Restored", "Oracle"):
+                row = rows[name]
+                self.assertTrue(row["correct"])
+                self.assertFalse(row["unsupported"])
+                self.assertEqual(row["cited_ids"], ["cq1" if name == "Oracle" else "bq1"])
+                self.assertEqual(row["date_interval"]["precision"], "year")
+            self.assertEqual(rows["Relocated"]["target_image"], "no")
+            labels = [c["score_label"] for c in plan["cells"]]
+            results.append((labels, report["summary"], report["pairs"]))
+        self.assertEqual(results[0], results[1])
+
+    def test_same_date_does_not_ground_an_undelivered_citation(self):
+        class ExtraCitation(self.fixture.ScriptedPool):
+            def respond(self, role, payload):
+                response = super().respond(role, payload)
+                if role == "qwen":
+                    metadata, images = demo.runner.template.request_blocks(payload["messages"])
+                    if "cq1" in metadata and "cq1" not in images:
+                        answer = json.loads(response["text"])
+                        answer["citations"].append("cq1")
+                        response["text"] = json.dumps(answer)
+                return response
+
+        path, _ = self.tied_specs("2009", "year")
+        report, _ = self.compare(path, "extra", pool=ExtraCitation)
+        row, = [r for r in report["rows"]
+                if r["question_id"] == "q1" and r["condition"] == "Relocated"]
+        self.assertEqual(row["observation_ids"], ["bq1"])
+        self.assertEqual(row["cited_ids"], ["bq1", "cq1"])
+        self.assertEqual((row["citations"], row["valid_citations"]), (2, 2))
+        self.assertEqual((row["target_cited"], row["target_image"]), ("yes", "no"))
+        self.assertFalse(row["correct"])
+        self.assertTrue(row["unsupported"])
+
+    def test_six_variants_twice_and_hand_counted_pairs(self):
+        for n in range(2):
+            root = self.root / str(n)
+            result = self.cli(root, "--synthetic")
+            self.assertEqual((result["status"], result["cells"], result["eligible"]), ("completed", 12, 12))
+            self.assertEqual((result["questions"], result["buildings"]), (2, 2))
+            self.assertEqual([result["conditions"][k]["correct"] for k in self.plan.VARIANTS],
+                             [2, 1, 1, 1, 2, 2])
+            self.assertEqual(result["agreement"], {"matched": 2, "same": 2})
+            recovery = result["recovery"]
+            self.assertEqual([recovery[k] for k in ("original_correct", "changed", "recovered",
+                                                    "after_appropriate_refusal", "after_wrong_answer")],
+                             [2, 2, 2, 1, 1])
+            report = read_json(root / "report/results.private.json")
+            rows = {(r["question_id"], r["condition"]): r for r in report["rows"]}
+            self.assertEqual(len(rows), 12)
+            self.assertEqual([(p["corrections"], p["regressions"]) for p in report["pairs"]],
+                             [(0, 1), (0, 1), (1, 1), (1, 0), (0, 0), (1, 0)])
+            for qid, rank, shown in (("q0", 1, "yes"), ("q1", 2, "no")):
+                row = rows[qid, "Relocated"]
+                self.assertEqual((row["target_hit"], row["target_rank"]), ("yes", rank))
+                self.assertEqual((row["target_metadata"], row["target_image"]), ("yes", shown))
+                self.assertIn("Plate", row["target_excerpt"])
+                oracle = rows[qid, "Oracle"]
+                self.assertEqual((oracle["target_image"], oracle["target_cited"]), ("yes", "yes"))
+                self.assertFalse(oracle["searches"])
+                self.assertEqual(oracle["asset_sha256"], rows[qid, "Original"]["asset_sha256"])
+            self.assertTrue(rows["q0", "Removed"]["legitimate_abstention"])
+            self.assertTrue(rows["q0", "Distractor"]["unsupported"])
+            self.assertEqual(rows["q1", "Distractor"]["date_interval"]["start"], "2015")
+            self.assertEqual(rows["q1", "Distractor"]["cited_ids"], ["change-2015"])
+            self.assertTrue(rows["q1", "Distractor"]["correct"])
+            self.assertFalse(rows["q1", "Distractor"]["unsupported"])
+            self.assertEqual(sum(r["unsupported"] for r in rows.values()), 3)
+            self.assertEqual(sum(r["refusal"] for r in rows.values()), 1)
+            self.assertTrue(all(r["eligible"] and r["costs"]["cache_hits"] == 0 for r in rows.values()))
+            self.assertEqual(sum(r["costs"]["qwen_requests"] for r in rows.values()), 12)
+            self.assertEqual(len({digest(r["budgets"]) for r in rows.values()}), 1)
+            self.assertEqual(len({digest(r["protocol"]) for r in rows.values()}), 1)
+            manifest = read_json(root / "plan/plan.private.json")
+            self.assertEqual(len({cell["key"] for cell in manifest["cells"]}), 12)
+            for path, expected in manifest["input_sha256"].items():
+                self.assertEqual(sha256(path), expected)
+            self.assertEqual([[p["first"], p["second"]] for p in report["pairs"]], manifest["pairs"])
+
+    def test_projected_bytes_search_and_private_boundary(self):
+        # As in the home command, the spec and runs/ share a parent directory.
+        source = self.fixture.fixture(self.root / "source")
+        path = self.root / "reviewed.json"
+        shutil.copyfile(source, path)
+        shutil.copyfile(source.with_suffix(".approval.json"), path.with_suffix(".approval.json"))
+        self.workflow.prepare(path, self.root / "plan")
+        link = self.plan.reference(self.root / "plan/run.json")
+        before = {p: sha256(p) for p in (self.root / "source").rglob("*") if p.is_file()}
+        manifest = read_json(self.root / "plan/plan.private.json")
+        cells = {(c["question_id"], c["condition"]): c for c in manifest["cells"]}
+        self.workflow.execute(link, self.root / "exec", fixture=self.fixture.ScriptedPool)
+        self.cli(self.root / "runs/report", "--readback", self.root / "exec/run.json")
+        self.cli(self.root / "source/inference/not-allowed", "--spec", path, status=2)
+        self.assertFalse((self.root / "source/inference/not-allowed").exists())
+        for case in manifest["cases"]:
+            qid = case["question_id"]
+            local, mirror = case["local_target"], case["archive_target"]
+            target_sha = case["sources"][local]["sha256"]
+            original, restored = cells[qid, "Original"], cells[qid, "Restored"]
+            for k in ("local", "archive", "corpus_sha256"):
+                self.assertEqual(original[k], restored[k])
+            self.assertEqual(cells[qid, "Distractor"]["archive"],
+                             sorted(cells[qid, "Removed"]["archive"] + [case["distractor"]]))
+            for name in self.plan.VARIANTS:
+                cell = cells[qid, name]
+                self.assertEqual(cell["mode"], diagnostic.ORACLE if name == "Oracle" else diagnostic.D)
+                q, search = self.workflow.inputs(self.root / "plan", cell, Fingerprints())
+                self.assertEqual(q["task_dates"], ["2015"])
+                self.assertEqual(set(search.records), set(cell["archive"]))
+                self.assertEqual({e["evidence_id"] for e in search.index["entries"]}, set(cell["archive"]))
+                directory = self.root / "exec" / cell["key"]
+                calls = list(directory.glob("questions/*/*/calls/*.json"))
+                self.assertTrue(calls)
+                requests = json.dumps([read_json(p)["request"] for p in calls], ensure_ascii=False)
+                for secret in ("PRIVATE_CANARY", "PRIVATE_NOTES", "rubrics", "supporting_evidence_ids",
+                               "score_label", "equivalent_observation_ids",
+                               "reference_answer", "oracle_evidence_id", "earliest_observation_id"):
+                    self.assertNotIn(secret, requests)
+                if name in {"Removed", "Distractor"}:
+                    for hidden in (target_sha, local, mirror, *case["aliases"]):
+                        self.assertNotIn(hidden, requests)
+                    self.assertFalse(any(target_sha in p.name for p in search.root.rglob("*")))
+                    with self.assertRaises(KeyError):
+                        demo.runner._expose_archive(search, {"evidence_id": mirror}, 1)
+        self.assertEqual(before, {p: sha256(p) for p in (self.root / "source").rglob("*") if p.is_file()})
+
+    def test_no_implicit_execution_and_stale_review(self):
+        path = self.fixture.fixture(self.root / "source")
+        out = self.root / "default"
+        with patch.object(self.fixture.ScriptedPool, "call", side_effect=AssertionError("inference")):
+            self.cli(out, "--spec", path)
+            explicit = self.cli(self.root / "explicit", "--spec", path, "--plan-only")
+            self.assertEqual((explicit["phase"], explicit["worker_calls"]), ("preparation", 0))
+            record = read_json(out / "run.json")
+            self.assertEqual((record["status"], record["summary"]["model_calls"]), ("completed", 0))
+            self.assertFalse(list(out.rglob("result.json")))
+            self.assertNotIn("correct", record["summary"])
+            self.cli(self.root / "implicit", "--execute", out / "run.json", status=2)
+            self.cli(self.root / "wrong", "--execute", out / "run.json",
+                     "--approve-plan-sha256", "0" * 64, status=2)
+            self.cli(self.root / "live", "--execute", out / "run.json",
+                     "--approve-plan-sha256", sha256(out / "run.json"), status=2)
+        with path.open("a") as stream:
+            stream.write("\n")
+        error = self.cli(self.root / "stale", "--spec", path, status=2)
+        self.assertIn("stale", error)
+        self.assertEqual(read_json(self.root / "stale/run.json")["status"], "failed")
+
+    def test_wrong_oracle_budget_and_index(self):
+        path = self.fixture.fixture(self.root / "source")
+        approval_path = path.with_suffix(".approval.json")
+        label = read_json(approval_path)
+        for field in ("archive_corpus_sha256", "asset_sha256", "record_sha256", "oracle_evidence_id"):
+            bad = copy.deepcopy(label)
+            bad["bindings"]["q0"][field] = "0" * 64
+            write_json(approval_path, bad)
+            self.cli(self.root / field, "--spec", path, status=2)
+        spec = read_json(path)
+        for field in ("budgets", "protocol", "case", "review"):
+            bad = copy.deepcopy(spec)
+            if field == "case":
+                bad["cases"][0]["budgets"] = spec["budgets"]
+            elif field == "review":
+                bad["review"]["sha256"] = "0" * 64
+            else:
+                bad[field][next(iter(bad[field]))] += 1
+            write_json(path, bad)
+            write_json(approval_path, {**label, "spec_sha256": sha256(path)})
+            self.cli(self.root / field, "--spec", path, status=2)
+        _, _, pool, raw, _ = self.plan.sources(spec, Fingerprints())
+        calls = read_json(self.root / "source/index/calls.json")
+        raw["entries"][0]["vector"] = [0, 1, 0]
+        with self.assertRaisesRegex(ValueError, "embedding_mismatch"):
+            self.plan.check_index(pool, raw, calls)
+        raw = read_json(spec["pool"]["path"])
+        calls[0]["request"]["texts"] = ["displaced caption"]
+        with self.assertRaisesRegex(ValueError, "input_mismatch"):
+            self.plan.check_index(pool, raw, calls)
+
+    def test_oracle_image_budget_blocks_preparation(self):
+        path = self.fixture.fixture(self.root / "source", images=0)
+        out = self.root / "blocked"
+        message = self.cli(out, "--spec", path, "--plan-only", status=2)
+        self.assertIn("oracle_unavailable q0 archive_image_limit", message)
+        record = read_json(out / "run.json")
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("archive_image_limit", record["error"])
+        self.assertFalse(list(out.rglob("calls")))
+
+    def test_duplicate_thumbnail_caption_dates_and_bans(self):
+        from PIL import Image
+
+        spec = read_json(self.fixture.fixture(self.root / "source"))
+        _, _, pool, _, questions = self.plan.sources(spec, Fingerprints())
+        case, q = spec["cases"][0], questions["q0"]
+        source = next(o for o in q["observations"] if o["observation_id"] == case["local_target"])
+        copy_id = "other-id"
+        q["observations"].append({**source, "observation_id": copy_id})
+        case["sources"][copy_id] = dict(case["sources"][case["local_target"]])
+        _, retained, _ = self.plan.check_family(case, q, pool, Fingerprints())
+        self.assertNotIn(copy_id, retained)
+        case["sources"][copy_id]["family"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "duplicate_bytes"):
+            self.plan.check_family(case, q, pool, Fingerprints())
+        del case["sources"][copy_id]
+        with self.assertRaisesRegex(ValueError, "unclassified"):
+            self.plan.check_family(case, q, pool, Fingerprints())
+        q["observations"].pop()
+        other = case["distractor"]
+        for kind in ("reencoded", "thumbnail", "caption", "future", "group"):
+            altered = copy.deepcopy(pool)
+            record = altered.records[other]
+            if kind in {"thumbnail", "reencoded"}:
+                path = pool.root / (kind + ".png")
+                with Image.open(source["rgb_path"]) as im:
+                    size = (5, 5) if kind == "thumbnail" else im.size
+                    im.resize(size).save(path, compress_level=0)
+                record["assets"][0].update(path=path.name, sha256=sha256(path), width=size[0], height=size[1])
+            elif kind == "caption":
+                record["source_text"] = "x" * 800 + " COPPER%20marker%20q0"
+            elif kind == "future":
+                record["available_at"] = "2030"
+            else:
+                record["building_id"] = "b1"
+            modified = copy.deepcopy(case)
+            modified["sources"][other]["sha256"] = digest(record)
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.plan.check_family(modified, q, altered, Fingerprints())
+        for text in ("Don't use the archive", "Не используй архив", "Only supplied photos",
+                     "Without using the archive", "Без архивных фотографий"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "prohibited"):
+                self.plan.check_scope({**q, "question": text}, {})
+        with self.assertRaisesRegex(ValueError, "prohibited"):
+            self.plan.check_scope(q, {"question_scope": "supplied_observations"})
+        for key, bad in (("date_status", "unknown"), ("available_at", "2030")):
+            with patch.dict(source, {key: bad}), self.assertRaisesRegex(ValueError, "unverified_local"):
+                self.plan.check_family(case, q, pool, Fingerprints())
+        case["rubrics"]["Distractor"] = {"claims": {other: "2011"}, "refusals": []}
+        with self.assertRaisesRegex(ValueError, "unsupported_claim"):
+            list(self.plan.membership(case, q, pool, Fingerprints()))
+
+    def test_lost_call_unpaired_then_changed_bytes(self):
+        root = self.root / "trial"
+        self.cli(root, "--synthetic")
+        execution = root / "execution/run.json"
+        manifest = read_json(root / "plan/plan.private.json")
+        cell = next(c for c in manifest["cells"] if c["condition"] == "Relocated")
+        folder = execution.parent / cell["key"]
+        call, = folder.glob("questions/*/*/calls/*-qwen.json")
+        saved = call.rename(self.root / "lost.json")
+        out = self.root / "partial"
+        summary = self.cli(out, "--readback", execution, status=2)
+        self.assertEqual((summary["status"], summary["eligible"]), ("completed_with_errors", 11))
+        report = read_json(out / "results.private.json")
+        missing, = [r for r in report["rows"] if not r["eligible"]]
+        self.assertEqual((missing["target_image"], missing["target_metadata"]), ("unknown", "unknown"))
+        self.assertIsNone(missing["refusal"])
+        self.assertIsNone(missing["correct"])
+        self.assertEqual(report["pairs"][0]["missing_ids"], [cell["question_id"]])
+        self.assertEqual(report["pairs"][0]["matched_pairs"], 1)
+        saved.rename(call)
+        with call.open("a") as stream:
+            stream.write(" ")
+        self.assertIn("mismatch", self.cli(self.root / "reject", "--readback", execution, status=2))
+
+    def test_retries_and_service_error_never_scored_as_refusal(self):
+        class RetryPool(self.fixture.ScriptedPool):
+            def respond(self, role, payload):
+                response = super().respond(role, payload)
+                if role == "qwen":
+                    if not getattr(self, "tried", False):
+                        self.tried = True
+                        response["text"] = "invalid"
+                    elif json.loads(response["text"])["decision"] == "insufficient_data":
+                        response.update(status="error", error="offline outage")
+                    else:
+                        response["usage"].update(retries=1, model_calls=2, input_tokens=64)
+                return response
+
+        link = self.prepare()
+        result = self.workflow.execute(link, self.root / "exec", fixture=RetryPool)
+        self.assertEqual(result["status"], "completed_with_errors")
+        out = self.root / "report"
+        summary = self.cli(out, "--readback", self.root / "exec/run.json", status=2)
+        self.assertEqual(summary["eligible"], 11)
+        rows = read_json(out / "results.private.json")["rows"]
+        failed, = [r for r in rows if not r["eligible"]]
+        self.assertIn("offline outage", failed["reason"])
+        self.assertIsNone(failed["refusal"])
+        self.assertEqual(summary["conditions"]["Removed"]["refusal"], 0)
+        for row in rows:
+            if row["eligible"]:
+                self.assertEqual(row["costs"]["qwen_requests"], 2)
+                role = row["consumption"]["roles"]["qwen"]
+                self.assertEqual((role["model_calls"], role["retries"], role["input_tokens"]), (3, 1, 96))
+        for path in (self.root / "exec").glob("*/questions/*/*/calls/*-qwen.json"):
+            self.assertNotIn("PRIVATE_CANARY", path.read_text())
+
+    def test_replay_and_tampered_projection_block_execution(self):
+        class Cached(self.fixture.ScriptedPool):
+            def call(self, role, payload):
+                return {**super().call(role, payload), "cache_hit": True}
+
+        class ContaminatedRetry(self.fixture.ScriptedPool):
+            def call(self, role, payload):
+                if "Copper marker q0" in json.dumps(payload):
+                    raise AssertionError("contaminated retry reached worker")
+                response = super().call(role, payload)
+                if role == "qwen" and "insufficient_data" in response["text"]:
+                    response["text"] = "Copper marker q0"
+                return response
+
+        link = self.prepare()
+        with self.assertRaisesRegex(ValueError, "target_clue_in_request"):
+            self.workflow.execute(link, self.root / "retry", fixture=ContaminatedRetry)
+        with self.assertRaisesRegex(ValueError, "cache_replay"):
+            self.workflow.execute(link, self.root / "cached", fixture=Cached)
+        self.assertEqual(read_json(self.root / "cached/run.json")["status"], "failed")
+        path = next((self.root / "plan/inputs").glob("*/index.json"))
+        with path.open("a") as stream:
+            stream.write("\n")
+        with patch.object(Cached, "call", side_effect=AssertionError("late check")), self.assertRaises(ValueError):
+            self.workflow.execute(link, self.root / "altered", fixture=Cached)
+
+
 class DiagnosisQualityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
