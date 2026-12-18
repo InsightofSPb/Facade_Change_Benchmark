@@ -146,8 +146,16 @@ def parser():
     diagnose.add_argument("--run", required=True, help="One approved run root or inference directory")
     diagnose.add_argument("--plan", help="Explicit plan.private.json for an inference directory")
     diagnose.add_argument("--metrics", help="Matching metrics.private.json, never inferred from totals")
+    interventions = commands.add_parser("interventions", help="Controlled photographic evidence comparison")
+    source = interventions.add_mutually_exclusive_group(required=True)
+    source.add_argument("--synthetic", action="store_true", help="Offline two-question fixture")
+    source.add_argument("--spec", help="Private reviewed cases JSON (preparation only)")
+    source.add_argument("--execute", help="Approved plan run.json, requires --approve-plan-sha256")
+    source.add_argument("--readback", help="Offline analysis of one execution run.json")
+    interventions.add_argument("--plan-only", action="store_true", help="Explicit default for --spec")
+    interventions.add_argument("--approve-plan-sha256", help="Independently approved plan run.json digest")
     for command in (imp, index, run, demo, inventory, batch, handoff, public, review,
-                    package, plan, score, pending, audit, costs, diagnose):
+                    package, plan, score, pending, audit, costs, diagnose, interventions):
         command.add_argument("--out", required=True)
         command.add_argument("--quiet", action="store_true")
     return root
@@ -219,10 +227,13 @@ def main(argv=None):
             elif args.action == "diagnose":
                 diagnostic = importlib.import_module(".2026-12-16_www_diagnose", __package__)
                 result = diagnostic.diagnose(args.run, args.out, plan=args.plan, metrics=args.metrics)
+            elif args.action == "interventions":
+                workflow = importlib.import_module(".2026-12-18_www_interventions", __package__)
+                result = workflow.command(args, progress)
             else:
                 result = module("demo").demo(args.out, progress=progress)
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-        if args.action == "diagnose" and result["status"] != "completed":
+        if args.action in {"diagnose", "interventions"} and result["status"] != "completed":
             return 2
         return 1 if result.get("status") == "completed_with_errors" else 0
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
