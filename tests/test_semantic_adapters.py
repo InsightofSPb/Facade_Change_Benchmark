@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 import sys
 import tempfile
@@ -940,7 +941,7 @@ class ScriptedGLA:
         return [sample]
 
 
-def gla_fixture_worker(launch):
+def gla_fixture_worker(launch, *, alter_tensor=False):
     script = """
 import sys
 def offline(event, args):
@@ -960,8 +961,21 @@ def load(*args):
 
 adapters.gla_clip._check_installation = installation
 adapters.gla_clip._load = load
-semantic_worker.main()
 """
+    if alter_tensor:
+        script += """
+prepare = adapters.gla_clip._prepare
+
+
+def altered(rgb, layout):
+    changed = rgb.copy()
+    changed[1, 4] = (160, 0, 0)
+    return prepare(changed, layout)
+
+
+adapters.gla_clip._prepare = altered
+"""
+    script += 'semantic_worker.main()'
 
     def worker(config):
         exe, root, env, command = launch(config)
@@ -1289,6 +1303,13 @@ adapters.yoloe._load = ScriptedYOLOE
         self.refine('compare', yoloe_cap=2, gla=True)
         print(root / 'compare/run.json')
 
+    def assert_gla_controls(self, five, units, folder):
+        for name, unit in five.items():
+            for key in ('artifact_sha256', 'cache_key', 'metrics'):
+                self.assertEqual(unit[key], units[name][key])
+        for key in ('proposals.json', 'yoloe_proposals.json'):
+            self.assertEqual(sha256(self.root / 'off' / key), sha256(self.root / folder / key))
+
     def test_gla_six_results_controls_and_relabel(self):
         self.prepare_gla()
         controls, five = self.refine('off', yoloe_cap=2)
@@ -1300,11 +1321,8 @@ adapters.yoloe._load = ScriptedYOLOE
         self.assertEqual([k for k, _, _ in self.calls].count('gla_clip'), 1)
         self.assertEqual([k for k, _, _ in self.calls][-4:],
                          ['dino_semantic', 'stock_lposs', 'gla_clip', 'sam3'])
-        for name, unit in five.items():
-            for key in ('artifact_sha256', 'cache_key', 'metrics'):
-                self.assertEqual(unit[key], units[name][key])
-        for key in ('proposals.json', 'yoloe_proposals.json'):
-            self.assertEqual(sha256(self.root / 'off' / key), sha256(self.root / 'six' / key))
+        self.assertTrue(run['comparison_complete'])
+        self.assert_gla_controls(five, units, 'six')
         unit = units['gla_clip']
         self.assertEqual([h['category_id'] for h in unit['head']], [57, 42, 17])
         self.assertEqual(unit['head'][1]['queries'],
@@ -1338,12 +1356,69 @@ adapters.yoloe._load = ScriptedYOLOE
         for name, actual in units.items():
             self.assertEqual(actual['artifact_sha256'], repeated[name]['artifact_sha256'])
             self.assertEqual(actual['cache_key'], repeated[name]['cache_key'])
+        expected = hash_array(adapters.gla_clip._prepare(self.rgb, layout))
         for folder in ('six', 'relabel-gla'):
             marker = read_json(self.root / folder / 'cache/records' / (unit['cache_key'] + '.json'))
             meta = marker['metadata']['method_metadata']
             self.assertEqual(meta['rgb_sha256'], run['rgb_sha256'])
-            self.assertEqual(meta['model_input_sha256'], hash_array(adapters.gla_clip._prepare(
-                self.rgb, layout)))
+            self.assertEqual(meta['model_input_sha256'], expected)
+            self.assertEqual(marker['spec']['model_input_sha256'], expected)
+
+    def assert_gla_input_failure(self, fault):
+        self.prepare_gla()
+        _, five = self.refine('off', yoloe_cap=2)
+        with fault:
+            run, units = self.refine('fault', yoloe_cap=2, gla=True, code=1)
+        self.assertEqual((run['status'], run['records']), ('incomplete', 5))
+        self.assertFalse(run['comparison_complete'])
+        self.assertEqual(set(units), set(five))
+        self.assertNotIn('gla_clip', units)
+        self.assert_gla_controls(five, units, 'fault')
+
+        out = self.root / 'fault'
+        reason = run['reason']['gla_clip']
+        self.assertIn('GLA-CLIP model_input_sha256 mismatch', reason)
+        with (out / 'coverage.csv').open(newline='') as stream:
+            row, = [r for r in csv.DictReader(stream) if r['segmenter'] == 'gla_clip']
+        self.assertEqual((row['status'], row['reason']), ('failed', reason))
+        events = [json.loads(line) for line in (out / 'events.jsonl').read_text().splitlines()]
+        gla = [e for e in events if e.get('segmenter') == 'gla_clip']
+        self.assertEqual([e['event_type'] for e in gla], ['method_started', 'method_failed'])
+        self.assertEqual(gla[-1]['reason'], reason)
+
+        control = self.root / 'off'
+        for pattern in ('units/*.json', 'cache/records/*.json', 'cache/objects/*.npz'):
+            self.assertEqual({p.name for p in out.glob(pattern)},
+                             {p.name for p in control.glob(pattern)})
+        summary = read_json(out / 'metrics.json')
+        self.assertFalse(summary['comparison_complete'])
+        self.assertEqual({r['segmenter'] for r in summary['classes']}, set(five))
+        with (out / 'per_unit.csv').open(newline='') as stream:
+            self.assertEqual({r['segmenter'] for r in csv.DictReader(stream)}, set(five))
+        baseline = read_json(control / 'metrics.json')
+        for key in ('paired_differences', 'yoloe_paired_differences',
+                    'box_union_localization_controls'):
+            self.assertEqual(summary[key], baseline[key])
+
+    def test_gla_rejects_changed_tensor(self):
+        altered = partial(gla_fixture_worker, alter_tensor=True)
+        self.assert_gla_input_failure(patch(f'{__name__}.gla_fixture_worker', altered))
+
+    def test_gla_rejects_changed_digest(self):
+        predict = routes.SemanticPool.predict
+
+        def altered(pool, config, vocabulary, rgb):
+            reply = predict(pool, config, vocabulary, rgb)
+            if config['kind'] == 'gla_clip':
+                changed = rgb.copy()
+                changed[1, 4] = (160, 0, 0)
+                layout = adapters.gla_clip.geometry(rgb.shape[:2])
+                other = hash_array(adapters.gla_clip._prepare(changed, layout))
+                self.assertNotEqual(reply['metadata']['model_input_sha256'], other)
+                reply['metadata']['model_input_sha256'] = other
+            return reply
+
+        self.assert_gla_input_failure(patch.object(routes.SemanticPool, 'predict', altered))
 
     def test_gla_missing_and_malformed_keep_five(self):
         self.prepare_gla()

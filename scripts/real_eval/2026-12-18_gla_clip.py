@@ -7,7 +7,6 @@ import importlib.metadata
 import importlib.util
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -331,13 +330,24 @@ def verify(native, rgb, vocabulary):
     """Validate the worker reply before the comparison publishes a native unit."""
     _, texts, channels = queries(vocabulary)
     meta = native['metadata']
+    layout = geometry(rgb.shape[:2])
     if (meta.get('recipe') != RECIPE or meta.get('query_channels') != channels
             or meta.get('prompt_texts') != texts
             or meta.get('vocabulary_sha256') != digest(vocabulary)
             or meta.get('rgb_sha256') != hash_array(rgb)
-            or not re.fullmatch('[0-9a-f]{64}', meta.get('model_input_sha256', ''))
-            or meta.get('geometry') != geometry(rgb.shape[:2])):
+            or meta.get('geometry') != layout):
         raise ValueError('GLA-CLIP input, vocabulary, recipe or window grid mismatch')
+    value = _prepare(rgb, layout)
+    if (value.dtype != np.float32 or value.shape != (1, 3, *layout['resized_hw'])
+            or not value.flags.c_contiguous):
+        raise ValueError('GLA-CLIP requires a contiguous float32 NCHW input')
+    expected = hash_array(value)
+    received = meta.get('model_input_sha256')
+    if received != expected:
+        raise ValueError(
+            f'GLA-CLIP model_input_sha256 mismatch (expected {expected}, got {received}). '
+            'Check OpenCV and NumPy versions, RGB resize and normalization in both '
+            'the comparison and worker environments.')
     winner, ties = _winners(native['scores'], vocabulary)
     extra = native.get('extra_arrays', {})
     if (set(extra) != {'winner'} or extra['winner'].dtype != np.int32

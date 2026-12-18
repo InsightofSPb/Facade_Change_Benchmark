@@ -998,8 +998,10 @@ def _save_native(check, arrays, metadata, cache, run, refinement=None):
                 vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                 decision_rule=check['decision_rule'], confidence=check['confidence'])
     if check['kind'] == GLA:
+        verified = metadata['method_metadata']
         spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],
-                    geometry=metadata['method_metadata']['geometry'])
+                    geometry=verified['geometry'],
+                    model_input_sha256=verified['model_input_sha256'])
     if refinement is not None:
         spec.update(schema='S1-004' if 'yoloe_sha256' in refinement else 'S1-003',
                     refinement=refinement)
