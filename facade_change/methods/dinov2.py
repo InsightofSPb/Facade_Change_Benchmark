@@ -10,12 +10,16 @@ import hashlib
 import importlib
 import pickle
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
 from .base import (file_provenance, mask_scores, pad_rgb_pair, restore_map,
                    validate_rgb_inputs)
+
+
+COMPARISON_BLOCKS = (2, 5, 8, 11)
 
 
 def _source_provenance(root):
@@ -136,11 +140,17 @@ class DINOv2Scorer:
     def __init__(self, **options):
         root = options.get("source_root") or options.get("dino_root")
         checkpoint = options.get("checkpoint_path") or options.get("dino_checkpoint")
-        if not root or not checkpoint:
-            raise ValueError("DINOv2 requires source_root and checkpoint_path")
         self.device = options.get("device", "cpu")
-        model, provenance = _load_dino(root, checkpoint,
-                                       bool(options.get("trust_checkpoint", False)))
+        model = options.get("_fixture_backbone")
+        if model is None:
+            if not root or not checkpoint:
+                raise ValueError("DINOv2 requires source_root and checkpoint_path")
+            model, provenance = _load_dino(root, checkpoint,
+                                           bool(options.get("trust_checkpoint", False)))
+        else:
+            if root or checkpoint or self.device != "cpu":
+                raise ValueError("Synthetic substitute requires CPU and no model files")
+            provenance = dict(substitute=True, backbone="procedural_substitute", checkpoint=None)
         self.model = _freeze(model, self.device)
         self.raw_scores = None
         self.native_prediction = None
@@ -181,6 +191,69 @@ class DINOv2Scorer:
         self.raw_scores = None
         self.native_prediction = None
         return mask_scores(restore_map(values, padding), support)
+
+    def layer_specs(self, indices=COMPARISON_BLOCKS):
+        """Validate the unchunked ViT-S/14 block layout before assigning depths."""
+        blocks = self.model.blocks
+        count = len(blocks)
+        if (self.model.patch_size != 14 or count != 12
+                or getattr(self.model, "n_blocks", count) != count
+                or getattr(self.model, "chunked_blocks", False)
+                or len({id(block) for block in blocks}) != count
+                or (not self.metadata.get("substitute") and self.model.embed_dim != 384)):
+            raise ValueError("Expected 12 distinct unchunked ViT-S/14 blocks")
+        if (len(indices) != 4 or any(type(i) is not int or not 0 <= i < count for i in indices)
+                or list(indices) != sorted(set(indices)) or indices[-1] != count - 1):
+            raise ValueError("Need four increasing zero-based indices ending at the final block")
+        return [dict(block_index=i, block_count=count, depth=i + 1,
+                     relative_depth=(i + 1) / count) for i in indices]
+
+    def compare_layers(self, reference, source, support, indices=COMPARISON_BLOCKS):
+        """Capture labelled activations during the two ordinary reference forwards."""
+        import torch
+        import torch.nn.functional as functional
+
+        specs = self.layer_specs(indices)
+        blocks = self.model.blocks
+        prefix = 1 + getattr(self.model, "num_register_tokens", 0)
+        seen, patches = [], []
+
+        def capture(block, args, output):
+            index = len(seen) % len(blocks)
+            if block is not blocks[index]:
+                raise RuntimeError("DINOv2 block execution order changed")
+            seen.append(index)
+            if index not in indices:
+                return
+            # As in upstream get_intermediate_layers(norm=True), discard CLS
+            # and any register tokens after the frozen backbone's final norm.
+            if (not torch.is_tensor(output) or output.ndim != 3
+                    or output.shape[0] != 1 or output.shape[-1] != self.model.embed_dim):
+                raise RuntimeError(f"Unexpected DINOv2 block {index} token shape")
+            patches.append(self.model.norm(output)[:, prefix:])
+
+        with torch.inference_mode(), ExitStack() as stack:
+            for block in blocks:
+                stack.enter_context(block.register_forward_hook(capture))
+            final = self(reference, source, support)
+            if len(seen) != 2 * len(blocks):
+                raise RuntimeError("Expected two complete DINOv2 block sequences")
+            padding = self.metadata["last_padding"]
+            height, width = padding["padded_shape"]
+            rows, cols = height // 14, width // 14
+            if any(t.shape[1] != rows * cols for t in patches):
+                raise RuntimeError("Unexpected intermediate DINOv2 patch-token grid")
+            early, late = torch.cat(patches).chunk(2)
+            distance = (1 - functional.cosine_similarity(early, late, dim=-1)) / 2
+            padded = functional.interpolate(
+                distance.view(len(specs), 1, rows, cols), size=(height, width),
+                mode="bilinear", align_corners=False).clamp(0, 1)
+            y, x = padding["top"], padding["left"]
+            h, w = support.shape
+            native = padded[:, 0, y:y + h, x:x + w].cpu().numpy()
+        maps = {spec["block_index"]: mask_scores(values, support)
+                for spec, values in zip(specs, native)}
+        return maps, final
 
     def close(self):
         self.model = None

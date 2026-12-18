@@ -5,9 +5,11 @@ import importlib.util
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +92,22 @@ class SemanticAdaptersTests(unittest.TestCase):
         narrow = adapters.sam3_queries(MutableProcessor(), {}, VOCAB[:1], (2, 3))
         extended = adapters.sam3_queries(MutableProcessor(), {}, VOCAB, (2, 3))
         np.testing.assert_array_equal(narrow["scores"][0], extended["scores"][0])
+
+    def test_bad_geometric_response_clears_processor_state(self):
+        processor = MutableProcessor()
+        state = {}
+        batch = dict(confidence=.5, boxes=[dict(channel=0, name='CRACK', xyxy=[2, 1, 3, 2])])
+
+        def malformed(box, label, state):
+            state['prompt'] = box
+            return dict(scores=np.ones(1), masks_logits=np.ones((1, 1, 3, 2)),
+                        boxes=np.zeros((1, 4)))
+
+        processor.add_geometric_prompt = malformed
+        with self.assertRaisesRegex(ValueError, 'native RGB grid'):
+            adapters.sam3_box_queries(processor, state, VOCAB, (2, 3), batch)
+        self.assertNotIn('prompt', state)
+        self.assertFalse(processor.seen)
 
     def test_sam3_rejects_actual_logits_misnamed_probability(self):
         processor = MutableProcessor()
@@ -766,6 +784,274 @@ class SingleFrameCommandTests(unittest.TestCase):
                          ['not_implemented'])
 
 
+class ComponentStock(adapters._BaseSegmenter):
+    """One native LPOSS output with a hole in coverage and competing components."""
+
+    def __init__(self, config, vocabulary):
+        self.metadata = dict(class_names=[v['name'] for v in vocabulary])
+
+    def _predict(self, rgb):
+        scores = np.full((3, 4, 7), 1 / 3, np.float32)
+        for channel, pixels in (
+                (1, [(1, 2), (1, 3), (1, 4), (2, 4), (3, 6), (2, 1)]),
+                (2, [(0, x) for x in range(1, 6)] + [(1, 5), (2, 5), (2, 0), (3, 1)])):
+            for y, x in pixels:
+                scores[:, y, x] = .05
+                scores[channel, y, x] = .9
+        covered = np.ones(rgb.shape[:2], bool)
+        covered[2, 1] = False  # high score without LPOSS coverage
+        return dict(scores=scores, class_names=self.metadata['class_names'],
+                    score_kind='vocabulary_softmax_uncalibrated',
+                    extra_arrays=dict(covered=covered))
+
+
+class BoxProcessor:
+    """CPU substitute for the image processor inside the isolated SAM3 worker."""
+
+    def set_image(self, image):
+        assert image.size == (7, 4) and image.mode == 'RGB'
+        return {'backbone_out': {}}
+
+    def reset_all_prompts(self, state):
+        state.pop('prompt', None)
+
+    @staticmethod
+    def instances(masks, scores):
+        return dict(scores=np.array(scores, np.float32), masks_logits=masks,
+                    boxes=np.zeros((len(scores), 4), np.float32))
+
+    def set_text_prompt(self, prompt, state):
+        assert 'prompt' not in state
+        state['prompt'] = prompt
+        return self.instances(np.empty((0, 1, 4, 7)), [])
+
+    def add_geometric_prompt(self, box, label, state):
+        assert 'prompt' not in state and label is True
+        state['prompt'] = box
+        if box == [.5, .5, 3 / 7, .5]:
+            masks = np.zeros((2, 1, 4, 7), np.float32)
+            masks[:, 0, 1, 3] = 1
+            masks[0, 0, 2, 3] = 1
+            masks[0, 0, 1, 0] = 1  # outside the box
+            masks[0, 0, 1, 2] = .4  # below threshold
+            return self.instances(masks, [.8, .9])
+        if box == [6.5 / 7, 3.5 / 4, 1 / 7, .25]:
+            return self.instances(np.empty((0, 1, 4, 7)), [])
+        if box == [.5, 1.5 / 4, 5 / 7, .75]:
+            return self.instances(np.ones((1, 1, 4, 7)), [.8])
+        if box == [.5 / 7, 2.5 / 4, 1 / 7, .25]:
+            return self.instances(np.full((1, 1, 4, 7), .1), [.9])
+        raise AssertionError(f'Unexpected geometric prompt {box}')
+
+
+class ScriptedYOLOE:
+    """Replace only the upstream callable inside the detector process."""
+
+    def __init__(self, config):
+        self.task = 'segment'
+        self.model = SimpleNamespace(args={'text_model': 'mobileclip:blt'})
+        self.predictor = SimpleNamespace(imgsz=[640, 640])
+        self.mode = Path(config['checkpoint']).read_text()
+
+    def to(self, device):
+        assert device == 'cpu'
+
+    def get_text_pe(self, texts):
+        assert Path('mobileclip_blt.pt').is_file()
+        assert texts == ['other', 'defect', 'crack', 'element']
+        return tuple(texts)
+
+    def set_classes(self, names, embeddings):
+        assert tuple(names) == embeddings
+        self.names = dict(enumerate(names))
+
+    def predict(self, image, **options):
+        assert image.mode == 'RGB' and image.size == (7, 4)
+        assert options == dict(adapters.yoloe.PREDICT, device='cpu')
+        # Simulate letterbox and the documented upstream inverse. The bridge must
+        # never divide these native coordinates by the gain a second time.
+        data = np.array([
+            [6.25, 3.25, 7, 4, .95, 2],
+            [4.25, 2, 5.75, 3, .8, 1],  # loses the tie to a later detection
+            [2.25, 1.25, 4.75, 2.75, .8, 1],
+            [1.1, .1, 5.6, 2.9, .85, 3],
+            [0, 2, 1, 3, .2, 0],
+        ], np.float32)
+        gain = 640 / 7
+        padding = np.array([0, 137, 0, 137])
+        padded = data[:, :4] * gain + padding
+        data[:, :4] = (padded - padding) / gain
+        if self.mode == 'empty':
+            data = data[:0]
+        elif self.mode == 'unknown':
+            data[0, 5] = 42
+        elif self.mode == 'malformed':
+            data = data[:, :-1]
+        result = SimpleNamespace(names=self.names, orig_img=np.asarray(image)[..., ::-1],
+                                 orig_shape=(4, 7),
+                                 boxes=SimpleNamespace(data=data, orig_shape=(4, 7)),
+                                 masks=SimpleNamespace(data=np.zeros((len(data), 640, 640), bool)))
+        return [result]
+
+
+class ScriptedGLA:
+    """Only replace the upstream constructor/model in the isolated test process."""
+
+    def __init__(self, config, path, texts, channels):
+        words = [line.split('; ') for line in path.read_text().splitlines()]
+        assert [w for row in words for w in row] == texts
+        self.query_idx = np.array([i for i, row in enumerate(words) for _ in row])
+        np.testing.assert_array_equal(self.query_idx, channels)
+        self.num_queries, self.num_classes = len(texts), len(words)
+        self.mode = Path(config['clip_checkpoint']).read_text()
+        self.model_cfg = SimpleNamespace()
+
+    def predict(self, value, samples):
+        sample, = samples
+        assert sample.metainfo == dict(ori_shape=(4, 7), img_path='frame.png')
+        assert value.shape == (1, 3, 336, 588) and value.dtype == np.float32
+        self.model_cfg = SimpleNamespace(
+            img_h=336, img_w=588, h_grids=2, w_grids=5,
+            bbox_list=[(x, x + 224, y, y + 224) for y in (0, 112)
+                       for x in (0, 112, 224, 336, 364)])
+        if self.mode == 'bad_grid':
+            self.model_cfg.bbox_list.pop()
+        if self.mode == 'bad_order':
+            self.query_idx = self.query_idx[::-1]
+        if self.mode == 'labels_only':
+            return [SimpleNamespace(pred_sem_seg=SimpleNamespace(data=np.zeros((1, 4, 7))))]
+        mean = np.array([122.771, 116.746, 104.094])
+        std = np.array([68.501, 66.632, 70.323])
+        pixels = value[0, :, 42::84, 42::84]
+        np.testing.assert_allclose(pixels[:, 1, 3], ([255, 0, 0] - mean) / std, atol=.03)
+        if self.num_classes == 2:
+            np.testing.assert_allclose(value[0, :, -1, -1], ([0, 0, 255] - mean) / std,
+                                       atol=1e-6)
+            probs = np.broadcast_to(np.array([.30, .25, .45])[:, None, None], (3, 4, 7))
+        else:
+            # Probabilities after the upstream query softmax. The first channel
+            # wins an exact tie on the bottom-right pixel, outside label support.
+            probs = np.broadcast_to(np.array([.05, .05, .1, .8])[:, None, None], (4, 4, 7)).copy()
+            probs[:, pixels[0] > 1] = np.array([.05, .60, .15, .20])[:, None]
+            probs[:, -1, -1] = [.4, .1, .1, .4]
+        scores = np.stack([probs[self.query_idx == i].max(axis=0)
+                           for i in range(self.num_classes)])
+        sample.seg_logits = SimpleNamespace(data=scores)
+        sample.pred_sem_seg = SimpleNamespace(data=scores.argmax(0)[None])
+        return [sample]
+
+
+def gla_fixture_worker(launch, *, alter_tensor=False):
+    script = """
+import sys
+def offline(event, args):
+    if event in ('socket.connect', 'socket.getaddrinfo', 'socket.sendto'):
+        raise AssertionError('Network forbidden in fixture')
+sys.addaudithook(offline)
+import numpy as np
+from types import SimpleNamespace
+from scripts.real_eval import semantic_adapters as adapters, semantic_worker
+from tests.test_semantic_adapters import ScriptedGLA
+
+def installation(root, dino, checked):
+    checked['sources']['environment'] = dict(fixture=True, executable=sys.executable)
+
+def load(*args):
+    return ScriptedGLA(*args), np.asarray, SimpleNamespace
+
+adapters.gla_clip._check_installation = installation
+adapters.gla_clip._load = load
+"""
+    if alter_tensor:
+        script += """
+prepare = adapters.gla_clip._prepare
+
+
+def altered(rgb, layout):
+    changed = rgb.copy()
+    changed[1, 4] = (160, 0, 0)
+    return prepare(changed, layout)
+
+
+adapters.gla_clip._prepare = altered
+"""
+    script += 'semantic_worker.main()'
+
+    def worker(config):
+        exe, root, env, command = launch(config)
+        if config['kind'] == 'gla_clip':
+            command = [str(exe), '-s', '-B', '-u', '-c', script]
+        return exe, root, env, command
+
+    return worker
+
+
+class YoloeContractTests(unittest.TestCase):
+    def test_all_valid_four_by_four_reach_and_refinement(self):
+        categories = [dict(id=17, name='ELEMENT'), dict(id=42, name='DEFECT')]
+        mapping = [dict(category_id=17, channel=0), dict(category_id=42, channel=1)]
+        vocab = [dict(name='DEFECT', prompts=['crack'])]
+        data = np.array([[0, 0, 2, 2, .9, 0]], np.float32)
+        _, boxes, _, unions = adapters.yoloe.select(
+            data, (4, 4), s1._project_head(vocab, categories), vocab, .5, 1)
+        self.assertEqual(boxes, [dict(channel=0, name='DEFECT', xyxy=[0, 0, 2, 2])])
+
+        def positive(box, label, state):
+            self.assertTrue(label)
+            self.assertEqual(box, [.25, .25, .5, .5])
+            mask = np.zeros((1, 1, 4, 4), np.float32)
+            mask[0, 0, 0, :2] = 1
+            return BoxProcessor.instances(mask, [.9])
+
+        processor = BoxProcessor()
+        processor.add_geometric_prompt = positive
+        native = adapters.sam3_box_queries(processor, {}, vocab, (4, 4),
+                                           dict(boxes=boxes, confidence=.5))
+        scores, predictions, names = s1.semantic_prediction(native, vocab, 'domain', .5)
+        packed = np.ones((4, 4), np.uint16)
+        for x, y in ((0, 0), (1, 1), (3, 3)):
+            packed[y, x] |= 2
+        valid = np.ones((4, 4), bool)
+        frame = dict(valid=valid, packed=packed)
+        arrays = dict(class_covered=unions['box_union'], covered=unions['box_union'][0],
+                      predictions=predictions)
+        rows = s1.report.segmentation_metrics(scores, predictions, names, packed, valid,
+                                              categories, mapping)
+        s1._class_coverage(rows, names, arrays, frame)
+        control = s1._box_control(arrays, names, frame,
+                                  dict(categories=categories, category_to_channel=mapping), rows)
+        self.assertEqual(rows[0]['status'], 'unsupported_class')
+        self.assertEqual([control[1][k] for k in ('tp', 'fp', 'fn')], [2, 2, 1])
+        defect = rows[1]
+        keys = ('valid_pixels', 'gt_positive_pixels_reached', 'fn_inside_boxes', 'fn_outside_boxes')
+        self.assertEqual([defect[k] for k in keys], [16, 2, 1, 1])
+        self.assertEqual([defect[k] for k in ('tp', 'fp', 'fn', 'f1', 'iou', 'pixel_reach')],
+                         [1, 1, 2, .4, .25, 2 / 3])
+
+    def test_rejects_stale_or_untraceable_detections_and_unknown_channels(self):
+        detector = adapters.yoloe
+        rgb = np.zeros((4, 7, 3), np.uint8)
+        meta = dict(revision=detector.REVISION, callable=detector.CALLABLE,
+                    predict=detector.PREDICT, transform=detector.transform((4, 7)),
+                    rgb_sha256=hash_array(rgb), vocabulary_sha256=digest(VOCAB),
+                    prompts=['crack', 'wall crack', 'window'])
+        data = np.array([[0, 1, 7, 4, .9, 2]], np.float32)
+        for col, value, reason in [(0, -1, 'bounds'), (1, 4, 'bounds'), (2, 8, 'bounds'),
+                                   (3, np.inf, 'finite'), (4, np.nan, 'finite'),
+                                   (4, 2, 'confidence'), (5, .5, 'class'), (5, 3, 'class')]:
+            bad = data.copy()
+            bad[0, col] = value
+            with self.subTest(col=col, value=value), self.assertRaisesRegex(ValueError, reason):
+                detector.validate(dict(detections=bad), meta, rgb, VOCAB)
+        for bad in (dict(meta, rgb_sha256=hash_array(rgb + 1)),
+                    dict(meta, transform=dict(meta['transform'], boxes='letterbox'))):
+            with self.assertRaisesRegex(ValueError, 'Stale'):
+                detector.validate(dict(detections=data), bad, rgb, VOCAB)
+        with self.assertRaisesRegex(ValueError, 'mask grid'):
+            detector.validate(dict(detections=data, detector_masks=np.zeros((1, 4, 7), bool)),
+                              meta, rgb, VOCAB)
+
+
 class FrameComparisonTests(unittest.TestCase):
     """Prepared native frame through the CLI, substituting only inference."""
 
@@ -781,12 +1067,15 @@ class FrameComparisonTests(unittest.TestCase):
         (root / 'crops.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in crops))
 
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prepare_frame(Path(tmp.name))
+
+    def prepare_frame(self, root):
         from PIL import Image
         from scripts.real_eval.semantic_config import STOCK_REQUIRED_FILES
 
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = self.root = Path(tmp.name)
+        self.root = root
         categories = [dict(id=17, name='ELEMENT'), dict(id=42, name='DEFECT'),
                       dict(id=57, name='OTHER')]
         rgba = np.zeros((4, 7, 4), np.uint8)
@@ -890,7 +1179,8 @@ class FrameComparisonTests(unittest.TestCase):
         return dict(class_names=names, scores=scores, score_kind=s1.SCORES[kind],
                     metadata=metadata, extra_arrays=extras, elapsed_seconds=.01)
 
-    def compare(self, name, *, split='val', image_id=2, code=0, predict=None):
+    def compare(self, name, *, split='val', image_id=2, code=0, predict=None, cap=None,
+                yoloe_cap=None, gla=False):
         out = self.root / name
         config = self.root / 'semantic.json'
         atomic_json(config, self.config)
@@ -898,19 +1188,707 @@ class FrameComparisonTests(unittest.TestCase):
                 '--dataset', str(self.root / 'dataset.json'),
                 '--split', split, '--image-id', str(image_id), '--out', str(out),
                 '--valid-mask', str(self.root / 'valid.npy')]
+        if cap is not None:
+            args.extend(['--refine-lposs', str(cap)])
+        if yoloe_cap is not None:
+            args.extend(['--refine-yoloe', str(yoloe_cap)])
+        if gla:
+            args.append('--include-gla-clip')
         with patch.object(routes.SemanticPool, 'predict', autospec=True,
                           side_effect=predict or self.predict), \
-                patch.object(routes.SemanticPool, 'release') as release, \
+                patch.object(routes.SemanticPool, 'release', autospec=True,
+                             side_effect=routes.SemanticPool.release) as release, \
                 patch.object(routes, 'Runner', side_effect=AssertionError), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
             result = routes.main(args)
         self.assertEqual(result, code, errors.getvalue())
         run = read_json(out / 'run.json')
-        self.assertEqual(run['task'], 'S1-002')
+        task = 'S1-002' if cap is None else 'S1-003'
+        if yoloe_cap is not None:
+            task = 'S1-004'
+        self.assertEqual(run['task'], 'S1-005' if gla else task)
         self.assertEqual(run['config_revision'], digest(read_json(out / 'resolved_config.json')))
         for path, checksum in run['artifact_sha256'].items():
             self.assertEqual(sha256(out / path), checksum)
         return run, release.call_count
+
+    def refine(self, name, *, code=0, cap=2, capability=True, yoloe_cap=None, gla=False):
+        script = """
+import os
+from scripts.real_eval import semantic_adapters as adapters, semantic_worker as worker
+from tests.test_semantic_adapters import BoxProcessor, ComponentStock, ScriptedYOLOE
+
+def init(self, config, vocabulary):
+    self.processor = BoxProcessor()
+    self.config, self.vocabulary, self.device = config, vocabulary, 'cpu'
+    self.metadata = {'pid': os.getpid(), 'class_names': [v['name'] for v in vocabulary]}
+
+adapters._SAM3Segmenter.__init__ = init
+adapters._StockSegmenter = ComponentStock
+adapters.yoloe._check_installation = lambda root, files: None
+adapters.yoloe._load = ScriptedYOLOE
+""" + ('' if capability else 'BoxProcessor.add_geometric_prompt = None\n') + 'worker.main()'
+        launch = s1.remote._worker_launch
+        predict = routes.SemanticPool.predict
+
+        def fixture_worker(config):
+            exe, root, env, command = launch(config)
+            if config['kind'] in ('sam3', 'stock_lposs', 'yoloe'):
+                command = [str(exe), '-s', '-B', '-u', '-c', script]
+            return exe, root, env, command
+
+        def substitute(pool, config, vocabulary, rgb):
+            if config['kind'] == 'dino_semantic':
+                return self.predict(pool, config, vocabulary, rgb)
+            self.calls.append((config['kind'], vocabulary, hash_array(rgb)))
+            return predict(pool, config, vocabulary, rgb)
+
+        methods = self.config['segmenters']
+        methods['sam3']['confidence'] = .5
+        if 'lposs_stock' in methods:
+            methods['lposs_stock']['confidence'] = methods['lposs_stock']['confidence'] or .6
+        with patch.object(s1.remote, '_worker_launch', gla_fixture_worker(fixture_worker)):
+            run, _ = self.compare(name, cap=cap, predict=substitute, code=code,
+                                  yoloe_cap=yoloe_cap, gla=gla)
+        out = self.root / name
+        units = [read_json(out / 'units' / (key + '.json')) for key in run['units']]
+        return run, {unit['segmenter']: unit for unit in units}
+
+    def prepare_yoloe(self):
+        root = self.root / 'detector'
+        for item in ('ultralytics/cfg/default.yaml', 'ultralytics/__init__.py',
+                     'third_party/ml-mobileclip/mobileclip/configs/mobileclip_b.json',
+                     'mobileclip_blt.pt', 'fixture.pt'):
+            path = root / item
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text('fixture')
+        self.config['fixture'] = dict(mode='procedural CPU substitutes',
+                                      source_sha256=sha256(__file__))
+        self.config['detectors'] = dict(yoloe=dict(
+            source_root=str(root), device='cpu', worker_python=sys.executable,
+            checkpoint=str(root / 'fixture.pt'), text_checkpoint=str(root / 'mobileclip_blt.pt'),
+            confidence=.5))
+        self.config['vocabularies']['domain'][1]['prompts'].append('crack')
+        self.coco['categories'].append(dict(id=99, name='UNAVAILABLE'))
+        atomic_json(self.root / 'coco.json', self.coco)
+
+    def yoloe_example(self, path):
+        root = Path(path).resolve()
+        root.mkdir(parents=True, exist_ok=False)
+        self.prepare_frame(root)
+        self.prepare_yoloe()
+        self.refine('compare', yoloe_cap=2)
+        print(root / 'compare/run.json')
+
+    def prepare_gla(self):
+        self.prepare_yoloe()
+        gla = adapters.gla_clip
+        root = self.root / 'gla'
+        for name in (gla.BPE, 'open_clip/tokenizer.py', 'prompts/imagenet_template.py',
+                     'predict.sh', 'gla_clip_segmentor.py', 'clip.pt', 'dino.pth',
+                     'dino/hubconf.py', 'dino/vision_transformer.py', 'dino/utils.py'):
+            path = root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text('fixture')
+        self.config['segmenters']['gla_clip'] = dict(
+            kind='gla_clip', source_root=str(root), clip_checkpoint=str(root / 'clip.pt'),
+            dino_source_root=str(root / 'dino'), dino_checkpoint=str(root / 'dino.pth'),
+            dino_sha256=sha256(root / 'dino.pth'), device='cpu', worker_python=sys.executable)
+
+    def gla_clip_example(self, path):
+        root = Path(path).resolve()
+        root.mkdir(parents=True, exist_ok=False)
+        self.prepare_frame(root)
+        self.prepare_gla()
+        self.refine('compare', yoloe_cap=2, gla=True)
+        print(root / 'compare/run.json')
+
+    def assert_gla_controls(self, five, units, folder):
+        for name, unit in five.items():
+            for key in ('artifact_sha256', 'cache_key', 'metrics'):
+                self.assertEqual(unit[key], units[name][key])
+        for key in ('proposals.json', 'yoloe_proposals.json'):
+            self.assertEqual(sha256(self.root / 'off' / key), sha256(self.root / folder / key))
+
+    def test_gla_six_results_controls_and_relabel(self):
+        self.prepare_gla()
+        controls, five = self.refine('off', yoloe_cap=2)
+        self.assertEqual(controls['records'], 5)
+        self.assertNotIn('gla_clip', [k for k, _, _ in self.calls])
+        run, units = self.refine('six', yoloe_cap=2, gla=True)
+        self.assertEqual((run['status'], run['records'], run['grid']['known_pixels']),
+                         ('completed', 6, 22))
+        self.assertEqual([k for k, _, _ in self.calls].count('gla_clip'), 1)
+        self.assertEqual([k for k, _, _ in self.calls][-4:],
+                         ['dino_semantic', 'stock_lposs', 'gla_clip', 'sam3'])
+        self.assertTrue(run['comparison_complete'])
+        self.assert_gla_controls(five, units, 'six')
+        unit = units['gla_clip']
+        self.assertEqual([h['category_id'] for h in unit['head']], [57, 42, 17])
+        self.assertEqual(unit['head'][1]['queries'],
+                         [dict(index=1, text='defect'), dict(index=2, text='crack')])
+        self.assertEqual(unit['confidence'], 0)
+        self.assertEqual(unit['tie_pixels'], 1)
+        layout = unit['spatial_protocol']['geometry']
+        self.assertEqual(layout['grid_hw'], [2, 5])
+        self.assertEqual(layout['windows_xyxy'][-1], [364, 112, 588, 336])
+        self.assertEqual(layout['window_pad_lrtb'], [0, 0, 0, 0])
+        self.assertEqual(unit['metrics'][-1]['status'], 'unsupported_class')
+        defect = unit['metrics'][1]
+        with np.load(unit['cache_artifact']) as archive:
+            self.assertEqual(archive['scores'].dtype, np.float32)
+            self.assertTrue(archive['covered'].all())
+            self.assertTrue((archive['predictions'].sum(axis=0) == 1).all())
+            self.assertTrue(archive['predictions'][0, -1, -1])
+            np.testing.assert_array_equal(archive['extra__winner'], archive['scores'].argmax(0))
+            source = self.root / 'six/cache/objects' / (run['input_cache_key'] + '.npz')
+            with np.load(source) as frame:
+                coordinates = np.argwhere(archive['predictions'][1] & frame['valid']).tolist()
+                self.assertEqual(coordinates, [[1, 3], [1, 4]])
+        # The known defect pixels are (x,y)=(3,1) and (1,2).
+        self.assertEqual([defect[k] for k in ('tp', 'fp', 'fn', 'f1', 'iou', 'valid_pixels')],
+                         [1, 1, 1, .5, 1 / 3, 22])
+        self.coco['annotations'].pop()
+        atomic_json(self.root / 'coco.json', self.coco)
+        changed, repeated = self.refine('relabel-gla', yoloe_cap=2, gla=True)
+        self.assertNotEqual(changed['input_cache_key'], run['input_cache_key'])
+        self.assertEqual(repeated['gla_clip']['metrics'][1]['fn'], 0)
+        for name, actual in units.items():
+            self.assertEqual(actual['artifact_sha256'], repeated[name]['artifact_sha256'])
+            self.assertEqual(actual['cache_key'], repeated[name]['cache_key'])
+        expected = hash_array(adapters.gla_clip._prepare(self.rgb, layout))
+        for folder in ('six', 'relabel-gla'):
+            marker = read_json(self.root / folder / 'cache/records' / (unit['cache_key'] + '.json'))
+            meta = marker['metadata']['method_metadata']
+            self.assertEqual(meta['rgb_sha256'], run['rgb_sha256'])
+            self.assertEqual(meta['model_input_sha256'], expected)
+            self.assertEqual(marker['spec']['model_input_sha256'], expected)
+
+    def assert_gla_input_failure(self, fault):
+        self.prepare_gla()
+        _, five = self.refine('off', yoloe_cap=2)
+        with fault:
+            run, units = self.refine('fault', yoloe_cap=2, gla=True, code=1)
+        self.assertEqual((run['status'], run['records']), ('incomplete', 5))
+        self.assertFalse(run['comparison_complete'])
+        self.assertEqual(set(units), set(five))
+        self.assertNotIn('gla_clip', units)
+        self.assert_gla_controls(five, units, 'fault')
+
+        out = self.root / 'fault'
+        reason = run['reason']['gla_clip']
+        self.assertIn('GLA-CLIP model_input_sha256 mismatch', reason)
+        with (out / 'coverage.csv').open(newline='') as stream:
+            row, = [r for r in csv.DictReader(stream) if r['segmenter'] == 'gla_clip']
+        self.assertEqual((row['status'], row['reason']), ('failed', reason))
+        events = [json.loads(line) for line in (out / 'events.jsonl').read_text().splitlines()]
+        gla = [e for e in events if e.get('segmenter') == 'gla_clip']
+        self.assertEqual([e['event_type'] for e in gla], ['method_started', 'method_failed'])
+        self.assertEqual(gla[-1]['reason'], reason)
+
+        control = self.root / 'off'
+        for pattern in ('units/*.json', 'cache/records/*.json', 'cache/objects/*.npz'):
+            self.assertEqual({p.name for p in out.glob(pattern)},
+                             {p.name for p in control.glob(pattern)})
+        summary = read_json(out / 'metrics.json')
+        self.assertFalse(summary['comparison_complete'])
+        self.assertEqual({r['segmenter'] for r in summary['classes']}, set(five))
+        with (out / 'per_unit.csv').open(newline='') as stream:
+            self.assertEqual({r['segmenter'] for r in csv.DictReader(stream)}, set(five))
+        baseline = read_json(control / 'metrics.json')
+        for key in ('paired_differences', 'yoloe_paired_differences',
+                    'box_union_localization_controls'):
+            self.assertEqual(summary[key], baseline[key])
+
+    def test_gla_rejects_changed_tensor(self):
+        altered = partial(gla_fixture_worker, alter_tensor=True)
+        self.assert_gla_input_failure(patch(f'{__name__}.gla_fixture_worker', altered))
+
+    def test_gla_rejects_changed_digest(self):
+        predict = routes.SemanticPool.predict
+
+        def altered(pool, config, vocabulary, rgb):
+            reply = predict(pool, config, vocabulary, rgb)
+            if config['kind'] == 'gla_clip':
+                changed = rgb.copy()
+                changed[1, 4] = (160, 0, 0)
+                layout = adapters.gla_clip.geometry(rgb.shape[:2])
+                other = hash_array(adapters.gla_clip._prepare(changed, layout))
+                self.assertNotEqual(reply['metadata']['model_input_sha256'], other)
+                reply['metadata']['model_input_sha256'] = other
+            return reply
+
+        self.assert_gla_input_failure(patch.object(routes.SemanticPool, 'predict', altered))
+
+    def test_gla_missing_and_malformed_keep_five(self):
+        self.prepare_gla()
+        root = self.root / 'gla'
+        (root / 'clip.pt').rename(root / 'unavailable')
+        blocked, controls = self.refine('missing-gla', yoloe_cap=2, gla=True, code=2)
+        self.assertEqual((blocked['status'], blocked['records']), ('incomplete', 5))
+        self.assertIn('clip.pt', blocked['reason']['gla_clip'])
+        self.assertNotIn('gla_clip', [k for k, _, _ in self.calls])
+        (root / 'clip.pt').write_text('labels_only')
+        failed, five = self.refine('bad-gla', yoloe_cap=2, gla=True, code=1)
+        self.assertEqual((failed['status'], failed['records']), ('incomplete', 5))
+        self.assertIn('seg_logits', failed['reason']['gla_clip'])
+        self.assertNotIn('gla_clip', five)
+        self.assertEqual(set(five), set(controls))
+        for name in controls:
+            self.assertEqual(controls[name]['artifact_sha256'], five[name]['artifact_sha256'])
+
+    def test_gla_alias_max_landmarks_and_cache_identity(self):
+        self.prepare_gla()
+        rows = [dict(name='ELEMENT', prompts=['element', 'wall']),
+                dict(name='DEFECT', prompts=['crack'])]
+        cfg = dict(segmenters={'gla_clip': self.config['segmenters']['gla_clip']},
+                   selection=dict(include_gla_clip=True), vocabularies=dict(domain=rows))
+        categories = [dict(id=42, name='DEFECT'), dict(id=17, name='ELEMENT')]
+        rgb = self.rgb.copy()
+        rgb[-1, -1] = [0, 0, 255]
+        run = dict(rgb_sha256=hash_array(rgb), source_sha256=dict(fixture=sha256(__file__)))
+
+        def check():
+            checks = s1._compare_preflight(cfg, categories, {}, routes.variants,
+                                           routes.vocabulary_key)
+            self.assertEqual(checks['gla_clip']['status'], 'resources_checked',
+                             checks['gla_clip']['reason'])
+            return checks['gla_clip']
+
+        launch = gla_fixture_worker(s1.remote._worker_launch)
+        with patch.object(s1.remote, '_worker_launch', launch), \
+                s1.remote.SemanticPool(log_dir=self.root / 'logs') as pool:
+            original = check()
+            self.assertEqual([r['category_id'] for r in original['head']], [17, 42])
+            self.assertEqual(original['query_channels'], [0, 0, 1])
+            arrays, meta = s1._native_prediction(pool, original, rgb, run)
+            np.testing.assert_allclose(arrays['scores'][:, -1, -1], [.30, .45])
+            self.assertTrue(arrays['predictions'][1].all())
+            self.assertFalse(arrays['predictions'][0].any())
+            cache = Cache(self.root / 'aliases')
+            key = s1._save_native(original, arrays, meta, cache, run)['cache_key']
+            rows[0]['prompts'].reverse()
+            reordered = check()
+            out, details = s1._native_prediction(pool, reordered, rgb, run)
+            changed = s1._save_native(reordered, out, details, cache, run)
+            self.assertNotEqual(changed['cache_key'], key)
+            self.assertNotEqual(details['method_metadata']['vocabulary_sha256'],
+                                meta['method_metadata']['vocabulary_sha256'])
+            (self.root / 'gla/gla_clip_segmentor.py').write_text('changed source bytes')
+            with self.assertRaisesRegex(RuntimeError, 'source changed after preflight'):
+                s1._native_prediction(pool, reordered, rgb, run)
+            updated = check()
+            out, details = s1._native_prediction(pool, updated, rgb, run)
+            self.assertNotEqual(s1._save_native(updated, out, details, cache, run)['cache_key'],
+                                changed['cache_key'])
+            for mode, message in [('bad_grid', 'window grid'), ('bad_order', 'query order')]:
+                (self.root / 'gla/clip.pt').write_text(mode)
+                with self.assertRaisesRegex(RuntimeError, message):
+                    s1._native_prediction(pool, check(), rgb, run)
+
+    def test_gla_offline_preflight_and_prompts(self):
+        self.prepare_gla()
+        spec = self.config['segmenters']['gla_clip']
+        cfg = dict(segmenters=dict(gla_clip=spec), vocabularies=self.config['vocabularies'])
+        path = self.root / 'gla.json'
+        atomic_json(path, cfg)
+        args = ['s1-check', '--preflight', '--config', str(path), '--out', str(self.root / 'check')]
+        launch = gla_fixture_worker(s1.remote._worker_launch)
+        with patch.object(s1.remote, '_worker_launch', launch), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(routes.main(args), 0)
+        result = read_json(self.root / 'check/preflight.json')
+        gla = result['segmenters']['gla_clip']
+        slot, = [r for r in result['availability'] if r['plan'] == 'S1.12']
+        self.assertEqual((slot['status'], slot['confidence']), ('resources_checked', 0))
+        self.assertIsNone(gla['compatible'])
+        self.assertFalse(gla['weights_loaded'] or result['inference_performed'])
+        self.assertIn('worker_python', gla['preflight']['files'])
+        self.assertIn('bpe', gla['preflight']['files'])
+        self.assertTrue(gla['preflight']['recipe']['launch']['dynamic_gamma'])
+        # The normal interpreter must never accept the scripted files as a real installation.
+        self.assertFalse(adapters.preflight(spec)['ok'])
+        spec['confidence'] = .2
+        bad = s1.inventory(cfg, routes.variants, routes.vocabulary_key)
+        self.assertIn('no threshold', bad['blocked']['gla_clip'])
+        for prompts in (['a; b'], ['a\nb'], ['word', 'Word'], [' trailing']):
+            with self.assertRaises(ValueError):
+                adapters.gla_clip.queries([dict(name='CLASS', prompts=prompts)])
+
+    def test_gla_weight_override_is_local_and_narrow(self):
+        from unittest.mock import Mock
+
+        gla = adapters.gla_clip
+        denied = Mock(side_effect=AssertionError('Downloading weights is forbidden'))
+        torch = SimpleNamespace(hub=SimpleNamespace(load=denied, load_state_dict_from_url=denied),
+                                load=Mock(return_value={'fixture': 1}))
+        openai = SimpleNamespace(download_pretrained_from_url=denied)
+        hubconf = Mock()
+        options = dict(clip_checkpoint='/fixture/clip.pt', dino_checkpoint='/fixture/dino.pth')
+        with gla._local_weights(torch, openai, hubconf, options):
+            with self.assertRaises(ValueError):
+                openai.download_pretrained_from_url('wrong')
+            self.assertEqual(openai.download_pretrained_from_url(gla.CLIP_URL), '/fixture/clip.pt')
+            with self.assertRaises(ValueError):
+                torch.hub.load('facebookresearch/dino:main', 'dino_vitb16')
+            model = torch.hub.load('facebookresearch/dino:main', 'dino_vitb8')
+            hubconf.dino_vitb8.assert_called_once_with(pretrained=False)
+            torch.load.assert_called_once_with('/fixture/dino.pth', map_location='cpu',
+                                               weights_only=True)
+            model.load_state_dict.assert_called_once_with({'fixture': 1}, strict=True)
+        self.assertIs(openai.download_pretrained_from_url, denied)
+        self.assertIs(torch.hub.load, denied)
+        denied.assert_not_called()
+
+    def test_gla_padding_and_impossible_grid(self):
+        geometry = adapters.gla_clip.geometry
+        layout = geometry((1, 10))
+        self.assertEqual(layout['resized_hw'], [205, 2048])
+        self.assertEqual(layout['window_pad_lrtb'], [0, 0, 9, 10])
+        self.assertEqual(layout['windows_xyxy'][-1], [1824, 0, 2048, 205])
+        with self.assertRaisesRegex(ValueError, 'token grid'):
+            geometry((1, 15))
+
+    def test_two_proposal_sources_and_counterfactual_labels(self):
+        self.prepare_yoloe()
+        run, units = self.refine('both', yoloe_cap=2)
+        self.assertEqual((run['status'], run['records']), ('completed', 5))
+        out = self.root / 'both'
+        record = read_json(out / 'yoloe_detections.json')
+        self.assertEqual(record['transform']['resized_hw'], [366, 640])
+        self.assertEqual(record['transform']['pad_ltrb'], [0, 137, 0, 137])
+        self.assertEqual([b['discarded'] for b in record['raw_detections']],
+                         [None, 'proposal_cap', None, None, 'below_threshold'])
+        self.assertEqual([b['class_id'] for b in record['raw_detections']], [42, 42, 42, 17, 57])
+        sent = read_json(out / 'yoloe_proposals.json')
+        self.assertEqual([b['xyxy'] for b in sent['boxes']],
+                         [[6, 3, 7, 4], [2, 1, 5, 3], [1, 0, 6, 3]])
+        self.assertEqual(sent['boxes'][0]['normalized_cxcywh'], [6.5 / 7, .875, 1 / 7, .25])
+        self.assertNotIn('lposs_sha256', sent)
+        self.assertNotIn('yoloe_sha256', read_json(out / 'proposals.json'))
+        cache = Cache(out / 'cache')
+
+        def get(key):
+            spec = read_json(cache.root / 'records' / (key + '.json'))['spec']
+            return cache.get(spec)
+
+        raw, verified = get(record['yoloe_cache_key'])
+        self.assertEqual(verified['artifact_sha256'], sent['yoloe_sha256'])
+        self.assertEqual(raw['detector_masks'].shape, (5, 640, 640))
+        self.assertFalse(raw['detector_masks'].any())
+        self.assertTrue(raw['all_detection_union'][0, 2, 0])
+        self.assertFalse(raw['box_union'][0].any())
+        unit = units[s1.YOLOE_REFINED]
+        arrays, marker = get(unit['cache_key'])
+        self.assertEqual(marker['spec']['refinement']['yoloe_cache_key'], verified['cache_key'])
+        self.assertNotEqual(unit['cache_key'], units[s1.REFINED]['cache_key'])
+        np.testing.assert_array_equal(arrays['class_covered'], raw['box_union'])
+        self.assertTrue(arrays['predictions'][1:, 1, 3].all())
+        pids = {get(units[k]['cache_key'])[1]['metadata']['method_metadata']['pid']
+                for k in ('sam3', s1.REFINED, s1.YOLOE_REFINED)}
+        self.assertEqual(len(pids), 1)
+        element, defect, other, absent = unit['metrics']
+        self.assertEqual(absent['status'], 'unsupported_class')
+        self.assertIsNone(other['pixel_reach'])
+        self.assertEqual((element['tp'], element['fn']), (15, 7))
+        self.assertEqual((defect['tp'], defect['fp'], defect['fn'], defect['valid_pixels']),
+                         (1, 1, 1, 22))
+        self.assertEqual((defect['gt_positive_pixels_reached'], defect['pixel_reach']), (1, .5))
+        summary = read_json(out / 'metrics.json')
+        control = summary['box_union_localization_controls'][s1.YOLOE_REFINED][1]
+        self.assertEqual((control['tp'], control['fp'], control['fn']), (1, 5, 1))
+        self.assertTrue(any(r['baseline'] == s1.REFINED
+                            for r in summary['yoloe_paired_differences']))
+
+        self.coco['annotations'].pop()
+        atomic_json(self.root / 'coco.json', self.coco)
+        changed, repeated = self.refine('relabel-both', yoloe_cap=2)
+        self.assertNotEqual(changed['input_cache_key'], run['input_cache_key'])
+        self.assertEqual(repeated[s1.YOLOE_REFINED]['metrics'][1]['fn'], 0)
+        for method, original in units.items():
+            self.assertEqual(original['cache_key'], repeated[method]['cache_key'])
+            self.assertEqual(original['artifact_sha256'], repeated[method]['artifact_sha256'])
+        for filename in ('proposals.json', 'yoloe_proposals.json'):
+            self.assertEqual(sha256(out / filename), sha256(self.root / 'relabel-both' / filename))
+
+    @staticmethod
+    def _detector_paths(out):
+        key = read_json(out / 'yoloe_detections.json')['yoloe_cache_key']
+        marker = out / 'cache/records' / (key + '.json')
+        return marker, out / 'cache' / read_json(marker)['artifact_path']
+
+    def _assert_yoloe_parent_failure(self, name, change):
+        out = self.root / name
+        pool = s1.remote.SemanticPool
+        predict, refine = pool.predict, pool.refine_boxes
+
+        def during_text(worker, config, vocabulary, rgb):
+            if config['kind'] == 'sam3':
+                change(*self._detector_paths(out))
+            return predict(worker, config, vocabulary, rgb)
+
+        with patch.object(pool, 'predict', during_text), \
+                patch.object(pool, 'refine_boxes', autospec=True, side_effect=refine) as send:
+            run, units = self.refine(name, cap=2, yoloe_cap=2, code=1)
+        send.assert_called_once()
+        self.assertIn('lposs_sha256', send.call_args.args[-1])
+        self.assertEqual((run['status'], run['comparison_complete'], run['records']),
+                         ('incomplete', False, 4))
+        self.assertEqual(set(units), {'dino_semantic', 'lposs_stock', 'sam3', s1.REFINED})
+        failed = read_json(out / 'yoloe_proposals.json')
+        self.assertEqual(failed['status'], 'failed')
+        self.assertIn('YOLOE parent', failed['reason'])
+        self.assertEqual(run['reason'], {s1.YOLOE_REFINED: failed['reason']})
+        original = read_json(out / 'yoloe_detections.json')
+        for key in ('yoloe_cache_key', 'yoloe_sha256', 'proposals_sha256'):
+            self.assertEqual(failed[key], original[key])
+        summary = read_json(out / 'metrics.json')
+        self.assertFalse(summary['comparison_complete'])
+        self.assertEqual({r['segmenter'] for r in summary['classes']}, set(units))
+        self.assertEqual(set(summary['box_union_localization_controls']), {s1.REFINED})
+        self.assertEqual(summary['yoloe_paired_differences'], [])
+        self.assertTrue(summary['paired_differences'])
+
+    def test_yoloe_rejects_replaced_parent(self):
+        self.prepare_yoloe()
+        self.refine('one', cap=2, yoloe_cap=1)
+        source_marker, source = self._detector_paths(self.root / 'one')
+
+        def swap(marker, archive):
+            self.assertNotEqual(sha256(source), sha256(archive))
+            archive.write_bytes(source.read_bytes())
+
+        def swap_and_rehash(marker, archive):
+            # Even a self-consistent replacement must differ from the original write.
+            swap(marker, archive)
+            original, replacement = read_json(marker), read_json(source_marker)
+            original.update(artifact_sha256=sha256(archive), arrays=replacement['arrays'])
+            atomic_json(marker, original)
+
+        self._assert_yoloe_parent_failure('two', swap)
+        self._assert_yoloe_parent_failure('rehashed', swap_and_rehash)
+
+    def test_yoloe_rejects_missing_parent(self):
+        self.prepare_yoloe()
+
+        def remove_parent(marker, archive):
+            archive.unlink()
+            marker.unlink()
+
+        self._assert_yoloe_parent_failure('missing-parent', remove_parent)
+
+    def test_yoloe_only_empty_keeps_every_miss(self):
+        self.prepare_yoloe()
+        (self.root / 'detector/fixture.pt').write_text('empty')
+        run, units = self.refine('no-detections', cap=None, yoloe_cap=1)
+        self.assertEqual(run['status'], 'completed')
+        self.assertNotIn(s1.REFINED, units)
+        unit = units[s1.YOLOE_REFINED]
+        self.assertEqual((unit['covered_pixels'], unit['selected_proposals']), (0, 0))
+        self.assertEqual([row['fn'] for row in unit['metrics']], [22, 2, 0, None])
+        self.assertEqual(unit['metrics'][1]['pixel_reach'], 0)
+        self.assertIsNone(unit['metrics'][2]['pixel_reach'])
+
+    def test_yoloe_inventory_and_changed_text_resource(self):
+        self.prepare_yoloe()
+        cfg = dict(self.config['detectors']['yoloe'], kind='yoloe')
+        cfg.pop('confidence')
+        vocabulary = self.config['vocabularies']['domain']
+        with patch.object(adapters.yoloe, '_check_installation'), \
+                patch.object(s1.remote, 'preflight_remote', side_effect=adapters.preflight), \
+                patch.object(adapters.yoloe, '_load') as load:
+            report = s1.inventory(self.config, routes.variants, routes.vocabulary_key)
+            detector = report['detectors']['yoloe']
+            slot, = [r for r in report['availability'] if r['plan'] == 'S1.9']
+            self.assertEqual((slot['status'], slot['confidence']), ('resources_checked', .5))
+            self.assertEqual(detector['prompt_channels'], [0, 1, 1, 2])
+            self.assertIsNone(detector['compatible'])
+            bound = adapters.asset_fingerprint(detector['preflight'])
+            (self.root / 'detector/mobileclip_blt.pt').write_bytes(b'changed text checkpoint')
+            with self.assertRaisesRegex(ValueError, 'changed after preflight'):
+                adapters.make_segmenter(dict(cfg, s1_assets_sha256=bound), vocabulary)
+            load.assert_not_called()
+        cfg = self.config['detectors']['yoloe']
+        cfg.pop('confidence')
+        self.assertIn('confidence', s1._yoloe_check(self.config)['reason'])
+        cfg.update(confidence=.5, boxes=[])
+        self.assertIn('Unexpected', s1._yoloe_check(self.config)['reason'])
+
+    def test_yoloe_does_not_depend_on_lposs_or_dino(self):
+        self.prepare_yoloe()
+        del self.config['segmenters']['lposs_stock']
+        self.config['segmenters']['dino_semantic']['confidence'] = .25
+        run, units = self.refine('independent', yoloe_cap=2, code=2)
+        self.assertEqual(set(units), {'sam3', s1.YOLOE_REFINED})
+        self.assertEqual(units[s1.YOLOE_REFINED]['selected_proposals'], 3)
+        self.assertIn('0.5', run['reason']['dino_semantic'])
+        self.assertIn(s1.REFINED, run['reason'])
+
+    def test_yoloe_missing_resources_only_block_requested_detector(self):
+        self.prepare_yoloe()
+        self.config['detectors']['yoloe']['text_checkpoint'] = str(self.root / 'missing.pt')
+        run, units = self.refine('missing-yoloe', yoloe_cap=2, code=2)
+        self.assertEqual(run['records'], 4)
+        self.assertIn('missing.pt', run['reason'][s1.YOLOE_REFINED])
+        self.assertIn(s1.REFINED, units)
+        self.assertNotIn(s1.YOLOE_REFINED, units)
+        plain, controls = self.refine('off', cap=None)
+        self.assertEqual((plain['task'], plain['records']), ('S1-002', 3))
+        for name, unit in controls.items():
+            self.assertEqual(unit['artifact_sha256'], units[name]['artifact_sha256'])
+        with patch.object(s1.remote, 'preflight_remote') as resolve:
+            for cap in (0, 17):
+                with self.assertRaises(SystemExit):
+                    self.compare(f'bad-yoloe-{cap}', yoloe_cap=cap)
+            resolve.assert_not_called()
+
+    def test_bad_yoloe_outputs_fail_only_refinement(self):
+        self.prepare_yoloe()
+        for mode, reason in [('unknown', 'Unknown YOLOE output class'),
+                             ('malformed', 'finite N x 6')]:
+            with self.subTest(mode=mode):
+                (self.root / 'detector/fixture.pt').write_text(mode)
+                run, units = self.refine(mode, yoloe_cap=2, code=1)
+                self.assertEqual((run['records'], run['status']), (4, 'incomplete'))
+                self.assertIn(reason, run['reason'][s1.YOLOE_REFINED])
+                self.assertNotIn(s1.YOLOE_REFINED, units)
+                self.assertIn(s1.REFINED, units)
+                self.assertFalse((self.root / mode / 'yoloe_detections.json').exists())
+
+    def test_lposs_to_sam3_native_boxes_and_counterfactual_labels(self):
+        run, units = self.refine('boxes')
+        out = self.root / 'boxes'
+        self.assertEqual((run['status'], run['records']), ('completed', 4))
+        self.assertEqual([c[0] for c in self.calls], ['dino_semantic', 'stock_lposs', 'sam3'])
+        self.assertEqual((run['grid']['known_pixels'], run['grid']['unknown_label_pixels'],
+                          run['grid']['invalid_known_pixels']), (22, 4, 2))
+        report = read_json(out / 'metrics.json')
+        self.assertEqual(report['common_class_ids'], [17, 42])
+        prompts = read_json(out / 'proposals.json')
+        self.assertEqual(prompts['lposs_sha256'], units['lposs_stock']['artifact_sha256'])
+        self.assertEqual(prompts['rgb_sha256'], hash_array(self.rgb))
+        self.assertEqual([(c['class_id'], c['candidates'], c['selected'], c['accepted_masks'],
+                           c['discarded']['proposal_cap']) for c in prompts['classes']],
+                         [(57, 0, 0, 0, 0), (42, 2, 2, 2, 0), (17, 3, 2, 1, 1)])
+        self.assertEqual([(p['class_id'], p['xyxy'], p['rejection']) for p in prompts['boxes']],
+                         [(42, [2, 1, 5, 3], None), (42, [6, 3, 7, 4], 'no_instances'),
+                          (17, [1, 0, 6, 3], None), (17, [0, 2, 1, 3], 'no_positive_mask_in_box')])
+        refined = units[s1.REFINED]
+        self.assertEqual((refined['covered_pixels'], refined['uncovered_known_pixels']), (17, 6))
+        self.assertEqual(refined['lposs_elapsed_seconds'], units['lposs_stock']['elapsed_seconds'])
+        self.assertGreaterEqual(refined['elapsed_seconds'], 0)
+        cache = Cache(out / 'cache')
+
+        def native(unit):
+            marker = read_json(cache.root / 'records' / (unit['cache_key'] + '.json'))
+            arrays, verified = cache.get(marker['spec'])
+            self.assertEqual(verified['artifact_sha256'], unit['artifact_sha256'])
+            return arrays, verified['metadata']['method_metadata']
+
+        arrays, geometric = native(refined)
+        standalone, text = native(units['sam3'])
+        self.assertEqual(text['pid'], geometric['pid'])
+        self.assertFalse(standalone['predictions'].any())
+        self.assertFalse(geometric['text_used'])
+        self.assertEqual(geometric['prompt_texts'], [])
+        self.assertEqual(geometric['normalized_cxcywh'][1], [6.5 / 7, .875, 1 / 7, .25])
+        expected = np.zeros((3, 4, 7), bool)
+        expected[1, 1:3, 3] = True
+        expected[2, :3, 1:6] = True
+        np.testing.assert_array_equal(arrays['predictions'], expected)
+        # Two 2x3 DEFECT masks, one 3x5 ELEMENT mask, each byte-aligned.
+        np.testing.assert_array_equal(arrays['extra__accepted_masks'], [72, 64, 255, 254])
+        self.assertEqual([p['mask_bytes'] for p in prompts['boxes']],
+                         [[0, 2], [2, 2], [2, 4], [4, 4]])
+        entry = read_json(cache.root / 'records' / (refined['cache_key'] + '.json'))
+        damaged = arrays['extra__accepted_masks'].copy()
+        damaged[0] = 64  # Remove a positive pixel while preserving the byte count.
+        with self.assertRaisesRegex(ValueError, 'disagree with predictions'):
+            s1._prompt_results(entry['spec']['refinement'],
+                               dict(arrays, extra__accepted_masks=damaged), entry['metadata'])
+        self.assertAlmostEqual(arrays['scores'][1, 1, 3], .9)
+        self.assertTrue(arrays['predictions'][2, 2, 1])  # valid black pixel
+        self.assertTrue(arrays['class_covered'][1, 3, 6])  # unknown label
+        element, defect, other = refined['metrics']
+        keys = ('tp', 'fp', 'fn', 'fn_outside_boxes', 'fn_inside_boxes', 'valid_pixels')
+        self.assertEqual([element[k] for k in keys], [15, 0, 7, 6, 1, 22])
+        self.assertEqual([defect[k] for k in keys], [1, 1, 1, 1, 0, 22])
+        self.assertEqual((defect['f1'], defect['iou'], other['f1']), (.5, 1 / 3, None))
+        pair, = [r for r in report['paired_differences']
+                 if r['baseline'] == 'lposs_stock' and r['class_id'] == 42]
+        self.assertEqual((pair['delta_tp'], pair['delta_fp'], pair['delta_fn']), (0, -2, 0))
+        self.assertAlmostEqual(pair['delta_f1'], 1 / 6)
+        self.assertAlmostEqual(pair['delta_iou'], 2 / 15)
+        self.assertAlmostEqual(pair['delta_coverage_fraction'], -15 / 22)
+
+        self.coco['annotations'].pop()
+        self.coco['annotations'][0]['segmentation'] = [[0, 0, 7, 0, 7, 4, 0, 4]]
+        atomic_json(self.root / 'coco.json', self.coco)
+        changed, repeated = self.refine('relabel')
+        self.assertNotEqual(changed['input_cache_key'], run['input_cache_key'])
+        self.assertEqual(changed['grid']['known_pixels'], 26)
+        self.assertEqual(repeated[s1.REFINED]['metrics'][1]['fn'], 0)
+        self.assertEqual(read_json(self.root / 'relabel/proposals.json'), prompts)
+        for method, unit in units.items():
+            self.assertEqual(repeated[method]['cache_key'], unit['cache_key'])
+            self.assertEqual(repeated[method]['artifact_sha256'], unit['artifact_sha256'])
+
+    def test_refinement_no_proposals_keeps_all_misses(self):
+        self.config['segmenters']['lposs_stock']['confidence'] = .99
+        run, units = self.refine('empty')
+        self.assertEqual((run['status'], run['records']), ('completed', 4))
+        unit = units[s1.REFINED]
+        self.assertEqual((unit['selected_proposals'], unit['covered_pixels']), (0, 0))
+        self.assertEqual((unit['metrics'][0]['fn'], unit['metrics'][1]['fn']), (22, 2))
+        self.assertEqual(read_json(self.root / 'empty/proposals.json')['boxes'], [])
+
+    def test_refinement_needs_no_dino_and_preserves_standalone_hashes(self):
+        self.config['segmenters']['dino_semantic']['confidence'] = .25
+        _, controls = self.refine('plain', cap=None, code=2)
+        self.assertFalse((self.root / 'plain/proposals.json').exists())
+        run, units = self.refine('no-dino', code=2)
+        self.assertEqual((run['status'], run['records']), ('incomplete', 3))
+        self.assertIn('0.5', run['reason']['dino_semantic'])
+        self.assertEqual(units[s1.REFINED]['accepted_masks'], 3)
+        for method in ('lposs_stock', 'sam3'):
+            self.assertEqual(units[method]['artifact_sha256'], controls[method]['artifact_sha256'])
+            self.assertEqual(units[method]['cache_key'], controls[method]['cache_key'])
+
+    def test_missing_lposs_cannot_become_an_empty_proposal_success(self):
+        del self.config['segmenters']['lposs_stock']
+        with patch.object(routes.SemanticPool, 'refine_boxes') as refine:
+            run, _ = self.compare('no-stock', cap=2, code=2)
+        self.assertIn('LPOSS', run['reason'][s1.REFINED])
+        self.assertEqual(run['records'], 2)
+        refine.assert_not_called()
+
+    def test_invalid_box_response_is_not_published(self):
+        def stale(pool, config, vocabulary, rgb, batch):
+            native = self.predict(pool, config, vocabulary, rgb)
+            native['metadata'].update(proposals_sha256='0' * 64, text_used=False,
+                                      prompt_texts=[], positive_boxes=True)
+            return native
+
+        with patch.object(routes.SemanticPool, 'refine_boxes', autospec=True, side_effect=stale):
+            run, _ = self.compare('bad-response', cap=2, code=1)
+        self.assertIn('does not match', run['reason'][s1.REFINED])
+        self.assertEqual((run['records'], run['status']), (3, 'incomplete'))
+        self.assertEqual(read_json(self.root / 'bad-response/proposals.json')['status'], 'failed')
+
+    def test_missing_geometric_method_preserves_standalones(self):
+        run, units = self.refine('unsupported', code=2, capability=False)
+        self.assertEqual(set(units), {'dino_semantic', 'lposs_stock', 'sam3'})
+        self.assertIn('add_geometric_prompt', run['reason'][s1.REFINED])
+        self.assertEqual(read_json(self.root / 'unsupported/proposals.json')['status'], 'blocked')
+
+    def test_invalid_refinement_cap_fails_before_inference(self):
+        for cap in (0, -1, 17):
+            with self.subTest(cap=cap):
+                with self.assertRaises(SystemExit) as exc:
+                    self.compare(f'cap-{cap}', cap=cap)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertFalse((self.root / f'cap-{cap}').exists())
+        self.assertFalse(self.calls)
 
     def assert_dino_blocked(self, name, reason):
         run, calls = self.compare(name, code=2)

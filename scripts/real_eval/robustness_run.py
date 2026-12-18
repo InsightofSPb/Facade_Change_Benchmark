@@ -9,6 +9,8 @@ import copy
 import hashlib
 import importlib
 import json
+import math
+from numbers import Real
 import os
 from pathlib import Path
 import subprocess
@@ -26,6 +28,8 @@ DEFAULT_METHODS = ("rgb_diff", "ssim", "lpips", "dinov2", "semantic_dino", "anyc
 ALLOWED_METHODS = frozenset((*DEFAULT_METHODS, "msdzip_mod256"))
 TASKS = (("H1", "original"), ("H1", "exposure"), ("H1", "shadow"), ("H0", "exposure"), ("H0", "shadow"))
 NATIVE_METHODS = frozenset({"geoscd", "anychange"})
+_MEAN_BLOCKS = (2, 5, 8, 11)
+_WEIGHT_SUM_ATOL = 1e-12
 _RUNTIME_METADATA = {"worker_stderr_log", "gpu_preflight", "last_padding", "configured_options",
                      "temporal_origin_audit", "device", "worker_python"}
 _INFERENCE_FILES = {"method_worker.py", "io.py", "geoscd_full.py", "2026-10-04_msdzip_h0.py",
@@ -520,9 +524,13 @@ def control_output(scorer, inputs):
     else:
         scores = np.full(support.shape, np.nan, np.float32)
     output = dict(scores=scores)
-    method = scorer.metadata["method"]
     if scorer.metadata["output_kind"] == "native_mask":
         output["native_prediction"] = scorer.native_prediction
+    return _validated_output(output, support, scorer.metadata["method"])
+
+
+def _validated_output(output, support, method):
+    scores = output["scores"]
     try:
         validate_output(output, support, method)
     except ValueError:
@@ -535,11 +543,25 @@ def control_output(scorer, inputs):
     return dict(output, method_support=np.isfinite(scores))
 
 
+def _clean_calibration(record, arrays, fpr_target):
+    reports = importlib.import_module("facade_change.research.2026-10-14_temporal_reports")
+    if (record["cohort"] != "calibration" or record["condition"] != "shift_0"
+            or record["split"] != "val" or record["hypothesis"] != "H0"
+            or not np.array_equal(arrays["method_support"], arrays["support"])):
+        raise ValueError("Need one complete clean synthetic VAL H0 control per method")
+    selection = dict(record, building_id=record["group_id"], arm="clean")
+    result = reports.calibrate_thresholds(
+        [dict(record=selection, arrays=arrays)], fpr_targets=(fpr_target,))
+    if result["status"] != "calibrated":
+        raise ValueError("Missing synthetic VAL H0 calibration")
+    return dict(result, method=record["method"], variant=record["variant"],
+                mode=record["mode"], target=record["target"], nuisances=["shift_0"])
+
+
 def _control_maps(store, cases):
     from facade_change.methods.registry import make_method
     from .robustness_report import control_metrics, control_tables
 
-    reports = importlib.import_module("facade_change.research.2026-10-14_temporal_reports")
     rows, calibration = [], []
     config = store.record["config"]
     for method in config["methods"]:
@@ -558,17 +580,11 @@ def _control_maps(store, cases):
             arrays = {**inputs, **control_output(scorer, inputs)}
             seconds = time.perf_counter() - start
             if cohort == "calibration" and kind == "score":
-                if (fixed is not None or condition != "shift_0" or pair["split"] != "val"
-                        or not np.array_equal(arrays["method_support"], inputs["support"])):
-                    raise ValueError("Need one complete clean synthetic VAL H0 control per method")
-                selection = dict(record, building_id=pair["group_id"], arm="clean")
-                result = reports.calibrate_thresholds(
-                    [dict(record=selection, arrays=arrays)], fpr_targets=(config["fpr_target"],))
-                if result["status"] != "calibrated":
-                    raise ValueError("Missing synthetic VAL H0 calibration")
+                if fixed is not None:
+                    raise ValueError("Duplicate synthetic calibration")
+                result = _clean_calibration(record, arrays, config["fpr_target"])
                 fixed = result["choices"][0]["threshold"]
-                calibration.append(dict(result, method=method, variant="frozen", mode="previous",
-                                        target="step_event", nuisances=["shift_0"]))
+                calibration.append(result)
                 store.event("threshold_frozen", method=method, threshold=fixed, source_unit_id=unit_id)
             if kind == "native_mask":
                 threshold, operator, origin = None, "native", "author_native"
@@ -830,3 +846,404 @@ def _score_pair(store, fp, contract, x1):
         summary["per_pair"].append(dict(record, artifact_path=saved["artifact_path"],
                                         artifact_sha256=saved["artifact_sha256"]))
     return summary
+
+
+def _layer_fixture_backbone():
+    """Deterministic CPU plumbing check. No learned parameters or downloads."""
+    import torch
+
+    class Substitute(torch.nn.Module):
+        patch_size = 14
+        embed_dim = 384
+        n_blocks = 12
+
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(torch.nn.Tanh() for _ in range(self.n_blocks))
+            self.norm = torch.nn.LayerNorm(self.embed_dim, elementwise_affine=False)
+
+        def forward_features(self, image):
+            pooled = torch.nn.functional.avg_pool2d(image, 14, 14)
+            patches = pooled.flatten(2).transpose(1, 2).repeat(1, 1, self.embed_dim // 3)
+            tokens = torch.cat([torch.zeros_like(patches[:, :1]), patches], dim=1)
+            for block in self.blocks:
+                tokens = block(tokens)
+            return {"x_norm_patchtokens": self.norm(tokens)[:, 1:]}
+
+    return Substitute()
+
+
+class LayerWeightError(ValueError):
+    """Invalid run-wide diagnostic vector, detected before any scoring."""
+
+
+def _weighted_spec(weights):
+    """Freeze the supplied binary64 values without rescaling or fitting them."""
+    if not isinstance(weights, (list, tuple, np.ndarray)) or np.ndim(weights) != 1:
+        raise LayerWeightError("--layer-weights requires one ordered vector")
+    values = tuple(weights)
+    if (len(values) != len(_MEAN_BLOCKS)
+            or any(isinstance(w, bool) or not isinstance(w, Real) or not 0 <= w < math.inf
+                   for w in values)):
+        raise LayerWeightError("--layer-weights requires four finite nonnegative weights")
+    if (max(values) > 1 + _WEIGHT_SUM_ATOL
+            or abs(math.fsum(values) - 1) > _WEIGHT_SUM_ATOL):
+        raise LayerWeightError(f"--layer-weights must sum to 1 within {_WEIGHT_SUM_ATOL}")
+    spec = dict(input_blocks=list(_MEAN_BLOCKS), weights=[float(w) for w in values],
+                aggregation="weighted_sum", accumulator_dtype="float64",
+                weight_source="user_supplied", weight_purpose="fixed_diagnostic",
+                weight_sum_atol=_WEIGHT_SUM_ATOL)
+    fingerprint = digest(spec)
+    return dict(spec, weight_spec_sha256=fingerprint,
+                variant=f"weighted_2_5_8_11_{fingerprint[:16]}")
+
+
+def _head_parameter_sha256(parameters):
+    """Hash the 13 little-endian float32 values in sorted parameter name order."""
+    return hashlib.sha256(b"".join(np.asarray(parameters[k], dtype="<f4").tobytes()
+                                   for k in sorted(parameters))).hexdigest()
+
+
+def _head_spec():
+    parameters = {
+        "hidden.weight": [[-1., 0., 0., 1.], [0., 1., 1., 0.]],
+        "hidden.bias": [0., -.5],
+        "output.weight": [[2., -1.]],
+        "output.bias": [-.75],
+    }
+    spec = dict(input_blocks=list(_MEAN_BLOCKS), aggregation="pointwise_head",
+                selection="diagnostic", purpose="fixed_diagnostic", dtype="float32",
+                architecture_version="conv1x1_4_2_relu_1_sigmoid_v1", parameters=parameters,
+                parameter_sha256=_head_parameter_sha256(parameters))
+    fingerprint = digest(spec)
+    return dict(spec, head_spec_sha256=fingerprint,
+                variant=f"head_2_5_8_11_{fingerprint[:16]}")
+
+
+def _diagnostic_head():
+    """A trainable score-map head. Only the fixed diagnostic state is used here."""
+    import torch
+
+    class PointwiseHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hidden = torch.nn.Conv2d(4, 2, 1, device="cpu", dtype=torch.float32)
+            self.output = torch.nn.Conv2d(2, 1, 1, device="cpu", dtype=torch.float32)
+
+        def logits(self, x):
+            return self.output(torch.relu(self.hidden(x)))
+
+        def forward(self, x):
+            return torch.sigmoid(self.logits(x))
+
+    # Replace every random initializer without advancing the caller's CPU RNG.
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        head = PointwiseHead()
+        parameters = _head_spec()["parameters"]
+        for name, p in head.named_parameters():
+            p.copy_(p.new_tensor(parameters[name]).view_as(p))
+    return head.eval()
+
+
+def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
+                   source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None,
+                   layer_head=None):
+    """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
+    from facade_change.methods.dinov2 import COMPARISON_BLOCKS
+
+    synthetic = controls_run is not None
+    local = (pair_id, source_root, checkpoint_path)
+    if (synthetic == (pair_run is not None) or (synthetic and any(local))
+            or (not synthetic and not all(local))):
+        raise ValueError("Choose controls only or reviewed pair ID with local DINOv2 files")
+    root = Path(controls_run if synthetic else pair_run).expanduser().resolve()
+    out = Path(out_path).expanduser().resolve()
+    if out == root or root in out.parents:
+        raise ValueError("Use a new output outside the baseline run")
+    config = dict(task="CD-003", mode="synthetic" if synthetic else "local",
+                  baseline_run=str(root), pair_id=pair_id, substitute=synthetic, device="cpu",
+                  indices=list(COMPARISON_BLOCKS), parity_atol=1e-6, methods=["dinov2"],
+                  conditions=["shift_0", "shift_1", "shadow"] if synthetic else ["original"])
+    if layer_head is not None and layer_head != "diagnostic":
+        raise ValueError("--layer-head requires diagnostic")
+    if include_mean or layer_weights is not None or layer_head is not None:
+        config.update(task="CD-004", include_mean=True,
+                      mean=dict(variant="mean_2_5_8_11", input_blocks=list(_MEAN_BLOCKS),
+                                weights=[0.25] * 4, accumulator_dtype="float64"))
+    if layer_weights is not None:
+        config.update(task="CD-005", weighted=_weighted_spec(layer_weights))
+    if layer_head is not None:
+        config.update(task="CD-006", head=_head_spec())
+    if synthetic:
+        config.update(seed=42, fpr_target=.05, substitute_version="rgb_patch_mean_tanh_v1")
+    else:
+        config.update(source_root=str(Path(source_root).expanduser().resolve()),
+                      checkpoint_path=str(Path(checkpoint_path).expanduser().resolve()))
+    return _cpu_run(out, config, "real_robustness_layers", _run_layers)
+
+
+def _layer_baselines(config, fp, cases, rows, hashes):
+    """Bind the raw results to exactly the same RGB, geometry and evaluation grid."""
+    from .robustness_report import pair_metrics
+
+    root = Path(config["baseline_run"])
+    baselines = []
+    for meta, inputs in cases:
+        inputs["evaluable"] = inputs["support"] & (inputs["labels"] != 255)
+        for method in ("rgb_diff", "ssim"):
+            matches = [r for r in rows if r["pair_id"] == meta["pair_id"]
+                       and r["method"] == method and r["split"] == meta["split"]
+                       and r["domain"] == meta["domain"] and r["status"] == "completed"
+                       and r.get("condition", "original") == meta["condition"]]
+            if len(matches) != 1:
+                raise ValueError(f"Missing or ambiguous {method} baseline")
+            row = matches[0]
+            path = row["artifact_path"]
+            fp.add(safe_path(root, path), hashes[path])
+            saved = _load_output(root, row, inputs, method)
+            if (row["input_sha256"] != payload_sha256(inputs)
+                    or any(not np.array_equal(saved[key], inputs[key])
+                           for key in ("labels", "small_change", "true_visibility")
+                           if key in inputs)):
+                raise ValueError("Baseline differs from the selected pair")
+            if config["substitute"]:
+                # CD-001 already supplies the counts. Add AP from the saved raw map only.
+                diagnostics, _ = pair_metrics(dict(saved, evaluable=inputs["evaluable"]), None)
+                row = dict(row, **{k: v for k, v in diagnostics.items()
+                                   if k.startswith("average_precision")})
+            baselines.append(row)
+    return baselines
+
+
+def _run_layers(store, fp, contract, _x1):
+    from facade_change.methods.dinov2 import _source_provenance
+    from facade_change.methods.registry import make_method
+    from .robustness_prepare import layer_cases
+    from .robustness_report import write_csv
+
+    config = store.record["config"]
+    cases, rows, hashes = layer_cases(config, fp)
+    baselines = _layer_baselines(config, fp, cases, rows, hashes)
+    if config["substitute"]:
+        scorer = make_method("dinov2", _fixture_backbone=_layer_fixture_backbone())
+    else:
+        if not Path(config["checkpoint_path"]).is_file():
+            raise FileNotFoundError(
+                f"Missing local DINOv2 checkpoint: {config['checkpoint_path']}")
+        scorer = make_method("dinov2", source_root=config["source_root"], device="cpu",
+                             checkpoint_path=config["checkpoint_path"])
+    try:
+        import torch
+
+        capability = getattr(getattr(torch.backends, "cpu", None), "get_cpu_capability", None)
+        store.record["environment"].update(
+            torch_version=str(torch.__version__),
+            torch_cpu_capability=capability() if capability else None)
+        if not config["substitute"]:
+            fp.add(config["checkpoint_path"], scorer.metadata["checkpoint"]["sha256"])
+        specs = scorer.layer_specs(config["indices"])
+        store.contract(dict(contract, layers=specs, model=scorer.metadata,
+                            cases=[meta for meta, _ in cases]))
+        visibility = "known_unoccluded_fixture" if config["substitute"] else "unknown"
+        summary = dict(mode=config["mode"], substitute=config["substitute"],
+                       scope="project_pair_diagnostics", official_score=None,
+                       visibility=visibility,
+                       baseline_run=config["baseline_run"], baselines=baselines,
+                       layers=specs, per_pair=[], extractions=[], parity=[])
+        head = _diagnostic_head() if "head" in config else None
+        frozen = {}
+        for meta, inputs in cases:
+            # A fatal error only affects aggregates without a recorded outcome for this case.
+            pending = [name for name in ("mean", "weighted", "head") if name in config]
+            try:
+                _score_layers(store, scorer, meta, inputs, frozen, summary,
+                              pending=pending, head=head)
+            except (ValueError, RuntimeError) as exc:
+                for name in pending:
+                    store.event(f"{name}_unavailable", pair_id=meta["pair_id"],
+                                condition=meta["condition"], reason=str(exc))
+                raise
+        if not config["substitute"]:
+            if _source_provenance(config["source_root"]) != scorer.metadata["sources"]:
+                raise ValueError("DINOv2 source changed during inference")
+        else:
+            atomic_json(store.out / "thresholds.json", list(frozen.values()))
+        write_csv(store.out / "per_pair.csv", summary["per_pair"])
+        return summary
+    finally:
+        scorer.close()
+
+
+def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head=None):
+    from .robustness_prepare import array_sha256
+    from .robustness_report import final_layer_parity
+
+    config = store.record["config"]
+    identity = [meta["pair_id"], meta["condition"]]
+    extraction = digest(identity)[:32]
+    support = inputs["support"]
+    started = time.perf_counter()
+    maps, reference = scorer.compare_layers(inputs["reference"].copy(), inputs["source"].copy(),
+                                            support.copy(), indices=config["indices"])
+    elapsed = time.perf_counter() - started
+    if list(maps) != config["indices"]:
+        raise ValueError("DINOv2 layer identities or output order differ")
+    parity = final_layer_parity(maps[config["indices"][-1]], reference, support,
+                                config["parity_atol"])
+    parity.update(pair_id=meta["pair_id"], condition=meta["condition"])
+    store.event("final_layer_parity", **parity)
+    if not parity["passed"]:
+        raise ValueError(f"DINOv2 final layer parity failed: {parity}")
+    summary["parity"].append(parity)
+    summary["extractions"].append(dict(extraction_id=extraction, pair_id=meta["pair_id"],
+                                       condition=meta["condition"], backbone_passes=2,
+                                       elapsed_seconds=elapsed))
+    padding = scorer.metadata["last_padding"]
+    grid = [n // 14 for n in padding["padded_shape"]]
+    payload = payload_sha256(inputs)
+
+    def unit_row(key, spec):
+        row = dict(meta, **spec)
+        row.update(method="dinov2", variant=spec.get("variant", f"block_{key}"),
+                   mode="previous", target="step_event", output_kind="score",
+                   unit_id=digest([*identity, key])[:32], run_id=store.record["run_id"],
+                   input_sha256=payload, extraction_id=extraction, substitute=config["substitute"],
+                   padding=padding, patch_grid_hw=grid, threshold=None)
+        return row
+
+    sources = []
+    for spec in summary["layers"]:
+        index = spec["block_index"]
+        row = unit_row(index, spec)
+        output = _validated_output(dict(scores=maps[index]), support, "dinov2")
+        saved = _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+        sources.append((saved, maps[index]))
+
+    for name in pending.copy():
+        spec = config[name]
+        key = spec.get("head_spec_sha256") or spec.get("weight_spec_sha256", spec["variant"])
+        row = unit_row(key, spec)
+        row["input_unit_ids"] = [unit["unit_id"] for unit, _ in sources]
+        if name in ("weighted", "head"):
+            row["input_artifact_sha256"] = [unit["artifact_sha256"] for unit, _ in sources]
+            row["input_scores_sha256"] = [array_sha256(a) for _, a in sources]
+            row["torch_cpu_capability"] = store.record["environment"]["torch_cpu_capability"]
+        started = time.perf_counter()
+        try:
+            if name == "head":
+                scores = _head_scores(sources, row, support, head)
+            else:
+                scores = _mean_scores(sources, row, support)
+        except ValueError as exc:
+            if meta["cohort"] == "calibration":
+                # As for each block, evaluation cannot proceed without its frozen VAL point.
+                raise
+            row.update(status="unavailable", reason=str(exc), average_precision=None)
+            if config["substitute"]:
+                row.update(fp=None, fpr=None, recall_small=None)
+            summary["reason"] = row["reason"]
+            store.event(f"{name}_unavailable", pair_id=row["pair_id"],
+                        condition=row["condition"], reason=row["reason"])
+            summary["per_pair"].append(row)
+        else:
+            cost_field = "head_seconds" if name == "head" else "aggregation_seconds"
+            row[cost_field] = time.perf_counter() - started
+            row.update(scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
+            output = _validated_output(dict(scores=scores), support, "dinov2")
+            _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+        pending.remove(name)
+
+
+def _check_layer_inputs(sources, row, support):
+    """Require the same four native maps on all of G, independently of labels."""
+    if tuple(unit.get("block_index") for unit, _ in sources) != _MEAN_BLOCKS:
+        raise ValueError("Missing or out-of-order layer inputs")
+    if not support.any():
+        raise ValueError("Empty geometric support for layer aggregation")
+    identity = ("run_id", "pair_id", "condition", "extraction_id", "input_sha256",
+                "padding", "patch_grid_hw")
+    for i, (unit, scores) in enumerate(sources):
+        if (unit.get("variant") != f"block_{_MEAN_BLOCKS[i]}"
+                or any(unit.get(key) != row[key] for key in identity)):
+            raise ValueError(f"block_{_MEAN_BLOCKS[i]}: mismatched input identity or geometry")
+        if not np.array_equal(np.isfinite(scores), support):
+            raise ValueError(f"{unit['variant']}: incomplete or mismatched geometric support")
+        validate_output(dict(scores=scores), support, "dinov2")
+
+
+def _head_scores(sources, row, support, head):
+    import torch
+
+    _check_layer_inputs(sources, row, support)
+    if any(row.get(k) != v for k, v in _head_spec().items()):
+        raise ValueError("Diagnostic head specification changed")
+    if _head_parameter_sha256(head.state_dict()) != row["parameter_sha256"]:
+        raise RuntimeError("Diagnostic head parameters changed")
+    # Zero the border only in the copy, preserving the source maps and their hashes.
+    stack = np.stack([scores for _, scores in sources])
+    stack[:, ~support] = 0
+    with torch.inference_mode():
+        prediction = head(torch.from_numpy(stack).unsqueeze(0))
+    if prediction.shape != (1, 1, *support.shape):
+        raise ValueError("Invalid diagnostic head output grid")
+    scores = prediction[0, 0].numpy()
+    scores[~support] = np.nan
+    validate_output(dict(scores=scores), support, "diagnostic head")
+    return scores
+
+
+def _mean_scores(sources, row, support):
+    """Combine four native maps on G, checking coverage even for zero weights."""
+    _check_layer_inputs(sources, row, support)
+    weights = None
+    if "weight_spec_sha256" in row or row.get("aggregation") == "weighted_sum":
+        weights = row["weights"]
+        if any(row.get(k) != v for k, v in _weighted_spec(weights).items()):
+            raise ValueError("Weighted input specification changed")
+    total = np.zeros(support.shape, dtype=np.float64)
+    for i, (_, scores) in enumerate(sources):
+        if weights is None:
+            total += scores
+        else:
+            # Force a binary64 product even when NumPy treats the scalar as float32.
+            total += np.multiply(scores, weights[i], dtype=np.float64)
+    if weights is None:
+        total /= 4
+    return total.astype(np.float32)
+
+
+def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
+    """Calibrate once per variant, then use the existing pair diagnostics and RunStore."""
+    from .robustness_report import layer_metrics
+
+    config = store.record["config"]
+    variant = row["variant"]
+    if config["substitute"]:
+        if row["cohort"] == "calibration":
+            if variant in frozen:
+                raise ValueError("Duplicate layer calibration")
+            result = _clean_calibration(row, arrays, config["fpr_target"])
+            threshold = result.copy()
+            for key, value in dict(spec, substitute=True).items():
+                # The calibrator's aggregation describes FPR across facades.
+                field = "map_aggregation" if key == "aggregation" else key
+                threshold.setdefault(field, value)
+            frozen[variant] = threshold
+            label = (dict(block_index=spec["block_index"]) if "block_index" in spec
+                     else dict(variant=variant))
+            store.event("threshold_frozen", source_unit_id=row["unit_id"],
+                        **label, **result["choices"][0])
+        point = frozen[variant]
+        row.update(point["choices"][0], operator=">", threshold_source="clean_synthetic_VAL_H0",
+                   calibration_unit_id=point["source_unit_ids"][0])
+    diagnostics, prediction = layer_metrics(arrays, row["threshold"])
+    if prediction is not None:
+        arrays["prediction"] = prediction
+    row.update(diagnostics)
+    if row["status"] != "completed":
+        summary["reason"] = row["reason"]
+    saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
+    if row["cohort"] != "calibration":
+        summary["per_pair"].append(dict(row, artifact_path=saved["artifact_path"],
+                                        artifact_sha256=saved["artifact_sha256"]))
+    return saved

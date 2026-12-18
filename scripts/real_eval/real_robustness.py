@@ -48,6 +48,23 @@ def main(argv=None):
     pair.add_argument('--pair-id', required=True, help='Точный ID выбранной пары')
     pair.add_argument('--fixture-run', help='Только для примеров из controls --synthetic')
     pair.add_argument('--out', required=True, help='Новый отдельный каталог')
+    layers = sub.add_parser('compare-layers', help='CPU: сравнение четырёх блоков DINOv2')
+    baseline = layers.add_mutually_exclusive_group(required=True)
+    baseline.add_argument('--controls-run', help='Выход controls --synthetic, подставные признаки')
+    baseline.add_argument('--pair-run', help='Выход score-pair для реальной VAL / PREVIOUS')
+    layers.add_argument('--pair-id', help='Проверенный ID для --pair-run')
+    layers.add_argument('--source-root', help='Локальный каталог DINOv2 с hubconf.py')
+    layers.add_argument('--checkpoint-path', help='Локальный checkpoint ViT-S/14')
+    layers.add_argument('--include-mean', action='store_true',
+                        help='Добавить среднее карт 2, 5, 8, 11 после сверки блока 11')
+    layers.add_argument('--layer-weights', nargs=4, type=float, action='append',
+                        metavar=('W2', 'W5', 'W8', 'W11'),
+                        help='Один набор неотрицательных весов с суммой 1 (допуск 1e-12). '
+                             'Добавляет обычное среднее и взвешенную сумму')
+    layers.add_argument('--layer-head', choices=('diagnostic',), action='append',
+                        help='Добавить обычное среднее и точечную голову с фиксированными '
+                             'параметрами без обучения')
+    layers.add_argument('--out', required=True, help='Новый отдельный каталог')
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo))
@@ -67,6 +84,27 @@ def main(argv=None):
                             fixture_run=args.fixture_run)
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'pair_id': result['pair']['pair_id'], 'route': result['mode']}))
+    elif args.command == 'compare-layers':
+        local = (args.pair_id, args.source_root, args.checkpoint_path)
+        if (args.pair_run and not all(local)) or (args.controls_run and any(local)):
+            parser.error('--pair-id, --source-root и --checkpoint-path нужны только вместе '
+                         'с --pair-run')
+        if args.layer_weights and len(args.layer_weights) != 1:
+            parser.error('--layer-weights можно указать только один раз')
+        if args.layer_head and len(args.layer_head) != 1:
+            parser.error('--layer-head можно указать только один раз')
+        from scripts.real_eval.robustness_run import LayerWeightError, compare_layers
+        try:
+            result = compare_layers(
+                args.out, controls_run=args.controls_run, pair_run=args.pair_run,
+                pair_id=args.pair_id, source_root=args.source_root,
+                checkpoint_path=args.checkpoint_path, include_mean=args.include_mean,
+                layer_weights=args.layer_weights[0] if args.layer_weights else None,
+                layer_head=args.layer_head[0] if args.layer_head else None)
+        except LayerWeightError as exc:
+            parser.error(str(exc))
+        print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
+                          'substitute': result['substitute'], 'parity': result['parity']}))
     elif args.command == 'prepare':
         from scripts.real_eval.robustness_prepare import prepare
         result = prepare(args.run, args.snapshot, args.out, repo_path=args.repo or repo,

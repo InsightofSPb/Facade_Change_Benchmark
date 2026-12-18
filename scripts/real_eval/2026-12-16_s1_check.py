@@ -22,6 +22,7 @@ from .semantic_geometry import regions, semantic_prediction, stitch
 
 VERSION = '2026-12-16-s1-check-v2'
 DINO = 'dino_semantic'
+GLA = 'gla_clip'
 DINO_PROCESSING = {
     'features': 'last_four_normalized_intermediate_patch_maps',
     'prediction': 'independent sigmoid probabilities; fixed threshold 0.5',
@@ -31,6 +32,7 @@ DINO_PROCESSING = {
 }
 SCORES = {
     DINO: 'independent_sigmoid',
+    GLA: adapters.gla_clip.SCORE,
     'stock_maskclip': 'vocabulary_softmax_uncalibrated',
     'stock_lposs': 'vocabulary_softmax_uncalibrated',
     'finetuned_maskclip': 'native_exclusive_probability',
@@ -50,10 +52,10 @@ PLAN = (
     (7, 'SAM3', 'sam3', 'text', 'Independent text queries, instance score times mask probability'),
     (8, 'RNS + SAM 2.1', None, 'few_shot', 'No original Retrieve and Segment implementation'),
     (8, 'RNS + SAM3', None, 'few_shot', 'No SAM3 replacement in RNS'),
-    (9, 'YOLOE → SAM3', None, 'predicted_box', 'No YOLOE or box bridge to SAM3'),
+    (9, 'YOLOE → SAM3', 'yoloe', 'predicted_box', 's1-compare --refine-yoloe only'),
     (10, 'Multiple heads', None, 'fixed', 'Multiple channels of a linear head are not separate heads'),
-    (11, 'LPOSS → SAM3', None, 'predicted_component', 'No component bridge to SAM3'),
-    (12, 'GLA-CLIP', None, 'text', 'No GLA-CLIP adapter'),
+    (11, 'LPOSS → SAM3', None, 'predicted_component', 's1-compare --refine-lposs only'),
+    (12, 'GLA-CLIP', GLA, 'text', 's1-compare --include-gla-clip only, exclusive argmax'),
     (13, 'Selective grid refinement', None, 'grid_disagreement', 'No selective refinement policy'),
     (13, 'RNS support selection', None, 'few_shot', 'No RNS support selector'),
 )
@@ -124,10 +126,17 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
         if kind in (DINO, 'finetuned_maskclip') and result['variants'] != ['fixed']:
             raise ValueError('Fixed heads cannot add runtime vocabulary variants')
         confidence = spec.get('confidence', config.get('semantic', {}).get('confidence', .25))
+        if kind == GLA:
+            confidence = spec.get('confidence', 0.)
+            if confidence != 0:
+                raise ValueError('S1.12 requires no threshold (confidence=0)')
+            spec = dict(spec, device=spec.get('device', config.get('device', 'cuda:0')))
+            resolve = _resolve_worker
         if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
             raise ValueError('Invalid semantic confidence')
         result['confidence'] = confidence
         required = {DINO: ('training_run',), 'sam3': ('checkpoint',),
+                    GLA: adapters.gla_clip.PATHS,
                     'finetuned_maskclip': ('source_root', 'checkpoint'),
                     'stock_maskclip': ('source_root', 'clip_checkpoint'),
                     'stock_lposs': ('source_root', 'clip_checkpoint', 'dino_source_root', 'dino_checkpoint')}
@@ -143,6 +152,8 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
         cfg, files = checked['config'], checked['files']
         if cfg.get('worker_python') and not Path(cfg['worker_python']).expanduser().is_file():
             raise ValueError(f"Missing worker_python: {cfg['worker_python']}")
+        if kind == GLA and not Path(cfg['worker_python']).samefile(files['worker_python']['path']):
+            raise ValueError('Unexpected GLA-CLIP interpreter')
         for field, info in files.items():
             if sha256(info['path']) != info['sha256']:
                 raise ValueError(f'{field} hash changed during preflight')
@@ -187,8 +198,44 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
                 rows = adapters._vocabulary(vocab)
                 result['vocabularies'][key] = dict(sha256=digest(rows),
                                                     class_names=[r['name'] for r in rows])
+                if kind == GLA:
+                    _, texts, channels = adapters.gla_clip.queries(rows)
+                    result.update(prompt_texts=texts, query_channels=channels,
+                                  worker_packages_checked=True)
         result['status'] = 'resources_checked'
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+        result['reason'] = f'{type(error).__name__}: {error}'
+    return result
+
+
+def _yoloe_check(config):
+    """Check only the optional detector, in its own interpreter, without a model call."""
+    result = dict(status='unavailable', reason=None, compatible=None, weights_loaded=False)
+    try:
+        spec = config.get('detectors', {}).get('yoloe')
+        if not isinstance(spec, dict):
+            raise ValueError('Missing detectors.yoloe with local model and text resources')
+        options = dict(spec)
+        confidence = options.pop('confidence', None)
+        if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+            raise ValueError('Set detectors.yoloe.confidence explicitly in [0,1]')
+        required = {'worker_python', 'source_root', 'checkpoint', 'text_checkpoint'}
+        if set(options) - required - {'device', 'worker_timeout'}:
+            raise ValueError('Unexpected detectors.yoloe options')
+        for key in sorted(required):
+            if not isinstance(options.get(key), str) or not options[key].strip():
+                raise ValueError(f'Missing local detectors.yoloe.{key}')
+        options.setdefault('device', config.get('device', 'cuda:0'))
+        vocabulary = adapters._vocabulary(config['vocabularies']['domain'])
+        texts, channels = adapters.yoloe.queries(vocabulary)
+        result.update(confidence=confidence, prompts=texts, prompt_channels=channels,
+                      vocabulary_sha256=digest(vocabulary))
+        checked = remote.preflight_remote(dict(options, kind='yoloe'))
+        result['preflight'] = checked
+        if not checked['ok']:
+            raise ValueError(' '.join(checked['errors']))
+        result.update(status='resources_checked')
+    except (OSError, KeyError, ValueError, RuntimeError, TypeError, AttributeError) as error:
         result['reason'] = f'{type(error).__name__}: {error}'
     return result
 
@@ -214,12 +261,23 @@ def inventory(config, variants, vocabulary_key):
         checks[name] = check
         if check['status'] != 'resources_checked':
             blocked[name] = check['reason']
+    detectors = {}
+    if isinstance(config.get('detectors'), dict) and 'yoloe' in config['detectors']:
+        detectors['yoloe'] = _yoloe_check(config)
+        if detectors['yoloe']['reason']:
+            blocked['yoloe'] = detectors['yoloe']['reason']
     for number, method, kind, prompt, limitation in PLAN:
         matches = {k: v for k, v in checks.items()
                    if kind and v['kind'] == kind and 'alias_of' not in v}
         registered = kind in adapters.KINDS
         default = dict(status='registered' if registered else 'not_implemented',
                        reason='No segmenter configured' if registered else limitation)
+        if number in (9, 11, 12):
+            default['status'] = 'opt_in'
+        if number == 9:
+            # Detector preflight is separate from the segmentation adapter registry.
+            matches, registered = {}, True
+            default = detectors.get('yoloe', default)
         for name, check in (matches or {None: default}).items():
             control = None
             if number == 13:
@@ -228,13 +286,16 @@ def inventory(config, variants, vocabulary_key):
             same = check.get('origin', {}).get('same_as_s1_1') if number == 0 else None
             rows.append(dict(plan=f'S1.{number}', method=method, segmenter=name,
                              kind=kind, registered=registered, prompt=prompt,
-                             zero_shot=prompt == 'text' if registered else None,
+                             zero_shot=prompt in ('text', 'predicted_box') if registered else None,
                              status=check['status'], reason=check['reason'], limitation=limitation,
                              score_kind=SCORES.get(kind), confidence=check.get('confidence'),
                              test_time_adaptation=False if registered else None,
                              same_as_s1_1=same, control=control, scientific_result=None))
-    return dict(segmenters=checks, blocked=blocked, availability=rows, inference_performed=False,
-                training_fractions=[.25, .5, 1.], training_performed=False)
+    result = dict(segmenters=checks, blocked=blocked, availability=rows, inference_performed=False,
+                  training_fractions=[.25, .5, 1.], training_performed=False)
+    if detectors:
+        result['detectors'] = detectors
+    return result
 
 
 def support_plan(pool, expected_sha256, targets=()):
@@ -546,9 +607,13 @@ def synthetic_check(out, cache, config, run):
 COMPARISON = (
     ('S1.0', 'dino_semantic', DINO),
     ('S1.5', 'lposs_stock', 'stock_lposs'),
+    ('S1.12', GLA, GLA),  # Released before the shared SAM3 text/geometry worker.
     ('S1.7', 'sam3', 'sam3'),
 )
+REFINED = 'lposs_sam3'
+YOLOE_REFINED = 'yoloe_sam3'
 WORKER_OPTIONS = {
+    GLA: set(adapters.gla_clip.PATHS) | {'dino_sha256'},
     DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
            'crop_size', 'crop_stride'},
     'stock_lposs': {'source_root', 'model_config', 'clip_checkpoint', 'dino_source_root',
@@ -661,6 +726,8 @@ def _project_head(rows, categories):
 def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
     checks = {}
     for plan, name, kind in COMPARISON:
+        if kind == GLA and not config['selection'].get('include_gla_clip'):
+            continue
         check = dict(plan=plan, kind=kind, status='unavailable')
         checks[name] = check
         try:
@@ -708,23 +775,165 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
                 rule = ('softmax argmax and score >= confidence' if kind == 'stock_lposs'
                         else 'independent score > 0 and score >= confidence')
                 spatial = dict(protocol='whole native image, no external crop or stitching')
+                if kind == GLA:
+                    rule = adapters.gla_clip.RULE
+                    spatial = dict(protocol='GLA-CLIP forward_kv_expansion',
+                                   **adapters.gla_clip.PROCESS)
             check.update(head=_project_head(rows, categories), vocabulary=vocabulary,
                          variant=variant, decision_rule=rule, spatial_protocol=spatial)
+            if kind == GLA:
+                for channel in check['head']:
+                    channel['queries'] = [
+                        dict(index=i, text=check['prompt_texts'][i])
+                        for i, c in enumerate(check['query_channels']) if c == channel['channel']]
         except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as error:
             check.update(status='unavailable', reason=f'{type(error).__name__}: {error}')
     return checks
 
 
-def _native_prediction(pool, check, rgb, run):
-    """The predictor receives exactly one RGB, frozen adapter settings and fixed text."""
+def refinement_policy(cap, source='lposs'):
+    policy = dict(max_per_class=cap, coordinates='native half-open xyxy', text_used=False,
+                  mask_encoding='numpy.packbits per accepted ROI mask, C order, big bit order',
+                  combination='classwise max inside positive boxes, zero elsewhere')
+    if source == 'yoloe':
+        return dict(policy, source=source, order='vocabulary, -score, xyxy, prompt, detection',
+                    rounding='floor left/top, ceil right/bottom', predict=adapters.yoloe.PREDICT)
+    return dict(policy, connectivity=4, order='vocabulary, -area, y0, x0, y1, x1')
+
+
+def _detect_yoloe(pool, cache, check, rgb, code):
+    """Detect once before SAM3 activation. Only RGB and fixed vocabulary cross to YOLOE."""
+    started = time.monotonic()
+    detector, policy = check['detector'], check['policy']
+    checked, vocabulary = detector['preflight'], check['vocabulary']
+    bound = adapters.asset_fingerprint(checked)
+    options = dict(checked['config'], s1_assets_sha256=bound)
+    try:
+        arrays, meta = pool.detect_boxes(options, vocabulary, rgb.copy())
+    finally:
+        pool.release()
+    info = meta['method_metadata']
+    if adapters.asset_fingerprint(info['provenance']) != bound:
+        raise ValueError('YOLOE model or source differs from preflight')
+    data = adapters.yoloe.validate(arrays, info, rgb, vocabulary)
+    raw, boxes, classes, unions = adapters.yoloe.select(
+        data, rgb.shape[:2], check['head'], vocabulary, detector['confidence'],
+        policy['max_per_class'])
+    spec = dict(stage='yoloe_detection', schema='S1-004', code=code, model=checked,
+                rgb=info['rgb_sha256'], vocabulary=vocabulary, head=check['head'],
+                policy=policy, confidence=detector['confidence'])
+    saved = cache.put(spec, dict(arrays, **unions), meta)
+    batch = dict(rgb_sha256=info['rgb_sha256'], yoloe_sha256=saved['artifact_sha256'],
+                 yoloe_cache_key=saved['cache_key'], vocabulary_sha256=digest(vocabulary),
+                 confidence=check['confidence'], boxes=boxes)
+    evidence = dict(policy=policy, proposals_sha256=digest(batch), classes=classes, **batch)
+    record = dict(evidence, raw_detections=raw, transform=info['transform'],
+                  detector_confidence=detector['confidence'], vocabulary=vocabulary,
+                  detector_init_seconds=meta['init_seconds'],
+                  detector_elapsed_seconds=meta['elapsed_seconds'],
+                  detector_request_seconds=meta['request_elapsed_seconds'],
+                  proposal_seconds=time.monotonic() - started)
+    return batch, evidence, record, saved
+
+
+def _verify_yoloe_parent(cache, parent, batch, check, rgb_sha256, proposals_sha256):
+    """Bind the pending SAM3 request to the original detector commit."""
+    spec = parent['spec']
+    if (spec['rgb'] != rgb_sha256 or batch['rgb_sha256'] != rgb_sha256
+            or spec['vocabulary'] != check['vocabulary']
+            or batch['vocabulary_sha256'] != digest(check['vocabulary'])):
+        raise ValueError('YOLOE parent or batch differs from the RGB or ordered vocabulary')
+    if (batch['yoloe_cache_key'] != parent['cache_key']
+            or batch['yoloe_sha256'] != parent['artifact_sha256']
+            or digest(batch) != proposals_sha256):
+        raise ValueError('YOLOE batch differs from the original parent or proposal digest')
+    verified = cache.inspect(spec)
+    if verified is None:
+        raise ValueError('YOLOE parent cache entry is missing or corrupt')
+    if (verified['cache_key'] != parent['cache_key']
+            or verified['artifact_sha256'] != parent['artifact_sha256']):
+        raise ValueError('YOLOE parent cache key or artifact SHA-256 changed')
+
+
+def _proposal_batch(cache, parent, check, policy, rgb_sha256):
+    """Read only this invocation's verified native LPOSS prediction and coverage."""
+    import cv2
+
+    spec = parent['spec']
+    if (spec['rgb'] != rgb_sha256 or spec['model']['config']['kind'] != 'stock_lposs'
+            or spec['vocabulary'] != check['vocabulary']):
+        raise ValueError('LPOSS result does not match RGB, model or vocabulary')
+    saved = cache.get(spec, names=['predictions', 'covered'])
+    if not saved or saved[1]['artifact_sha256'] != parent['artifact_sha256']:
+        raise ValueError('LPOSS parent artifact changed')
+    arrays, record = saved
+    boxes, classes = [], []
+    for row, mask in zip(check['head'], arrays['predictions']):
+        covered = (mask & arrays['covered']).astype(np.uint8)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(
+            covered, connectivity=policy['connectivity'])
+        # Skip background. Sort the component table before limiting allocation of prompts.
+        x, y, w, h, area = stats[1:].T
+        order = np.lexsort((w, h, x, y, -area))
+        selected = order[:policy['max_per_class']]
+        classes.append(dict(class_id=row['category_id'], name=row['name'],
+                            candidates=len(order), selected=len(selected),
+                            discarded=dict(proposal_cap=len(order) - len(selected))))
+        for i in selected:
+            coords = [int(x[i]), int(y[i]), int(x[i] + w[i]), int(y[i] + h[i])]
+            boxes.append(dict(channel=row['channel'], name=row['name'], xyxy=coords))
+    batch = dict(rgb_sha256=rgb_sha256, lposs_sha256=record['artifact_sha256'],
+                 confidence=check['confidence'], boxes=boxes)
+    evidence = dict(policy=policy, lposs_cache_key=record['cache_key'],
+                    proposals_sha256=digest(batch), classes=classes, **batch)
+    return batch, evidence
+
+
+def _box_coverage(batch, native, shape):
+    """Require one accounted-for response per prompt, including empty responses."""
+    metadata = native['metadata']
+    boxes, extras = batch['boxes'], native['extra_arrays']
+    counts, masks = extras.get('prompt_counts'), extras.get('accepted_masks')
+    if (metadata.get('proposals_sha256') != digest(batch)
+            or metadata.get('text_used') is not False or metadata.get('prompt_texts') != []
+            or metadata.get('positive_boxes') is not True):
+        raise ValueError('SAM3 response does not match the geometric prompts')
+    if (set(extras) != {'prompt_counts', 'accepted_masks'} or counts.dtype != np.int32
+            or counts.shape != (len(boxes), 2) or np.any(counts < 0)
+            or np.any(counts[:, 1] > counts[:, 0]) or masks.dtype != np.uint8 or masks.ndim != 1):
+        raise ValueError('Expected per-box SAM3 counts and accepted masks')
+    coverage = np.zeros_like(native['scores'], dtype=bool)
+    height, width = shape
+    prompts = metadata['normalized_cxcywh']
+    if len(prompts) != len(boxes):
+        raise ValueError('Unexpected number of SAM3 prompts')
+    for box, prompt in zip(boxes, prompts):
+        x0, y0, x1, y1 = box['xyxy']
+        cx, cy, w, h = prompt
+        restored = [(cx - w / 2) * width, (cy - h / 2) * height,
+                    (cx + w / 2) * width, (cy + h / 2) * height]
+        if not np.allclose(restored, box['xyxy'], rtol=0, atol=1e-6):
+            raise ValueError('SAM3 prompt does not round-trip to its native box')
+        coverage[box['channel'], y0:y1, x0:x1] = True
+    if np.any(native['scores'], where=~coverage):
+        raise ValueError('SAM3 scores outside the requested class boxes')
+    return coverage
+
+
+def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
+    """Only the opt-in operation can receive verified predicted boxes."""
     checked = check['preflight']
     bound = adapters.asset_fingerprint(checked)
     options = dict(checked['config'], s1_assets_sha256=bound)
     try:
-        native = pool.predict(options, check['vocabulary'], rgb.copy())
+        if batch is None:
+            native = pool.predict(options, check['vocabulary'], rgb.copy())
+        else:
+            native = pool.refine_boxes(options, check['vocabulary'], rgb.copy(), batch)
         run['inference_performed'] = True
     finally:
-        pool.release()
+        if not keep_worker:
+            pool.release()
 
     shape = rgb.shape[:2]
     worker.validate_prediction(native, shape)
@@ -736,6 +945,7 @@ def _native_prediction(pool, check, rgb, run):
     names = [c['name'] for c in check['head']]
     if native['class_names'] != names or metadata.get('class_names', names) != names:
         raise ValueError('Native class order differs from the declared head or vocabulary')
+    class_coverage = None
     if check['kind'] == DINO:
         audit = metadata.get('checkpoint_origin_audit', {})
         if audit.get('current_manifest') != checked['files']['current_manifest']:
@@ -749,12 +959,18 @@ def _native_prediction(pool, check, rgb, run):
                        'export_probabilities', 'output_kind'}
         metadata = {k: v for k, v in metadata.items() if k not in pair_fields}
         metadata.update(method=DINO, score=native['score_kind'])
+    elif check['kind'] == GLA:
+        adapters.gla_clip.verify(native, rgb, check['vocabulary'])
+    elif batch is not None:
+        class_coverage = _box_coverage(batch, native, shape)
     elif 'prompt_texts' in metadata:
         texts = [text for row in check['vocabulary'] for text in row['prompts']]
         if metadata['prompt_texts'] != texts:
             raise ValueError('Worker prompts differ from the frozen vocabulary')
     extras = native.get('extra_arrays', {})
     covered = native.get('covered', extras.get('covered'))
+    if class_coverage is not None:
+        covered = class_coverage.any(axis=0)
     if covered is None:
         covered = np.ones(shape, bool)
     if not isinstance(covered, np.ndarray) or covered.dtype != bool or covered.shape != shape:
@@ -765,6 +981,8 @@ def _native_prediction(pool, check, rgb, run):
     if check['kind'] == 'sam3':
         predicted &= scores > 0
     arrays = dict(scores=scores, predictions=predicted, covered=covered)
+    if class_coverage is not None:
+        arrays['class_covered'] = class_coverage
     arrays.update({worker.EXTRA_PREFIX + key: value for key, value in extras.items()})
     return arrays, dict(method_metadata=metadata, class_names=names,
                         init_seconds=metadata.get('init_seconds'),
@@ -773,21 +991,138 @@ def _native_prediction(pool, check, rgb, run):
                         peak_memory_bytes=metadata.get('peak_memory_bytes'))
 
 
-def _save_native(check, arrays, metadata, cache, run):
+def _save_native(check, arrays, metadata, cache, run, refinement=None):
     # Native exports do not depend on GT or on which other models are available.
     spec = dict(stage='segmentation_native', schema='S1-002', code=run['source_sha256'],
                 rgb=run['rgb_sha256'], model=check['preflight'],
                 vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                 decision_rule=check['decision_rule'], confidence=check['confidence'])
+    if check['kind'] == GLA:
+        verified = metadata['method_metadata']
+        spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],
+                    geometry=verified['geometry'],
+                    model_input_sha256=verified['model_input_sha256'])
+    if refinement is not None:
+        spec.update(schema='S1-004' if 'yoloe_sha256' in refinement else 'S1-003',
+                    refinement=refinement)
     return cache.put(spec, arrays, metadata)
+
+
+def _prompt_results(evidence, arrays, meta):
+    """Keep empty and rejected prompts distinct, alongside the original proposal list."""
+    classes = [dict(c, accepted_masks=0, rejected_prompts=0) for c in evidence['classes']]
+    prompts = []
+    normalized = meta['method_metadata']['normalized_cxcywh']
+    counts = arrays['extra__prompt_counts']
+    masks = arrays['extra__accepted_masks']
+    union = np.zeros_like(arrays['predictions'])
+    offset = 0
+    for box, coords, (instances, accepted) in zip(evidence['boxes'], normalized, counts):
+        entry = classes[box['channel']]
+        reason = None
+        start = offset
+        if accepted:
+            x0, y0, x1, y1 = box['xyxy']
+            pixels = (x1 - x0) * (y1 - y0)
+            stride = (pixels + 7) // 8
+            offset += int(accepted) * stride
+            packed = masks[start:offset].reshape(int(accepted), stride)
+            padding = (1 << (stride * 8 - pixels)) - 1
+            if np.any(packed[:, -1] & padding) or not packed.any(axis=1).all():
+                raise ValueError('Invalid padding or empty accepted SAM3 mask')
+            merged = np.unpackbits(np.bitwise_or.reduce(packed), count=pixels)
+            union[box['channel'], y0:y1, x0:x1] |= merged.reshape(y1 - y0, x1 - x0).astype(bool)
+        else:
+            reason = 'no_instances' if not instances else 'no_positive_mask_in_box'
+            entry['rejected_prompts'] += 1
+        entry['accepted_masks'] += int(accepted)
+        prompts.append(dict(box, class_id=entry['class_id'], normalized_cxcywh=coords,
+                            instances=int(instances), accepted_masks=int(accepted),
+                            mask_bytes=[start, offset], rejection=reason))
+    if offset != masks.size or not np.array_equal(union, arrays['predictions']):
+        raise ValueError('SAM3 accepted masks disagree with predictions')
+    return dict(evidence, classes=classes, boxes=prompts, status='completed')
+
+
+def _class_coverage(rows, names, arrays, frame):
+    """Diagnostics only, after prediction. Coverage never restricts the metric support."""
+    for row in rows:
+        if row['status'] != 'evaluated':
+            continue
+        channel = names.index(row['class_name'])
+        covered = arrays['covered']
+        if 'class_covered' in arrays:
+            covered = arrays['class_covered'][channel]
+            target = (frame['packed'] & (1 << row['channel'])) != 0
+            missed = frame['valid'] & target & ~arrays['predictions'][channel]
+            row.update(fn_outside_boxes=int((missed & ~covered).sum()),
+                       fn_inside_boxes=int((missed & covered).sum()))
+        count = int((covered & frame['valid']).sum())
+        row.update(covered_pixels=int(covered.sum()), covered_known_pixels=count,
+                   coverage_fraction=count / row['valid_pixels'])
+
+
+def _box_control(arrays, names, frame, run, rows):
+    """Localization control on the full reference support, only after prompting."""
+    control = report.segmentation_metrics(
+        None, arrays['class_covered'], names, frame['packed'], frame['valid'],
+        run['categories'], run['category_to_channel'])
+    for row, box in zip(rows, control):
+        positives = box['positive_pixels']
+        row.update(gt_positive_pixels_reached=box['tp'],
+                   pixel_reach=box['tp'] / positives if positives else None)
+    return control
+
+
+def _paired_differences(metrics, method=REFINED):
+    refined = {r['class_id']: r for r in metrics
+               if r['segmenter'] == method and r['status'] == 'evaluated'}
+    pairs = []
+    for row in metrics:
+        other = refined.get(row['class_id'])
+        if (not other or row['segmenter'] in (method, YOLOE_REFINED)
+                or row['status'] != 'evaluated'):
+            continue
+        pair = dict(baseline=row['segmenter'], baseline_unit_id=row['unit_id'],
+                    refined_unit_id=other['unit_id'], class_id=row['class_id'],
+                    class_name=row['class_name'], valid_pixels=row['valid_pixels'])
+        for field in ('tp', 'fp', 'fn', 'f1', 'iou', 'coverage_fraction'):
+            pair['delta_' + field] = (None if None in (other[field], row[field])
+                                      else other[field] - row[field])
+        pairs.append(pair)
+    return pairs
 
 
 def compare_frame(out, cache, run, event, variants, vocabulary_key):
     config = run['config']
     frame = _selected_frame(config['selection'], cache, run)
-    known = frame['valid']
+    policy = config['selection'].get('refine_lposs')
+    yoloe_policy = config['selection'].get('refine_yoloe')
     checks = _compare_preflight(config, run['categories'], run['dataset_provenance'],
                                 variants, vocabulary_key)
+    if policy or yoloe_policy:
+        run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
+                           invalid_known_pixels=int(((frame['packed'] != 0)
+                                                     & ~frame['support']).sum()))
+        sam = dict(checks['sam3'], spatial_protocol=dict(protocol='whole RGB, positive boxes'),
+                   decision_rule='max in class boxes, score > 0 and >= confidence')
+    if policy:
+        checks[REFINED] = dict(sam, plan='S1.11', policy=policy)
+        stock = checks['lposs_stock']
+        if stock['status'] != 'resources_checked':
+            checks[REFINED].update(status='unavailable', reason='LPOSS: ' + stock['reason'])
+    if yoloe_policy:
+        detector = _yoloe_check(config)
+        checks[YOLOE_REFINED] = dict(sam, plan='S1.9', policy=yoloe_policy, detector=detector)
+        if detector['status'] != 'resources_checked':
+            checks[YOLOE_REFINED].update(status='unavailable', reason=detector['reason'])
+    with remote.SemanticPool(log_dir=out / 'logs') as pool:
+        return _compare_methods(out, cache, run, event, pool, frame, checks)
+
+
+def _compare_methods(out, cache, run, event, pool, frame, checks):
+    policy = checks.get(REFINED, {}).get('policy')
+    yoloe = checks.get(YOLOE_REFINED)
     blocked = {name: c['reason'] for name, c in checks.items()
                if c['status'] != 'resources_checked'}
     atomic_json(out / 'preflight.json', dict(segmenters=checks, blocked=blocked))
@@ -795,8 +1130,25 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
     if sha256(run['input_config']['path']) != run['input_config']['sha256']:
         raise ValueError('Input config changed during preflight')
 
-    pool = remote.SemanticPool(log_dir=out / 'logs')
+    # Keep the detector outside the SAM3 worker lifetime, including with both flags.
+    detector_error = None
+    detection = None
+    if yoloe and YOLOE_REFINED not in blocked:
+        event('method_started', segmenter='yoloe')
+        try:
+            detection = _detect_yoloe(pool, cache, yoloe, frame['rgb'], run['source_sha256'])
+            _, _, record, _ = detection
+            run['inference_performed'] = True
+            atomic_json(out / 'yoloe_detections.json', record)
+            event('method_completed', segmenter='yoloe', cache_key=record['yoloe_cache_key'])
+        except Exception as error:
+            detector_error = f'{type(error).__name__}: {error}'
+            event('method_failed', segmenter='yoloe', reason=detector_error)
+
+    known = frame['valid']
+    parent = None
     coverage, metrics, supported = [], [], []
+    box_controls = {}
     run.update(units=[], comparison_complete=False)
     for name, check in checks.items():
         context = dict(run_id=run['run_id'], plan=check['plan'], segmenter=name,
@@ -805,23 +1157,69 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
         coverage.append(result)
         if name in blocked:
             continue
+        if name == YOLOE_REFINED and detector_error:
+            result.update(status='failed', reason=detector_error)
+            continue
+        if name == REFINED and parent is None:
+            result.update(reason='No verified native stock LPOSS result')
+            continue
         event('method_started', segmenter=name)
         started = time.monotonic()
+        batch, evidence = None, None
+        prompt_path = out / ('yoloe_proposals.json' if name == YOLOE_REFINED else 'proposals.json')
         try:
-            arrays, meta = _native_prediction(pool, check, frame['rgb'], run)
+            if name == REFINED:
+                batch, evidence = _proposal_batch(cache, parent, check, policy, run['rgb_sha256'])
+                result.update(proposal_seconds=time.monotonic() - started,
+                              lposs_elapsed_seconds=parent['elapsed_seconds'],
+                              lposs_sha256=parent['artifact_sha256'])
+            elif name == YOLOE_REFINED:
+                batch, evidence, record, detector_parent = detection
+                result.update({k: record[k] for k in (
+                    'proposal_seconds', 'detector_elapsed_seconds', 'detector_init_seconds',
+                    'detector_request_seconds', 'yoloe_sha256', 'yoloe_cache_key')})
+            if batch is not None:
+                result.update(proposals_sha256=evidence['proposals_sha256'],
+                              selected_proposals=len(batch['boxes']))
+            reuse = ((name == 'sam3' and policy is not None and parent is not None)
+                     or (name in ('sam3', REFINED) and detection is not None))
+            if name == YOLOE_REFINED:
+                _verify_yoloe_parent(cache, detector_parent, batch, check, run['rgb_sha256'],
+                                     record['proposals_sha256'])
+            arrays, meta = _native_prediction(pool, check, frame['rgb'], run,
+                                              batch=batch, keep_worker=reuse)
+            if evidence is not None:
+                prompts = _prompt_results(evidence, arrays, meta)
+                atomic_json(prompt_path, prompts)
+                classes = prompts['classes']
+                result.update(accepted_masks=sum(c['accepted_masks'] for c in classes),
+                              rejected_prompts=sum(c['rejected_prompts'] for c in classes))
         except Exception as error:
-            result.update(status='failed', reason=f'{type(error).__name__}: {error}',
+            unsupported = batch is not None and isinstance(error, NotImplementedError)
+            result.update(status='blocked' if unsupported else 'failed',
+                          reason=f'{type(error).__name__}: {error}',
                           wall_seconds=time.monotonic() - started)
-            event('method_failed', segmenter=name, reason=result['reason'])
+            if evidence is not None:
+                atomic_json(prompt_path, dict(evidence, status=result['status'],
+                                              reason=result['reason']))
+            event('method_' + result['status'], segmenter=name, reason=result['reason'])
             continue
         if hash_array(frame['rgb']) != run['rgb_sha256']:
             raise ValueError('Source RGB changed during inference')
-        native = _save_native(check, arrays, meta, cache, run)
+        native = _save_native(check, arrays, meta, cache, run, evidence)
+        if policy and name == 'lposs_stock':
+            parent = native
         rows = report.segmentation_metrics(
             arrays['scores'], arrays['predictions'], meta['class_names'],
             frame['packed'], known, run['categories'], run['category_to_channel'])
+        if policy or yoloe or name == GLA:
+            _class_coverage(rows, meta['class_names'], arrays, frame)
+        if yoloe and batch is not None:
+            box_controls[name] = _box_control(arrays, meta['class_names'], frame, run, rows)
         supported.append({r['class_id'] for r in rows if r['status'] == 'evaluated'})
         covered = arrays['covered']
+        if name == GLA:
+            result.update(tie_pixels=meta['method_metadata']['tie_pixels'], exclusive=True)
         result.update(status='completed', covered_pixels=int(covered.sum()),
                       uncovered_pixels=int((~covered).sum()), known_pixels=int(known.sum()),
                       uncovered_known_pixels=int((known & ~covered).sum()),
@@ -839,6 +1237,9 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
                     vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                     decision_rule=check['decision_rule'], confidence=check['confidence'],
                     spatial_protocol=check['spatial_protocol'], metrics=rows)
+        if name == GLA:
+            unit['spatial_protocol'] = dict(check['spatial_protocol'],
+                                            geometry=meta['method_metadata']['geometry'])
         atomic_json(out / 'units' / (unit_id + '.json'), unit)
         run['units'].append(unit_id)
         run['records'] += 1
@@ -852,9 +1253,14 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
     run['comparison_complete'] = bool(common) and len(supported) == len(checks)
     report._write_csv(out / 'coverage.csv', coverage)
     report._write_csv(out / 'per_unit.csv', metrics)
-    atomic_json(out / 'metrics.json', dict(comparison_complete=run['comparison_complete'],
-                                           common_class_ids=common, methods=coverage,
-                                           classes=metrics))
+    summary = dict(comparison_complete=run['comparison_complete'], common_class_ids=common,
+                   methods=coverage, classes=metrics)
+    if policy or yoloe:
+        summary.update(grid=run['grid'], paired_differences=_paired_differences(metrics))
+    if yoloe:
+        summary.update(box_union_localization_controls=box_controls,
+                       yoloe_paired_differences=_paired_differences(metrics, YOLOE_REFINED))
+    atomic_json(out / 'metrics.json', summary)
     if run['comparison_complete']:
         return 'completed', 0
     run['reason'] = {r['segmenter']: r['reason'] for r in coverage if r['reason']} or (

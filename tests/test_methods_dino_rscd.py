@@ -16,10 +16,42 @@ except ImportError:
 from facade_change.methods.base import pad_rgb_pair
 from facade_change.methods.dinov2 import (DINOv2Scorer, _assert_package_source,
                                          _checkpoint, _load_dino, _source_provenance)
+from facade_change.methods.registry import make_method
 from facade_change.methods.rscd import RSCDScorer
 
 
 if torch is not None:
+    class TokenFixture(torch.nn.Module):
+        patch_size = 14
+        embed_dim = 2
+        num_register_tokens = 1
+        n_blocks = 12
+
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(torch.nn.Identity() for _ in range(12))
+            self.order = list(range(12))
+            self.calls = []
+            self.bad_grid = False
+
+        def norm(self, tokens):
+            return tokens - 10
+
+        def forward_features(self, image):
+            self.calls.append(image.clone())
+            # CLS and register would both be false positives if used as patches.
+            late = image[0, 0, 0, 0] > 0
+            patches = ([[1, 0], [0, 1], [-1, 0], [3, 4], [-3, 4], [1, 0]]
+                       if late else [[1, 0]] * 6)
+            prefix = [[-1 if late else 1, 0]] * 2
+            for i in self.order:
+                rotated = patches[i // 3:] + patches[:i // 3]
+                tokens = torch.tensor([prefix + rotated], dtype=torch.float32) + 10
+                if self.bad_grid and i == 5:
+                    tokens = tokens[:, :-1]
+                output = self.blocks[i](tokens)
+            return {"x_norm_patchtokens": self.norm(output)[:, 2:]}
+
     class FakeDino(torch.nn.Module):
         patch_size = 14
 
@@ -51,6 +83,62 @@ if torch is not None:
             x = torch.arange(width).reshape(1, width)
             changed = (y + x - height) * self.head.weight[0, 0] / 100
             return torch.stack([torch.zeros_like(changed), changed], dim=-1).unsqueeze(0)
+
+
+@unittest.skipIf(torch is None, "Optional torch dependency is unavailable")
+class DinoLayerTests(unittest.TestCase):
+    def setUp(self):
+        self.model = TokenFixture()
+        self.scorer = make_method("dinov2", _fixture_backbone=self.model)
+        self.addCleanup(self.scorer.close)
+        self.early = np.zeros((23, 37, 3), np.uint8)
+        self.late = 255 - self.early
+        self.support = np.ones((23, 37), bool)
+        self.support[8:10, 11] = False
+        self.inputs = self.early, self.late, self.support
+
+    def test_order_cosine_native_crop_and_standalone_reference(self):
+        maps, final = self.scorer.compare_layers(*self.inputs)
+        self.assertEqual(list(maps), [2, 5, 8, 11])
+        self.assertEqual(len(self.model.calls), 2)
+        self.assertEqual(tuple(self.model.calls[0].shape), (1, 3, 28, 42))
+        padding = self.scorer.metadata["last_padding"]
+        self.assertEqual([padding[k] for k in ("top", "bottom", "left", "right")],
+                         [2, 3, 2, 3])
+        # Pixel-centre interpolation from manually computed patch distances.
+        x, y = np.arange(37) + 2, np.arange(23) + 2
+        for shift, scores in enumerate(maps.values()):
+            grid = np.roll([0., .5, 1., .2, .8, 0.], -shift).reshape(2, 3)
+            lines = [np.interp(x, [6.5, 20.5, 34.5], row) for row in grid]
+            expected = np.stack([np.interp(y, [6.5, 20.5], col) for col in zip(*lines)], axis=1)
+            self.assertEqual(scores.shape, self.support.shape)
+            self.assertTrue(np.isnan(scores[~self.support]).all())
+            self.assertTrue(np.isfinite(scores[self.support]).all())
+            np.testing.assert_allclose(scores[self.support], expected[self.support], atol=3e-7)
+        standalone = self.scorer(*self.inputs)
+        self.assertEqual(len(self.model.calls), 4)
+        np.testing.assert_array_equal(final, standalone)
+        np.testing.assert_allclose(maps[11], standalone, atol=1e-6)
+
+    def test_invalid_indices_identity_order_and_token_grid(self):
+        for indices in ((2, 5, 8), (5, 2, 8, 11), (2, 2, 8, 11), (-1, 5, 8, 11),
+                        (2, 5, 8, 12), (2, 5, 8, 10), (True, 5, 8, 11)):
+            with self.subTest(indices=indices), self.assertRaises(ValueError):
+                self.scorer.compare_layers(*self.inputs, indices=indices)
+        with mock.patch.object(self.model, "n_blocks", 13), self.assertRaises(ValueError):
+            self.scorer.compare_layers(*self.inputs)
+        self.assertFalse(self.model.calls)
+        self.model.order[2], self.model.order[5] = 5, 2
+        with self.assertRaisesRegex(RuntimeError, "order"):
+            self.scorer.compare_layers(*self.inputs)
+        self.assertTrue(all(not block._forward_hooks for block in self.model.blocks))
+        self.model.order = list(range(12))
+        self.model.bad_grid = True
+        with self.assertRaisesRegex(RuntimeError, "grid"):
+            self.scorer.compare_layers(*self.inputs)
+        del self.model.blocks[-1]
+        with self.assertRaisesRegex(ValueError, "12 distinct"):
+            self.scorer.compare_layers(*self.inputs)
 
 
 @unittest.skipIf(torch is None, "Optional torch dependency is unavailable")

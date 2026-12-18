@@ -1,5 +1,459 @@
 # OVS и семантика после широкого прогона
 
+## S1-005 · GLA-CLIP на одном исходном RGB
+
+Флаг `s1-compare --include-gla-clip` добавляет самостоятельный результат
+S1.12 (`gla_clip`). При обоих флагах уточнения ожидаются шесть результатов.
+Без нового флага сравнение пропускает GLA-CLIP, даже если в JSON есть
+его ресурсы. В парных маршрутах и при уточнении рамок он не участвует.
+Отдельный процесс загружается после LPOSS и завершается до текстового
+и геометрических запросов SAM3. Правила DINO, LPOSS и YOLOE описаны ниже.
+
+### Зафиксированный вариант
+
+За основу взят вариант VOC20 без порога из работы Lee et al.
+*Looking Beyond the Window*. Проверены [команда авторов](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/predict.sh),
+[настройки запуска](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/eval.py#L87-L120),
+[вариант изображения](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/configs/cfg_voc20.py)
+и [сегментатор](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/gla_clip_segmentor.py).
+Используем только модель. Вместо классов VOC20 передаём зафиксированные
+фразы `vocabularies.domain`. Датасеты авторов, цикл тестирования, пути к
+кадру и аннотациям не нужны.
+
+| Параметры | Значения |
+|---|---|
+| Модели | Встроенный в GLA-CLIP `open_clip`, OpenAI ViT-B/16, DINO ViT-B/8, FP16, без FARE |
+| Из `predict.sh` | `CLIP_type=ProxyCLIP`, включены `KV_token_extension`, `proxy_sim`, `token_norm`, `dynamic_beta`, `dynamic_gamma` |
+| Изменения относительно значений по умолчанию в `eval.py` | `mini_iters=2` вместо 5, `initial_crit_pos=0.6` вместо 0.55, `beta_alpha=0.3` вместо 0.2, `gamma_alpha=30` вместо 1 |
+| Остальные настройки | `lbl_size=(28,28)`, `smoothing=False`, `beta=1.2`, `gamma=3`, `temperature=1`, `cutting_hp=0`, `logit_scale=40`, `prob_thd=0` |
+
+1. Входом служит RGB uint8 без поворота EXIF. Сохраняем пропорции при
+   масштабировании OpenCV с билинейной интерполяцией. Ограничения составляют
+   2048 по длинной и 336 по короткой стороне, округление через `int(n+0.5)`.
+   Порядок каналов уже RGB, поэтому пропускаем преобразование BGR → RGB.
+   До передачи тензора NCHW вычитаем (122.771, 116.746, 104.094) и делим
+   на (68.501, 66.632, 70.323). Нормализация ветки DINO остаётся авторской.
+2. Один вызов `predict` с `SegDataSample`, исходным `ori_shape` и нейтральным
+   `img_path=frame.png`. Внутри `forward_kv_expansion` берёт окна 224×224
+   с шагом 112, сдвигает последние к правой и нижней границе, дополняет нулями
+   до кратности 56 и усредняет логиты перекрытий. Если дополненное окно
+   несовместимо с токенами 224×224, останавливаем этот метод. Авторский код
+   возвращает логиты на исходную сетку билинейно, `align_corners=False`.
+   Внешних кропов и повторного масштабирования маски нет.
+3. Для каждого класса создаётся одна строка с разделителем `; `. Повторы,
+   разделители в самой фразе, концевые пробелы и переводы строк запрещены.
+   Проверяем обратное чтение через `get_cls_idx` и порядок `query_idx`.
+   Для каждой фразы используются 80 авторских шаблонов. После softmax по
+   запросам авторы берут максимум по синонимам. Готовые оценки из
+   `seg_logits.data` сохраняются в float32 без повторного softmax или
+   перенормировки. Сумма по классам может быть меньше единицы.
+4. Выбирается ровно один класс на пиксель по argmax, при равенстве побеждает
+   первый канал словаря. Сверяем с `pred_sem_seg`. Фон не добавляем.
+   Такой прогноз не выражает перекрытия классов, сохранённые в разметке.
+   Метрики считают на всей известной валидной сетке. Классы за пределами
+   словаря остаются `unsupported_class`, неопределённые доли — `null`.
+
+### Офлайн-проверка на CPU
+
+Выполните в готовом окружении из корня репозитория. Для повтора смените
+имя каталога в обеих командах Python. Подстановки находятся только в тестах.
+Вместо модели внутри изолированного процесса работает сценарный объект
+с запретом сетевых вызовов. Действуют подготовка RGB и проверка выхода
+адаптера, протокол worker, кеш и оценка S1.
+
+```bash
+python -s -B -m unittest tests.test_semantic_adapters tests.test_semantic_remote tests.test_semantic_routes tests.test_semantic_config tests.test_semantic_report -v
+python -s -B - <<'PY'
+from tests.test_semantic_adapters import FrameComparisonTests
+FrameComparisonTests().gla_clip_example('runs/2026-12-18-s1-005-example-001')
+PY
+python -s -B - <<'PY'
+from pathlib import Path
+import numpy as np
+from scripts.real_eval.robustness_common import read_json, sha256
+out = Path('runs/2026-12-18-s1-005-example-001/compare')
+run = read_json(out / 'run.json')
+assert (run['status'], run['records'], run['grid']['known_pixels']) == ('completed', 6, 22)
+for name, expected in run['artifact_sha256'].items():
+    assert sha256(out / name) == expected, name
+units = [read_json(out / 'units' / (key + '.json')) for key in run['units']]
+unit, = [u for u in units if u['segmenter'] == 'gla_clip']
+channel, = [r['channel'] for r in unit['head'] if r['category_id'] == 42]
+with np.load(unit['cache_artifact']) as arrays:
+    assert arrays['scores'].dtype == np.float32 and arrays['covered'].all()
+    assert (arrays['predictions'].sum(axis=0) == 1).all()
+    print('DEFECT (y,x)', np.argwhere(arrays['predictions'][channel]).tolist())
+print('ID 42', next(r for r in unit['metrics'] if r['class_id'] == 42))
+PY
+```
+
+Пример сохраняет процедурные входы рядом с `compare/`. В нём ожидаются
+`run.json`, `resolved_config.json`, `preflight.json`, `events.jsonl`,
+`metrics.json`, `coverage.csv`, `per_unit.csv`, `units/`, `cache/` и отдельные
+файлы рамок S1-004. Ниже перечислены поля результата GLA-CLIP.
+
+- `head[].queries` связывает запрос с именем, ID и каналом. Поле
+  `spatial_protocol.geometry` хранит размеры, масштаб, сетку, общие поля
+  `window_pad_lrtb` и проверенный список полуоткрытых `windows_xyxy` на
+  масштабированной сетке. Для сопоставления центров используйте
+  `(native + 0.5) * scale_xy - 0.5`.
+- В NPZ лежат `scores`, `predictions`, `extra__winner` и `covered`.
+  В `cache/records/<cache_key>.json` сохранены рецепт, SHA-256 ресурсов,
+  исходников, RGB, словаря и нормализованного тензора. До записи кэша
+  процесс сравнения заново готовит тензор `float32` NCHW из исходного RGB
+  по проверенной геометрии и сверяет хеш типа, формы и байтов с ответом
+  worker. Модель обрабатывает окна один раз. Проверенный хеш входит в ключ
+  кэша через `spec.model_input_sha256` и совпадает с полем
+  `metadata.method_metadata.model_input_sha256`. В `coverage.csv`
+  проверяйте `tie_pixels`, `init_seconds`, `elapsed_seconds`, `wall_seconds`
+  и `peak_memory_bytes` (пусто, когда измерение недоступно).
+- На кадре 4×7 после resize получается 336×588, сетка 2×5. Последнее окно
+  `[364,112,588,336)`. Покрыты 28 пикселей, оцениваются 22. Для ID 42
+  известные положительные точки (x,y) — (3,1) и (1,2), прогноз на этой
+  области — (3,1) и (4,1). Получаем TP/FP/FN = 1/1/1, F1 = 1/2 и IoU = 1/3.
+  В отдельном тесте синим отмечен правый нижний угол. Для ID (17,17,42)
+  вероятности (0.30,0.25,0.45) дают оценки (0.30,0.45) и победителя 42.
+
+### Отдельно дома после разрешения · пока не выполнено
+
+Вставьте в `segmenters.gla_clip` объект ниже. Его также можно передать
+отдельным JSON через `configure --gla-clip-config /private/gla.json`
+при подготовке новой конфигурации. Проверьте, что в итоговом JSON есть
+`vocabularies.domain`, DINO, LPOSS, SAM3 и `detectors.yoloe` по инструкциям
+ниже. Все пути и ID кадра условны.
+
+```json
+{
+  "kind": "gla_clip",
+  "worker_python": "/private/gla-env/bin/python",
+  "source_root": "/private/GLA-CLIP",
+  "clip_checkpoint": "/private/weights/ViT-B-16.pt",
+  "dino_source_root": "/private/dino",
+  "dino_checkpoint": "/private/weights/dino_vitbase8_pretrain.pth",
+  "dino_sha256": "<64 hex characters from the trusted weight inventory>",
+  "device": "cuda:0",
+  "variants": ["domain"],
+  "confidence": 0
+}
+```
+
+- Нужны чистые локальные исходники [GLA-CLIP `63d674626cb1ddc566e3177b9cb5b2dc7a212158`](https://github.com/2btlFe/GLA-CLIP/tree/63d674626cb1ddc566e3177b9cb5b2dc7a212158)
+  со встроенными `open_clip/tokenizer.py`, `open_clip/bpe_simple_vocab_16e6.txt.gz`,
+  `prompts/imagenet_template.py` и [DINO `7c446df5b9f45747937fb0d72314eb9f7b66930a`](https://github.com/facebookresearch/dino/blob/7c446df5b9f45747937fb0d72314eb9f7b66930a/hubconf.py).
+  Веса ViT-B/16 сверяются с SHA-256 из
+  [опубликованного URL](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/open_clip/pretrained.py#L164).
+  Для DINO укажите SHA-256 проверенного ViT-B/8 по доверенной описи.
+  В изолированном процессе разрешены только эти два локальных источника.
+  Вызов Hub заменяется локальным `dino_vitb8(pretrained=False)` со строгой
+  загрузкой state dict через `weights_only=True`.
+- В целевом интерпретаторе сверьте версии и пути PyTorch, torchvision,
+  MMEngine, MMCV, MMSegmentation, OpenCV и зависимостей из исходников авторов,
+  включая `ipdb`, `ftfy`, `regex` и `timm`. Убедитесь, что чистый checkout
+  и локальный Python соответствуют записи S1.12 в `preflight.json`.
+  Статус `resources_checked` оставляет `compatible=null`.
+- Выполните первую команду. При ошибках ресурсов, несовпадении словаря,
+  манифеста, контрольных сумм или версии остановитесь. Перед второй
+  командой проверьте `nvidia-smi` и свободную память с учётом числа окон.
+  Не останавливайте чужие процессы. Выберите один разрешённый TRAIN или VAL кадр.
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-check --preflight \
+  --config /private/semantic.json --out runs/2026-12-18-s1-005-check-001
+python -s -B -m scripts.real_eval.semantic_routes s1-compare \
+  --config /private/semantic.json --dataset /private/semantic_crop_index/dataset.json \
+  --split val --image-id 123 --include-gla-clip --refine-lposs 2 --refine-yoloe 2 \
+  --out runs/2026-12-18-s1-005-frame-001
+```
+
+Если GLA-CLIP недоступен при проверке ресурсов, пять исправных маршрутов
+сохраняются, итог — `incomplete`, код 2. Сбой загрузки или некорректный
+ответ дают код 1 без публикации прогноза GLA-CLIP. Проверьте причину
+в `run.json`, `coverage.csv`, `events.jsonl` и логах worker. Повторяйте
+только в новом каталоге.
+
+При `GLA-CLIP model_input_sha256 mismatch` сравнение завершается с кодом 1
+и сохраняет результаты исправных методов. Прогноз GLA-CLIP, запись кэша,
+метрики классов и парные разности с этим методом отсутствуют. Сверьте
+версии и сборки OpenCV и NumPy в обоих окружениях, порядок каналов RGB,
+интерполяцию `INTER_LINEAR` и нормализацию. Байты тензоров должны совпасть.
+
+Для независимой сверки запустите на том же одобренном RGB модель из
+указанной ревизии напрямую с теми же локальными весами и строками
+синонимов. Возьмите настройки VOC20 и флаги из таблицы. Через штатные
+`Resize`, `SegDataPreProcessor` и `GLA_CLIPSegmentation.predict` получите
+результат для одного `SegDataSample` без GT и цикла тестирования.
+Сверьте порядок фраз, `query_idx`, размер и нормализацию тензора, каждое
+окно `model_cfg.bbox_list` в порядке (x1,x2,y1,y2) и возврат на исходную
+сетку. Сопоставьте `seg_logits.data.float()` с `scores` по каналам
+и `pred_sem_seg.data[0]` с `extra__winner` попиксельно. Зафиксируйте
+максимальную абсолютную ошибку оценок, число расхождений меток и ничьих.
+При несовместимости ресурсов, порядка, геометрии, оценок или необъяснённых
+различиях меток остановитесь. Реальные веса, GPU, это сопоставление и
+качество на фасадах не проверялись. Полная матрица Python 3.9/3.12
+остаётся для интеграции.
+
+## S1-004 · рамки YOLOE и LPOSS для одного SAM3
+
+У `s1-compare` появился флаг `--refine-yoloe MAX_PER_CLASS` (1–16).
+Он добавляет S1.9 (`yoloe_sam3`). С `--refine-lposs MAX_PER_CLASS` получаем
+пять результатов на одном RGB, в том числе оба уточнения и отдельный
+текстовый SAM3. Без нового флага детектор не запускается. У DINO сохраняются
+порог 0,50 и сверка манифеста выбранного набора.
+
+### Что получает модель
+
+- Адаптер рассчитан на [THU-MIG/yoloe, 40cd606cabdbe2b566d6f14a6b162c89206e9a1b](https://github.com/THU-MIG/yoloe/tree/40cd606cabdbe2b566d6f14a6b162c89206e9a1b).
+  Проверены по коду [YOLOE](https://github.com/THU-MIG/yoloe/blob/40cd606cabdbe2b566d6f14a6b162c89206e9a1b/ultralytics/models/yolo/model.py)
+  и [загрузка текста](https://github.com/THU-MIG/yoloe/blob/40cd606cabdbe2b566d6f14a6b162c89206e9a1b/ultralytics/nn/text_model.py).
+  В отдельном процессе вызываются `ultralytics.YOLOE(checkpoint).to(device)`,
+  `model.set_classes(texts, model.get_text_pe(texts))` и `model.predict`
+  с исходным PIL RGB. Нужна сегментационная модель с `text_model=mobileclip:blt`.
+  Ревизия открывает `mobileclip_blt.pt` по относительному пути, поэтому
+  на время кодирования текста процесс переходит в каталог проверенного файла.
+- `texts` содержит все уникальные подсказки из `vocabularies.domain` в порядке
+  классов и фраз. Повторы запрещены. Индекс фразы через канал и имя связан
+  с ID онтологии. Класс вне словаря остаётся `unsupported_class`.
+  Ни аннотации, ни выходы других методов не участвуют в выборе рамок.
+- Сохраняются все строки `boxes.data` после NMS при `conf=0.0`, `iou=0.7`,
+  `max_det=300`. На входе сети квадрат 640×640 с сохранением пропорций
+  и полями. При `retina_masks=False` исходные маски детектора остаются
+  на этой сетке. [SegmentationPredictor](https://github.com/THU-MIG/yoloe/blob/40cd606cabdbe2b566d6f14a6b162c89206e9a1b/ultralytics/models/yolo/segment/predict.py)
+  уже вернул XYXY на сетку RGB через `scale_boxes`. Повторного пересчёта нет.
+  Проверяем RGB, размеры, классы и конечные координаты в границах кадра.
+  Для полуоткрытых рамок округляем начало вниз, конец вверх.
+- Сначала применяем `score >= detectors.yoloe.confidence`, затем лимит
+  по классу. При равных оценках выше стоит меньшая исходная четвёрка XYXY
+  в лексикографическом порядке, далее меньшие индекс фразы и номер строки.
+  Причины отсева сохраняются. Процесс YOLOE завершается до загрузки
+  сегментаторов. Оба источника используют тот же процесс SAM3, сброс
+  подсказок, положительную геометрию без текста, пороги и объединение S1-003.
+  Ключ уточнения учитывает источник, артефакт, словарь, RGB и рамки.
+
+### Воспроизведение на CPU
+
+Из корня в готовой среде выполните команды ниже. Для повтора укажите новое
+имя каталога. В примере стоят подстановки моделей и настоящие процессы
+детектора и SAM3. Код подстановок и его хеш указаны в тесте и конфигурации.
+
+```bash
+python -s -B -m unittest tests.test_semantic_adapters tests.test_semantic_remote tests.test_semantic_routes tests.test_semantic_report -v
+python -s -B - <<'PY'
+from tests.test_semantic_adapters import FrameComparisonTests
+FrameComparisonTests().yoloe_example('runs/2026-12-17-s1-004-example-001')
+PY
+```
+
+В каталоге примера остаются процедурные входы и конфигурация. В `compare/`
+ожидаются `run.json` со статусом `completed` и пятью записями,
+`resolved_config.json`, `preflight.json`, `events.jsonl`, `units/`, `cache/`
+и следующие результаты.
+
+- `yoloe_detections.json` хранит исходные строки, соответствие фраз и ID,
+  преобразование, порог, отбор, стоимость и ссылку на кеш. Запись
+  `cache/records/<yoloe_cache_key>.json` связывает реализацию, ресурсы
+  и SHA-256 входа с NPZ. В нём `detections` содержит XYXY, уверенность и
+  индекс фразы, `all_detection_union` объединяет все рамки по классу,
+  `box_union` — только переданные в SAM3. Если модель вернула маски,
+  они лежат отдельно в `detector_masks`.
+- `proposals.json` относится к LPOSS, `yoloe_proposals.json` к YOLOE.
+  В `coverage.csv` для YOLOE отдельно указаны инициализация, инференс
+  и запрос детектора. `proposal_seconds` включает весь этап подготовки
+  рамок, `elapsed_seconds` относится к уточнению. Вложенные времена
+  не складывайте.
+- В `metrics.json` поле `box_union_localization_controls` оценивает
+  объединения отобранных рамок каждого источника как контроль локализации.
+  `yoloe_paired_differences` сравнивает уточнение YOLOE с другими методами
+  на общих классах. Знаменатель включает все известные валидные пиксели.
+  В `classes` и `per_unit.csv` смотрите число и долю положительных пикселей
+  внутри рамок (`gt_positive_pixels_reached`, `pixel_reach`), FN снаружи
+  и внутри, TP/FP/FN, F1 и IoU. Неопределённые отношения в JSON равны
+  `null`. Охват пикселей не измеряет полноту обнаружения объектов.
+
+На кадре 4×7 размер после масштабирования равен 366×640, поля сверху
+и снизу по 137 пикселей. Из пяти строк одну отсекает порог 0,5, ещё одну
+лимит 2. Остаются `[6,3,7,4)`, `[2,1,5,3)`, `[1,0,6,3)`.
+Для DEFECT (ID 42) на 22 известных пикселях рамки достигают 1 из 2
+положительных. Контроль даёт TP/FP/FN = 1/5/1, после SAM3 получаем
+1/1/1, F1 = 1/2, IoU = 1/3. Замена только аннотаций в тесте меняет
+оценку при неизменных рамках и хешах пяти прогнозов.
+
+Отдельная ручная проверка 4×4 учитывает все 16 пикселей. Из положительных
+(0,0), (1,1), (3,3) рамка `[0,0,2,2)` охватывает два. Маска (0,0), (1,0)
+даёт 1/1/2, F1 = 0,4, IoU = 0,25. Пропущены (1,1) внутри и (3,3) снаружи.
+При корректном пустом ответе все положительные остаются пропусками.
+
+### Дома после разрешения · ещё не выполнено
+
+Добавьте к локальному JSON для S1-002 и S1-003 раздел верхнего уровня.
+Значения порога и путей иллюстративны. Заранее зафиксируйте словарь,
+порог, веса и лимиты. Вне Git храните и конфигурацию, и результаты.
+
+```json
+{
+  "detectors": {
+    "yoloe": {
+      "worker_python": "/path/to/yoloe-env/bin/python",
+      "source_root": "/path/to/THU-MIG/yoloe",
+      "checkpoint": "/path/to/yoloe-v8l-seg.pt",
+      "text_checkpoint": "/path/to/mobileclip_blt.pt",
+      "device": "cuda:0",
+      "confidence": 0.5
+    }
+  }
+}
+```
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-check --preflight --config /path/to/semantic-config.json --out runs/2026-12-17-s1-004-check-001
+nvidia-smi
+```
+
+Остановитесь при несовпадении доверенных SHA-256, ревизии, словаря,
+порядка фраз, манифеста или при отсутствии свободной памяти. Проверьте
+`detectors.yoloe` в `preflight.json`, включая `resources_checked`, чистые
+исходники, конфигурацию MobileCLIP-B, оба checkpoint, токенизатор OpenCLIP
+и локальный BPE. В интерпретаторе детектора нужны совместимые torch,
+torchvision, clip, timm и open_clip. Убедитесь, что ресурсы DINO, LPOSS
+и SAM3 прошли проверки ниже, включая BPE и геометрический API SAM3.
+Не останавливайте чужие процессы. Опись не подтверждает работу моделей.
+
+Только затем подставьте один разрешённый TRAIN или VAL кадр вместо примера.
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-compare --config /path/to/semantic-config.json --dataset /path/to/semantic_crop_index/dataset.json --split val --image-id 123 --refine-lposs 2 --refine-yoloe 2 --out runs/2026-12-17-s1-004-frame-001
+```
+
+Перед отправкой рамок в SAM3 сравнение повторно проверяет запись YOLOE
+по исходной спецификации, ключу и SHA-256 архива, а также привязку рамок
+к RGB и словарю. Если архив пропал, повреждён или подменён, запрос
+пропускается. Только `yoloe_sam3` получает `failed`, причина остаётся
+в `yoloe_proposals.json` и `run.json`. С обоими флагами и четырьмя
+исправными маршрутами ожидайте четыре результата, `incomplete` и код 1.
+Для повтора после устранения причины выберите новый `--out`.
+
+При нехватке ресурса YOLOE другие маршруты сохраняются, сравнение
+неполное (код 2). Неизвестный класс в ответе, устаревший RGB, неверная
+геометрия или повреждённые данные дают ошибку (код 1). До выяснения причины
+не интерпретируйте частичное сравнение. Реальные веса, GPU, локальная
+проверка одного кадра и полная матрица Python 3.9/3.12 здесь не проверялись.
+
+## S1-003 · уточнение компонент LPOSS с помощью SAM3
+
+Из корня репозитория добавьте к `s1-compare` флаг `--refine-lposs MAX_PER_CLASS`
+для четвёртого результата S1.11 (`lposs_sam3`). Без флага сохраняется S1-002.
+Входом служит один исходный RGB из TRAIN или VAL. На этом кадре проверяем
+исполнение и ошибки отдельных стадий. Делать вывод о преимуществе метода
+по одному кадру нельзя.
+
+### Правило до оценки
+
+1. Используется сохранённый в этом запуске результат S1.5 (`lposs_stock`).
+   Проверяются RGB, словарь и SHA-256 артефакта. Для каждого канала выделяем
+   4-связные компоненты `predictions[channel] & covered`, включая одиночные
+   пиксели. Идём по порядку `vocabularies.domain`. Внутри класса выбираем
+   от 1 до 16 рамок по заданному лимиту, если они есть. Порядок задают
+   убывающая площадь компоненты и затем возрастающие `y0, x0, y1, x1`.
+   Оставшиеся компоненты учитываются в `discarded.proposal_cap`.
+   Выходы DINO и текстового SAM3, разметка и область оценки в отбор не входят.
+2. В отдельную операцию `refine_boxes` передаются RGB и проверенные предложения.
+   Обычный `predict` принимает только RGB. Рамка целочисленная, полуоткрытая,
+   `0 ≤ x0 < x1 ≤ W`, `0 ≤ y0 < y1 ≤ H`. Весь RGB передаётся в тот же
+   worker SAM3. Перед каждым запросом вызывается `reset_all_prompts`.
+   Для [Sam3Processor на проверенной ревизии](https://github.com/facebookresearch/sam3/blob/7f473cfd983d5eb43040ff608f66bff0d7bdcb53/sam3/model/sam3_image_processor.py)
+   вызов `add_geometric_prompt(box=…, label=True, state=…)` получает
+   `[(x0+x1)/(2W), (y0+y1)/(2H), (x1-x0)/W, (y1-y0)/H]`. Обратное
+   преобразование проверяется на родной сетке. Текст класса не передаётся
+   (`text_used=false`). Внутренний маркер процессора для этого режима — `visual`.
+   Класс остаётся тем, который предложил LPOSS.
+3. Для каждого возвращённого экземпляра внутри рамки берём
+   `score = instance_score × masks_logits`. В этой версии процессора
+   `masks_logits` уже содержит вероятность. Действуют фильтр экземпляров
+   `confidence_threshold` процессора и порог S1.7 для score. Пиксель принимается
+   при `score > 0` и `score >= confidence`. У экземпляра должен остаться хотя
+   бы один такой пиксель. Внутри класса берём максимум score по экземплярам
+   и рамкам, за рамками оставляем нули. Классы могут перекрываться.
+   Пустой список от исправного LPOSS даёт нулевой прогноз без вызовов
+   геометрических подсказок. Все известные положительные пиксели тогда дают FN.
+
+### Проверено на CPU с подстановками
+
+Команды запускаются в готовом CPU-окружении. Второй вызов отдельно проверяет
+сквозной пример. Для нового запуска синтетики выберите свободный `--out`.
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-compare --help
+python -s -B -m unittest tests.test_semantic_adapters.FrameComparisonTests.test_lposs_to_sam3_native_boxes_and_counterfactual_labels -v
+python -s -B -m unittest tests.test_semantic_adapters tests.test_semantic_routes tests.test_semantic_remote tests.test_semantic_report tests.test_segmentation_metrics -v
+python -s -B -m unittest tests.test_semantic_dino.SemanticMetadataTests tests.test_semantic_config tests.test_semantic_geometry tests.test_semantic_cache -v
+python -s -B -m scripts.real_eval.semantic_routes s1-check --synthetic --out runs/2026-12-17-s1-003-synthetic-001
+```
+
+На кадре 4×7 с лимитом 2 выбраны четыре рамки из пяти компонент, в том
+числе `[6,3,7,4)` на неизвестном пикселе. Приняты три маски, отклонены
+две подсказки. В область оценки вошли 22 пикселя, включая чёрный пиксель.
+
+| Класс фикстуры | TP/FP/FN S1.11 | F1 | IoU | Покрыто из 22 | FN вне / внутри рамок |
+|---|---|---|---|---|---|
+| 17 ELEMENT | 15/0/7 | 30/37 | 15/22 | 16 | 6 / 1 |
+| 42 DEFECT | 1/1/1 | 1/2 | 1/3 | 6 | 1 / 0 |
+
+При замене только аннотаций остались те же подсказки и SHA-256 всех четырёх
+прогнозов. Известных пикселей стало 26, FN для DEFECT стал равен нулю.
+Подстановки LPOSS и процессора SAM3 прошли через реальные процессы worker.
+Последняя команда отдельно проверяет прежнюю синтетику S1-001.
+
+### Дома после отдельного разрешения
+
+Используйте локальные исходники, веса, BPE, интерпретаторы и тот же фиксированный
+словарь, что для S1-002 ниже. Сначала проверьте ресурсы и свободную память.
+Укажите `"confidence": 0.5` у DINO и опустите `current_manifest` либо сверьте
+его с выбранным набором по SHA-256.
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-check --preflight --config /path/to/semantic-config.json --out runs/2026-12-17-s1-003-check-001
+nvidia-smi
+```
+
+Сверьте опись по инструкции S1-002. SHA-256 проверенного файла
+`sam3/model/sam3_image_processor.py` равен
+`d8738a0efb6138b01c0dc5deceffd29de9e675860a9a1ed3822b08766373333b`.
+Если локальная версия отличается, проверьте её формат рамок, сброс состояния
+и смысл `masks_logits` до вызова. Опись и подстановка не подтверждают
+совместимость локального процессора. Следующая команда ожидает проверки
+дома. Замените пример `val`, `123` на один разрешённый TRAIN или VAL кадр.
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-compare --config /path/to/semantic-config.json --dataset /path/to/semantic_crop_index/dataset.json --split val --image-id 123 --refine-lposs 2 --out runs/2026-12-17-s1-003-frame-001
+```
+
+### Проверка результата S1.11
+
+- В дополнение к файлам S1-002 ниже проверьте `proposals.json`. В нём указаны
+  `lposs_cache_key`, `lposs_sha256`, хеш RGB, лимит, число компонент и ответы
+  по классам. У каждого обработанного запроса есть рамка, ID класса, координаты
+  для процессора, число экземпляров и принятых масок. Причины отклонения
+  `no_instances` и `no_positive_mask_in_box` различаются.
+- В NPZ уточнения `class_covered[C,H,W]` содержит объединение запрошенных
+  рамок по классу, `covered[H,W]` объединяет классы. Массив
+  `extra__prompt_counts` хранит пары «получено, принято». Срез
+  `extra__accepted_masks[start:end]` по `mask_bytes` содержит по
+  `ceil(площадь рамки / 8)` байтов на маску. Распакуйте каждую через
+  `np.unpackbits` с `count`, равным площади рамки, и восстановите форму
+  `(y1-y0, x1-x0)`. Объединение проверяется по `predictions`.
+- В `metrics.json` поле `paired_differences` даёт S1.11 минус каждый
+  самостоятельный метод на общих для этой пары классах. Покрытие равно доле
+  известных валидных пикселей внутри области прогноза. Знаменатель оценки
+  одинаков для всех методов. `fn_outside_boxes` указывает на пропуск при отборе
+  рамок, `fn_inside_boxes` — на пропуск после запроса. `unsupported_class`
+  отделён от `grid.unknown_label_pixels`. Неопределённые метрики остаются `null`.
+- В `coverage.csv` у S1.11 отдельно записаны `lposs_elapsed_seconds`,
+  `proposal_seconds` и `elapsed_seconds` уточнения. При повторном использовании
+  процесса инициализация SAM3 общая. Для полного запуска нужны четыре записи,
+  общие оцениваемые классы и код 0. При недоступности DINO уточнение возможно,
+  сравнение останется `incomplete`. Отсутствие LPOSS, SAM3 или метода
+  геометрических подсказок блокирует S1.11 с причиной и кодом 2. Некорректный
+  ответ или ошибка исполнения дают код 1. Успешные результаты сохраняются.
+
 ## S1-002 · три отдельных сегментатора на одном снимке
 
 `s1-compare` запускает модели на **одном согласованном TRAIN или VAL снимке**.
@@ -149,8 +603,10 @@ warp, GT или указаний на целевые области. Для го
 ## S1-001 v2 · проверка одного кадра на CPU, 2026-12-16
 
 `s1-check` имеет два взаимоисключающих режима. Оба требуют нового каталога.
-Они обходят очередь пар, загрузку prepared, worker, smoke и GPU. Нужна готовая
-CPU-среда проекта. Проверка не выбирает модель или порог и не открывает TEST.
+Они обходят очередь пар, загрузку prepared, smoke и GPU. Если в описи
+настроен YOLOE, его файлы проверяются в интерпретаторе детектора.
+Нужна готовая CPU-среда проекта. Проверка не выбирает модель или порог
+и не открывает TEST.
 
 ### Синтетика и повтор
 
@@ -189,7 +645,7 @@ python -s -B -m scripts.real_eval.semantic_routes s1-check --synthetic --out run
 с некалиброванным softmax масштаба 10 и выделением 4-связных компонент.
 Для OVD рамки возвращаются из сетки 16×24 в 8×12, края округляются наружу.
 Текст `absent` имитирует пустой ответ детектора. Обе ветки используют
-подставное уточнение. Реальный SAM3 в этом адаптере поддерживает текст.
+подставное уточнение. Геометрические запросы к локальному SAM3 вынесены в S1-003.
 
 | Подстановка и подсказка | Покрытие | ELEMENT TP/FP/FN | DEFECT TP/FP/FN | DEFECT F1 / IoU |
 |---|---:|---|---|---|
@@ -260,7 +716,8 @@ python -s -B -m scripts.real_eval.semantic_routes s1-check --preflight --config 
 `registered` означает наличие адаптера с неполной проверкой,
 `resources_checked` — сверку локальных файлов и параметров,
 `unavailable` — ошибку запрошенной конфигурации, `not_implemented` — отсутствие
-реализации. Код 0 означает завершение запрошенной проверки. Код 2 и
+реализации. Статус `opt_in` у S1.11 отсылает к флагу `--refine-lposs`.
+Код 0 означает завершение запрошенной проверки. Код 2 и
 `blocked` ожидаются для приведённого JSON. Проверьте обе причины в `blocked`.
 Код 2 также возвращается при занятом каталоге без записи в него.
 Код 1 означает ошибку проверки. При несовпадении хешей исходников, весов,

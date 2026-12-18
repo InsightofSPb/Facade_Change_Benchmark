@@ -414,3 +414,33 @@ def control_tables(out, rows):
     write_csv(out / "aggregate.csv", aggregates)
     return dict(per_pair=matrix, aggregate=aggregates,
                 diagnostics=[row for row in rows if row["cohort"] != "matrix"])
+
+
+def final_layer_parity(scores, reference, support, tolerance):
+    """Compare on common finite pixels and require both maps to cover all of G."""
+    actual = np.isfinite(scores)
+    expected = np.isfinite(reference)
+    if actual.shape == expected.shape == support.shape:
+        shared = support & actual & expected
+    else:
+        # There is no common native grid. Still emit the failed parity diagnostic.
+        shared = np.zeros_like(support)
+    error = float(np.max(np.abs(scores[shared] - reference[shared]))) if shared.any() else None
+    passed = (np.array_equal(actual, support) and np.array_equal(expected, support)
+              and error is not None and error <= tolerance)
+    return dict(passed=passed, max_abs_error=error, atol=tolerance,
+                geometric_pixels=int(support.sum()), shared_pixels=int(shared.sum()),
+                layer_pixels=int(actual.sum()), reference_pixels=int(expected.sum()))
+
+
+def layer_metrics(arrays, threshold):
+    """CD-002 diagnostics plus recall on the fixed synthetic small-change region."""
+    row, prediction = pair_metrics(arrays, threshold)
+    if "small_change" in arrays:
+        small = np.where(arrays["small_change"], arrays["labels"], 255).astype(np.uint8)
+        row["small_pixels"] = int((small == 1).sum())
+        row["recall_small"] = (metrics.evaluate_mask(prediction, small)["recall"]
+                               if prediction is not None else None)
+        if row["recall_small"] is None:
+            row["recall_small_reason"] = row.get("reason", "no_small_changed_pixels")
+    return row, prediction
