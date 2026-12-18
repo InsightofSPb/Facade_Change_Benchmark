@@ -2377,6 +2377,307 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
         self.assertEqual((totals["questions"], totals["technical_errors"]), (11, 3))
 
 
+class InterventionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.workflow = importlib.import_module("facade_change.agentic.2026-12-18_www_interventions")
+        self.plan = self.workflow.plan
+        self.fixture = importlib.import_module("facade_change.agentic.2026-12-18_www_intervention_fixture")
+        for guard in (patch("socket.socket.connect"), patch("socket.create_connection"),
+                      patch.object(demo.runner, "ModelPool"), patch.object(demo.archive, "ModelPool")):
+            blocked = guard.start()
+            blocked.side_effect = AssertionError("unexpected live provider")
+            self.addCleanup(guard.stop)
+            self.addCleanup(blocked.assert_not_called)
+
+    def cli(self, out, *args, status=0):
+        import contextlib
+        import io
+
+        www = importlib.import_module("facade_change.agentic.2026-11-15_www")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = www.main(["interventions", "--quiet", "--out", str(out), *map(str, args)])
+        self.assertEqual(code, status, stderr.getvalue() or stdout.getvalue())
+        if not stdout.getvalue():
+            self.assertTrue(stderr.getvalue().strip())
+            return stderr.getvalue()
+        return json.loads(stdout.getvalue())
+
+    def prepare(self):
+        path = self.fixture.fixture(self.root / "source")
+        self.workflow.prepare(path, self.root / "plan")
+        return self.plan.reference(self.root / "plan/run.json")
+
+    def test_six_variants_twice_and_hand_counted_pairs(self):
+        for n in range(2):
+            root = self.root / str(n)
+            result = self.cli(root, "--synthetic")
+            self.assertEqual((result["status"], result["cells"], result["eligible"]), ("completed", 12, 12))
+            self.assertEqual((result["questions"], result["buildings"]), (2, 2))
+            self.assertEqual([result["conditions"][k]["correct"] for k in self.plan.VARIANTS],
+                             [2, 1, 1, 1, 2, 2])
+            self.assertEqual(result["agreement"], {"matched": 2, "same": 2})
+            recovery = result["recovery"]
+            self.assertEqual([recovery[k] for k in ("original_correct", "changed", "recovered",
+                                                    "after_appropriate_refusal", "after_wrong_answer")],
+                             [2, 2, 2, 1, 1])
+            report = read_json(root / "report/results.private.json")
+            rows = {(r["question_id"], r["condition"]): r for r in report["rows"]}
+            self.assertEqual(len(rows), 12)
+            self.assertEqual([(p["corrections"], p["regressions"]) for p in report["pairs"]],
+                             [(0, 1), (0, 1), (1, 1), (1, 0), (0, 0), (1, 0)])
+            for qid, rank, shown in (("q0", 1, "yes"), ("q1", 2, "no")):
+                row = rows[qid, "Relocated"]
+                self.assertEqual((row["target_hit"], row["target_rank"]), ("yes", rank))
+                self.assertEqual((row["target_metadata"], row["target_image"]), ("yes", shown))
+                self.assertIn("Plate", row["target_excerpt"])
+                oracle = rows[qid, "Oracle"]
+                self.assertEqual((oracle["target_image"], oracle["target_cited"]), ("yes", "yes"))
+                self.assertFalse(oracle["searches"])
+                self.assertEqual(oracle["asset_sha256"], rows[qid, "Original"]["asset_sha256"])
+            self.assertTrue(rows["q0", "Removed"]["legitimate_abstention"])
+            self.assertTrue(rows["q0", "Distractor"]["unsupported"])
+            self.assertEqual(rows["q1", "Distractor"]["date_interval"]["start"], "2015")
+            self.assertEqual(sum(r["unsupported"] for r in rows.values()), 3)
+            self.assertEqual(sum(r["refusal"] for r in rows.values()), 1)
+            self.assertTrue(all(r["eligible"] and r["costs"]["cache_hits"] == 0 for r in rows.values()))
+            self.assertEqual(sum(r["costs"]["qwen_requests"] for r in rows.values()), 12)
+            self.assertEqual(len({digest(r["budgets"]) for r in rows.values()}), 1)
+            self.assertEqual(len({digest(r["protocol"]) for r in rows.values()}), 1)
+            manifest = read_json(root / "plan/plan.private.json")
+            self.assertEqual(len({cell["key"] for cell in manifest["cells"]}), 12)
+            for path, expected in manifest["input_sha256"].items():
+                self.assertEqual(sha256(path), expected)
+            self.assertEqual([[p["first"], p["second"]] for p in report["pairs"]], manifest["pairs"])
+
+    def test_projected_bytes_search_and_private_boundary(self):
+        link = self.prepare()
+        before = {p: sha256(p) for p in (self.root / "source").rglob("*") if p.is_file()}
+        manifest = read_json(self.root / "plan/plan.private.json")
+        cells = {(c["question_id"], c["condition"]): c for c in manifest["cells"]}
+        self.workflow.execute(link, self.root / "exec", fixture=self.fixture.ScriptedPool)
+        for case in manifest["cases"]:
+            qid = case["question_id"]
+            local, mirror = case["local_target"], case["archive_target"]
+            target_sha = case["sources"][local]["sha256"]
+            original, restored = cells[qid, "Original"], cells[qid, "Restored"]
+            for k in ("local", "archive", "corpus_sha256"):
+                self.assertEqual(original[k], restored[k])
+            self.assertEqual(cells[qid, "Distractor"]["archive"],
+                             sorted(cells[qid, "Removed"]["archive"] + [case["distractor"]]))
+            for name in self.plan.VARIANTS:
+                cell = cells[qid, name]
+                self.assertEqual(cell["mode"], diagnostic.ORACLE if name == "Oracle" else diagnostic.D)
+                q, search = self.workflow.inputs(self.root / "plan", cell, Fingerprints())
+                self.assertEqual(q["task_dates"], ["2015"])
+                self.assertEqual(set(search.records), set(cell["archive"]))
+                self.assertEqual({e["evidence_id"] for e in search.index["entries"]}, set(cell["archive"]))
+                directory = self.root / "exec" / cell["key"]
+                calls = list(directory.glob("questions/*/*/calls/*.json"))
+                self.assertTrue(calls)
+                requests = json.dumps([read_json(p)["request"] for p in calls], ensure_ascii=False)
+                for secret in ("PRIVATE_CANARY", "PRIVATE_NOTES", "rubrics", "supporting_evidence_ids",
+                               "reference_answer", "oracle_evidence_id", "earliest_observation_id"):
+                    self.assertNotIn(secret, requests)
+                if name in {"Removed", "Distractor"}:
+                    for hidden in (target_sha, local, mirror, *case["aliases"]):
+                        self.assertNotIn(hidden, requests)
+                    self.assertFalse(any(target_sha in p.name for p in search.root.rglob("*")))
+                    with self.assertRaises(KeyError):
+                        demo.runner._expose_archive(search, {"evidence_id": mirror}, 1)
+        self.assertEqual(before, {p: sha256(p) for p in (self.root / "source").rglob("*") if p.is_file()})
+
+    def test_no_implicit_execution_and_stale_review(self):
+        path = self.fixture.fixture(self.root / "source")
+        out = self.root / "default"
+        with patch.object(self.fixture.ScriptedPool, "call", side_effect=AssertionError("inference")):
+            self.cli(out, "--spec", path)
+            explicit = self.cli(self.root / "explicit", "--spec", path, "--plan-only")
+            self.assertEqual((explicit["phase"], explicit["worker_calls"]), ("preparation", 0))
+            record = read_json(out / "run.json")
+            self.assertEqual((record["status"], record["summary"]["model_calls"]), ("completed", 0))
+            self.assertFalse(list(out.rglob("result.json")))
+            self.assertNotIn("correct", record["summary"])
+            self.cli(self.root / "implicit", "--execute", out / "run.json", status=2)
+            self.cli(self.root / "wrong", "--execute", out / "run.json",
+                     "--approve-plan-sha256", "0" * 64, status=2)
+            self.cli(self.root / "live", "--execute", out / "run.json",
+                     "--approve-plan-sha256", sha256(out / "run.json"), status=2)
+        with path.open("a") as stream:
+            stream.write("\n")
+        error = self.cli(self.root / "stale", "--spec", path, status=2)
+        self.assertIn("stale", error)
+        self.assertEqual(read_json(self.root / "stale/run.json")["status"], "failed")
+
+    def test_wrong_oracle_budget_and_index(self):
+        path = self.fixture.fixture(self.root / "source")
+        approval_path = path.with_suffix(".approval.json")
+        label = read_json(approval_path)
+        for field in ("archive_corpus_sha256", "asset_sha256", "record_sha256", "oracle_evidence_id"):
+            bad = copy.deepcopy(label)
+            bad["bindings"]["q0"][field] = "0" * 64
+            write_json(approval_path, bad)
+            self.cli(self.root / field, "--spec", path, status=2)
+        spec = read_json(path)
+        for field in ("budgets", "protocol", "case", "review"):
+            bad = copy.deepcopy(spec)
+            if field == "case":
+                bad["cases"][0]["budgets"] = spec["budgets"]
+            elif field == "review":
+                bad["review"]["sha256"] = "0" * 64
+            else:
+                bad[field][next(iter(bad[field]))] += 1
+            write_json(path, bad)
+            write_json(approval_path, {**label, "spec_sha256": sha256(path)})
+            self.cli(self.root / field, "--spec", path, status=2)
+        _, _, pool, raw, _ = self.plan.sources(spec, Fingerprints())
+        calls = read_json(self.root / "source/index/calls.json")
+        raw["entries"][0]["vector"] = [0, 1, 0]
+        with self.assertRaisesRegex(ValueError, "embedding_mismatch"):
+            self.plan.check_index(pool, raw, calls)
+        raw = read_json(spec["pool"]["path"])
+        calls[0]["request"]["texts"] = ["displaced caption"]
+        with self.assertRaisesRegex(ValueError, "input_mismatch"):
+            self.plan.check_index(pool, raw, calls)
+
+    def test_oracle_image_budget_blocks_preparation(self):
+        path = self.fixture.fixture(self.root / "source", images=0)
+        out = self.root / "blocked"
+        message = self.cli(out, "--spec", path, "--plan-only", status=2)
+        self.assertIn("oracle_unavailable q0 archive_image_limit", message)
+        record = read_json(out / "run.json")
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("archive_image_limit", record["error"])
+        self.assertFalse(list(out.rglob("calls")))
+
+    def test_duplicate_thumbnail_caption_dates_and_bans(self):
+        from PIL import Image
+
+        spec = read_json(self.fixture.fixture(self.root / "source"))
+        _, _, pool, _, questions = self.plan.sources(spec, Fingerprints())
+        case, q = spec["cases"][0], questions["q0"]
+        source = next(o for o in q["observations"] if o["observation_id"] == case["local_target"])
+        copy_id = "other-id"
+        q["observations"].append({**source, "observation_id": copy_id})
+        case["sources"][copy_id] = dict(case["sources"][case["local_target"]])
+        _, retained, _ = self.plan.check_family(case, q, pool, Fingerprints())
+        self.assertNotIn(copy_id, retained)
+        case["sources"][copy_id]["family"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "duplicate_bytes"):
+            self.plan.check_family(case, q, pool, Fingerprints())
+        del case["sources"][copy_id]
+        with self.assertRaisesRegex(ValueError, "unclassified"):
+            self.plan.check_family(case, q, pool, Fingerprints())
+        q["observations"].pop()
+        other = case["distractor"]
+        for kind in ("reencoded", "thumbnail", "caption", "future", "group"):
+            altered = copy.deepcopy(pool)
+            record = altered.records[other]
+            if kind in {"thumbnail", "reencoded"}:
+                path = pool.root / (kind + ".png")
+                with Image.open(source["rgb_path"]) as im:
+                    size = (5, 5) if kind == "thumbnail" else im.size
+                    im.resize(size).save(path, compress_level=0)
+                record["assets"][0].update(path=path.name, sha256=sha256(path), width=size[0], height=size[1])
+            elif kind == "caption":
+                record["source_text"] = "x" * 800 + " PLATE%20Cq0"
+            elif kind == "future":
+                record["available_at"] = "2030"
+            else:
+                record["building_id"] = "b1"
+            modified = copy.deepcopy(case)
+            modified["sources"][other]["sha256"] = digest(record)
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.plan.check_family(modified, q, altered, Fingerprints())
+        for text in ("Don't use the archive", "Не используй архив", "Only supplied photos",
+                     "Without using the archive", "Без архивных фотографий"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "prohibited"):
+                self.plan.check_scope({**q, "question": text}, {})
+        with self.assertRaisesRegex(ValueError, "prohibited"):
+            self.plan.check_scope(q, {"question_scope": "supplied_observations"})
+        for key, bad in (("date_status", "unknown"), ("available_at", "2030")):
+            with patch.dict(source, {key: bad}), self.assertRaisesRegex(ValueError, "unverified_local"):
+                self.plan.check_family(case, q, pool, Fingerprints())
+        case["rubrics"]["Distractor"] = {"claims": {other: "2011"}, "refusals": []}
+        with self.assertRaisesRegex(ValueError, "unsupported_claim"):
+            list(self.plan.membership(case, q, pool, Fingerprints()))
+
+    def test_lost_call_unpaired_then_changed_bytes(self):
+        root = self.root / "trial"
+        self.cli(root, "--synthetic")
+        execution = root / "execution/run.json"
+        manifest = read_json(root / "plan/plan.private.json")
+        cell = next(c for c in manifest["cells"] if c["condition"] == "Relocated")
+        folder = execution.parent / cell["key"]
+        call, = folder.glob("questions/*/*/calls/*-qwen.json")
+        saved = call.rename(self.root / "lost.json")
+        out = self.root / "partial"
+        summary = self.cli(out, "--readback", execution, status=2)
+        self.assertEqual((summary["status"], summary["eligible"]), ("completed_with_errors", 11))
+        report = read_json(out / "results.private.json")
+        missing, = [r for r in report["rows"] if not r["eligible"]]
+        self.assertEqual((missing["target_image"], missing["target_metadata"]), ("unknown", "unknown"))
+        self.assertIsNone(missing["refusal"])
+        self.assertIsNone(missing["correct"])
+        self.assertEqual(report["pairs"][0]["missing_ids"], [cell["question_id"]])
+        self.assertEqual(report["pairs"][0]["matched_pairs"], 1)
+        saved.rename(call)
+        with call.open("a") as stream:
+            stream.write(" ")
+        self.assertIn("mismatch", self.cli(self.root / "reject", "--readback", execution, status=2))
+
+    def test_retries_and_service_error_never_scored_as_refusal(self):
+        class RetryPool(self.fixture.ScriptedPool):
+            def respond(self, role, payload):
+                response = super().respond(role, payload)
+                if role == "qwen":
+                    if not getattr(self, "tried", False):
+                        self.tried = True
+                        response["text"] = "invalid"
+                    elif json.loads(response["text"])["decision"] == "insufficient_data":
+                        response.update(status="error", error="offline outage")
+                    else:
+                        response["usage"].update(retries=1, model_calls=2, input_tokens=64)
+                return response
+
+        link = self.prepare()
+        result = self.workflow.execute(link, self.root / "exec", fixture=RetryPool)
+        self.assertEqual(result["status"], "completed_with_errors")
+        out = self.root / "report"
+        summary = self.cli(out, "--readback", self.root / "exec/run.json", status=2)
+        self.assertEqual(summary["eligible"], 11)
+        rows = read_json(out / "results.private.json")["rows"]
+        failed, = [r for r in rows if not r["eligible"]]
+        self.assertIn("offline outage", failed["reason"])
+        self.assertIsNone(failed["refusal"])
+        self.assertEqual(summary["conditions"]["Removed"]["refusal"], 0)
+        for row in rows:
+            if row["eligible"]:
+                self.assertEqual(row["costs"]["qwen_requests"], 2)
+                role = row["consumption"]["roles"]["qwen"]
+                self.assertEqual((role["model_calls"], role["retries"], role["input_tokens"]), (3, 1, 96))
+        for path in (self.root / "exec").glob("*/questions/*/*/calls/*-qwen.json"):
+            self.assertNotIn("PRIVATE_CANARY", path.read_text())
+
+    def test_replay_and_tampered_projection_block_execution(self):
+        class Cached(self.fixture.ScriptedPool):
+            def call(self, role, payload):
+                return {**super().call(role, payload), "cache_hit": True}
+
+        link = self.prepare()
+        with self.assertRaisesRegex(ValueError, "cache_replay"):
+            self.workflow.execute(link, self.root / "cached", fixture=Cached)
+        self.assertEqual(read_json(self.root / "cached/run.json")["status"], "failed")
+        path = next((self.root / "plan/inputs").glob("*/index.json"))
+        with path.open("a") as stream:
+            stream.write("\n")
+        with patch.object(Cached, "call", side_effect=AssertionError("late check")), self.assertRaises(ValueError):
+            self.workflow.execute(link, self.root / "altered", fixture=Cached)
+
+
 class DiagnosisQualityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
