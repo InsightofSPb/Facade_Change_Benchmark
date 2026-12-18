@@ -22,12 +22,14 @@ import numpy as np
 
 VERSION = "2026-10-18-semantic-adapters-v1"
 yoloe = importlib.import_module("scripts.real_eval.2026-12-17_yoloe")
+gla_clip = importlib.import_module("scripts.real_eval.2026-12-18_gla_clip")
 LEGACY_CLASSES = (
     "BACKGROUND", "CRACK", "SPALLING", "DELAMINATION", "MISSING_ELEMENT",
     "WATER_STAIN", "EFFLORESCENCE", "CORROSION", "ORNAMENT_INTACT",
     "REPAIRS", "TEXT_OR_IMAGES",
 )
-KINDS = ("dino_semantic", "semantic_dino", "sam3", "stock_maskclip", "stock_lposs", "finetuned_maskclip")
+KINDS = ("dino_semantic", "semantic_dino", "sam3", "stock_maskclip", "stock_lposs",
+         "finetuned_maskclip", "gla_clip")
 
 
 @lru_cache(maxsize=128)
@@ -99,6 +101,8 @@ def preflight(config):
         result["files"]["adapter"] = _file_info(__file__)
         if kind == "yoloe":
             yoloe.resources(result)
+        elif kind == "gla_clip":
+            gla_clip.resources(result)
         elif kind in {"dino_semantic", "semantic_dino"}:
             root = Path(cfg["training_run"]).expanduser().resolve(strict=True)
             cfg["training_run"] = str(root)
@@ -646,6 +650,8 @@ def make_segmenter(config, vocabulary):
         raise RuntimeError("Segmentation preflight failed: " + "; ".join(checked["errors"]))
     cfg = checked["config"]
     gpu = None
+    if cfg["kind"] == "gla_clip" and "s1_assets_sha256" not in cfg:
+        raise ValueError("GLA-CLIP requires s1-compare --include-gla-clip")
     if "s1_assets_sha256" in cfg:
         if asset_fingerprint(checked) != cfg["s1_assets_sha256"]:
             raise ValueError("S1 model or source changed after preflight")
@@ -653,7 +659,7 @@ def make_segmenter(config, vocabulary):
         if cfg["kind"] != "dino_semantic" and cfg["device"] != "cpu":
             from facade_change.segmentation.train import gpu_preflight
             gpu = gpu_preflight(cfg["device"])
-    classes = {"yoloe": yoloe.Detector,
+    classes = {"yoloe": yoloe.Detector, "gla_clip": gla_clip.Segmenter,
                "dino_semantic": _DinoSegmenter, "semantic_dino": _DinoSegmenter,
                "sam3": _SAM3Segmenter, "stock_maskclip": _StockSegmenter,
                "stock_lposs": _StockSegmenter, "finetuned_maskclip": _FineTunedSegmenter}

@@ -22,6 +22,7 @@ from .semantic_geometry import regions, semantic_prediction, stitch
 
 VERSION = '2026-12-16-s1-check-v2'
 DINO = 'dino_semantic'
+GLA = 'gla_clip'
 DINO_PROCESSING = {
     'features': 'last_four_normalized_intermediate_patch_maps',
     'prediction': 'independent sigmoid probabilities; fixed threshold 0.5',
@@ -31,6 +32,7 @@ DINO_PROCESSING = {
 }
 SCORES = {
     DINO: 'independent_sigmoid',
+    GLA: adapters.gla_clip.SCORE,
     'stock_maskclip': 'vocabulary_softmax_uncalibrated',
     'stock_lposs': 'vocabulary_softmax_uncalibrated',
     'finetuned_maskclip': 'native_exclusive_probability',
@@ -53,7 +55,7 @@ PLAN = (
     (9, 'YOLOE → SAM3', 'yoloe', 'predicted_box', 's1-compare --refine-yoloe only'),
     (10, 'Multiple heads', None, 'fixed', 'Multiple channels of a linear head are not separate heads'),
     (11, 'LPOSS → SAM3', None, 'predicted_component', 's1-compare --refine-lposs only'),
-    (12, 'GLA-CLIP', None, 'text', 'No GLA-CLIP adapter'),
+    (12, 'GLA-CLIP', GLA, 'text', 's1-compare --include-gla-clip only, exclusive argmax'),
     (13, 'Selective grid refinement', None, 'grid_disagreement', 'No selective refinement policy'),
     (13, 'RNS support selection', None, 'few_shot', 'No RNS support selector'),
 )
@@ -124,10 +126,17 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
         if kind in (DINO, 'finetuned_maskclip') and result['variants'] != ['fixed']:
             raise ValueError('Fixed heads cannot add runtime vocabulary variants')
         confidence = spec.get('confidence', config.get('semantic', {}).get('confidence', .25))
+        if kind == GLA:
+            confidence = spec.get('confidence', 0.)
+            if confidence != 0:
+                raise ValueError('S1.12 requires no threshold (confidence=0)')
+            spec = dict(spec, device=spec.get('device', config.get('device', 'cuda:0')))
+            resolve = _resolve_worker
         if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
             raise ValueError('Invalid semantic confidence')
         result['confidence'] = confidence
         required = {DINO: ('training_run',), 'sam3': ('checkpoint',),
+                    GLA: adapters.gla_clip.PATHS,
                     'finetuned_maskclip': ('source_root', 'checkpoint'),
                     'stock_maskclip': ('source_root', 'clip_checkpoint'),
                     'stock_lposs': ('source_root', 'clip_checkpoint', 'dino_source_root', 'dino_checkpoint')}
@@ -143,6 +152,8 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
         cfg, files = checked['config'], checked['files']
         if cfg.get('worker_python') and not Path(cfg['worker_python']).expanduser().is_file():
             raise ValueError(f"Missing worker_python: {cfg['worker_python']}")
+        if kind == GLA and not Path(cfg['worker_python']).samefile(files['worker_python']['path']):
+            raise ValueError('Unexpected GLA-CLIP interpreter')
         for field, info in files.items():
             if sha256(info['path']) != info['sha256']:
                 raise ValueError(f'{field} hash changed during preflight')
@@ -187,6 +198,10 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
                 rows = adapters._vocabulary(vocab)
                 result['vocabularies'][key] = dict(sha256=digest(rows),
                                                     class_names=[r['name'] for r in rows])
+                if kind == GLA:
+                    _, texts, channels = adapters.gla_clip.queries(rows)
+                    result.update(prompt_texts=texts, query_channels=channels,
+                                  worker_packages_checked=True)
         result['status'] = 'resources_checked'
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
         result['reason'] = f'{type(error).__name__}: {error}'
@@ -257,7 +272,7 @@ def inventory(config, variants, vocabulary_key):
         registered = kind in adapters.KINDS
         default = dict(status='registered' if registered else 'not_implemented',
                        reason='No segmenter configured' if registered else limitation)
-        if number in (9, 11):
+        if number in (9, 11, 12):
             default['status'] = 'opt_in'
         if number == 9:
             # Detector preflight is separate from the segmentation adapter registry.
@@ -592,11 +607,13 @@ def synthetic_check(out, cache, config, run):
 COMPARISON = (
     ('S1.0', 'dino_semantic', DINO),
     ('S1.5', 'lposs_stock', 'stock_lposs'),
+    ('S1.12', GLA, GLA),  # Released before the shared SAM3 text/geometry worker.
     ('S1.7', 'sam3', 'sam3'),
 )
 REFINED = 'lposs_sam3'
 YOLOE_REFINED = 'yoloe_sam3'
 WORKER_OPTIONS = {
+    GLA: set(adapters.gla_clip.PATHS) | {'dino_sha256'},
     DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
            'crop_size', 'crop_stride'},
     'stock_lposs': {'source_root', 'model_config', 'clip_checkpoint', 'dino_source_root',
@@ -709,6 +726,8 @@ def _project_head(rows, categories):
 def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
     checks = {}
     for plan, name, kind in COMPARISON:
+        if kind == GLA and not config['selection'].get('include_gla_clip'):
+            continue
         check = dict(plan=plan, kind=kind, status='unavailable')
         checks[name] = check
         try:
@@ -756,8 +775,17 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
                 rule = ('softmax argmax and score >= confidence' if kind == 'stock_lposs'
                         else 'independent score > 0 and score >= confidence')
                 spatial = dict(protocol='whole native image, no external crop or stitching')
+                if kind == GLA:
+                    rule = adapters.gla_clip.RULE
+                    spatial = dict(protocol='GLA-CLIP forward_kv_expansion',
+                                   **adapters.gla_clip.PROCESS)
             check.update(head=_project_head(rows, categories), vocabulary=vocabulary,
                          variant=variant, decision_rule=rule, spatial_protocol=spatial)
+            if kind == GLA:
+                for channel in check['head']:
+                    channel['queries'] = [
+                        dict(index=i, text=check['prompt_texts'][i])
+                        for i, c in enumerate(check['query_channels']) if c == channel['channel']]
         except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError) as error:
             check.update(status='unavailable', reason=f'{type(error).__name__}: {error}')
     return checks
@@ -931,6 +959,8 @@ def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
                        'export_probabilities', 'output_kind'}
         metadata = {k: v for k, v in metadata.items() if k not in pair_fields}
         metadata.update(method=DINO, score=native['score_kind'])
+    elif check['kind'] == GLA:
+        adapters.gla_clip.verify(native, rgb, check['vocabulary'])
     elif batch is not None:
         class_coverage = _box_coverage(batch, native, shape)
     elif 'prompt_texts' in metadata:
@@ -967,6 +997,11 @@ def _save_native(check, arrays, metadata, cache, run, refinement=None):
                 rgb=run['rgb_sha256'], model=check['preflight'],
                 vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                 decision_rule=check['decision_rule'], confidence=check['confidence'])
+    if check['kind'] == GLA:
+        verified = metadata['method_metadata']
+        spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],
+                    geometry=verified['geometry'],
+                    model_input_sha256=verified['model_input_sha256'])
     if refinement is not None:
         spec.update(schema='S1-004' if 'yoloe_sha256' in refinement else 'S1-003',
                     refinement=refinement)
@@ -1177,12 +1212,14 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
         rows = report.segmentation_metrics(
             arrays['scores'], arrays['predictions'], meta['class_names'],
             frame['packed'], known, run['categories'], run['category_to_channel'])
-        if policy or yoloe:
+        if policy or yoloe or name == GLA:
             _class_coverage(rows, meta['class_names'], arrays, frame)
         if yoloe and batch is not None:
             box_controls[name] = _box_control(arrays, meta['class_names'], frame, run, rows)
         supported.append({r['class_id'] for r in rows if r['status'] == 'evaluated'})
         covered = arrays['covered']
+        if name == GLA:
+            result.update(tie_pixels=meta['method_metadata']['tie_pixels'], exclusive=True)
         result.update(status='completed', covered_pixels=int(covered.sum()),
                       uncovered_pixels=int((~covered).sum()), known_pixels=int(known.sum()),
                       uncovered_known_pixels=int((known & ~covered).sum()),
@@ -1200,6 +1237,9 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
                     vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                     decision_rule=check['decision_rule'], confidence=check['confidence'],
                     spatial_protocol=check['spatial_protocol'], metrics=rows)
+        if name == GLA:
+            unit['spatial_protocol'] = dict(check['spatial_protocol'],
+                                            geometry=meta['method_metadata']['geometry'])
         atomic_json(out / 'units' / (unit_id + '.json'), unit)
         run['units'].append(unit_id)
         run['records'] += 1
