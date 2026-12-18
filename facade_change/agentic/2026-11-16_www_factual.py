@@ -134,7 +134,7 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
     fingerprints.add(questions_path, contract["questions_sha256"])
     public = runner.public_questions(questions_path)
     conditions = contract["conditions"]
-    if not runner.valid_conditions(contract):
+    if not runner.valid_conditions(contract, replay=True):
         raise ValueError("Unknown/duplicate frozen conditions")
     questions = {q["question_id"]: q for q in public["questions"]}
     targets = {}

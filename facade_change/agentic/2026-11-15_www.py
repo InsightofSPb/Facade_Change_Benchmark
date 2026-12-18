@@ -39,6 +39,8 @@ def parser():
                        help="B/B+/Oracle only, using the answer-free binding from plan --diagnostic")
     modes.add_argument("--policy-d", metavar="PLAN_MANIFEST",
                        help="Compare B+ with D using plan/run.json from plan --policy-d")
+    modes.add_argument("--policy-e", metavar="PLAN_MANIFEST",
+                       help="Compare D with E using plan/run.json from plan --policy-e")
     run.add_argument("--protocol", help="Optional frozen JSON evidence limits, not model settings")
     run.add_argument("--resume-from")
     run.add_argument("--identity-map")
@@ -116,6 +118,7 @@ def parser():
                        help="Freeze B/B+/Oracle only on reviewed known-source questions")
     modes.add_argument("--policy-d", action="store_true",
                        help="Freeze the B+/D comparison without selecting an Oracle source")
+    modes.add_argument("--policy-e", action="store_true", help="Freeze the D/E evidence comparison")
     plan.add_argument("--condition-major", action="store_true")
     score = commands.add_parser("score", help="Offline primary metrics, qa localization, known-support and blind review")
     score.add_argument("--questions", required=True)
@@ -166,7 +169,7 @@ def main(argv=None):
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive, conditions=args.conditions,
                     protocol=read_json(args.protocol) if args.protocol else None, resume_from=args.resume_from, progress=progress,
                     identity_map=args.identity_map, condition_major=args.condition_major,
-                    diagnostic=args.diagnostic, policy_d=args.policy_d)
+                    diagnostic=args.diagnostic, policy_d=args.policy_d, policy_e=args.policy_e)
             elif args.action == "inventory":
                 result = module("curation").inventory(args.histories, args.out, candidates_path=args.candidates,
                     exposure_path=args.exposure_audit, addresses_path=args.addresses, identity_map=args.identity_map,
@@ -208,7 +211,7 @@ def main(argv=None):
             elif args.action == "plan":
                 result = module("evaluation").plan(args.questions, args.answers, args.inventory, load_config(args.config), args.out,
                     include_reviewed=args.include_reviewed, conditions=args.conditions, condition_major=args.condition_major,
-                    diagnostic=args.diagnostic, policy_d=args.policy_d,
+                    diagnostic=args.diagnostic, policy_d=args.policy_d, policy_e=args.policy_e,
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive,
                     protocol=read_json(args.protocol) if args.protocol else None, identity_map=args.identity_map)
             elif args.action == "score":
