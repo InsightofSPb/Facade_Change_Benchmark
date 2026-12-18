@@ -101,7 +101,7 @@ def fixture(root, *, images=1):
         cases.append({"question_id": qid, "physical_building_id": row["building_id"], "detail": "panel",
                       "local_target": local, "archive_target": mirror, "background": background,
                       "task_dates": ["2015"], "alternatives": list(claims), "distractor": other,
-                      "aliases": ["Plate " + mirror],
+                      "aliases": ["Plate " + mirror, "Copper marker " + qid],
                       "rubrics": {"Original": original, "Relocated": moved, "Removed": removed,
                                   "Distractor": removed, "Restored": original, "Oracle": moved}})
 

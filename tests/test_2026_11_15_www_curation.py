@@ -2592,7 +2592,7 @@ class InterventionTests(unittest.TestCase):
                     im.resize(size).save(path, compress_level=0)
                 record["assets"][0].update(path=path.name, sha256=sha256(path), width=size[0], height=size[1])
             elif kind == "caption":
-                record["source_text"] = "x" * 800 + " PLATE%20Cq0"
+                record["source_text"] = "x" * 800 + " COPPER%20marker%20q0"
             elif kind == "future":
                 record["available_at"] = "2030"
             else:
@@ -2676,7 +2676,18 @@ class InterventionTests(unittest.TestCase):
             def call(self, role, payload):
                 return {**super().call(role, payload), "cache_hit": True}
 
+        class ContaminatedRetry(self.fixture.ScriptedPool):
+            def call(self, role, payload):
+                if "Copper marker q0" in json.dumps(payload):
+                    raise AssertionError("contaminated retry reached worker")
+                response = super().call(role, payload)
+                if role == "qwen" and "insufficient_data" in response["text"]:
+                    response["text"] = "Copper marker q0"
+                return response
+
         link = self.prepare()
+        with self.assertRaisesRegex(ValueError, "target_clue_in_request"):
+            self.workflow.execute(link, self.root / "retry", fixture=ContaminatedRetry)
         with self.assertRaisesRegex(ValueError, "cache_replay"):
             self.workflow.execute(link, self.root / "cached", fixture=Cached)
         self.assertEqual(read_json(self.root / "cached/run.json")["status"], "failed")

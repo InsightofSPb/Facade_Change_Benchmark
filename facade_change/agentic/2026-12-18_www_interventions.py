@@ -117,16 +117,26 @@ def run_cell(root, cell, journal, factory, fp):
                 "changed_oracle_selection")
     with factory({r: config["models"][r] for r in ("qwen", "jina")}, base / "workers",
                  gpu_mode=config["gpu_mode"], timeout=config["worker_timeout"], cache_dir=None) as pool:
+        violation = None
+
         def uncached(role, payload):
+            # Check the entire outbound history before every dispatch. The
+            # adapter receives no family map, case rubric or condition name.
+            nonlocal violation
+            if cell["blocked_clues"] and plan.contains_clue(payload, cell["blocked_clues"]):
+                violation = "target_clue_in_request"
+                raise RuntimeError(violation)
             response = pool.call(role, payload)
             if response.get("cache_hit") or response.get("usage", {}).get("cache_hits"):
-                raise RuntimeError("cache_replay_forbidden")
+                violation = "cache_replay_forbidden"
+                raise RuntimeError(violation)
             return response
 
         result = runner._condition(q, mode, prepared, local, common, support, search,
                                    SimpleNamespace(call=uncached), config,
                                    protocol, contract["budgets"], path / mode, digest(contract), journal,
                                    oracle=cell["binding"], search_decision=choice)
+        require(violation is None, violation)
     return result
 
 
@@ -139,7 +149,6 @@ def execute(link, out, progress=None, *, fixture=None):
         errors, calls = [], 0
         for cell in manifest["cells"]:
             result = run_cell(root, cell, journal, fixture or runner.ModelPool, fp)
-            require("cache_replay_forbidden" not in (result.get("error") or ""), "cache_replay_forbidden")
             calls += result["costs"]["model_calls"]
             if result["status"] not in {"completed", "abstained"} or result["costs"]["incomplete"]:
                 errors.append({"key": cell["key"], "status": result["status"],
@@ -229,6 +238,7 @@ def verify_delivery(folder, read, cell, target, search, local, exposed, row):
         if call["role"] == "qwen":
             path = folder / "calls" / f"{call['call_index']:03d}-qwen.json"
             payload = read(path, call["call_sha256"])["request"]
+            require(not plan.contains_clue(payload, cell["blocked_clues"]), "target_clue_in_request")
             require(runner.template.request_blocks(payload["messages"]) == (metadata, images),
                     "different_request_evidence")
     for item in evidence:

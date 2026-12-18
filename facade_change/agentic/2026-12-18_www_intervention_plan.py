@@ -161,23 +161,32 @@ def normalized(value):
     return "".join(c for c in value if c.isalnum())
 
 
-def check_aliases(case, question, local, kept, pool):
+def target_clues(case, pool):
     target = case["local_target"]
     family = case["sources"][target]["family"]
     record = pool.records[case["archive_target"]]
     require(isinstance(case["aliases"], list) and case["aliases"]
             and all(normalized(a) for a in case["aliases"]), "missing_alias_review")
-    forbidden = [*case["aliases"], local[target]["rgb_sha256"]]
+    forbidden = [*case["aliases"], case["sources"][target]["sha256"]]
     forbidden.extend(k for k, v in case["sources"].items() if v["family"] == family)
     forbidden.extend(record[k] for k in ("source_text", "media_url") if record[k])
+    return sorted({normalized(a) for a in forbidden})
+
+
+def contains_clue(payload, clues):
+    text = normalized(json.dumps(payload, ensure_ascii=False))
+    return any(clue in text for clue in clues)
+
+
+def check_aliases(case, question, local, kept, pool):
+    forbidden = target_clues(case, pool)
     # Inspect even the untruncated metadata, including URLs, warnings and captions.
     visible = [{k: v for k, v in question.items() if k != "observations"},
                *[{k: v for k, v in local[name].items() if not k.endswith("_path")} for name in kept],
                *(pool.records[k] for k in [*case["background"], case["distractor"]])]
     for item in visible:
-        text = normalized(json.dumps(item, ensure_ascii=False))
-        require(not any(normalized(a) in text for a in forbidden), "target_alias_in_retained_input")
-    require(local[target]["date"] not in question["question"], "displaced_date_in_question")
+        require(not contains_clue(item, forbidden), "target_alias_in_retained_input")
+    require(local[case["local_target"]]["date"] not in question["question"], "displaced_date_in_question")
 
 
 def check_family(case, question, pool, fp):
@@ -408,6 +417,7 @@ def build(link, out, *, create):
                 q, path, search, name, config, spec, case["archive_target"], review["bindings"][qid], fp)
             cells.append({"key": key, "question_id": qid, "condition": name, "mode": mode,
                           "local": photos, "archive": records,
+                          "blocked_clues": target_clues(case, pool) if name in {"Removed", "Distractor"} else [],
                           "excluded": sorted(set(case["sources"]) - set(photos + records)),
                           "corpus_sha256": search.index["corpus_sha256"], "binding": binding,
                           "contract": contract})
