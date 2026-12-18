@@ -331,6 +331,19 @@ def _area(x=0, y=0, size=10):
     return polygon([[a / 1000, b / 1000] for a, b in box(x, y, size, size)])
 
 
+def _adjacent(tag_on):
+    root = ET.Element("osm", version="0.6")
+    points = [(1, 1), (3, 1), (3, 4), (1, 4), (5, 1), (5, 4)]
+    for i, (x, y) in enumerate(points, 1):
+        ET.SubElement(root, "node", id=str(i), lon=str(x / 1000), lat=str(y / 1000))
+    tags = {"addr:full": "Boundary St 9", "ref:kgiop": "synthetic-shared"}
+    for key, chain in ((101, [2, 1, 4, 3]), (102, [2, 3]), (103, [3, 6, 5, 2])):
+        _osm_way(root, key, chain, tags if key == tag_on else {})
+    for number, side in ((11, 101), (12, 103)):
+        _osm_relation(root, number, "multipolygon", [("outer", side), ("outer", 102)])
+    return root
+
+
 class PreparationTests(unittest.TestCase):
     def setUp(self):
         for name in ("socket.getaddrinfo", "socket.socket.connect", "socket.create_connection",
@@ -366,6 +379,17 @@ class PreparationTests(unittest.TestCase):
         for path in sources.values():
             self.assertEqual(path.read_bytes(), (out / "inputs" / path.name).read_bytes())
         return out
+
+    def plan(self, register):
+        plan = register.with_name(register.name + "-plan")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                patch.object(commons, "Capture", side_effect=AssertionError("No HTTP")):
+            commons.main(["--registry-run", str(register), "--as-of", "2026-12-19T00:00:00Z",
+                          "--out", str(plan)])
+        summary = read_json(plan / "summary.json")
+        self.assertEqual(summary["requests"], 0)
+        self.assertIsNone(summary["verified_photo_coverage"])
+        return plan
 
     def test_export_to_registry_to_offline_plan(self):
         register = self.register("prepared")
@@ -415,11 +439,9 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(summary["photo_coverage"]["denominator"], 3)
         self.assertIsNone(summary["photo_coverage"]["fraction"])
 
-        plan = self.root / "plan"
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
-                patch.object(commons, "Capture", side_effect=AssertionError("No HTTP")):
-            commons.main(["--registry-run", str(register), "--as-of", "2026-12-19T00:00:00Z",
-                          "--out", str(plan)])
+        self.assertEqual(sha256(register / "registry.json"),
+                         "257730df1fa8c6acaa46a4762c3aec91074180244afb40b3d5d6a3b39052d304")
+        plan = self.plan(register)
         contract = read_json(plan / "experiment_contract.json")
         self.assertEqual(contract["mode"], "plan")
         self.assertEqual(contract["parent"]["registry_sha256"], sha256(register / "registry.json"))
@@ -431,7 +453,6 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(len(queries), 6)
         self.assertTrue(all(q["outcome"] == "not_attempted" for q in queries))
         planned = read_json(plan / "summary.json")
-        self.assertEqual(planned["requests"], 0)
         self.assertEqual(planned["commons_status"]["not_searched"], 3)
         self.assertIsNone(planned["discovery_fraction"])
         for row in read_json(plan / "buildings.json"):
@@ -447,6 +468,92 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(json.loads(events[-1])["event_type"], "completed")
             for filename, expected in record["artifact_sha256"].items():
                 self.assertEqual(sha256(folder / filename), expected)
+
+    def test_shared_outer_tags_do_not_create_address_or_heritage_links(self):
+        ids = ["osm/relation/11", "osm/relation/12"]
+        for name, tag_on in (("bare", None), ("west", 101), ("shared", 102)):
+            with self.subTest(tag_on=tag_on):
+                self.osm.write_bytes(ET.tostring(_adjacent(tag_on)))
+                register = self.register(name)
+                queries = read_json(self.plan(register) / "query_log.json")
+                rows = read_json(register / "registry.json")
+                self.assertEqual([row["registry_id"] for row in rows], ids)
+                self.assertEqual([row["geometry"] for row in rows], [
+                    polygon([[x / 1000, y / 1000] for x, y in box(left, 1, 2, 3)])
+                    for left in (1, 3)])
+                west = tag_on == 101
+                summary = read_json(register / "summary.json")
+                self.assertEqual(summary["addressless_buildings"], 1 if west else 2)
+                self.assertEqual([r["addresses"] for r in rows],
+                                 [["Boundary St 9"] if west else [], []])
+                self.assertEqual([r["kgiop_ids"] for r in rows],
+                                 [["synthetic-shared"] if west else [], []])
+                self.assertEqual([q["registry_ids"] for q in queries if q["kind"] == "geosearch"],
+                                 [[ids[0]], [ids[1]]])
+                self.assertEqual([q["registry_ids"] for q in queries if q["kind"] == "search"],
+                                 [[ids[0]]] if west else [])
+                self.assertEqual(len(queries), 3 if west else 2)
+                audit = read_json(self.root / name / "audit.json")
+                self.assertEqual(audit["counts"]["ambiguous_parts"], 0)
+                self.assertEqual(audit["ambiguous"], [])
+                self.assertEqual(audit["unresolved"], [])
+                self.assertEqual(bool(audit.get("ambiguous_metadata")), tag_on == 102)
+
+    def test_shared_way_audit_is_stable_and_keeps_independent_relation_tags(self):
+        root = _adjacent(102)
+        shared = root.find("way[@id='102']")
+        ET.SubElement(shared, "tag", k="addr2:street", v="Alternative St")
+        ET.SubElement(shared, "tag", k="addr2:housenumber", v=" 2A ")
+        for relation in root.findall("relation"):
+            ET.SubElement(relation, "tag", k="addr:full", v="Boundary St 9")
+        ET.SubElement(root.find("relation[@id='11']"), "tag", k="ref:kgiop", v="synthetic-shared")
+        self.osm.write_bytes(ET.tostring(root))
+        register = self.register("direct")
+        queries = read_json(self.plan(register) / "query_log.json")
+        rows = read_json(register / "registry.json")
+        self.assertEqual([r["addresses"] for r in rows], [["Boundary St 9"], ["Boundary St 9"]])
+        self.assertEqual([r["kgiop_ids"] for r in rows], [["synthetic-shared"], []])
+        text, = [q for q in queries if q["kind"] == "search"]
+        self.assertEqual(text["registry_ids"], ["osm/relation/11", "osm/relation/12"])
+        audit = read_json(self.root / "direct/audit.json")
+        self.assertEqual(audit["ambiguous_metadata"], {"way/102": {
+            "owners": ["relation/11", "relation/12"],
+            "tags": {tag.get("k"): tag.get("v") for tag in shared.findall("tag")}}})
+
+        root[:] = list(reversed(root))
+        for obj in root:
+            obj[:] = list(reversed(obj))
+        self.osm.write_bytes(ET.tostring(root))
+        prepared = self.prepare("permuted")
+        for name in ("buildings.geojson", "snapshot.json", "audit.json"):
+            self.assertEqual((prepared / name).read_bytes(),
+                             (self.root / "direct" / name).read_bytes())
+        other = self.root / "no-kgiop"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            geo.main(["--buildings", str(prepared / "buildings.geojson"),
+                      "--area", str(prepared / "area.geojson"),
+                      "--snapshot", str(prepared / "snapshot.json"), "--no-kgiop",
+                      "--out", str(other)])
+        self.assertEqual(read_json(other / "registry.json"),
+                         [{**r, "kgiop_ids": None} for r in rows])
+        self.assertEqual(read_json(self.plan(other) / "query_log.json"), queries)
+
+    def test_shared_outer_of_two_parts_has_one_explicit_building_owner(self):
+        root = _adjacent(102)
+        _osm_way(root, 104, [1, 2, 5, 6, 3, 4, 1], {"building": "yes"})
+        group = _osm_relation(root, 90, "building", [("outline", 104), ("part", 11), ("part", 12)])
+        for part in group.findall("member[@role='part']"):
+            part.set("type", "relation")
+        self.osm.write_bytes(ET.tostring(root))
+        register = self.register("parts")
+        building, = read_json(register / "registry.json")
+        self.assertEqual(building["registry_id"], "osm/way/104")
+        self.assertEqual(building["addresses"], ["Boundary St 9"])
+        self.assertEqual(building["kgiop_ids"], ["synthetic-shared"])
+        rows = read_json(register / "accounting.json")
+        self.assertEqual([r["source_id"] for r in rows if "addresses" in r["properties"]],
+                         ["way/104"])
+        self.assertFalse(read_json(self.root / "parts/audit.json").get("ambiguous_metadata"))
 
     def test_fragments_multiple_shells_permutations_and_real_change(self):
         root = _district()
@@ -514,6 +621,45 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(sha256(self.root / "crossing/buildings.geojson"),
                          sha256(self.root / "courtyard/buildings.geojson"))
 
+    def test_part_parent_equivalence_follows_membership_not_number(self):
+        for number, kind in ((10, "relation"), (110, "relation"), (11, "way")):
+            with self.subTest(number=number, kind=kind):
+                root = _district()
+                root.find("relation[@id='10']").set("id", str(number))
+                group = _osm_relation(root, 91, "building", [("outline", number), ("part", 14)])
+                group.find("member[@role='outline']").set("type", kind)
+                self.osm.write_bytes(ET.tostring(root))
+                name = f"parents-{number}"
+                register = self.register(name)
+                audit = read_json(self.root / name / "audit.json")
+                owner = f"relation/{number}"
+                second = f"{kind}/{number}"
+                self.assertEqual(audit["outline_members"], {"way/10": owner})
+                self.assertEqual(audit["part_parents"]["way/14"], sorted(["way/10", second]))
+                for rel, ref in (("relation/90", "way/10"), ("relation/91", second)):
+                    self.assertEqual(audit["relations"][rel]["members"], [
+                        {"role": "outline", "ref": ref}, {"role": "part", "ref": "way/14"}])
+                linked = kind == "relation"
+                unresolved = [] if linked else ["way/14"]
+                self.assertEqual(audit["part_roots"]["way/14"],
+                                 [owner] if linked else [owner, "way/11"])
+                self.assertEqual(audit["ambiguous"], unresolved)
+                self.assertEqual(audit["unresolved"], unresolved)
+                self.assertEqual(audit["counts"]["ambiguous_parts"], len(unresolved))
+                self.assertEqual(audit["counts"]["unresolved_parts"], len(unresolved))
+                summary = read_json(register / "summary.json")
+                self.assertEqual(summary["eligible_buildings"], 3)
+                self.assertEqual(summary["dispositions"]["linked_part"], int(linked))
+                self.assertEqual(summary["unresolved_parts"], len(unresolved))
+                part, = [a for a in read_json(register / "accounting.json")
+                         if a["source_id"] == "way/14"]
+                self.assertEqual(part["properties"].get("parent"), owner if linked else None)
+                self.assertEqual(part["root_id"], owner if linked else None)
+                records = read_json(register / "registry.json")
+                owners = [r["registry_id"] for r in records if "way/14" in r["source_ids"]]
+                self.assertEqual(owners, ["osm/" + owner] if linked else [])
+                self.assertEqual(read_json(self.plan(register) / "summary.json")["queries"], 6)
+
     def test_unresolved_and_ambiguous_parts_and_shared_addresses(self):
         root = _district()
         _osm_way(root, 70, [30, 31, 32, 33, 30], {"building:part": "yes"})
@@ -524,6 +670,7 @@ class PreparationTests(unittest.TestCase):
         out = self.register("uncertain")
         audit = read_json(self.root / "uncertain/audit.json")
         self.assertEqual(audit["part_parents"]["way/14"], ["way/10", "way/11"])
+        self.assertEqual(audit["part_roots"]["way/14"], ["relation/10", "way/11"])
         self.assertEqual(audit["ambiguous"], ["way/14"])
         self.assertEqual(audit["unresolved"], ["way/14", "way/70"])
         summary = read_json(out / "summary.json")

@@ -41,6 +41,10 @@ def _key(kind, number):
     return f"{kind}/{number}"
 
 
+def _metadata_tag(name):
+    return name.startswith(("addr:", "addr2:")) or name == "ref:kgiop"
+
+
 def _object(elem, key):
     tags, nodes, members = {}, [], []
     if elem.get("visible", "true") != "true" or elem.get("action") == "delete":
@@ -52,7 +56,8 @@ def _object(elem, key):
             name, value = child.get("k"), child.get("v")
             if not name or value is None or name in tags:
                 raise ValueError(f"{key}: missing or repeated tag {name}")
-            tags[name] = value.strip()
+            # Keep original values for the audit. Trim only when projecting metadata.
+            tags[name] = value if _metadata_tag(name) else value.strip()
         elif elem.tag == "way" and child.tag == "nd":
             nodes.append(_key("node", child.get("ref", "")))
         elif elem.tag == "relation" and child.tag == "member":
@@ -180,11 +185,11 @@ def _tagged(tags, key):
 def _addresses(tags):
     values = set()
     for prefix in ("addr:", "addr2:"):
-        full = tags.get(prefix + "full")
+        full = tags.get(prefix + "full", "").strip()
         if full:
             values.add(full)
-        street = tags.get(prefix + "street") or tags.get(prefix + "place")
-        number = tags.get(prefix + "housenumber")
+        street = tags.get(prefix + "street", "").strip() or tags.get(prefix + "place", "").strip()
+        number = tags.get(prefix + "housenumber", "").strip()
         if street and number:
             values.add(f"{street} {number}")
     return values
@@ -226,10 +231,27 @@ def _roles(objects):
     return roles, outlines, parents
 
 
+def _outer_metadata(objects, outer_ways, part_roots):
+    """Resolve ownership across all multipolygons before passing on any tags."""
+    contributors, ambiguous = defaultdict(list), {}
+    for ref, polygons in sorted(outer_ways.items()):
+        owners = {root for key in polygons for root in (part_roots.get(key) or [key])}
+        if len(owners) == 1:
+            # Keep a single part's metadata on the part. A shared way with one
+            # proven root supplies that building once, without choosing a part.
+            target, = polygons if len(polygons) == 1 else owners
+            contributors[target].append(ref)
+        else:
+            tags = {k: v for k, v in sorted(objects[ref].tags.items()) if _metadata_tag(k)}
+            if tags:
+                ambiguous[ref] = {"owners": sorted(owners), "tags": tags}
+    return contributors, ambiguous
+
+
 def _assemble(objects):
     roles, outlines, parents = _roles(objects)
     shapes, members, fragments = {}, {}, set()
-    contributors = defaultdict(list)
+    outer_ways = defaultdict(set)
     used = set(roles)
     used.update(group for groups in outlines.values() for group in groups)
     for key, item in objects.items():
@@ -265,8 +287,12 @@ def _assemble(objects):
                     raise ValueError(f"{ref}: ambiguous membership in {members[ref]}, {key}")
                 members[ref] = key
             else:
-                contributors[key].append(ref)
+                outer_ways[ref].add(key)
 
+    # GEO-001 follows a part's explicit member link one step to its building.
+    part_roots = {part: sorted({members.get(ref, ref) for ref in refs})
+                  for part, refs in sorted(parents.items())}
+    contributors, ambiguous_metadata = _outer_metadata(objects, outer_ways, part_roots)
     features = []
     for key in sorted(roles.keys() - fragments):
         item = objects[key]
@@ -275,11 +301,12 @@ def _assemble(objects):
         props = {"osm_type": kind, "osm_id": int(number), "role": role}
         if role == "member":
             props["parent"] = members[key]
-        elif role == "part" and len(parents[key]) == 1:
-            props["parent"] = next(iter(parents[key]))
+        elif role == "part" and len(part_roots[key]) == 1:
+            refs = parents[key]
+            props["parent"] = next(iter(refs)) if len(refs) == 1 else part_roots[key][0]
         sources = [objects[k].tags for k in (key, *outlines.get(key, ()), *contributors[key])]
         addresses = sorted({a for tags in sources for a in _addresses(tags)})
-        heritage = sorted({t["ref:kgiop"] for t in sources if t.get("ref:kgiop")})
+        heritage = sorted({v for t in sources if (v := t.get("ref:kgiop", "").strip())})
         if addresses:
             props["addresses"] = addresses
         if heritage:
@@ -307,9 +334,14 @@ def _assemble(objects):
         "fragments": sorted(fragments),
         "outline_members": dict(sorted(members.items())),
         "part_parents": {k: sorted(v) for k, v in sorted(parents.items())},
-        "ambiguous": sorted(k for k, v in parents.items() if len(v) > 1),
-        "unresolved": sorted(k for k, v in parents.items() if len(v) != 1),
+        "ambiguous": [k for k, v in part_roots.items() if len(v) > 1],
+        "unresolved": [k for k, v in part_roots.items() if len(v) != 1],
     }
+    multiple = {k: roots for k, roots in part_roots.items() if len(parents[k]) > 1}
+    if multiple:
+        audit["part_roots"] = multiple
+    if ambiguous_metadata:
+        audit["ambiguous_metadata"] = ambiguous_metadata
     return {"type": "FeatureCollection", "features": features}, audit
 
 
