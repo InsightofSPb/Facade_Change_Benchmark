@@ -4,7 +4,7 @@ import csv
 import importlib.util
 import io
 import json
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
 import sys
@@ -1212,7 +1212,8 @@ class FrameComparisonTests(unittest.TestCase):
             self.assertEqual(sha256(out / path), checksum)
         return run, release.call_count
 
-    def refine(self, name, *, code=0, cap=2, capability=True, yoloe_cap=None, gla=False):
+    @contextmanager
+    def scripted_workers(self, capability=True):
         script = """
 import os
 from scripts.real_eval import semantic_adapters as adapters, semantic_worker as worker
@@ -1248,6 +1249,10 @@ adapters.yoloe._load = ScriptedYOLOE
         if 'lposs_stock' in methods:
             methods['lposs_stock']['confidence'] = methods['lposs_stock']['confidence'] or .6
         with patch.object(s1.remote, '_worker_launch', gla_fixture_worker(fixture_worker)):
+            yield substitute
+
+    def refine(self, name, *, code=0, cap=2, capability=True, yoloe_cap=None, gla=False):
+        with self.scripted_workers(capability) as substitute:
             run, _ = self.compare(name, cap=cap, predict=substitute, code=code,
                                   yoloe_cap=yoloe_cap, gla=gla)
         out = self.root / name
@@ -2171,6 +2176,483 @@ worker.main()
         self.assertEqual((run['records'], calls), (0, 1))
         self.assertIn('class order', run['reason']['dino_semantic'])
         self.assertIn('Conflicting', run['reason']['sam3'])
+
+
+class BatchComparisonTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prepare_batch(Path(tmp.name))
+
+    def prepare_batch(self, root):
+        from PIL import Image
+
+        self.root = root
+        self.fixture = FrameComparisonTests()
+        self.fixture.prepare_frame(root)
+        self.fixture.prepare_gla()
+        self.fixture.config['segmenters'][s1.DINO]['confidence'] = .5
+        with Image.open(root / 'frame.png') as source:
+            pixels = np.array(source)
+        pixels[1, 4] = [160, 0, 0, 255]
+        Image.fromarray(pixels).save(root / 'second.png')
+        first = read_json(root / 'manifest.json')['images'][0]
+        second = dict(first, image_id=7, building_id='b', view_id='side', image_path='second.png',
+                      sha256=sha256(root / 'second.png'))
+        self.images = [first, second]
+        self.write_images()
+        coco = self.fixture.coco
+        coco['images'].append(dict(id=7, width=7, height=4))
+        coco['annotations'] += [dict(a, id=a['id'] + 10, image_id=7) for a in coco['annotations']]
+        atomic_json(root / 'coco.json', coco)
+        self.options = ['--include-gla-clip', '--refine-lposs', '2', '--refine-yoloe', '2']
+        self.mask = ['--valid-mask', '2', str(root / 'valid.npy')]
+
+    def write_images(self):
+        atomic_json(self.root / 'manifest.json', dict(images=self.images))
+        ownership = {r['building_id']: r['split'] for r in self.images if r.get('building_id')}
+        atomic_json(self.root / 'split.json', dict(building_assignments=ownership))
+        crops = [dict(row, width=4, crop_id=f"{row['image_id']}-{x}", image_sha256=row['sha256'],
+                      x=x, y=0, pad_right=0, pad_bottom=0) for row in self.images for x in (0, 3)]
+        (self.root / 'crops.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in crops))
+
+    def invoke(self, name, ids=('7', '2'), *, code=0, split='val', mask=None, options=None,
+               resume=None, single=False, fault=None):
+        out = self.root / name
+        config = self.root / 'semantic.json'
+        command = 's1-compare' if single else 's1-compare-batch'
+        args = [command, '--config', str(config), '--dataset', str(self.root / 'dataset.json'),
+                '--split', split, '--out', str(out), '--image-id' if single else '--image-ids',
+                *ids, *(self.options if options is None else options),
+                *(self.mask if mask is None else mask)]
+        if resume:
+            args.extend(['--resume-from', str(self.root / resume)])
+        with self.fixture.scripted_workers() as predict:
+            atomic_json(config, self.fixture.config)
+
+            def substitute(pool, spec, vocabulary, rgb):
+                if fault:
+                    fault(spec['kind'], rgb)
+                return predict(pool, spec, vocabulary, rgb)
+
+            with patch.object(routes.SemanticPool, 'predict', substitute), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+                actual = routes.main(args)
+        self.assertEqual(actual, code, errors.getvalue())
+        run = read_json(out / 'run.json')
+        for rel, checksum in run['artifact_sha256'].items():
+            self.assertEqual(sha256(out / rel), checksum)
+        if single or not (out / 'batch.json').exists():
+            return run
+        return read_json(out / 'batch.json')
+
+    @staticmethod
+    def units(folder):
+        records = [read_json(p) for p in (folder / 'units').glob('*.json')]
+        return {r['segmenter']: r for r in records}
+
+    def assert_parity(self, entry, single):
+        out = Path(entry['run_path']).parent
+        saved = read_json(out / 'run.json')
+        for field in ('image', 'rgb_sha256', 'input_cache_key', 'grid', 'ontology_sha256'):
+            self.assertEqual(saved[field], single[field])
+        original = self.root / single['run_id']
+        for path in ('proposals.json', 'yoloe_proposals.json'):
+            self.assertEqual(sha256(out / path), sha256(original / path))
+        units = self.units(out)
+        self.assertEqual(set(units), set(s1.BATCH_METHODS))
+        for name, expected in self.units(original).items():
+            unit = units[name]
+            for field in ('artifact_sha256', 'cache_key', 'metrics', 'head'):
+                self.assertEqual(unit[field], expected[field])
+            with np.load(unit['cache_artifact']) as got, \
+                    np.load(expected['cache_artifact']) as ref:
+                np.testing.assert_array_equal(got['predictions'], ref['predictions'])
+                np.testing.assert_array_equal(got['covered'], ref['covered'])
+            if name == s1.GLA:
+                path = 'cache/records/' + unit['cache_key'] + '.json'
+                self.assertEqual(read_json(out / path)['spec']['model_input_sha256'],
+                                 read_json(original / path)['spec']['model_input_sha256'])
+
+    def assert_dino_diagnostics(self, result, expected):
+        self.assertTrue(result['comparison_complete'])
+        self.assertIs(result['diagnostic_only'], expected)
+        for frame in result['frames']:
+            self.assertEqual(frame['records'], 6)
+            self.assertIs(frame['methods'][s1.DINO]['diagnostic_only'], expected)
+        flags = [r['diagnostic_only'] for r in result['paired_differences']
+                 if r['class_id'] == 42 and r['left'] == s1.DINO]
+        self.assertEqual(flags, [expected] * 5)
+
+    def test_batch_parity_and_relabel(self):
+        a = self.invoke('first', ['2'], single=True, mask=['--valid-mask', self.mask[-1]])
+        b = self.invoke('second', ['7'], single=True, mask=[])
+        batch = self.invoke('both')
+        self.assertEqual((batch['status'], batch['records']), ('completed', 12))
+        self.assert_dino_diagnostics(batch, True)  # Unbound checkpoint origin.
+        self.assertEqual([f['image_id'] for f in batch['frames']], [7, 2])
+        self.assertEqual([f['grid']['known_pixels'] for f in batch['frames']], [23, 22])
+        self.assert_parity(batch['frames'][0], b)
+        self.assert_parity(batch['frames'][1], a)
+        self.assertNotEqual(a['rgb_sha256'], b['rgb_sha256'])
+        for row in batch['classes']:
+            if row['status'] == 'evaluated':
+                self.assertEqual(row['valid_pixels'], 22 if row['image_id'] == 2 else 23)
+                if row['segmenter'] in (s1.REFINED, s1.YOLOE_REFINED):
+                    self.assertEqual(row['fn_inside_boxes'] + row['fn_outside_boxes'], row['fn'])
+        self.fixture.coco['annotations'].pop()
+        atomic_json(self.root / 'coco.json', self.fixture.coco)
+        changed = self.invoke('relabeled', resume='both')
+        self.assertEqual(changed['counts']['reused'], 0)
+        for old, new in zip(batch['frames'], changed['frames']):
+            self.assertNotEqual(old['input_cache_key'], new['input_cache_key'])
+            for method, saved in old['methods'].items():
+                for field in ('cache_key', 'artifact_sha256', 'proposals_sha256'):
+                    self.assertEqual(saved.get(field), new['methods'][method].get(field))
+        before, after = [next(r for r in summary['classes'] if r['image_id'] == 7
+                              and r['segmenter'] == 'gla_clip' and r['class_id'] == 42)
+                         for summary in (batch, changed)]
+        self.assertEqual((before['fn'], after['fn']), (1, 0))
+
+
+    def test_interruption_retry_and_corrupt_archive(self):
+        def stop(kind, rgb):
+            if kind == s1.DINO and rgb[1, 4, 0] == 255:
+                raise KeyboardInterrupt
+
+        partial = self.invoke('partial', fault=stop, code=130)
+        self.assertEqual(partial['status'], 'interrupted')
+        self.assertEqual([r['status'] for r in partial['frames']], ['completed', 'interrupted'])
+        path = self.root / 'partial/run.json'
+        original = sha256(path)
+        self.fixture.calls.clear()
+        resumed = self.invoke('continued', resume='partial')
+        self.assertEqual(original, sha256(path))
+        self.assertEqual(resumed['counts']['reused'], 1)
+        self.assertEqual((resumed['status'], resumed['records']), ('completed', 12))
+        self.assertEqual([f['reused'] for f in resumed['frames']], [True, False])
+        self.assertEqual({h for _, _, h in self.fixture.calls}, {hash_array(self.fixture.rgb)})
+        verify = s1._frame_result
+
+        def stop_readback(folder, run, image, *args):
+            if image['image_id'] == 2:
+                raise KeyboardInterrupt
+            return verify(folder, run, image, *args)
+
+        with patch.object(s1, '_frame_result', stop_readback):
+            checked = self.invoke('readback-stop', resume='continued', code=130)
+        self.assertEqual((checked['status'], checked['records']), ('interrupted', 6))
+        self.assertEqual([f['image_id'] for f in checked['frames']], [7])
+
+        source = Path(resumed['frames'][0]['run_path']).parent
+        archive = Path(self.units(source)[s1.GLA]['cache_artifact'])
+        archive.write_bytes(b'corrupt fixture')
+        recovered = self.invoke('retry', resume='continued', code=1)
+        self.assertEqual(archive.read_bytes(), b'corrupt fixture')
+        self.assertEqual(recovered['counts']['reused'], 1)
+        self.assertIn('SHA-256 mismatch', recovered['frames'][0]['reason']['integrity'])
+        self.assertEqual([f['reused'] for f in recovered['frames']], [False, True])
+        self.assertEqual(recovered['records'], 12)
+        self.assertFalse(recovered['comparison_complete'])
+
+    def test_one_worker_failure_and_matched_deltas(self):
+        def fail(kind, rgb):
+            if kind == s1.GLA and rgb[1, 4, 0] == 160:
+                raise RuntimeError('fixture lost GLA-CLIP')
+
+        result = self.invoke('missing', code=1, fault=fail)
+        self.assertEqual((result['status'], result['records']), ('incomplete', 11))
+        self.assertEqual(result['counts']['failed'], 1)
+        self.assertIn('fixture lost GLA-CLIP', result['frames'][0]['reason'][s1.GLA])
+        gla, = [m for m in result['methods'] if m['segmenter'] == s1.GLA]
+        self.assertEqual((gla['completed'], gla['failed'], gla['failure_fraction']), (1, 1, .5))
+        self.assertIsNone(gla['peak_memory_bytes'])
+        for r in result['classes']:
+            self.assertFalse(r['segmenter'] == s1.GLA and r['image_id'] == 7)
+            if r['status'] == 'evaluated':
+                self.assertEqual(r['valid_pixels'], 23 if r['image_id'] == 7 else 22)
+        pair, = [p for p in result['paired_differences'] if p['left'] == s1.GLA
+                 and p['right'] == 'sam3' and p['class_id'] == 42]
+        self.assertEqual((pair['frame_count'], pair['right_only'], pair['delta_f1']), (1, 1, -.5))
+        other, = [p for p in result['paired_differences'] if p['left'] == 'sam3'
+                  and p['right'] == s1.REFINED and p['class_id'] == 42]
+        self.assertEqual(other['frame_count'], 2)
+        self.assertEqual(len(result['paired_differences']), 15 * 4)
+
+    def test_building_weights_and_match_before_grouping(self):
+        def row(image, building, method, tp, fn):
+            return dict(image_id=image, building_id=building, segmenter=method,
+                        class_id=42, status='evaluated', tp=tp, fp=0, fn=fn, tn=0,
+                        covered_known_pixels=tp + fn, valid_pixels=tp + fn, diagnostic_only=False)
+
+        rows = [row(1, 'a', s1.DINO, 9, 0), row(2, 'a', s1.DINO, 0, 1),
+                row(3, 'b', s1.DINO, 0, 1), row(2, 'a', 'sam3', 1, 0),
+                row(3, 'b', 'sam3', 0, 1), row(4, None, 'sam3', 99, 0)]
+        result = s1._batch_metrics(rows, [dict(id=42, name='DEFECT')])
+        dino = result['per_class'][0]
+        self.assertEqual((dino['frame_count'], dino['building_count']), (3, 2))
+        self.assertAlmostEqual(dino['f1'], 9 / 19)
+        self.assertAlmostEqual(dino['iou'], .45)
+        pair, = [p for p in result['paired_differences']
+                 if p['left'] == s1.DINO and p['right'] == 'sam3']
+        self.assertEqual((pair['frame_count'], pair['building_count'], pair['left_only']),
+                         (2, 2, 1))
+        self.assertEqual((pair['delta_f1'], pair['delta_iou']), (.5, .5))
+
+
+    def test_selection_rejected_before_workers(self):
+        with patch.object(s1.remote, 'preflight_remote') as preflight, \
+                patch.object(s1.remote.SemanticPool, 'detect_boxes') as detector:
+            for name, kwargs in [
+                    ('empty', dict(ids=[])), ('repeated', dict(ids=['2', '2'])),
+                    ('test', dict(split='test')),
+                    ('two-splits', dict(options=self.options + ['--split', 'val'])),
+                    ('unequal', dict(options=self.options[:-1] + ['1'])),
+                    ('zero', dict(options=self.options[:-1] + ['0'])),
+                    ('no-gla', dict(options=self.options[1:])),
+                    ('no-lposs', dict(options=self.options[:1] + self.options[3:])),
+                    ('no-yoloe', dict(options=self.options[:3])),
+                    ('wrong-mask', dict(ids=['7'])), ('double-mask', dict(mask=self.mask * 2))]:
+                with self.subTest(name=name), self.assertRaises(SystemExit) as error:
+                    self.invoke(name, **kwargs)
+                self.assertEqual(error.exception.code, 2)
+            for value in ('3', '02', '2 '):
+                with self.subTest(value=value):
+                    result = self.invoke(f'unknown-{value}', ['2', value], code=1)
+                    self.assertIn('exactly one', result['reason'])
+            self.images[1]['split'] = 'train'
+            self.write_images()
+            result = self.invoke('mixed', ['2', '7'], code=1)
+            self.assertIn('exactly one', result['reason'])
+            self.images[1]['image_id'] = '2'
+            self.write_images()
+            self.assertIn('duplicate_image_id', self.invoke('ambiguous', code=1)['reason'])
+            preflight.assert_not_called()
+            detector.assert_not_called()
+            self.assertFalse(self.fixture.calls)
+
+    def test_origin_and_unsupported_vs_empty(self):
+        self.fixture.bind_training_image()
+        result = self.invoke('overlap', ['2'])
+        self.assert_dino_diagnostics(result, True)
+        frame, = result['frames']
+        audit = frame['checkpoint_origin_audit']
+        match, = audit['train_overlap_by_current_split']['val']
+        self.assertEqual(match['matched_on'], ['building_id', 'view_id', 'sha256'])
+        empty, = [r for r in result['classes'] if r['segmenter'] == 'sam3' and r['class_id'] == 57]
+        self.assertEqual((empty['status'], empty['tp'], empty['fp'], empty['fn']),
+                         ('evaluated', 0, 0, 0))
+        self.assertIsNone(empty['f1'])
+        self.assertIsNone(empty['iou'])
+        self.assertTrue(empty['undefined_reason'])
+        missing, = [r for r in result['classes']
+                    if r['segmenter'] == s1.DINO and r['class_id'] == 57]
+        self.assertEqual(missing['status'], 'unsupported_class')
+        self.assertIsNone(missing['tp'])
+        self.fixture.bind_training_image(building_id='other', view_id='other', sha256='a' * 64)
+        clean = self.invoke('independent', ['2'], resume='overlap')
+        self.assertEqual(clean['counts']['reused'], 0)
+        self.assert_dino_diagnostics(clean, False)
+
+    def test_unreviewed_train_and_all_unknown(self):
+        self.images[0].update(split='train', building_id=None, metadata_status='unreviewed')
+        self.write_images()
+        result = self.invoke('auxiliary', ['2'], split='train')
+        self.assertEqual(result['unknown_building_image_ids'], [2])
+        self.assertFalse(result['per_building'])
+        self.assertTrue(result['diagnostic_only'])
+        self.assertTrue(all(r['building_id'] is None for r in result['classes']))
+        self.fixture.coco['annotations'] = []
+        atomic_json(self.root / 'coco.json', self.fixture.coco)
+        empty = self.invoke('unknown', ['7'], mask=[], code=2)
+        self.assertEqual((empty['status'], empty['records']), ('incomplete', 6))
+        self.assertEqual(empty['frames'][0]['grid']['known_pixels'], 0)
+        self.assertEqual(empty['frames'][0]['reason'], 'No common evaluable classes')
+        self.assertFalse(empty['per_building'])
+        self.assertTrue(all(r['f1'] is None and r['undefined_reason'] for r in empty['classes']))
+
+    def test_conflict_and_resource_gap_keep_controls(self):
+        self.fixture.config['segmenters'][s1.DINO]['confidence'] = .4
+        (self.root / 'gla/clip.pt').rename(self.root / 'unavailable')
+        result = self.invoke('blocked', ['2'], code=2)
+        self.assertEqual((result['counts']['unavailable'], result['records']), (1, 4))
+        reasons = result['frames'][0]['reason']
+        self.assertIn('confidence', reasons[s1.DINO])
+        self.assertIn('clip.pt', reasons[s1.GLA])
+        self.assertEqual({r['segmenter'] for r in result['classes']},
+                         {'lposs_stock', 'sam3', s1.REFINED, s1.YOLOE_REFINED})
+
+
+    def test_resume_checks_mask_and_shared_source(self):
+        initial = self.invoke('baseline', ['2'])
+        self.fixture.calls.clear()
+        cached = self.invoke('cached', ['2'], resume='baseline')
+        self.assertFalse(self.fixture.calls)
+        self.assertEqual(cached['counts']['reused'], 1)
+        self.assertEqual(cached['classes'], initial['classes'])
+        self.assertTrue(all(r['elapsed_seconds'] is None for r in cached['methods']))
+        mask = np.load(self.mask[-1])
+        mask[1, 4] = False
+        np.save(self.mask[-1], mask)
+        changed = self.invoke('mask-change', ['2'], resume='cached')
+        before, after = initial['frames'][0], changed['frames'][0]
+        self.assertFalse(after['reused'])
+        self.assertEqual(after['grid']['known_pixels'], 21)
+        self.assertNotEqual(before['input_cache_key'], after['input_cache_key'])
+        for name in s1.BATCH_METHODS:
+            self.assertEqual(before['methods'][name]['cache_key'],
+                             after['methods'][name]['cache_key'])
+
+        def integrated(path):
+            return '0' * 64 if Path(path).name == 'robustness_run.py' else sha256(path)
+
+        with patch.object(routes, 'sha256', integrated):
+            new = self.invoke('code-change', ['2'], resume='mask-change')
+        self.assertFalse(new['frames'][0]['reused'])
+        events = (self.root / 'code-change/events.jsonl').read_text()
+        self.assertIn('source_sha256 changed', events)
+
+
+    def test_bad_mask_is_local_and_manifest_conflict_blocks_dino(self):
+        path = self.root / 'other.npy'
+        np.save(path, np.ones((7, 4), bool))
+        masks = self.mask + ['--valid-mask', '7', str(path)]
+        dino = self.fixture.config['segmenters'][s1.DINO]
+        dino['current_manifest'] = str(self.root / 'coco.json')
+        result = self.invoke('bad-input', mask=masks, code=1)
+        bad, other = result['frames']
+        self.assertIn('boolean validity mask', bad['reason'])
+        self.assertEqual(bad['records'], 0)
+        self.assertEqual(other['grid']['known_pixels'], 22)
+        self.assertEqual(other['records'], 5)
+        self.assertIn('current_manifest', other['reason'][s1.DINO])
+        self.assertEqual({h for _, _, h in self.fixture.calls}, {hash_array(self.fixture.rgb)})
+
+    def assert_rejected_method(self, result, key, name):
+        self.assertEqual(result['status'], 'incomplete')
+        self.assertFalse(result['comparison_complete'])
+        frame, = [f for f in result['frames'] if f['image_id'] == key]
+        self.assertEqual((frame['status'], frame['exit_code'], frame['records']), ('failed', 1, 5))
+        self.assertFalse(frame['reused'])
+        self.assertEqual(frame['methods'][name]['status'], 'failed')
+        self.assertEqual({r['segmenter'] for r in result['classes'] if r['image_id'] == key},
+                         set(s1.BATCH_METHODS) - {name})
+        self.assertEqual({m for m, r in frame['methods'].items() if r['status'] == 'completed'},
+                         set(s1.BATCH_METHODS) - {name})
+        return frame['methods'][name]['reason']
+
+    @staticmethod
+    def gla_sam_pair(result):
+        pair, = [r for r in result['paired_differences'] if r['class_id'] == 42
+                 and r['left'] == s1.GLA and r['right'] == 'sam3']
+        return pair
+
+    def test_published_counts_are_bound_before_next_worker(self):
+        self.fixture.bind_training_image(building_id='separate', view_id='new', sha256='e' * 64)
+        folder = self.root / 'first/frames/000001'
+
+        def change_unit(kind, rgb):
+            if kind == 'sam3':
+                unit = self.units(folder)[s1.GLA]
+                path = folder / 'units' / (unit['unit_id'] + '.json')
+                data = path.read_bytes()
+                self.assertEqual(data.count(b'"tp": 1,'), 1)
+                path.write_bytes(data.replace(b'"tp": 1,', b'"tp": 0,', 1))
+
+        bad = self.invoke('first', ['2'], code=1, fault=change_unit)
+        reason = self.assert_rejected_method(bad, 2, s1.GLA)
+        self.assertIn('unit', reason.lower())
+        self.assertEqual(self.gla_sam_pair(bad)['frame_count'], 0)
+        self.assertFalse(any(r['segmenter'] == s1.GLA for r in bad['per_building']))
+        unit = self.units(folder)[s1.GLA]
+        relative = 'units/' + unit['unit_id'] + '.json'
+        inventory = read_json(folder / 'run.json')['artifact_sha256']
+        self.assertEqual(inventory[relative], sha256(folder / relative))
+        self.assertEqual(next(r for r in unit['metrics'] if r['class_id'] == 42)['tp'], 0)
+        original, = [r for r in read_json(folder / 'metrics.json')['classes']
+                     if r['segmenter'] == s1.GLA and r['class_id'] == 42]
+        self.assertEqual(original['tp'], 1)
+
+        self.fixture.calls.clear()
+        repaired = self.invoke('retry', ['2'], resume='first')
+        self.assertTrue(self.fixture.calls)
+        self.assertEqual((repaired['counts']['reused'], repaired['records']), (0, 6))
+        self.assertEqual(repaired['frames'][0]['methods'][s1.GLA]['cache_key'], unit['cache_key'])
+        for field in ('classes', 'per_building'):
+            row, = [r for r in repaired[field] if r['class_id'] == 42 and r['segmenter'] == s1.GLA]
+            self.assertEqual((row['tp'], row['fp'], row['fn'], row['f1'], row['iou']),
+                             (1, 1, 1, .5, 1 / 3))
+        pair = self.gla_sam_pair(repaired)
+        self.assertEqual((pair['delta_f1'], pair['delta_iou']), (-.5, -1 / 3))
+
+    def test_late_archive_damage_on_fresh_and_reused_frames(self):
+        def damage(folder, action):
+            def inject(kind, rgb):
+                if kind == s1.DINO and rgb[1, 4, 0] == 255:
+                    action(Path(self.units(folder)[s1.GLA]['cache_artifact']))
+
+            return inject
+
+        def check(result):
+            reason = self.assert_rejected_method(result, 7, s1.GLA)
+            self.assertIn('.npz', reason)
+            self.assertEqual(result['records'], 11)
+            self.assertEqual(result['frames'][1]['records'], 6)
+            method, = [m for m in result['methods'] if m['segmenter'] == s1.GLA]
+            self.assertEqual((method['completed'], method['failure_fraction']), (1, .5))
+            gla, = [r for r in result['per_class'] if r['segmenter'] == s1.GLA
+                    and r['class_id'] == 42]
+            self.assertEqual((gla['frame_count'], gla['building_count']), (1, 1))
+            matches = [p['frame_count'] for p in result['paired_differences']
+                       if p['class_id'] == 42 and s1.GLA in (p['left'], p['right'])]
+            self.assertEqual(matches, [1] * 5)
+            pair = self.gla_sam_pair(result)
+            self.assertEqual((pair['frame_count'], pair['right_only'], pair['delta_f1']),
+                             (1, 1, -.5))
+            self.assertEqual({r['building_id'] for r in result['paired_by_building']
+                              if s1.GLA in (r['left'], r['right'])}, {'a'})
+
+        folder = self.root / 'batch/frames/000001'
+        truncate = damage(folder, lambda path: path.write_bytes(b'truncated'))
+        check(self.invoke('batch', code=1, fault=truncate))
+        repaired = self.invoke('repaired', resume='batch')
+        self.assertEqual([r['reused'] for r in repaired['frames']], [False, True])
+        folder = Path(repaired['frames'][0]['run_path']).parent
+        before = sha256(folder / 'run.json')
+        # Only frame 2 needs prediction. Frame 7 now points outside the new run.
+        mask = np.load(self.mask[-1])
+        mask[2, 4] = False
+        np.save(self.mask[-1], mask)
+        remove = damage(folder, Path.unlink)
+        result = self.invoke('external', resume='repaired', code=1, fault=remove)
+        check(result)
+        methods = result['frames'][0]['methods']
+        self.assertIsNone(methods[s1.GLA]['elapsed_seconds'])
+        self.assertEqual(sum(m.get('reused', False) for m in methods.values()), 5)
+        self.assertEqual(Path(result['frames'][0]['run_path']).parent, folder)
+        self.assertEqual(sha256(folder / 'run.json'), before)
+        self.assertFalse(Path(self.units(folder)[s1.GLA]['cache_artifact']).exists())
+
+    def test_fresh_dino_audit_must_match_training_origin(self):
+        self.fixture.bind_training_image()
+        predict = self.fixture.predict
+
+        def conflict(*args):
+            reply = predict(*args)
+            audit = reply['metadata']['checkpoint_origin_audit']
+            self.assertTrue(audit['known_checkpoint_train_holdout_overlap'])
+            audit['checkpoint_train_holdout_identity_disjointness_verified'] = True
+            return reply
+
+        with patch.object(self.fixture, 'predict', conflict):
+            result = self.invoke('contradiction', ['2'], code=1)
+        reason = self.assert_rejected_method(result, 2, s1.DINO)
+        self.assertIn('DINO', reason)
+        self.assertIn('audit', reason)
+        folder = Path(result['frames'][0]['run_path']).parent
+        self.assertNotIn(s1.DINO, self.units(folder))
+        self.assertFalse(any(s1.DINO in (p['left'], p['right'])
+                             for p in result['paired_by_building']))
 
 
 if __name__ == "__main__":
