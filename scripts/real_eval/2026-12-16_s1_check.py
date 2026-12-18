@@ -623,35 +623,53 @@ WORKER_OPTIONS = {
 }
 
 
-def _selected_frame(selection, cache, run):
-    split, requested = selection['split'], selection['image_id']
+def _selected_id(data, split, requested):
     if split not in ('train', 'val') or not requested:
         raise ValueError('Select one TRAIN or VAL image ID')
-    data = PreparedData(selection['dataset'], splits=(split,))
-    run['dataset_provenance'] = data.metadata
     matches = [key for key in data.image_ids(split) if str(key) == requested]
     if len(matches) != 1:
         raise ValueError(f'Expected exactly one image ID {requested!r} in {split}')
-    image_id, = matches
-    image = data.images[image_id]
-    mapping = data.metadata['category_to_channel']
-    categories = report._ontology(data.categories, mapping)
+    return matches[0]
+
+
+def _validity_mask(filename, shape):
+    path = Path(filename).expanduser().resolve(strict=True)
+    identity = dict(path=str(path), sha256=sha256(path))
+    mask = np.load(path, allow_pickle=False)
+    if (not isinstance(mask, np.ndarray) or mask.dtype != bool or mask.shape != shape
+            or sha256(path) != identity['sha256']):
+        raise ValueError('Expected a stable boolean validity mask on the native RGB grid')
+    return mask, identity
+
+
+def _frame_arrays(data, image_id, filename, run):
     rgb, packed, opaque = data.load_image(image_id)
     worker.validate_rgb(rgb)
-    report._grid(packed, opaque, len(categories))
+    report._grid(packed, opaque, len(data.categories))
     if packed.shape != rgb.shape[:2]:
         raise ValueError('Expected labels and opacity on the original RGB grid')
     support = opaque.copy()
-    if selection['valid_mask'] is not None:
-        path = Path(selection['valid_mask']).expanduser().resolve(strict=True)
-        run['validity_mask'] = dict(path=str(path), sha256=sha256(path))
-        mask = np.load(path, allow_pickle=False)
-        if (not isinstance(mask, np.ndarray) or mask.dtype != bool or mask.shape != support.shape
-                or sha256(path) != run['validity_mask']['sha256']):
-            raise ValueError('Expected a stable boolean validity mask on the native RGB grid')
+    if filename is not None:
+        mask, identity = _validity_mask(filename, support.shape)
+        if run.get('validity_mask', identity) != identity:
+            raise ValueError('Validity mask changed since batch selection')
+        run['validity_mask'] = identity
         support &= mask
-    known = support & (packed != 0)
-    frame = dict(rgb=rgb, opaque=opaque, packed=packed, support=support, valid=known)
+    return dict(rgb=rgb, opaque=opaque, packed=packed, support=support,
+                valid=support & (packed != 0))
+
+
+def _selected_frame(selection, cache, run, data=None):
+    split = selection['split']
+    if data is None:
+        data = PreparedData(selection['dataset'], splits=(split,))
+    run['dataset_provenance'] = data.metadata
+    image_id = _selected_id(data, split, selection['image_id'])
+    image = data.images[image_id]
+    mapping = data.metadata['category_to_channel']
+    categories = report._ontology(data.categories, mapping)
+    frame = _frame_arrays(data, image_id, selection['valid_mask'], run)
+    known = frame['valid']
     hashes = {key: hash_array(value) for key, value in frame.items()}
     ontology = digest([categories, mapping])
     spec = dict(stage='s1_frame', arrays=hashes, ontology_sha256=ontology,
@@ -1093,17 +1111,11 @@ def _paired_differences(metrics, method=REFINED):
     return pairs
 
 
-def compare_frame(out, cache, run, event, variants, vocabulary_key):
-    config = run['config']
-    frame = _selected_frame(config['selection'], cache, run)
+def _frame_checks(config, categories, dataset, variants, vocabulary_key):
     policy = config['selection'].get('refine_lposs')
     yoloe_policy = config['selection'].get('refine_yoloe')
-    checks = _compare_preflight(config, run['categories'], run['dataset_provenance'],
-                                variants, vocabulary_key)
+    checks = _compare_preflight(config, categories, dataset, variants, vocabulary_key)
     if policy or yoloe_policy:
-        run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
-                           invalid_known_pixels=int(((frame['packed'] != 0)
-                                                     & ~frame['support']).sum()))
         sam = dict(checks['sam3'], spatial_protocol=dict(protocol='whole RGB, positive boxes'),
                    decision_rule='max in class boxes, score > 0 and >= confidence')
     if policy:
@@ -1116,6 +1128,19 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key):
         checks[YOLOE_REFINED] = dict(sam, plan='S1.9', policy=yoloe_policy, detector=detector)
         if detector['status'] != 'resources_checked':
             checks[YOLOE_REFINED].update(status='unavailable', reason=detector['reason'])
+    return checks
+
+
+def compare_frame(out, cache, run, event, variants, vocabulary_key, *, data=None, checks=None):
+    config = run['config']
+    frame = _selected_frame(config['selection'], cache, run, data)
+    if checks is None:
+        checks = _frame_checks(config, run['categories'], run['dataset_provenance'],
+                               variants, vocabulary_key)
+    if REFINED in checks or YOLOE_REFINED in checks:
+        run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
+                           invalid_known_pixels=int(((frame['packed'] != 0)
+                                                     & ~frame['support']).sum()))
     with remote.SemanticPool(log_dir=out / 'logs') as pool:
         return _compare_methods(out, cache, run, event, pool, frame, checks)
 
