@@ -6,6 +6,7 @@ selection metadata stay in the parent process. No training or downloads occur.
 from __future__ import annotations
 
 import copy
+from functools import partial
 import hashlib
 import importlib
 import json
@@ -1261,6 +1262,43 @@ def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
     return saved
 
 
+_BATCH_WEIGHTS = (.125, .125, .25, .5)
+_BATCH_KIND = "real_robustness_pairs"
+
+
+def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpoint_path,
+                layer_weights, layer_head, resume_from=None):
+    """Run the two reviewed local owners with one fixed nine-map specification."""
+    from facade_change.methods.dinov2 import COMPARISON_BLOCKS
+
+    if (not isinstance(pair_ids, (list, tuple)) or not pair_ids
+            or any(not isinstance(p, str) or not p.strip() for p in pair_ids)
+            or len(set(pair_ids)) != len(pair_ids)):
+        raise ValueError("Expected distinct nonempty pair IDs")
+    weighted = _weighted_spec(layer_weights)
+    if (weighted["weights"] != list(_BATCH_WEIGHTS) or layer_head != "diagnostic"
+            or tuple(COMPARISON_BLOCKS) != _MEAN_BLOCKS):
+        raise ValueError("CD-007 requires weights 0.125 0.125 0.25 0.5 and the diagnostic head")
+    paths = [Path(p).expanduser().resolve()
+             for p in (out_path, prepared, selection, source_root, checkpoint_path)]
+    out, root, selection, source, checkpoint = paths
+    previous = Path(resume_from).expanduser().resolve() if resume_from is not None else None
+    if root.is_file():
+        if root.name != "manifest.json":
+            raise ValueError("Expected prepared directory or manifest.json")
+        root = root.parent
+    manifest = read_json(root / "manifest.json")
+    for path in (root, source, previous, Path(manifest["source_run"]).resolve(),
+                 Path(manifest["snapshot"]).resolve()):
+        if path is not None and (path == out or path in out.parents or out in path.parents):
+            raise ValueError("Keep batch outputs separate from inputs and previous runs")
+    config = dict(task="CD-007", mode="local", device="cpu", prepared=str(root),
+                  selection=str(selection), pair_ids=list(pair_ids), source_root=str(source),
+                  checkpoint_path=str(checkpoint), indices=list(_MEAN_BLOCKS), parity_atol=1e-6,
+                  mean=_mean_spec(), weighted=weighted, head=_head_spec(), include_mean=True)
+    return _cpu_run(out, config, _BATCH_KIND, partial(_run_pairs, previous=previous))
+
+
 def _batch_inputs(config, fp):
     """Authenticate the whole request before starting even the first baseline."""
     from .robustness_common import load_prepared, load_selection
@@ -1485,3 +1523,208 @@ def _check_combinations(rows, maps, config):
                     or row["support_sha256"] != item["support_sha256"]
                     or row["scores_sha256"] != item["scores_sha256"]):
                 raise ValueError(f"Wrong {key} support or scores")
+
+
+def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
+    """Use the same validation on newly produced and previously completed children."""
+    from facade_change.history_features import Fingerprints
+    from .robustness_prepare import reviewed_pair
+
+    cfg = store.record["config"]
+    pair_id = case["pair_id"]
+    fp = Fingerprints()
+    meta, inputs = reviewed_pair(cfg["prepared"], cfg["selection"], pair_id, fp)
+    if (any(meta[k] != case[k] for k in meta) or payload_sha256(inputs) != case["input_sha256"]
+            or any(frozen_inputs[p] != h for p, h in fp.files.items())):
+        raise ValueError("Pair changed after batch preflight")
+    inputs["evaluable"] = inputs["support"] & (inputs["labels"] != 255)
+    origin = Path(case["origin"])
+    base = origin / "children" / f"{origin.name}-{pair_id}-rgb"
+    layers = base.with_name(f"{origin.name}-{pair_id}-layers")
+    for role, path in (("pair", base), ("layers", layers)):
+        if path.resolve() != path:
+            raise ValueError("Unexpected child directory alias")
+        case["stage"] = role
+        returned = None
+        try:
+            if not reuse:
+                if role == "pair":
+                    returned = score_pair(base, prepared=cfg["prepared"],
+                                          selection=cfg["selection"], pair_id=pair_id)
+                else:
+                    fp.verify()
+                    returned = compare_layers(
+                        layers, pair_run=base, pair_id=pair_id, source_root=cfg["source_root"],
+                        checkpoint_path=cfg["checkpoint_path"],
+                        layer_weights=cfg["weighted"]["weights"],
+                        layer_head="diagnostic")
+                if not isinstance(returned, dict):
+                    raise ValueError("Child did not return a summary")
+        finally:
+            case["children"][role] = _child_link(path, case)
+
+        expected = dict(device="cpu", pair_id=pair_id)
+        if role == "pair":
+            expected.update(task="CD-002", methods=["rgb_diff", "ssim"], passport=None,
+                            fixture_run=None, prepared=cfg["prepared"], selection=cfg["selection"])
+        else:
+            expected.update(task="CD-006", baseline_run=str(base), methods=["dinov2"],
+                            conditions=["original"], **{k: cfg[k] for k in (
+                                "source_root", "checkpoint_path", "indices", "parity_atol",
+                                "mean", "weighted", "head", "include_mean")})
+            fp.add(cfg["checkpoint_path"], model["checkpoint"]["sha256"])
+        run, contract, summary = _child_snapshot(path, role, expected, store, fp.files, returned)
+        rows = summary["per_pair"]
+        if role == "pair":
+            baseline = summary
+            if (summary["pair"] != meta or contract["pair"] != meta or contract["operating_points"]
+                    or summary["input_sha256"] != case["input_sha256"]
+                    or contract["input_sha256"] != case["input_sha256"]
+                    or [r["method"] for r in rows] != expected["methods"]
+                    or any(r["route"] != "local" for r in rows)):
+                raise ValueError("Wrong baseline identity or methods")
+            for f in ("run.json", "summary.json", "experiment_contract.json"):
+                fp.add(base / f, case["children"]["pair"]["sha256"][f])
+            for row in rows:
+                fp.add(safe_path(base, row["artifact_path"]), row["artifact_sha256"])
+                key = row["method"]
+                uid = digest(["local", pair_id, key])[:32]
+                case["maps"][key] = _batch_map(base, row, run, inputs, key, uid, case)
+        else:
+            _check_batch_layers(case, summary, contract, model, baseline, meta, inputs, cfg)
+            keys = [*cfg["indices"], cfg["mean"]["variant"], cfg["weighted"]["weight_spec_sha256"],
+                    cfg["head"]["head_spec_sha256"]]
+            if ([r["variant"] for r in rows] != _batch_names(cfg)[2:]
+                    or summary["baseline_run"] != str(base)):
+                raise ValueError("Unexpected layer variants or baseline path")
+            for row, key in zip(rows, keys):
+                if (row["extraction_id"] != case["extraction"]["extraction_id"]
+                        or row["run_id"] != run["run_id"] or row["cohort"] != "local"
+                        or any(row[k] != meta[k] for k in ("sequence_id", "frame", "building_id",
+                                                          "target", "source_unit_id"))
+                        or row["substitute"] is not False or row["method"] != "dinov2"
+                        or row["mode"] != "previous" or row["condition"] != "original"):
+                    raise ValueError("Mismatched layer identity")
+                name = row["variant"]
+                uid = digest([pair_id, "original", key])[:32]
+                case["maps"][name] = _batch_map(layers, row, run, inputs, name, uid, case)
+            _check_combinations(rows, case["maps"], cfg)
+        if run["status"] != "completed" or any(m["status"] != "completed"
+                                               for m in case["maps"].values()):
+            raise ValueError(summary.get("reason") or f"Incomplete {role} results")
+    case.update(status="completed", stage="finished")
+
+
+def _batch_names(cfg):
+    return ["rgb_diff", "ssim", *[f"block_{i}" for i in cfg["indices"]],
+            cfg["mean"]["variant"], cfg["weighted"]["variant"], cfg["head"]["variant"]]
+
+
+def _batch_work(pairs):
+    fresh = [p for p in pairs if not p["reused"]]
+    extractions = [p["extraction"] for p in fresh if p.get("extraction")]
+    seconds = {}
+    for case in fresh:
+        for name, row in case["maps"].items():
+            for key in ("elapsed_seconds", "aggregation_seconds", "head_seconds"):
+                if key in row:
+                    seconds[name] = seconds.get(name, 0.) + row[key]
+    return dict(requested=len(pairs), completed=sum(p["status"] == "completed" for p in pairs),
+                reused=len(pairs) - len(fresh), extractions=len(extractions),
+                backbone_passes=sum(e["backbone_passes"] for e in extractions),
+                extraction_seconds=sum(e["elapsed_seconds"] for e in extractions),
+                separate_map_seconds=seconds)
+
+
+def _resume_pairs(previous, store, fp, contract, index):
+    """Verify the full reuse set before scoring any retries. Leave the source untouched."""
+    run_sha = fp.add(previous / "run.json")
+    run = read_json(previous / "run.json")
+    if (run["kind"] != _BATCH_KIND or run["run_id"] != previous.name
+            or run["status"] not in ("completed", "completed_with_failures", "interrupted")
+            or any(run[k] != store.record[k] for k in
+                   ("config", "config_sha256", "environment", "code_sha256"))):
+        raise ValueError("Incompatible batch run, request, code or environment")
+    for name in ("request.json", "summary.json", "experiment_contract.json"):
+        fp.add(previous / name, run["artifact_sha256"][name])
+    saved = read_json(previous / "summary.json")
+    if (read_json(previous / "request.json") != run["config"]
+            or read_json(previous / "experiment_contract.json") != contract
+            or saved["run_id"] != run["run_id"] or saved["status"] != run["status"]
+            or saved["mode"] != "local" or saved.get("substitute") is not False
+            or saved["variants"] != index["variants"]
+            or [r["pair_id"] for r in saved["pairs"]] != run["config"]["pair_ids"]):
+        raise ValueError("Changed batch inputs, model or index")
+    index["resume_from"] = dict(path=str(previous), run_sha256=run_sha)
+    for case, old in zip(index["pairs"], saved["pairs"]):
+        if old["status"] != "completed":
+            continue
+        if not old["reused"] and Path(old["origin"]) != previous:
+            raise ValueError("Mismatched child origin")
+        case.update(origin=old["origin"], reused=old["reused"])
+        _batch_chain(store, case, contract["model"], contract["inputs"], reuse=True)
+        if case != old:
+            raise ValueError("Stored pair differs from verified child results")
+        for child in case["children"].values():
+            root = Path(child["path"])
+            for name, expected in child["sha256"].items():
+                fp.add(root / name, expected)
+            for name, expected in read_json(root / "run.json")["artifact_sha256"].items():
+                fp.add(safe_path(root, name), expected)
+        case["reused"] = True
+        store.event("pair_reused", pair_id=case["pair_id"], origin=case["origin"])
+
+
+def _run_pairs(store, fp, contract, _x1, *, previous):
+    from facade_change.methods.base import file_provenance
+    from facade_change.methods.dinov2 import _source_provenance
+    from .robustness_report import batch_comparisons
+
+    config = store.record["config"]
+    requests = _batch_inputs(config, fp)
+    if not (Path(config["source_root"]) / "hubconf.py").is_file():
+        raise FileNotFoundError("Missing DINOv2 hubconf.py")
+    model = dict(sources=_source_provenance(config["source_root"]),
+                 checkpoint=file_provenance(config["checkpoint_path"]))
+    fp.add(config["checkpoint_path"], model["checkpoint"]["sha256"])
+    store.record["environment"].update(_torch_cpu_environment())
+    contract = dict(contract, model=model, pairs=requests, inputs=fp.files.copy())
+    store.contract(contract)
+    pairs = [dict(req, origin=str(store.out), status="pending", stage="pending",
+                  reason=None, children={}, maps={}, reused=False) for req in requests]
+    names = _batch_names(config)
+    index = dict(mode="local", substitute=False, scope="reviewed_val_previous",
+                 threshold_reason="no_authorised_frozen_threshold", variants=names, pairs=pairs,
+                 stable_quantiles="linear interpolation at (n - 1) * q", run_id=store.out.name)
+    if previous is not None:
+        _resume_pairs(previous, store, fp, contract, index)
+    try:
+        for case in pairs:
+            if case["reused"]:
+                continue
+            try:
+                _batch_chain(store, case, model, contract["inputs"])
+            except KeyboardInterrupt:
+                case.update(status="interrupted", reason="KeyboardInterrupt")
+                raise
+            except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+                # A changed shared input is fatal, even if detected inside one child.
+                fp.verify()
+                if _source_provenance(config["source_root"]) != model["sources"]:
+                    raise ValueError("DINOv2 source changed during the batch") from exc
+                case.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
+            store.event("pair_finished", pair_id=case["pair_id"], status=case["status"],
+                        reason=case["reason"])
+        if _source_provenance(config["source_root"]) != model["sources"]:
+            raise ValueError("DINOv2 source changed during the batch")
+    except KeyboardInterrupt:
+        index.update(status="interrupted", work=_batch_work(pairs),
+                     matched=batch_comparisons(pairs, names))
+        atomic_json(store.out / "summary.json", index)
+        files = ("summary.json", "request.json", "experiment_contract.json")
+        store.record["artifact_sha256"] = {name: sha256(store.out / name) for name in files}
+        raise
+    index.update(work=_batch_work(pairs), matched=batch_comparisons(pairs, names))
+    if index["work"]["completed"] != len(pairs):
+        index["reason"] = "incomplete_pairs"
+    return index
