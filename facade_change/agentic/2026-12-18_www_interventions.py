@@ -32,7 +32,11 @@ def stage(out, kind, config, progress=None):
         journal.close()
 
 
-def separate(out, *roots):
+def separate(out, files, *roots):
+    # A standalone spec or identity map may live next to runs/. Protect the
+    # actual immutable input trees, not every ancestor of a linked file.
+    protected = {"run.json", "manifest.json", "corpus.json", "index.json"}
+    roots = {*roots, *(Path(p).parent for p in files if Path(p).name in protected)}
     require(not any(out.is_relative_to(Path(p).resolve()) for p in roots),
             "use_a_fresh_output_outside_source_runs")
 
@@ -42,7 +46,7 @@ def prepare(spec, out):
     private = read_json(spec)
     audit = plan.bound(private["diagnosis"], Fingerprints())
     pool = plan.bound(private["pool"], Fingerprints())
-    separate(out, Path(pool["corpus_path"]).parent, *(Path(p).parent for p in audit["input_sha256"]),
+    separate(out, audit["input_sha256"], Path(pool["corpus_path"]).parent,
              *(Path(private[k]["path"]).parent for k in ("parent", "diagnosis", "review", "answers", "pool")))
     with stage(out, PLAN, {"phase": "preparation", "spec": link}) as (journal, summary):
         manifest = plan.build(link, journal.out, create=True)
@@ -129,7 +133,7 @@ def run_cell(root, cell, journal, factory, fp):
 def execute(link, out, progress=None, *, fixture=None):
     fp = Fingerprints()
     root, manifest = load_plan(link, fp)
-    separate(out, root, *(Path(p).parent for p in manifest["input_sha256"]))
+    separate(out, manifest["input_sha256"], root)
     require(manifest["synthetic_fixture"] == (fixture is not None), "synthetic_execution_only_via_fixture")
     with stage(out, EXECUTION, {"plan": link}, progress) as (journal, summary):
         errors, calls = [], 0
@@ -340,7 +344,7 @@ def readback(path, out):
     execution = Path(link["path"]).parent
     record, missing = checked_record(link, EXECUTION, fp, partial=True)
     root, manifest = load_plan(record["config"]["plan"], fp)
-    separate(out, root, execution, *(Path(p).parent for p in manifest["input_sha256"]))
+    separate(out, manifest["input_sha256"], root, execution)
     with stage(out, "www_intervention_readback", {"execution": link}) as (_, summary):
         cases = diag.by_question(manifest["cases"], "case")
         rows = [read_cell(root, execution, cell, cases[cell["question_id"]], manifest, fp, missing)

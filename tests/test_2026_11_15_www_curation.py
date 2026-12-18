@@ -2454,11 +2454,20 @@ class InterventionTests(unittest.TestCase):
             self.assertEqual([[p["first"], p["second"]] for p in report["pairs"]], manifest["pairs"])
 
     def test_projected_bytes_search_and_private_boundary(self):
-        link = self.prepare()
+        # As in the home command, the spec and runs/ share a parent directory.
+        source = self.fixture.fixture(self.root / "source")
+        path = self.root / "reviewed.json"
+        shutil.copyfile(source, path)
+        shutil.copyfile(source.with_suffix(".approval.json"), path.with_suffix(".approval.json"))
+        self.workflow.prepare(path, self.root / "plan")
+        link = self.plan.reference(self.root / "plan/run.json")
         before = {p: sha256(p) for p in (self.root / "source").rglob("*") if p.is_file()}
         manifest = read_json(self.root / "plan/plan.private.json")
         cells = {(c["question_id"], c["condition"]): c for c in manifest["cells"]}
         self.workflow.execute(link, self.root / "exec", fixture=self.fixture.ScriptedPool)
+        self.cli(self.root / "runs/report", "--readback", self.root / "exec/run.json")
+        self.cli(self.root / "source/inference/not-allowed", "--spec", path, status=2)
+        self.assertFalse((self.root / "source/inference/not-allowed").exists())
         for case in manifest["cases"]:
             qid = case["question_id"]
             local, mirror = case["local_target"], case["archive_target"]
