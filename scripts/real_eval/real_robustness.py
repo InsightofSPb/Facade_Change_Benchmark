@@ -61,6 +61,9 @@ def main(argv=None):
                         metavar=('W2', 'W5', 'W8', 'W11'),
                         help='Один набор неотрицательных весов с суммой 1 (допуск 1e-12). '
                              'Добавляет обычное среднее и взвешенную сумму')
+    layers.add_argument('--layer-head', choices=('diagnostic',), action='append',
+                        help='Добавить обычное среднее и точечную голову с фиксированными '
+                             'параметрами без обучения')
     layers.add_argument('--out', required=True, help='Новый отдельный каталог')
     args = parser.parse_args(argv)
     repo = Path(__file__).resolve().parents[2]
@@ -88,13 +91,16 @@ def main(argv=None):
                          'с --pair-run')
         if args.layer_weights and len(args.layer_weights) != 1:
             parser.error('--layer-weights можно указать только один раз')
+        if args.layer_head and len(args.layer_head) != 1:
+            parser.error('--layer-head можно указать только один раз')
         from scripts.real_eval.robustness_run import LayerWeightError, compare_layers
         try:
             result = compare_layers(
                 args.out, controls_run=args.controls_run, pair_run=args.pair_run,
                 pair_id=args.pair_id, source_root=args.source_root,
                 checkpoint_path=args.checkpoint_path, include_mean=args.include_mean,
-                layer_weights=args.layer_weights[0] if args.layer_weights else None)
+                layer_weights=args.layer_weights[0] if args.layer_weights else None,
+                layer_head=args.layer_head[0] if args.layer_head else None)
         except LayerWeightError as exc:
             parser.error(str(exc))
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
