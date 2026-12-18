@@ -341,9 +341,10 @@ def structured_case(question, condition, label, result, member, physical_buildin
     return row
 
 
-def checked_cohort(questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints):
+def checked_cohort(questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints,
+                   *, replay=False):
     """Check a frozen plan against the terminal run and the original reviewed export."""
-    if not runner.valid_conditions(contract):
+    if not runner.valid_conditions(contract, replay=replay):
         raise ValueError("Unknown/duplicate conditions in the saved execution contract")
     if record.get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
         raise ValueError("Score only a terminal immutable inference run")
@@ -357,7 +358,7 @@ def checked_cohort(questions_path, answers_path, public, labels, plan_doc, recor
                   if identity_source else runner.archive.identity.Identities())
     _reference_corpus(labels, plan_doc.get("archive_corpus_sha256"), identity_source)
     if runner.policy.D in contract:
-        runner.policy.verify_policy(contract, public["questions"])
+        runner.policy.verify_policy(contract, public["questions"], replay=replay)
         runner.policy.check_review(labels, plan_doc["archive_corpus_sha256"])
     members = {}
     for row in plan_doc["cases"]:

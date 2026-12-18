@@ -9,15 +9,28 @@ from ..history_features import digest
 from ..io import read_json, sha256
 
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
-VERSION = "2026-12-17-v2"
+VERSION = "2026-12-18-v3"
+PREVIOUS_VERSION = "2026-12-17-v2"
 LEGACY_VERSION = "2026-12-17-v1"
-# Read-only replay of the reviewed e96704b implementation. New plans always use VERSION.
+# Read-only replay of reviewed implementations. D v2 ran in both B+/D and D/E.
 _LEGACY_SHA256 = {
     "2026-12-17_www_policy.py": "48478d6c4e17dea62ac015b1e6984479d35611d893958a8af10986fe4aad7013",
     "2026-11-15_www_runner.py": "052b6967b33270c0a2dc47b9f371d957411a437f1aff0e3468e8e6f46caa80e9",
 }
+_V2_POLICY_SHA256 = "3a20e5e89ad80ef517d65a41635a8c7c5a7e177825ac4d4da167cb7e4d1e5587"
+_V2_RUNNER_SHA256 = "703801d9ca26df18e90b3a9113b694767adab53f06824c6e5067c15f97b81cca"
+V2_PAIRED_RUNNER_SHA256 = "502cf614abe88ad129b3d6e59ebae812a310e523d4e36e3ac1a9ca55d7661e90"
 D = "policy_d"
 MODES = (controls.PLUS, D)
+
+# D and E ignore the same bounded mention in archival QA. Never skip intervening clauses.
+PHOTO = re.compile(r"\b(?:фото\w*|снимок|снимк\w*|изображени\w*|кадр\w*|photos?|photographs?|images?|pictures?)\b")
+PHOTO_EXCLUSION = re.compile(
+    r"\b(?:(?:не\s+используй(?:те)?|без(?:\s+использования)?)"
+    r"(?:\s+(?:архивн|стар)(?:ые|ых|ую|ое|ый|ой|ого))?|"
+    r"(?:(?:do\s+not|don['’]t)\s+use|without(?:\s+using)?)(?:\s+(?:the|any))?"
+    r"(?:\s+(?:archival|old))?)\s+" + PHOTO.pattern
+)
 
 # Public questions have no scope field. Recognize explicit restrictions in
 # the wording, never the private question_scope or a date inferred from prose.
@@ -44,15 +57,17 @@ _REQUEST = re.compile(
 )
 
 
-def local_scope(text, version):
-    """An explicit archive request can follow a description of the supplied photos."""
+def local_scope(text, version, *, task="archival_qa"):
+    """Decide whether the public wording rules out searching the archive."""
     text = " ".join(text.casefold().split())
+    if version == VERSION and task == "archival_qa":
+        text = PHOTO_EXCLUSION.sub(" ", text)
     negations = ("не ", "not ", "не только ", "not only ")
-    current = version == VERSION
-    if current and any(not text[:m.start()].endswith(negations)
-                       for m in _PROHIBITION.finditer(text)):
+    explicit_scope = version in (VERSION, PREVIOUS_VERSION)
+    if explicit_scope and any(not text[:m.start()].endswith(negations)
+                              for m in _PROHIBITION.finditer(text)):
         return True
-    requested = current and _REQUEST.search(text)
+    requested = explicit_scope and _REQUEST.search(text)
     for match in _LOCAL.finditer(text):
         if text[:match.start()].endswith(negations):
             continue
@@ -83,13 +98,19 @@ def choice(mode, question, prepared, protocol, *, version=None):
         return {"initiator": "code", "intent": "search", "action": "search",
                 "reason": "fixed_plus", "budget_blocked": not limit}
     version = version or VERSION
-    inputs = {"task": question["task"], "local_only": local_scope(question["question"], version),
+    inputs = {"task": question["task"],
+              "local_only": local_scope(question["question"], version, task=question["task"]),
               "compared": prepared["compared_observations"],
               "common_pixels": prepared["common_pixels"], "record_limit": limit}
     action, reason = decide(**inputs)
     return {"version": version, "initiator": "code", "inputs": inputs, "action": action,
             "intent": "search" if action == "skip" else action, "reason": reason,
             "budget_blocked": action == "skip"}
+
+
+def public_terms():
+    return {"local": _LOCAL.pattern, "prohibition": _PROHIBITION.pattern,
+            "request": _REQUEST.pattern, "photo_exclusion": PHOTO_EXCLUSION.pattern}
 
 
 def freeze(contract, questions, preparations):
@@ -99,21 +120,36 @@ def freeze(contract, questions, preparations):
     queries = [controls.query_policy(q, protocol["max_query_chars"]) for q in questions]
     decisions = {q["question_id"]: digest(choice(D, q, prep, protocol))
                  for q, prep in zip(questions, preparations)}
-    contract[D] = {"version": VERSION, "policy_sha256": digest(queries), "decisions": decisions}
+    contract[D] = {"version": VERSION, "public_terms": public_terms(),
+                   "policy_sha256": digest(queries), "decisions": decisions}
 
 
-def verify_policy(contract, questions):
+def matches(contract, *, replay=False):
+    """Allow pinned historical implementations only when reading saved results."""
+    rule = contract[D]
+    hashes = contract.get("implementation_sha256", {})
+    keys = {"version", "policy_sha256", "decisions"}
+    if hashes.get(Path(controls.__file__).name) != sha256(controls.__file__):
+        return False
+    runner = Path(__file__).with_name("2026-11-15_www_runner.py")
+    if rule.get("version") == VERSION:
+        return (set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms()
+                and hashes.get(Path(__file__).name) == sha256(__file__)
+                and hashes.get(runner.name) == sha256(runner))
+    if not replay or set(rule) != keys:
+        return False
+    if rule["version"] == LEGACY_VERSION:
+        return all(hashes.get(k) == v for k, v in _LEGACY_SHA256.items())
+    return (rule["version"] == PREVIOUS_VERSION and hashes.get(Path(__file__).name) == _V2_POLICY_SHA256
+            and hashes.get(runner.name) in (_V2_RUNNER_SHA256, V2_PAIRED_RUNNER_SHA256))
+
+
+def verify_policy(contract, questions, *, replay=False):
     policy = contract[D]
-    expected = {Path(controls.__file__).name: sha256(controls.__file__)}
-    if policy["version"] == LEGACY_VERSION:
-        expected.update(_LEGACY_SHA256)
-    else:
-        expected[Path(__file__).name] = sha256(__file__)
-    if any(contract["implementation_sha256"].get(k) != v for k, v in expected.items()):
+    if not matches(contract, replay=replay):
         raise ValueError("Different B+/D implementation")
     queries = [controls.query_policy(q, contract["protocol"]["max_query_chars"]) for q in questions]
-    if (policy["version"] not in (VERSION, LEGACY_VERSION)
-            or digest(queries) != policy["policy_sha256"]
+    if (digest(queries) != policy["policy_sha256"]
             or set(policy["decisions"]) != {q["question_id"] for q in questions}):
         raise ValueError("Different B+/D policy or cohort")
 

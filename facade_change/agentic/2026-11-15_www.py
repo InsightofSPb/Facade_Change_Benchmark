@@ -118,7 +118,7 @@ def parser():
                        help="Freeze B/B+/Oracle only on reviewed known-source questions")
     modes.add_argument("--policy-d", action="store_true",
                        help="Freeze the B+/D comparison without selecting an Oracle source")
-    modes.add_argument("--policy-e", action="store_true", help="Freeze D v2 and the E evidence checks")
+    modes.add_argument("--policy-e", action="store_true", help="Freeze the D/E evidence comparison")
     plan.add_argument("--condition-major", action="store_true")
     score = commands.add_parser("score", help="Offline primary metrics, qa localization, known-support and blind review")
     score.add_argument("--questions", required=True)

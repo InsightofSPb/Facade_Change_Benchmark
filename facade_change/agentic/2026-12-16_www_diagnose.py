@@ -216,7 +216,7 @@ def saved_inference(root, fingerprints, issues):
 
     contract = read(root / "contract.json", public=False)
     require(record.get("config", contract) == contract, "run_contract_mismatch")
-    require(runner.valid_conditions(contract), "invalid_conditions")
+    require(runner.valid_conditions(contract, replay=True), "invalid_conditions")
     for name in ("config.json", "request.json"):
         if (root / name).is_file():
             require(read(root / name, public=False) == contract, "run_config_mismatch")
@@ -259,7 +259,7 @@ def saved_inference(root, fingerprints, issues):
     if not questions:
         raise Missing("no_questions")
     if D in contract:
-        runner.policy.verify_policy(contract, questions.values())
+        runner.policy.verify_policy(contract, questions.values(), replay=True)
     if "diagnostic" in contract:
         source = Path(controls.__file__)
         if contract["implementation_sha256"].get(source.name) != sha256(source):
@@ -454,7 +454,7 @@ def checked_plan(run, plan_path, launch):
     answers = linked_path(sources, plan["answers_sha256"], "answers")
     public, labels = evaluation.evaluation.approved_cohort(questions, answers, run.fingerprints)
     members, cohort, identities = evaluation.checked_cohort(
-        questions, answers, public, labels, plan, run.record, contract, run.fingerprints)
+        questions, answers, public, labels, plan, run.record, contract, run.fingerprints, replay=True)
     require(cohort == run.questions, "different_public_questions")
     if "diagnostic" in contract:
         selected = controls.selection(public["questions"], labels, archive)
@@ -1137,7 +1137,7 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
         case["verified_delivery"] = UNKNOWN
 
 
-def template_trace(case, exposure, calls, requests, evidence, prepared, rounds):
+def template_trace(case, exposure, calls, requests, evidence, prepared, rounds, nodes):
     """Replay only public decisions and measured calls. Missing delivery is not a negative."""
     key = fields(case, "question_id", "condition", "reused")
     mode = case["condition"]
@@ -1149,7 +1149,7 @@ def template_trace(case, exposure, calls, requests, evidence, prepared, rounds):
     steps = []
 
     def step(node, inputs, action, result, ids, reason, indices=(), *, complete=True):
-        steps.append({**key, "node": node, "predicate": runner.template.NODES[node],
+        steps.append({**key, "node": node, "predicate": nodes[node],
                       "input_ids": inputs, "action": action, "result": result, "evidence_ids": ids,
                       "reason": reason, "call_indices": list(indices), "complete": complete})
 
@@ -1372,7 +1372,7 @@ def trace_case(run, q, mode, label, available):
         case["archive_title_presentation"] = archive_stage("photo_title")
         policy_trace(run, case, q, exposure, rounds, calls, saved)
     if E in run.contract:
-        template_trace(case, exposure, calls, requests, evidence, run.prepared[qid], rounds)
+        template_trace(case, exposure, calls, requests, evidence, run.prepared[qid], rounds, run.contract[E]["nodes"])
         case["required_steps"] = [s["node"] for s in case["steps"]]
         case["completed_steps"] = [s["node"] for s in case["steps"] if s["complete"]]
     return case, calls, rounds, hits, evidence

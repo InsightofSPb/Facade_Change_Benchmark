@@ -120,17 +120,16 @@ def comparison(contract):
     return "diagnostic" in contract or policy.D in contract
 
 
-def valid_conditions(contract):
+def valid_conditions(contract, *, replay=False):
     modes = contract["conditions"]
-    if template.E in contract and not template.matches(contract, implementation_hashes()):
+    if template.E in contract and not template.matches(contract, implementation_hashes(), replay=replay):
         return False
     if policy.D in contract:
         rule = contract[policy.D]
         expected = template.MODES if template.E in contract else policy.MODES
         return ("diagnostic" not in contract and tuple(modes) == expected
                 and bool(contract["archive_index_sha256"]) and isinstance(rule, dict)
-                and set(rule) == {"version", "policy_sha256", "decisions"}
-                and rule["version"] in (policy.VERSION, policy.LEGACY_VERSION)
+                and policy.matches(contract, replay=replay)
                 and isinstance(rule["decisions"], dict)
                 and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
                         for v in (rule["policy_sha256"], *rule["decisions"].values())))
