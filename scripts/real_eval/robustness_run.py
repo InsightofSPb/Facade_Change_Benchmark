@@ -695,14 +695,19 @@ def _cpu_run(out_path, config, kind, operation):
         summary = operation(store, fp, contract, x1)
         store.records()  # Authenticate saved NPZs before declaring success.
         fp.verify()
+        # A batch owns no top-level units. Publish only the children whose
+        # accepted hashes still match, never a new recursive snapshot of them.
+        artifacts = _finish_pairs(store, summary) if kind == _BATCH_KIND else {}
         incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=_peak_rss_bytes())
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
         atomic_json(out / "summary.json", summary)
-        artifacts = {str(p.relative_to(out)): sha256(p) for p in sorted(out.rglob("*"))
-                     if p.is_file() and p.name not in ("run.json", "events.jsonl", ".run.lock")}
+        files = out.iterdir() if kind == _BATCH_KIND else out.rglob("*")
+        excluded = ("run.json", "events.jsonl", ".run.lock")
+        artifacts.update({str(p.relative_to(out)): sha256(p) for p in sorted(files)
+                          if p.is_file() and p.name not in excluded})
         store.finish(status, cost=cost, artifact_sha256=artifacts, reason=summary.get("reason"))
         return summary
     except BaseException as exc:
@@ -1655,6 +1660,61 @@ def _batch_work(pairs):
                 separate_map_seconds=seconds)
 
 
+def _verified_child_artifacts(child):
+    """The accepted run digest binds its artifact list, including every marker and map."""
+    from facade_change.history_features import Fingerprints
+
+    root = Path(child["path"])
+    if root.resolve() != root:
+        raise ValueError(f"Unexpected child directory alias: {root}")
+    # Parse the very bytes bound by the accepted link. The child cannot
+    # replace both a map and the expected digest in its run record.
+    record = root / "run.json"
+    payload = record.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != child["sha256"]["run.json"]:
+        raise ValueError(f"Hash mismatch: {record}")
+    artifacts = json.loads(payload)["artifact_sha256"]
+    files = Fingerprints()
+    for name, expected in child["sha256"].items():
+        if name != "run.json":
+            files.add(safe_path(root, name), expected)
+    for name, expected in artifacts.items():
+        files.add(safe_path(root, name), expected)
+    return artifacts
+
+
+def _finish_pairs(store, index):
+    """Recheck fresh and reused children before computing the final matched population."""
+    from .robustness_report import batch_comparisons
+
+    artifacts = {}
+    for case in index["pairs"]:
+        for role, child in case["children"].items():
+            if child["status"] not in ("completed", "completed_with_failures"):
+                continue
+            root = Path(child["path"])
+            try:
+                verified = _verified_child_artifacts(child)
+            except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                if case["status"] == "completed":
+                    case.update(status="failed", stage=f"verify_{role}", reason=reason)
+                for row in case["maps"].values():
+                    if "artifact_path" in row and root in Path(row["artifact_path"]).parents:
+                        row.update(status="unavailable", reason=reason, average_precision=None,
+                                   stable_scores=None)
+                store.event("child_invalidated", pair_id=case["pair_id"], role=role, reason=reason)
+                continue
+            if not case["reused"]:
+                relative = root.relative_to(store.out)
+                artifacts.update({str(relative / k): v for k, v in verified.items()})
+    pairs = index["pairs"]
+    index.update(work=_batch_work(pairs), matched=batch_comparisons(pairs, index["variants"]))
+    if index.get("status") != "interrupted" and index["work"]["completed"] != len(pairs):
+        index["reason"] = "incomplete_pairs"
+    return artifacts
+
+
 def _resume_pairs(previous, store, fp, contract, index):
     """Verify the full reuse set before scoring any retries. Leave the source untouched."""
     run_sha = fp.add(previous / "run.json")
@@ -1685,11 +1745,7 @@ def _resume_pairs(previous, store, fp, contract, index):
         if case != old:
             raise ValueError("Stored pair differs from verified child results")
         for child in case["children"].values():
-            root = Path(child["path"])
-            for name, expected in child["sha256"].items():
-                fp.add(root / name, expected)
-            for name, expected in read_json(root / "run.json")["artifact_sha256"].items():
-                fp.add(safe_path(root, name), expected)
+            _verified_child_artifacts(child)
         case["reused"] = True
         store.event("pair_reused", pair_id=case["pair_id"], origin=case["origin"])
 
@@ -1697,7 +1753,6 @@ def _resume_pairs(previous, store, fp, contract, index):
 def _run_pairs(store, fp, contract, _x1, *, previous):
     from facade_change.methods.base import file_provenance
     from facade_change.methods.dinov2 import _source_provenance
-    from .robustness_report import batch_comparisons
 
     config = store.record["config"]
     requests = _batch_inputs(config, fp)
@@ -1737,13 +1792,10 @@ def _run_pairs(store, fp, contract, _x1, *, previous):
         if _source_provenance(config["source_root"]) != model["sources"]:
             raise ValueError("DINOv2 source changed during the batch")
     except KeyboardInterrupt:
-        index.update(status="interrupted", work=_batch_work(pairs),
-                     matched=batch_comparisons(pairs, names))
+        index["status"] = "interrupted"
+        _finish_pairs(store, index)
         atomic_json(store.out / "summary.json", index)
         files = ("summary.json", "request.json", "experiment_contract.json")
         store.record["artifact_sha256"] = {name: sha256(store.out / name) for name in files}
         raise
-    index.update(work=_batch_work(pairs), matched=batch_comparisons(pairs, names))
-    if index["work"]["completed"] != len(pairs):
-        index["reason"] = "incomplete_pairs"
     return index

@@ -1575,6 +1575,104 @@ class BatchPairTests(unittest.TestCase):
                 self.assertEqual(second["status"], "failed")
                 self.assertTrue(second["reason"])
 
+    def _damage_after_first_chain(self, out, role, target, *, previous=None):
+        original = runner.score_pair
+        first, second = self.options["pair_ids"]
+        origin = previous or out
+        damaged = []
+
+        def damage(path, **kwargs):
+            if kwargs["pair_id"] == second:
+                child, = (origin / "children").glob(f"*-{first}-{role}")
+                rows = read_json(child / "summary.json")["per_pair"]
+                if target in ("missing", "modified"):
+                    row = next(r for r in rows if r["variant"] == "block_8")
+                    file = child / row["artifact_path"]
+                    self.assertEqual(sha256(file), row["artifact_sha256"])
+                elif target == "unit":
+                    file = child / "units" / (rows[0]["unit_id"] + ".json")
+                else:
+                    file = child / target
+                self.assertTrue(file.is_file())
+                damaged.append(file)
+                if target == "missing":
+                    file.rename(file.with_suffix(".saved"))
+                else:
+                    with file.open("ab") as stream:
+                        stream.write(b" ")
+            return original(path, **kwargs)
+
+        extra = ("--resume-from", str(previous)) if previous else ()
+        with patch.object(runner, "score_pair", side_effect=damage) as rgb, \
+                patch.object(self.model, "forward_features",
+                             wraps=self.model.forward_features) as calls, \
+                self.assertRaises(SystemExit) as caught:
+            self._cli(out, *extra)
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(rgb.call_count, 1 if previous else 2)
+        self.assertEqual(calls.call_count, 2 * rgb.call_count)
+        file, = damaged
+        result = read_json(out / "summary.json")
+        run = read_json(out / "run.json")
+        self.assertEqual(run["status"], "completed_with_failures")
+        self.assertEqual(result["status"], run["status"])
+        failed, good = result["pairs"]
+        self.assertEqual((failed["status"], good["status"]), ("failed", "completed"))
+        self.assertIn(str(file), failed["reason"])
+        self.assertIn("FileNotFoundError" if target == "missing" else "Hash mismatch",
+                      failed["reason"])
+        self.assertEqual(result["work"]["completed"], 1)
+        self.assertEqual(result["matched"]["pair_count"], 1)
+        self.assertEqual(result["matched"]["building_count"], 1)
+        self.assertEqual(result["matched"]["ap_pair_count"], 0)
+        self.assertEqual(len(good["maps"]), 9)
+        if not previous:
+            self.assertNotIn(str(file.relative_to(out)), run["artifact_sha256"])
+        return failed, good
+
+    def test_late_map_loss_and_mutation_preserve_the_other_pair(self):
+        for change in ("missing", "modified"):
+            with self.subTest(change=change):
+                out = self.root / change
+                failed, good = self._damage_after_first_chain(out, "layers", change)
+                self.assertEqual(failed["maps"]["block_8"]["status"], "unavailable")
+                before = tree_hashes(out)
+                with patch.object(self.model, "forward_features",
+                                  wraps=self.model.forward_features) as calls:
+                    result = runner.score_pairs(self.root / f"retry-{change}", resume_from=out,
+                                                **self.options)
+                self.assertEqual(tree_hashes(out), before)
+                self.assertEqual(calls.call_count, 2)
+                self.assertEqual(result["work"]["extractions"], 1)
+                self.assertEqual(result["work"]["reused"], 1)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["pairs"][1]["maps"], good["maps"])
+                self.assertEqual(result["matched"]["pair_count"], 2)
+
+    def test_late_child_records_and_markers_are_rechecked(self):
+        for target in ("run.json", "request.json", "summary.json", "experiment_contract.json",
+                       "events.jsonl", "unit"):
+            with self.subTest(target=target):
+                self._damage_after_first_chain(self.root / target, "rgb", target)
+
+    def test_reused_child_changed_during_retry_is_pair_local(self):
+        original = runner.score_pair
+
+        def fail_second(path, **kwargs):
+            if kwargs["pair_id"] == self.options["pair_ids"][1]:
+                raise RuntimeError("mocked failure on second pair")
+            return original(path, **kwargs)
+
+        with patch.object(runner, "score_pair", fail_second):
+            partial = runner.score_pairs(self.out, **self.options)
+        self.assertIn("mocked failure on second pair", partial["pairs"][1]["reason"])
+        retry = self.root / "retry"
+        _, good = self._damage_after_first_chain(retry, "layers", "modified", previous=self.out)
+        result = runner.score_pairs(self.root / "next", resume_from=retry, **self.options)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["work"]["backbone_passes"], 2)
+        self.assertEqual(result["pairs"][1]["maps"], good["maps"])
+
     def test_ignored_support_gap_withholds_every_aggregate(self):
         from facade_change.methods.dinov2 import DINOv2Scorer
 
