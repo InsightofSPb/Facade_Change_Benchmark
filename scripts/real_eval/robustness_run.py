@@ -898,8 +898,56 @@ def _weighted_spec(weights):
                 variant=f"weighted_2_5_8_11_{fingerprint[:16]}")
 
 
+def _head_parameter_sha256(parameters):
+    """Hash the 13 little-endian float32 values in sorted parameter name order."""
+    return hashlib.sha256(b"".join(np.asarray(parameters[k], dtype="<f4").tobytes()
+                                   for k in sorted(parameters))).hexdigest()
+
+
+def _head_spec():
+    parameters = {
+        "hidden.weight": [[-1., 0., 0., 1.], [0., 1., 1., 0.]],
+        "hidden.bias": [0., -.5],
+        "output.weight": [[2., -1.]],
+        "output.bias": [-.75],
+    }
+    spec = dict(input_blocks=list(_MEAN_BLOCKS), aggregation="pointwise_head",
+                selection="diagnostic", purpose="fixed_diagnostic", dtype="float32",
+                architecture_version="conv1x1_4_2_relu_1_sigmoid_v1", parameters=parameters,
+                parameter_sha256=_head_parameter_sha256(parameters))
+    fingerprint = digest(spec)
+    return dict(spec, head_spec_sha256=fingerprint,
+                variant=f"head_2_5_8_11_{fingerprint[:16]}")
+
+
+def _diagnostic_head():
+    """A trainable score-map head. Only the fixed diagnostic state is used here."""
+    import torch
+
+    class PointwiseHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hidden = torch.nn.Conv2d(4, 2, 1, device="cpu", dtype=torch.float32)
+            self.output = torch.nn.Conv2d(2, 1, 1, device="cpu", dtype=torch.float32)
+
+        def logits(self, x):
+            return self.output(torch.relu(self.hidden(x)))
+
+        def forward(self, x):
+            return torch.sigmoid(self.logits(x))
+
+    # Replace every random initializer without advancing the caller's CPU RNG.
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        head = PointwiseHead()
+        parameters = _head_spec()["parameters"]
+        for name, p in head.named_parameters():
+            p.copy_(p.new_tensor(parameters[name]).view_as(p))
+    return head.eval()
+
+
 def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
-                   source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None):
+                   source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None,
+                   layer_head=None):
     """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
@@ -916,12 +964,16 @@ def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
                   baseline_run=str(root), pair_id=pair_id, substitute=synthetic, device="cpu",
                   indices=list(COMPARISON_BLOCKS), parity_atol=1e-6, methods=["dinov2"],
                   conditions=["shift_0", "shift_1", "shadow"] if synthetic else ["original"])
-    if include_mean or layer_weights is not None:
+    if layer_head is not None and layer_head != "diagnostic":
+        raise ValueError("--layer-head requires diagnostic")
+    if include_mean or layer_weights is not None or layer_head is not None:
         config.update(task="CD-004", include_mean=True,
                       mean=dict(variant="mean_2_5_8_11", input_blocks=list(_MEAN_BLOCKS),
                                 weights=[0.25] * 4, accumulator_dtype="float64"))
     if layer_weights is not None:
         config.update(task="CD-005", weighted=_weighted_spec(layer_weights))
+    if layer_head is not None:
+        config.update(task="CD-006", head=_head_spec())
     if synthetic:
         config.update(seed=42, fpr_target=.05, substitute_version="rgb_patch_mean_tanh_v1")
     else:
@@ -998,15 +1050,18 @@ def _run_layers(store, fp, contract, _x1):
                        visibility=visibility,
                        baseline_run=config["baseline_run"], baselines=baselines,
                        layers=specs, per_pair=[], extractions=[], parity=[])
+        head = _diagnostic_head() if "head" in config else None
         frozen = {}
         for meta, inputs in cases:
+            # A fatal error only affects aggregates without a recorded outcome for this case.
+            pending = [name for name in ("mean", "weighted", "head") if name in config]
             try:
-                _score_layers(store, scorer, meta, inputs, frozen, summary)
+                _score_layers(store, scorer, meta, inputs, frozen, summary,
+                              pending=pending, head=head)
             except (ValueError, RuntimeError) as exc:
-                for name in ("mean", "weighted"):
-                    if name in config:
-                        store.event(f"{name}_unavailable", pair_id=meta["pair_id"],
-                                    condition=meta["condition"], reason=str(exc))
+                for name in pending:
+                    store.event(f"{name}_unavailable", pair_id=meta["pair_id"],
+                                condition=meta["condition"], reason=str(exc))
                 raise
         if not config["substitute"]:
             if _source_provenance(config["source_root"]) != scorer.metadata["sources"]:
@@ -1019,7 +1074,7 @@ def _run_layers(store, fp, contract, _x1):
         scorer.close()
 
 
-def _score_layers(store, scorer, meta, inputs, frozen, summary):
+def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head=None):
     from .robustness_prepare import array_sha256
     from .robustness_report import final_layer_parity
 
@@ -1064,19 +1119,21 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary):
         saved = _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
         sources.append((saved, maps[index]))
 
-    for name in ("mean", "weighted"):
-        if name not in config:
-            continue
+    for name in pending.copy():
         spec = config[name]
-        row = unit_row(spec.get("weight_spec_sha256", spec["variant"]), spec)
+        key = spec.get("head_spec_sha256") or spec.get("weight_spec_sha256", spec["variant"])
+        row = unit_row(key, spec)
         row["input_unit_ids"] = [unit["unit_id"] for unit, _ in sources]
-        if name == "weighted":
+        if name in ("weighted", "head"):
             row["input_artifact_sha256"] = [unit["artifact_sha256"] for unit, _ in sources]
             row["input_scores_sha256"] = [array_sha256(a) for _, a in sources]
             row["torch_cpu_capability"] = store.record["environment"]["torch_cpu_capability"]
         started = time.perf_counter()
         try:
-            scores = _mean_scores(sources, row, support)
+            if name == "head":
+                scores = _head_scores(sources, row, support, head)
+            else:
+                scores = _mean_scores(sources, row, support)
         except ValueError as exc:
             if meta["cohort"] == "calibration":
                 # As for each block, evaluation cannot proceed without its frozen VAL point.
@@ -1088,27 +1145,23 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary):
             store.event(f"{name}_unavailable", pair_id=row["pair_id"],
                         condition=row["condition"], reason=row["reason"])
             summary["per_pair"].append(row)
-            continue
-        row.update(aggregation_seconds=time.perf_counter() - started,
-                   scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
-        output = _validated_output(dict(scores=scores), support, "dinov2")
-        _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+        else:
+            cost_field = "head_seconds" if name == "head" else "aggregation_seconds"
+            row[cost_field] = time.perf_counter() - started
+            row.update(scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
+            output = _validated_output(dict(scores=scores), support, "dinov2")
+            _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+        pending.remove(name)
 
 
-def _mean_scores(sources, row, support):
-    """Combine four native maps on G, checking coverage even for zero weights."""
+def _check_layer_inputs(sources, row, support):
+    """Require the same four native maps on all of G, independently of labels."""
     if tuple(unit.get("block_index") for unit, _ in sources) != _MEAN_BLOCKS:
-        raise ValueError("Missing or out-of-order mean inputs")
+        raise ValueError("Missing or out-of-order layer inputs")
     if not support.any():
-        raise ValueError("Empty geometric support for layer mean")
+        raise ValueError("Empty geometric support for layer aggregation")
     identity = ("run_id", "pair_id", "condition", "extraction_id", "input_sha256",
                 "padding", "patch_grid_hw")
-    weights = None
-    if "weight_spec_sha256" in row or row.get("aggregation") == "weighted_sum":
-        weights = row["weights"]
-        if any(row.get(k) != v for k, v in _weighted_spec(weights).items()):
-            raise ValueError("Weighted input specification changed")
-    total = np.zeros(support.shape, dtype=np.float64)
     for i, (unit, scores) in enumerate(sources):
         if (unit.get("variant") != f"block_{_MEAN_BLOCKS[i]}"
                 or any(unit.get(key) != row[key] for key in identity)):
@@ -1116,6 +1169,39 @@ def _mean_scores(sources, row, support):
         if not np.array_equal(np.isfinite(scores), support):
             raise ValueError(f"{unit['variant']}: incomplete or mismatched geometric support")
         validate_output(dict(scores=scores), support, "dinov2")
+
+
+def _head_scores(sources, row, support, head):
+    import torch
+
+    _check_layer_inputs(sources, row, support)
+    if any(row.get(k) != v for k, v in _head_spec().items()):
+        raise ValueError("Diagnostic head specification changed")
+    if _head_parameter_sha256(head.state_dict()) != row["parameter_sha256"]:
+        raise RuntimeError("Diagnostic head parameters changed")
+    # Zero the border only in the copy, preserving the source maps and their hashes.
+    stack = np.stack([scores for _, scores in sources])
+    stack[:, ~support] = 0
+    with torch.inference_mode():
+        prediction = head(torch.from_numpy(stack).unsqueeze(0))
+    if prediction.shape != (1, 1, *support.shape):
+        raise ValueError("Invalid diagnostic head output grid")
+    scores = prediction[0, 0].numpy()
+    scores[~support] = np.nan
+    validate_output(dict(scores=scores), support, "diagnostic head")
+    return scores
+
+
+def _mean_scores(sources, row, support):
+    """Combine four native maps on G, checking coverage even for zero weights."""
+    _check_layer_inputs(sources, row, support)
+    weights = None
+    if "weight_spec_sha256" in row or row.get("aggregation") == "weighted_sum":
+        weights = row["weights"]
+        if any(row.get(k) != v for k, v in _weighted_spec(weights).items()):
+            raise ValueError("Weighted input specification changed")
+    total = np.zeros(support.shape, dtype=np.float64)
+    for i, (_, scores) in enumerate(sources):
         if weights is None:
             total += scores
         else:

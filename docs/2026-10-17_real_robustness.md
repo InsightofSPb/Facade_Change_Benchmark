@@ -1,6 +1,7 @@
 # Реальные пары: просмотр и тест устойчивости к освещению
 
-Для взвешенной суммы см. [CD-005](#cd-005), для среднего четырёх карт
+Для точечной головы см. [CD-006](#cd-006), для взвешенной суммы
+см. [CD-005](#cd-005), для среднего четырёх карт
 см. [CD-004](#cd-004), для сравнения блоков
 DINOv2 см. [CD-003](#cd-003), для одной пары на CPU
 см. [CD-002](#cd-002), для матрицы и паспорта X1 —
@@ -377,8 +378,8 @@ python -s -B -m scripts.real_eval.real_robustness compare-layers \
 конфигурацию, хеши кода, входов и артефактов, а для локальной модели также
 дерево исходников и SHA-256 checkpoint.
 
-Для совместной домашней проверки CD-003, CD-004 и CD-005 используйте
-[один запуск на одной паре](#cd-005-home).
+Для совместной домашней проверки CD-003–CD-006 используйте
+[один запуск на одной паре](#cd-006-home).
 
 <a id="cd-004"></a>
 ## CD-004 · Среднее четырёх карт DINOv2
@@ -491,17 +492,111 @@ python -s -B -m scripts.real_eval.real_robustness compare-layers --controls-run 
 Взвешенные произведения и сумма вычисляются по порядку в `float64`,
 результат однократно приводится к `float32`. Вне G сохраняется NaN.
 
+<a id="cd-006"></a>
+## CD-006 · Точечная голова для четырёх карт изменения
+
+Флаг `--layer-head diagnostic` сохраняет четыре блока и их обычное среднее,
+затем добавляет карту `head_2_5_8_11_669114e4a9050e48`. Взвешенная сумма
+появляется только при явном `--layer-weights`. Повтор флага или неизвестный
+режим отклоняется до расчёта. Без флага головы действуют команды CD-003–CD-005.
+
+В каждой точке входом служат четыре непрерывные оценки блоков 2, 5, 8, 11.
+Две свёртки 1×1 со смещениями (4 → 2 → 1), ReLU после первой и одна сигмоида
+после второй используют 13 параметров `float32` на CPU. Метод `logits`
+возвращает вход сигмоиды. Модуль допускает вычисление градиентов. В этом
+опыте параметры заданы заранее и остаются неизменными. Пространственные
+соседи, история, разметка и дополнительные вызовы модели голове не нужны.
+
+В `run.json → config.head` и `experiment_contract.json` записаны матрицы,
+смещения, версия архитектуры, порядок блоков, точность и назначение
+`fixed_diagnostic`. Для `parameter_sha256` значения записываются в порядке
+сортировки имён параметров, внутри массива по строкам в little-endian float32.
+Хеш всей спецификации `head_spec_sha256` определяет вариант и ID карты.
+В записи карты есть `input_unit_ids`, `input_artifact_sha256`,
+`input_scores_sha256`, `support_sha256`, `scores_sha256`, `torch_cpu_capability`
+и отдельное время проверки и вычисления головы `head_seconds`. Общее время
+извлечения учитывайте один раз по `extraction_id`.
+
+### Офлайн-проверка C1.0 на CPU
+
+Из корня `dev_late_cd_006` в готовой среде выполните следующие команды.
+При повторе увеличьте номер во всех путях. Сохраняйте предыдущие каталоги.
+
+```bash
+python -s -B -m scripts.real_eval.real_robustness controls --synthetic \
+  --out runs/2026-12-18-cd-006-controls-001
+python -s -B -m scripts.real_eval.real_robustness compare-layers \
+  --controls-run runs/2026-12-18-cd-006-controls-001 \
+  --layer-weights 0.125 0.125 0.25 0.5 --layer-head diagnostic \
+  --out runs/2026-12-18-cd-006-head-001
+```
+
+Ожидается `completed` и `substitute=true` у второго запуска. Семь извлечений
+дают 14 проходов заменителя и 49 файлов в каждом из `maps/` и `units/`.
+Семь карт относятся к отдельному чистому H0 VAL, 42 строки в `per_pair.csv`
+и `summary.json → per_pair` относятся к H0/H1 TRAIN в условиях `shift_0`,
+`shift_1` и `shadow`. Без вектора весов получается 6 + 36 карт.
+
+Сначала сверяется блок 11 с эталоном. Обе маски конечных значений должны
+совпасть с непустой геометрической опорой G, максимальная ошибка ≤ `1e-6`.
+Для четырёх входов нужны общие RGB, пара, условие, извлечение, сетка и отступы.
+Даже на игнорируемом пикселе внутри G пропуск делает объединение недоступным
+(`unavailable`, итог `completed_with_failures`). Провал сверки блока 11 или
+неполная калибровка останавливает запуск с `failed`. Вне G голова получает
+нули в копии входов, на выходе вне G сохраняется NaN.
+
+Для независимой сверки восстановите каждую карту из четырёх сохранённых
+блоков в `float64` с абсолютным допуском `1e-6` на G. Для
+`z = 2 max(0, x11 − x2) − max(0, x5 + x8 − 0.5) − 0.75` ожидается
+`1 / (1 + exp(−z))`. Для метрик используйте сохранённые `float32`.
+В `thresholds.json` у головы свой минимальный допустимый порог на чистом
+синтетическом H0 VAL при FPR ≤ 5%. Одинаковые оценки могут оставить часть
+бюджета неиспользованной. Одно правило `score > threshold` применяется ко
+всем шести условиям. Поле `aggregation` описывает усреднение FPR по фасадам,
+`map_aggregation` равно `pointwise_head`. Сверяйте FP и FPR на стабильных
+пикселях, полноту на участке 2×2 и AP по группам равных оценок. При отсутствии
+положительных пикселей AP и полнота на малом изменении не определены.
+
+Для сравнения с точным родителем на том же CPU в Cloud используются соседние
+рабочие деревья `cd005` и `cd006`. С тем же каталогом входов должны совпасть
+побайтно 42 исходных NPZ и по содержимому первые шесть записей порогов.
+На других ядрах CPU возможны отличия в порогах около нуля.
+
+```bash
+(
+  set -e
+  cd ../cd005
+  test "$(git rev-parse HEAD)" = a55e9edae6a5b3fbdb4d711c5efccb82e52abb57
+  test -z "$(git status --porcelain)"
+  python -s -B -m scripts.real_eval.real_robustness compare-layers \
+    --controls-run ../cd006/runs/2026-12-18-cd-006-controls-001 \
+    --layer-weights 0.125 0.125 0.25 0.5 \
+    --out ../cd006/runs/2026-12-18-cd-006-parent-001
+)
+PYTHONPATH=tests python -s -B -m unittest -v \
+  tests.test_real_robustness_run.LayerRunTests \
+  tests.test_methods_dino_rscd.DinoLayerTests \
+  tests.test_real_gt_calibration.RealCalibrationPureTests.test_average_precision_uses_tie_blocks_and_ignores_input_order
+```
+
+Синтетическая матрица проверяет корректность вычислений. По ней нельзя
+судить о полезности параметров, объединении признаков или приросте качества
+на реальных фасадах. Для будущего обучения нужны отдельные здания TRAIN.
+Конфигурация и пороги выбираются на VAL. Совместимость с реальной моделью
+и качество на реальных данных ожидают отдельной проверки.
+
 <a id="cd-004-home"></a>
 <a id="cd-005-home"></a>
-### Одна домашняя проверка CD-003, CD-004 и CD-005 на VAL / PREVIOUS
+<a id="cd-006-home"></a>
+### Одна домашняя проверка CD-003–CD-006 на VAL / PREVIOUS
 
 **Ожидает отдельного разрешения.** В Cloud проверена только имитация
 локального маршрута на процедурной паре. Реальные веса и кадры, реальный
 X1, TEST и полная матрица Python 3.9 и 3.12 здесь не проверялись.
 Полную матрицу оставьте для интеграции. Для воспроизведения предыдущей
-версии сохранена [команда CD-004](https://github.com/InsightofSPb/Facade_Change_Benchmark/blob/863df678407fe3394ee21b2b22e8cd5d52bfdf94/docs/2026-10-17_real_robustness.md#cd-004-home).
+версии сохранена [команда CD-005](https://github.com/InsightofSPb/Facade_Change_Benchmark/blob/a55e9edae6a5b3fbdb4d711c5efccb82e52abb57/docs/2026-10-17_real_robustness.md#cd-005-home).
 
-Дома из корня `dev_late_cd_005` укажите в `pair_run` уже завершённый
+Дома из корня `dev_late_cd_006` укажите в `pair_run` уже завершённый
 [`score-pair`](#cd-002) с проверенной локальной парой из раздела 2.
 Сверьте разрешённые исходники и checkpoint с путями из `configs/methods.example.json`.
 При отсутствии файлов, несовпадении ID, выбора, манифеста или входов
@@ -515,7 +610,7 @@ float32 на шкале [0, 1] для округлений косинуса и �
 **При провале сверки остановитесь.** Смотрите `final_layer_parity`
 в `events.jsonl`. Сводные карты этой пары не вычисляются.
 
-Команда ниже проверяет обе сводные карты по сохранённым файлам без
+Команда ниже проверяет все три сводные карты по сохранённым файлам без
 повторного обращения к модели. Она записывает новый `*-readback.json`
 рядом с каталогом запуска.
 
@@ -524,10 +619,10 @@ float32 на шкале [0, 1] для округлений косинуса и �
 set -e
 read -r -p 'Проверенный pair_id из reviewed_selection.json: ' VAL_PAIR_ID
 pair_run=runs/2026-12-17-cd-003-home-rgb-001
-out=runs/2026-12-17-cd-005-home-weights-001
+out=runs/2026-12-18-cd-006-home-head-001
 python -s -B -m scripts.real_eval.real_robustness compare-layers \
   --pair-run "$pair_run" --pair-id "${VAL_PAIR_ID:?Нужен проверенный ID пары}" \
-  --include-mean --layer-weights 0.125 0.125 0.25 0.5 \
+  --layer-weights 0.125 0.125 0.25 0.5 --layer-head diagnostic \
   --source-root /home/sasha/Semantic_Change_Detection_Comparison/benchmark/sources/dinov2 \
   --checkpoint-path /home/sasha/Semantic_Change_Detection_Comparison/competitors_model_weights/dinov2_vits14_pretrain.pth \
   --out "$out"
@@ -549,7 +644,7 @@ counts = ("shared_pixels", "reference_pixels", "layer_pixels")
 assert all(p[k] == p["geometric_pixels"] for k in counts)
 extraction, = s["extractions"]
 assert extraction["backbone_passes"] == 2
-*blocks, mean, weighted = s["per_pair"]
+*blocks, mean, weighted, head = s["per_pair"]
 assert [b["block_index"] for b in blocks] == [2, 5, 8, 11]
 assert mean["variant"] == "mean_2_5_8_11" and mean["pair_id"] == p["pair_id"]
 assert mean["input_unit_ids"] == [b["unit_id"] for b in blocks]
@@ -558,6 +653,10 @@ assert weighted["input_artifact_sha256"] == [b["artifact_sha256"] for b in block
 assert weighted["weights"] == [0.125, 0.125, 0.25, 0.5]
 assert all(weighted[k] == v for k, v in contract["config"]["weighted"].items())
 assert weighted["extraction_id"] == extraction["extraction_id"]
+assert head["input_unit_ids"] == mean["input_unit_ids"]
+assert head["input_artifact_sha256"] == weighted["input_artifact_sha256"]
+assert all(head[k] == v for k, v in contract["config"]["head"].items())
+assert head["purpose"] == "fixed_diagnostic" and not (root / "thresholds.json").exists()
 maps = []
 for row in s["per_pair"]:
     keys = ("pair_id", "condition", "input_sha256", "extraction_id")
@@ -566,6 +665,7 @@ for row in s["per_pair"]:
     assert hashlib.sha256(path.read_bytes()).hexdigest() == row["artifact_sha256"]
     with np.load(path) as data:
         assert row["threshold"] is None and "prediction" not in data
+        assert not {"tp", "fp", "tn", "fn", "fpr", "operator"}.intersection(row)
         if not maps:
             g = data["support"]
         a = data["scores"]
@@ -578,6 +678,11 @@ error = float(np.max(np.abs(expected[g] - maps[4][g])))
 a, b, c, d = np.asarray(maps[:4], dtype=np.float64)
 reference = ((a + b + 2 * c + 4 * d) / 8).astype(np.float32)
 weighted_error = float(np.max(np.abs(reference[g] - maps[5][g])))
+z = 2 * np.maximum(0, d - a) - np.maximum(0, b + c - .5) - .75
+head_error = float(np.max(np.abs(1 / (1 + np.exp(-z[g])) - maps[6][g])))
+assert head["input_scores_sha256"] == [hashlib.sha256(x.tobytes()).hexdigest() for x in maps[:4]]
+assert hashlib.sha256(maps[6].tobytes()).hexdigest() == head["scores_sha256"]
+assert head["support_sha256"] == weighted["support_sha256"]
 assert hashlib.sha256(maps[5].tobytes()).hexdigest() == weighted["scores_sha256"]
 assert hashlib.sha256(g.tobytes()).hexdigest() == weighted["support_sha256"]
 report = dict(pair_id=p["pair_id"], run_id=s["run_id"],
@@ -585,17 +690,19 @@ report = dict(pair_id=p["pair_id"], run_id=s["run_id"],
               shared_pixels=p["shared_pixels"], geometric_pixels=int(g.sum()),
               parity_max_abs_error=p["max_abs_error"], mean_max_abs_error=error,
               weight_spec_sha256=weighted["weight_spec_sha256"],
-              weighted_max_abs_error=weighted_error)
+              weighted_max_abs_error=weighted_error, parameter_sha256=head["parameter_sha256"],
+              head_max_abs_error=head_error)
 print(json.dumps(report, indent=2))
 with root.with_name(root.name + "-readback.json").open("x") as stream:
     json.dump(report, stream, indent=2)
-assert error == weighted_error == 0.0
+assert error == weighted_error == 0.0 and head_error <= 1e-6
 PY
 )
 ```
 
-Ожидается нулевая ошибка восстановления обеих карт после приведения
-к `float32`. При любой ошибке, неполном покрытии или статусе, отличном от
+Для среднего и взвешенной суммы ожидается нулевая ошибка после приведения
+к `float32`, для головы допускается `1e-6`. При превышении допуска,
+неполном покрытии или статусе, отличном от
 `completed`, остановите интерпретацию. Для реальной пары допустимы
 непрерывные карты, покрытие и AP при наличии положительной разметки.
 Видимость неизвестна. Пороги с синтетики не переносятся, бинарные
