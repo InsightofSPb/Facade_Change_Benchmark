@@ -944,6 +944,20 @@ def _box_coverage(batch, native, shape):
     return coverage
 
 
+def _dino_audit(check, dataset):
+    """Derive checkpoint identity evidence from the files bound during preflight."""
+    files = check['preflight']['files']
+    training = files['config.json']
+    config = read_json(training['path'])
+    if sha256(training['path']) != training['sha256']:
+        raise ValueError('DINO training config changed since preflight')
+    scorer = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
+    audit = scorer._training_origin(config, dataset['paths']['manifest'])
+    if audit['current_manifest'] != files['current_manifest']:
+        raise ValueError('DINO audit manifest changed since preflight')
+    return audit
+
+
 def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
     """Only the opt-in operation can receive verified predicted boxes."""
     checked = check['preflight']
@@ -974,6 +988,11 @@ def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
         audit = metadata.get('checkpoint_origin_audit', {})
         if audit.get('current_manifest') != checked['files']['current_manifest']:
             raise ValueError('DINO audit current_manifest differs from the selected dataset')
+        if 'batch_id' in run:
+            expected = _dino_audit(check, run['dataset_provenance'])
+            if digest(audit) != digest(expected):
+                raise ValueError('DINO worker audit conflicts with the bound training origin '
+                                 'and selected manifest')
         origin = check['origin']
         for field in ('categories', 'category_to_channel', 'crop_size', 'crop_stride'):
             if metadata[field] != origin[field]:
@@ -1276,6 +1295,11 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
         if name == GLA:
             unit['spatial_protocol'] = dict(check['spatial_protocol'],
                                             geometry=meta['method_metadata']['geometry'])
+        # Bind the evaluation in memory, separately from the label-independent native key.
+        if 'batch_id' in run:
+            run['unit_bindings'][unit_id] = dict(segmenter=name, cache_key=key,
+                                                 detector_key=unit.get('yoloe_cache_key'),
+                                                 unit_digest=digest(unit))
         atomic_json(out / 'units' / (unit_id + '.json'), unit)
         run['units'].append(unit_id)
         run['records'] += 1
@@ -1481,7 +1505,7 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
                schema=batch['schema'], task='S1-005', mode='compare', seed=None,
                source_sha256=batch['source_sha256'], input_config=batch['input_config'],
                config_revision=digest(config), inference_performed=False, diagnostic_only=False,
-               reason=None, records=0)
+               reason=None, records=0, unit_bindings={})
     if mask:
         run['validity_mask'] = mask
 
@@ -1504,40 +1528,82 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
     return run
 
 
-def _unit_error(run, unit):
+def _artifact_errors(folder, run):
+    """Attribute damaged files using the original bindings, never the damaged JSON."""
+    owners = {'proposals': REFINED, 'yoloe_proposals': YOLOE_REFINED,
+              'yoloe_detections': YOLOE_REFINED}
+    for key, binding in run['unit_bindings'].items():
+        owners[key] = owners[binding['cache_key']] = binding['segmenter']
+        if binding['detector_key']:
+            owners[binding['detector_key']] = YOLOE_REFINED
+    for relative, expected in run['artifact_sha256'].items():
+        path = folder / relative
+        try:
+            if sha256(path) == expected:
+                continue
+            reason = f'Artifact SHA-256 mismatch: {path}'
+        except OSError as error:
+            reason = f'Cannot read artifact {path}: {error}'
+        yield owners.get(path.stem), reason
+
+
+def _published_unit(folder, run, key):
+    """Read the same verified evaluation on first aggregation and on resume."""
+    binding = run['unit_bindings'][key]
+    path = folder / 'units' / (key + '.json')
+    unit = read_json(path)
+    if (digest(unit) != binding['unit_digest'] or unit['unit_id'] != key
+            or unit['segmenter'] != binding['segmenter']
+            or unit['cache_key'] != binding['cache_key']):
+        raise ValueError(f'Published unit digest mismatch: {path}')
     archive = f"cache/objects/{unit['cache_key']}.npz"
     if run['artifact_sha256'].get(archive) != unit['artifact_sha256']:
-        return f'Native archive SHA-256 mismatch: {archive}'
+        raise ValueError(f'Native archive SHA-256 mismatch: {archive}')
     for row in unit['metrics']:
         if row['status'] != 'evaluated':
             continue
         if row['valid_pixels'] != run['grid']['known_pixels']:
-            return 'Changed evaluation support'
+            raise ValueError('Changed evaluation support')
         if (unit['segmenter'] in (REFINED, YOLOE_REFINED)
                 and row['fn_inside_boxes'] + row['fn_outside_boxes'] != row['fn']):
-            return 'Box FN counts do not sum to total FN'
-    return None
+            raise ValueError('Box FN counts do not sum to total FN')
+    return unit
 
 
-def _frame_result(folder, run, image, reused):
+def _frame_result(folder, run, image, reused, committed):
     """Only published units supply class counts, even after a partial attempt."""
     code = run['exit_code']
     status = {0: 'completed', 1: 'failed', 2: 'unavailable', 130: 'interrupted'}[code]
     building = _building(image)
     results, rows, errors = {}, [], {}
-    if 'metrics.json' in run['artifact_sha256']:
+    # A later worker may have changed an earlier frame, including an external link.
+    issues = dict(_artifact_errors(folder, run))
+    path = folder / 'run.json'
+    try:
+        if sha256(path) != committed:
+            issues[None] = f'Frame record SHA-256 mismatch: {path}'
+    except OSError as error:
+        issues[None] = f'Cannot read frame record {path}: {error}'
+    if None not in issues and 'metrics.json' in run['artifact_sha256']:
         summary = read_json(folder / 'metrics.json')
         results = {row['segmenter']: row for row in summary['methods']}
     for key in run.get('units', []):
         relative = f'units/{key}.json'
-        unit = read_json(folder / relative)
-        name = unit['segmenter']
+        name = run['unit_bindings'][key]['segmenter']
         diagnostic = _diagnostic_only(run, name)
         method = results.setdefault(name, dict(status='completed'))
-        issue = _unit_error(run, unit)
+        issue = issues.get(name, issues.get(None))
+        if not issue:
+            try:
+                unit = _published_unit(folder, run, key)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                issue = f'{type(error).__name__}: {error}'
         if issue:
             errors[name] = issue
-            method.update(status='failed', reason=issue)
+            results[name] = dict(status='failed', reason=issue)
+            if not reused:
+                for field in ('elapsed_seconds', 'peak_memory_bytes'):
+                    results[name][field] = method.get(field)
             continue
         method.update(unit=relative, cache_key=unit['cache_key'], diagnostic_only=diagnostic,
                       artifact_sha256=unit['artifact_sha256'], reused=reused)
@@ -1557,9 +1623,9 @@ def _frame_result(folder, run, image, reused):
     peaks = [r['peak_memory_bytes'] for r in results.values()
              if r.get('peak_memory_bytes') is not None]
     entry = dict(image_id=image['image_id'], building_id=building, status=status,
-                 reason=reason, exit_code=code, reused=reused,
+                 reason=reason, exit_code=code, reused=reused and not errors,
                  records=run['records'] - len(errors),
-                 run_path=str(folder / 'run.json'), run_sha256=sha256(folder / 'run.json'),
+                 run_path=str(path), run_sha256=committed,
                  rgb_sha256=run.get('rgb_sha256'), input_cache_key=run.get('input_cache_key'),
                  grid=run.get('grid'), validity_mask=run.get('validity_mask'),
                  elapsed_seconds=run['elapsed_seconds'],
@@ -1584,7 +1650,7 @@ def _method_summary(frames, requested, name):
                 unavailable=sum(r['status'] in ('blocked', 'unavailable') for r in results),
                 interrupted=sum(r['status'] == 'interrupted' for r in results),
                 not_attempted=requested - len(results),
-                reused=sum(f['reused'] for f in done),
+                reused=sum(r.get('reused', False) for r in results),
                 diagnostic_only=any(r.get('diagnostic_only') for r in results),
                 elapsed_seconds=sum(elapsed) if elapsed else None,
                 peak_memory_bytes=max(peaks, default=None))
@@ -1664,18 +1730,16 @@ def _verified_frame(entry, batch, config, data, mask, checks):
         return None
     if sha256(batch['input_config']['path']) != batch['input_config']['sha256']:
         raise ValueError('Input config changed during batch preflight')
-    for relative, expected in saved['artifact_sha256'].items():
-        artifact = folder / relative
-        if not artifact.is_file() or sha256(artifact) != expected:
-            raise ValueError(f'Parent artifact SHA-256 mismatch: {artifact}')
+    for _, issue in _artifact_errors(folder, saved):
+        raise ValueError(issue)
+    for unit_id in saved['units']:
+        _published_unit(folder, saved, unit_id)
     if digest(read_json(folder / 'preflight.json')['segmenters']) != batch['preflight_sha256']:
         raise ValueError(f'Inconsistent preflight for {key}')
     # Recheck dependencies outside the cache, including a training manifest
     # which might since have disappeared or become available.
-    training = checks[DINO]['preflight']['files']['config.json']['path']
-    scorer = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
-    audit = scorer._training_origin(read_json(training), data.metadata['paths']['manifest'])
-    if audit != saved['checkpoint_origin_audit']:
+    audit = _dino_audit(checks[DINO], data.metadata)
+    if digest(audit) != digest(saved['checkpoint_origin_audit']):
         return None
     arrays = _frame_arrays(data, key, config['selection']['valid_mask'], saved)
     rgb = arrays['rgb']
@@ -1703,7 +1767,7 @@ def compare_batch(out, run, event, variants, vocabulary_key):
         'io.py', 'segmentation/data.py', 'segmentation/metrics.py',
         'semantic_training.py', 'methods/2026-10-14_semantic_dino.py')}
     previous = _resume_frames(run, event)
-    frames, rows = [], []
+    pending = []
     interrupted = False
     try:
         for index, image in enumerate(run['images'], 1):
@@ -1730,17 +1794,28 @@ def compare_batch(out, run, event, variants, vocabulary_key):
                 child = _attempt_frame(folder, run, config, data, checks, masks.get(key),
                                        variants, vocabulary_key)
                 run['inference_performed'] |= child['inference_performed']
-            entry, metrics = _frame_result(folder, child, image, reused)
-            if integrity_error and child['exit_code'] != 130:
-                entry.update(status='failed', exit_code=1,
-                             reason=dict(integrity=integrity_error, retry=child['reason']))
-            frames.append(entry)
-            rows.extend(metrics)
-            event('frame_' + entry['status'], image_id=key, reason=entry['reason'],
-                  run_path=entry['run_path'], run_sha256=entry['run_sha256'])
+            committed = old['run_sha256'] if reused else sha256(folder / 'run.json')
+            pending.append((folder, child, image, reused, committed, integrity_error))
+            event('frame_linked', image_id=key, run_path=str(folder / 'run.json'),
+                  run_sha256=committed)
             if child['exit_code'] == 130:
                 interrupted = True
                 break
+    except KeyboardInterrupt:
+        interrupted = True
+
+    # Read scores only after every attempted worker has released its resources.
+    frames, rows = [], []
+    try:
+        for folder, child, image, reused, committed, integrity_error in pending:
+            entry, metrics = _frame_result(folder, child, image, reused, committed)
+            if integrity_error and child['exit_code'] != 130:
+                entry.update(status='failed', exit_code=1,
+                             reason=dict(integrity=integrity_error, retry=entry['reason']))
+            frames.append(entry)
+            rows.extend(metrics)
+            event('frame_' + entry['status'], image_id=image['image_id'], reason=entry['reason'],
+                  run_path=entry['run_path'], run_sha256=entry['run_sha256'])
     except KeyboardInterrupt:
         interrupted = True
     return _finish_batch(out, run, frames, rows, interrupted, started)
