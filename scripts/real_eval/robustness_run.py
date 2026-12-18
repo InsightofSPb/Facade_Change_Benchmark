@@ -1299,6 +1299,29 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
     return _cpu_run(out, config, _BATCH_KIND, partial(_run_pairs, previous=previous))
 
 
+def _check_batch_sequences(requests):
+    """Bind both ends of each selected PREVIOUS transition to its native positions."""
+    geometry, positions, observations = {}, {}, {}
+    for pair in requests:
+        seq, frame = pair["sequence_id"], pair["frame"]
+        building, view = pair["building_id"], pair["view_id"]
+        native = (building, view, pair["crop_xywh"])
+        if geometry.setdefault(seq, native) != native:
+            raise ValueError(f"Inconsistent building, view or crop in sequence {seq}")
+        frames = positions.setdefault(seq, {})
+        for role, position in (("reference", frame - 1), ("source", frame)):
+            image, year = pair[role + "_image_id"], pair[role + "_year"]
+            if frames.setdefault(position, (image, year)) != (image, year):
+                raise ValueError(f"Conflicting image ID or year in {seq} at frame {position}")
+            observation = (building, view, year)
+            if observations.setdefault(str(image), observation) != observation:
+                raise ValueError("One image belongs to conflicting buildings, views or years")
+    for seq, frames in positions.items():
+        years = [frames[i][1] for i in sorted(frames)]
+        if any(a >= b for a, b in zip(years, years[1:])):
+            raise ValueError(f"Non-increasing years in sequence {seq}")
+
+
 def _batch_inputs(config, fp):
     """Authenticate the whole request before starting even the first baseline."""
     from .robustness_common import load_prepared, load_selection
@@ -1333,7 +1356,6 @@ def _batch_inputs(config, fp):
                 or state["status"] != "prepared_awaiting_review"):
             raise ValueError("Preparation and manifest hashes disagree")
     requests = []
-    observations = {}
     for pair_id in config["pair_ids"]:
         pair = allowed[pair_id]
         meta, arrays = reviewed_pair(root, config["selection"], pair_id, fp)
@@ -1362,10 +1384,6 @@ def _batch_inputs(config, fp):
                 or any(type(i) not in (int, str) or not str(i).strip() for i in images)
                 or any(unit.get(k, v) != v for k, v in identity.items())):
             raise ValueError("Invalid view or chronology on reviewed pair")
-        for image, year in zip(images, (early, late)):
-            observation = (pair["building_id"], pair["view_id"], year)
-            if observations.setdefault(str(image), observation) != observation:
-                raise ValueError("One image belongs to conflicting buildings, views or years")
         fp.add(safe_path(source, unit["artifact_path"]), unit["artifact_sha256"])
         payload = payload_sha256(arrays)
         if (payload != payload_sha256(_saved_rgb(source, unit))
@@ -1375,6 +1393,7 @@ def _batch_inputs(config, fp):
         requests.append(dict(**meta, **identity, input_sha256=payload,
                              source_sha256=unit["artifact_sha256"],
                              prepared_artifact=pair["artifact_path"]))
+    _check_batch_sequences(requests)
     return requests
 
 

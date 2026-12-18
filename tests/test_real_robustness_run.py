@@ -1436,6 +1436,80 @@ class BatchPairTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runner.score_pairs(self.root / f"out-{change}", **opts)
 
+    def _select_frames(self, manifest, frames, **changes):
+        root = self.options["prepared"]
+        data = copy.deepcopy(manifest)
+        by_unit = {p["source_unit_id"]: p for p in data["pairs"]}
+        pairs = [by_unit[f"rgb-0-{frame}"] for frame in frames]
+        pairs[-1].update(changes)
+        atomic_json(root / "manifest.json", data)
+        digest = sha256(root / "manifest.json")
+        ids = self.options["pair_ids"] = [p["pair_id"] for p in pairs]
+        selection = self.options["selection"]
+        atomic_json(selection, dict(read_json(selection), manifest_sha256=digest, pair_ids=ids))
+        state = root / "run.json"
+        atomic_json(state, dict(read_json(state), manifest_sha256=digest))
+
+    def test_adjacent_transitions_share_one_frame(self):
+        self._select_frames(read_json(self.options["prepared"] / "manifest.json"), (1, 2))
+        with patch.object(self.model, "forward_features",
+                          wraps=self.model.forward_features) as calls:
+            self._cli(self.out)
+        result = read_json(self.out / "summary.json")
+        self.assertEqual((result["status"], calls.call_count), ("completed", 4))
+        first, second = result["pairs"]
+        self.assertEqual(first["source_image_id"], second["reference_image_id"])
+        self.assertEqual(first["source_year"], second["reference_year"])
+        self.assertEqual(result["matched"]["pair_count"], 2)
+        self.assertEqual(result["matched"]["building_count"], 1)
+
+    def test_conflicting_sequence_positions_precede_both_owners(self):
+        manifest = read_json(self.options["prepared"] / "manifest.json")
+        cases = [
+            (2, dict(reference_image_id=999), "image ID or year"),
+            (2, dict(reference_image_id=999, view_id="other-view"), "building, view or crop"),
+            (2, dict(reference_image_id=999, reference_year=1999, years=[1999, 2002]),
+             "image ID or year"),
+            (2, dict(crop_xywh=[1, 0, 12, 8]), "building, view or crop"),
+            (3, dict(reference_year=2000, years=[2000, 2003]), "Non-increasing years"),
+        ]
+        with patch.object(runner, "score_pair", wraps=runner.score_pair) as rgb, \
+                patch.object(runner, "compare_layers", wraps=runner.compare_layers) as layers:
+            for i, (frame, changes, reason) in enumerate(cases):
+                with self.subTest(changes=changes):
+                    self._select_frames(manifest, (1, frame), **changes)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self._cli(self.root / f"conflict-{i}")
+                    rgb.assert_not_called()
+                    layers.assert_not_called()
+
+    def test_nonconsecutive_transitions_and_shared_images_in_distinct_crops(self):
+        self.frames[(self.records[0]["sequence_id"], 3)]["packed"][:] = 1
+        self.options = self._prepared("sparse")
+        self._select_frames(read_json(self.options["prepared"] / "manifest.json"), (3, 1))
+        self._cli(self.out)
+        self.assertEqual(read_json(self.out / "summary.json")["status"], "completed")
+
+        adapter = self.adapter
+
+        def crops(*args):
+            sequences, loader, provenance = adapter(*args)
+            first, second = sequences.values()
+            second.update(building_id=first["building_id"], view_id=first["view_id"],
+                          frames=first["frames"], crop_xywh=[1, 0, 12, 8])
+            return sequences, loader, provenance
+
+        for row in self.records:
+            if row["unit_id"].startswith("rgb-1-"):
+                row["building_id"] = self.records[0]["building_id"]
+        atomic_json(self.snapshot / "2026-10-17_source_units.json", self.records)
+        self.adapter = crops
+        result = runner.score_pairs(self.root / "two-crops", **self._prepared("crops"))
+        self.assertEqual(result["status"], "completed")
+        a, b = result["pairs"]
+        self.assertEqual(a["source_image_id"], b["reference_image_id"])
+        self.assertNotEqual(a["crop_xywh"], b["crop_xywh"])
+
     def test_labels_only_change_metrics_and_stable_summaries_can_be_missing(self):
         before = runner.score_pairs(self.out, **self.options)
         self.frames[(self.records[0]["sequence_id"], 1)]["packed"][:] = 2
