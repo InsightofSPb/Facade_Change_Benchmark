@@ -15,7 +15,9 @@ from pathlib import Path
 import numpy as np
 
 from facade_change.methods.remote import RemotePool, _json_value
-from scripts.real_eval.semantic_worker import EXTRA_PREFIX, validate_prediction, validate_rgb
+from scripts.real_eval.semantic_worker import (
+    EXTRA_PREFIX, validate_prediction, validate_proposals, validate_rgb,
+)
 
 
 def _worker_launch(config):
@@ -111,6 +113,20 @@ class SemanticPool(RemotePool):
             raise
 
     def predict(self, config, vocabulary, rgb):
+        return self._infer(config, vocabulary, rgb, "predict")
+
+    def detect_boxes(self, config, vocabulary, rgb):
+        if config.get("kind") != "yoloe":
+            raise ValueError("detect_boxes requires a YOLOE worker")
+        return self._infer(config, vocabulary, rgb, "detect_boxes")
+
+    def refine_boxes(self, config, vocabulary, rgb, proposals):
+        if config.get("kind") != "sam3":
+            raise ValueError("Only SAM3 accepts predicted boxes")
+        validate_proposals(proposals, rgb, vocabulary)
+        return self._infer(config, vocabulary, rgb, "refine_boxes", proposals=proposals)
+
+    def _infer(self, config, vocabulary, rgb, operation, **payload):
         rgb = validate_rgb(rgb)
         self.activate(config, vocabulary)
         started = time.perf_counter()
@@ -118,16 +134,16 @@ class SemanticPool(RemotePool):
             with tempfile.TemporaryDirectory(prefix="facade-semantic-rgb-") as folder:
                 source, target = Path(folder) / "input.npz", Path(folder) / "output.npz"
                 np.savez(source, rgb=rgb)
-                response = self._request("predict", input_path=str(source), output_path=str(target))
+                response = self._request(operation, input_path=str(source),
+                                         output_path=str(target), **payload)
+                if operation == "refine_boxes" and "blocked" in response:
+                    raise NotImplementedError(response["blocked"])
                 if not target.is_file():
                     raise ValueError("Worker did not save the requested semantic output")
                 with np.load(target, allow_pickle=False) as archive:
                     if len(archive.files) != len(set(archive.files)):
                         raise ValueError("Worker returned duplicate NPZ arrays")
                     arrays = {name: archive[name].copy() for name in archive.files}
-            if "scores" not in arrays or any(name != "scores" and not name.startswith(EXTRA_PREFIX)
-                                              for name in arrays):
-                raise ValueError("Worker returned unexpected semantic arrays")
             elapsed = response.get("elapsed_seconds")
             if (isinstance(elapsed, bool) or not isinstance(elapsed, (float, int))
                     or not math.isfinite(elapsed) or elapsed < 0):
@@ -135,6 +151,15 @@ class SemanticPool(RemotePool):
             if not isinstance(response.get("metadata"), dict):
                 raise ValueError("Worker returned invalid semantic metadata")
             metadata = {**self.metadata, **response["metadata"]}
+            if operation == "detect_boxes":
+                from scripts.real_eval.semantic_adapters import yoloe
+                yoloe.validate(arrays, metadata, rgb, vocabulary)
+                return arrays, dict(method_metadata=metadata, elapsed_seconds=float(elapsed),
+                                    init_seconds=metadata["init_seconds"],
+                                    request_elapsed_seconds=time.perf_counter() - started)
+            if "scores" not in arrays or any(name != "scores" and not name.startswith(EXTRA_PREFIX)
+                                              for name in arrays):
+                raise ValueError("Worker returned unexpected semantic arrays")
             result = {"scores": arrays["scores"], "class_names": response.get("class_names"),
                       "score_kind": response.get("score_kind"),
                       "extra_arrays": {name[len(EXTRA_PREFIX):]: value

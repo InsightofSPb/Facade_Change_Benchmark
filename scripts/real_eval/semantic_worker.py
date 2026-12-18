@@ -1,7 +1,7 @@
 """Isolated semantic inference protocol: native uint8 RGB in, class maps out.
 
-Model imports happen only after init. No GT, labels or support archive fields
-are accepted; geometric support remains in the parent evaluator.
+Model imports happen only after init. Ordinary predict accepts RGB alone.
+Only refine_boxes accepts predicted prompts. Evaluator arrays stay in the parent.
 """
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from pathlib import Path
 import numpy as np
 
 from facade_change.methods.remote import _json_value
-from scripts.real_eval.robustness_common import atomic_npz, sha256
+from scripts.real_eval.robustness_common import atomic_npz, digest, sha256
+from scripts.real_eval.semantic_cache import hash_array
 
 
 EXTRA_PREFIX = "extra__"
+MAX_BOXES_PER_CLASS = 16
 
 
 def validate_rgb(rgb):
@@ -29,6 +31,50 @@ def validate_rgb(rgb):
             or rgb.shape[2] != 3 or min(rgb.shape[:2]) < 1):
         raise ValueError("Semantic inference requires native uint8 H,W,3 RGB")
     return rgb
+
+
+def validate_proposals(batch, rgb, vocabulary):
+    """The two source contracts are mutually exclusive."""
+    common = {"rgb_sha256", "confidence", "boxes"}
+    if not isinstance(batch, dict):
+        raise ValueError("Unexpected proposal fields")
+    if set(batch) == common | {"lposs_sha256"}:
+        hashes = ["lposs_sha256"]
+    elif set(batch) == common | {"yoloe_sha256", "yoloe_cache_key", "vocabulary_sha256"}:
+        if batch["vocabulary_sha256"] != digest(vocabulary):
+            raise ValueError("Stale YOLOE vocabulary binding")
+        hashes = ["yoloe_sha256", "yoloe_cache_key"]
+    else:
+        raise ValueError("Unexpected proposal fields")
+    height, width = validate_rgb(rgb).shape[:2]
+    if batch["rgb_sha256"] != hash_array(rgb):
+        raise ValueError("Stale proposal RGB binding")
+    for key in hashes:
+        if not isinstance(batch[key], str) or not re.fullmatch("[0-9a-f]{64}", batch[key]):
+            raise ValueError(f"Invalid parent hash: {key}")
+    threshold = batch["confidence"]
+    if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
+        raise ValueError("Invalid refinement confidence")
+    if not isinstance(batch["boxes"], list):
+        raise ValueError("Expected a list of proposals")
+    counts = [0] * len(vocabulary)
+    for box in batch["boxes"]:
+        if not isinstance(box, dict) or set(box) != {"channel", "name", "xyxy"}:
+            raise ValueError("Unexpected box fields")
+        channel = box["channel"]
+        if (type(channel) is not int or not 0 <= channel < len(counts)
+                or box["name"] != vocabulary[channel]["name"]):
+            raise ValueError("Box class differs from the frozen vocabulary")
+        counts[channel] += 1
+        if counts[channel] > MAX_BOXES_PER_CLASS:
+            raise ValueError("Too many boxes for one class")
+        coords = box["xyxy"]
+        if (not isinstance(coords, list) or len(coords) != 4
+                or any(type(value) is not int for value in coords)):
+            raise ValueError("Expected four integer XYXY coordinates")
+        x0, y0, x1, y1 = coords
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            raise ValueError("Empty or out-of-bounds native box")
 
 
 def validate_prediction(result, shape):
@@ -103,7 +149,7 @@ def serve(requests, responses):
     segmenter, worker_environment, init_seconds = None, None, None
     try:
         for line in requests:
-            request_id, close = None, False
+            request_id, operation, close = None, None, False
             try:
                 request = json.loads(line)
                 if not isinstance(request, dict):
@@ -116,40 +162,68 @@ def serve(requests, responses):
                     if segmenter is not None:
                         raise ValueError("Worker already initialized; close before changing model")
                     started = time.perf_counter()
-                    segmenter = _make_segmenter(request["config"], request["vocabulary"])
+                    config, vocabulary = request["config"], request["vocabulary"]
+                    segmenter = _make_segmenter(config, vocabulary)
                     _synchronize()
                     init_seconds = time.perf_counter() - started
                     worker_environment = _environment()
                     payload = {"metadata": {**segmenter.metadata,
                                             "worker_environment": worker_environment,
                                             "init_seconds": init_seconds}}
-                elif operation == "predict":
-                    if set(request) != {"id", "operation", "input_path", "output_path"}:
+                elif operation in ("predict", "refine_boxes", "detect_boxes"):
+                    fields = {"id", "operation", "input_path", "output_path"}
+                    if operation == "refine_boxes":
+                        if set(request) != fields | {"proposals"}:
+                            raise ValueError("Unexpected refine_boxes fields")
+                    elif set(request) != fields:
                         raise ValueError("Predict accepts only RGB archive paths")
                     if segmenter is None:
                         raise ValueError("Worker is not initialized")
+                    if (operation == "detect_boxes") != (config.get("kind") == "yoloe"):
+                        raise ValueError("Only a YOLOE worker can serve detect_boxes")
                     with np.load(request["input_path"], allow_pickle=False) as archive:
                         if archive.files != ["rgb"]:
                             raise ValueError("Semantic input archive must contain only rgb")
                         rgb = validate_rgb(archive["rgb"].copy())
+                    if operation == "refine_boxes":
+                        if config.get("kind") != "sam3":
+                            raise ValueError("Only SAM3 accepts predicted boxes")
+                        batch = request["proposals"]
+                        validate_proposals(batch, rgb, vocabulary)
+                        if not callable(getattr(segmenter, "refine_boxes", None)):
+                            raise NotImplementedError("SAM3 worker lacks geometric prompt support")
                     _synchronize()
                     started = time.perf_counter()
-                    result = segmenter.predict(rgb)
+                    if operation == "detect_boxes":
+                        arrays, details = segmenter.detect_boxes(rgb)
+                    else:
+                        result = (segmenter.predict(rgb) if operation == "predict"
+                                  else segmenter.refine_boxes(rgb, batch))
+                        details = result.get("metadata", {})
                     _synchronize()
                     elapsed = time.perf_counter() - started
-                    validate_prediction(result, rgb.shape[:2])
-                    arrays = {"scores": result["scores"],
-                              **{EXTRA_PREFIX + name: value
-                                 for name, value in result.get("extra_arrays", {}).items()}}
-                    atomic_npz(Path(request["output_path"]), arrays)
-                    metadata = {**segmenter.metadata, **result.get("metadata", {}),
+                    metadata = {**segmenter.metadata, **details,
                                 "worker_environment": worker_environment,
                                 "init_seconds": init_seconds}
-                    if "softmax_scale" in result:
-                        metadata["softmax_scale"] = result["softmax_scale"]
-                    payload = {"class_names": result["class_names"],
-                               "score_kind": result["score_kind"], "metadata": metadata,
-                               "elapsed_seconds": elapsed}
+                    payload = {"metadata": metadata, "elapsed_seconds": elapsed}
+                    if operation == "detect_boxes":
+                        from scripts.real_eval.semantic_adapters import yoloe
+                        yoloe.validate(arrays, metadata, rgb, vocabulary)
+                    else:
+                        validate_prediction(result, rgb.shape[:2])
+                        arrays = {"scores": result["scores"],
+                                  **{EXTRA_PREFIX + name: value
+                                     for name, value in result.get("extra_arrays", {}).items()}}
+                        if operation == "refine_boxes":
+                            metadata["proposals_sha256"] = digest(batch)
+                        if "softmax_scale" in result:
+                            metadata["softmax_scale"] = result["softmax_scale"]
+                        payload.update(class_names=result["class_names"],
+                                       score_kind=result["score_kind"])
+                        del result
+                    atomic_npz(Path(request["output_path"]), arrays)
+                    # Free potentially large text-instance arrays before the next box batch.
+                    del arrays, rgb
                 elif operation == "close":
                     if set(request) != {"id", "operation"}:
                         raise ValueError("Unexpected close fields")
@@ -163,8 +237,11 @@ def serve(requests, responses):
                                      default=_json_value, allow_nan=False)
             except Exception as error:
                 traceback.print_exc(file=sys.stderr)
-                encoded = json.dumps({"id": request_id, "ok": False,
-                                      "error": f"{type(error).__name__}: {error}"})
+                reason = f"{type(error).__name__}: {error}"
+                if operation == "refine_boxes" and isinstance(error, NotImplementedError):
+                    encoded = json.dumps({"id": request_id, "ok": True, "blocked": reason})
+                else:
+                    encoded = json.dumps({"id": request_id, "ok": False, "error": reason})
             responses.write(encoded + "\n")
             responses.flush()
             if close:

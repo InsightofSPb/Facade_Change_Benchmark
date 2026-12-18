@@ -36,6 +36,7 @@ from .semantic_geometry import regions, semantic_prediction, stitch, target_unio
 from .semantic_remote import SemanticPool, preflight_remote
 from .semantic_report import change_metrics, render_report, segmentation_metrics
 from .semantic_timing import estimate
+from .semantic_worker import MAX_BOXES_PER_CLASS
 
 SCHEMA = '2026-10-18-semantic-routes-v1'
 ROUTES = ('change_first', 'semantic_first_gate', 'semantic_first_rerun')
@@ -57,6 +58,10 @@ def run_lock(out):
 
 
 def variants(config):
+    if config['kind'] == 'gla_clip':
+        if config.get('variants', ['domain']) != ['domain']:
+            raise ValueError('GLA-CLIP requires only the domain vocabulary')
+        return ['domain']
     default = ['fixed'] if config['kind'] in ('finetuned_maskclip', 'dino_semantic', 'semantic_dino') else [
         'domain', 'expanded_flat', 'expanded_layered']
     result = config.get('variants', default)
@@ -173,7 +178,9 @@ class Runner:
         self.confidence = float(config.get('semantic', {}).get('confidence', .25))
         self.pairs_per_split = int(pairs_per_split or config.get('smoke', {}).get('pairs_per_split', 2))
         self.methods = config['change_methods']
-        self.segmenters = config['segmenters']
+        # S1.12 is opt-in for a single frame only, never a paired/ROI route.
+        self.segmenters = {name: spec for name, spec in config['segmenters'].items()
+                           if spec.get('kind') != 'gla_clip'}
         if not self.splits or set(config.get('splits', SPLITS)) - set(SPLITS):
             raise ValueError('Select val/test/train splits')
         if set(self.modes) - {'previous', 'earliest'} or not self.modes:
@@ -1011,7 +1018,9 @@ def _s1_check(args):
         event('request_started', mode=mode)
         run['source_sha256'] = {
             name: sha256(Path(__file__).with_name(name)) for name in (
-                Path(s1.__file__).name, 'semantic_routes.py', 'semantic_geometry.py',
+                Path(s1.__file__).name, Path(s1.adapters.yoloe.__file__).name,
+                Path(s1.adapters.gla_clip.__file__).name,
+                'semantic_routes.py', 'semantic_geometry.py',
                 'semantic_adapters.py', 'semantic_worker.py', 'semantic_config.py',
                 'semantic_cache.py', 'semantic_report.py', 'real_gt_metrics.py',
                 'robustness_common.py', 'robustness_run.py')}
@@ -1028,6 +1037,16 @@ def _s1_check(args):
                 Path(__file__).with_name('semantic_remote.py'))
             config['selection'] = dict(dataset=args.dataset, split=args.split,
                                        image_id=args.image_id, valid_mask=args.valid_mask)
+            if args.refine_lposs is not None:
+                run['task'] = 'S1-003'
+                config['selection']['refine_lposs'] = s1.refinement_policy(args.refine_lposs)
+            if args.refine_yoloe is not None:
+                run['task'] = 'S1-004'
+                config['selection']['refine_yoloe'] = s1.refinement_policy(
+                    args.refine_yoloe, source='yoloe')
+            if args.include_gla_clip:
+                run['task'] = 'S1-005'
+                config['selection']['include_gla_clip'] = True
         run.update(run_record('semantic_routes', config), config_revision=digest(config))
         atomic_json(out / 'resolved_config.json', config)
         atomic_json(out / 'run.json', run)
@@ -1088,6 +1107,14 @@ def main(argv=None):
     compare.add_argument('--split', required=True, choices=('train', 'val'))
     compare.add_argument('--image-id', required=True, help='Точный ID снимка в выбранном split')
     compare.add_argument('--valid-mask', help='Дополнительная маска валидности bool[H,W] в .npy')
+    compare.add_argument('--include-gla-clip', action='store_true',
+                         help='Добавить S1.12, GLA-CLIP с фиксированным словарём domain')
+    compare.add_argument('--refine-lposs', type=int, metavar='MAX_PER_CLASS',
+                         choices=range(1, MAX_BOXES_PER_CLASS + 1),
+                         help=f'Добавить S1.11, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
+    compare.add_argument('--refine-yoloe', type=int, metavar='MAX_PER_CLASS',
+                         choices=range(1, MAX_BOXES_PER_CLASS + 1),
+                         help=f'Добавить S1.9, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
     compare.add_argument('--out', required=True, help='Новый каталог сравнения')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)

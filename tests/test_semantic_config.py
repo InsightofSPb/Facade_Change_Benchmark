@@ -81,6 +81,20 @@ class SemanticConfigTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 configure(args)
 
+    def test_optional_one_frame_gla_clip_config(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prepared, _ = self.prepared(root)
+            spec = dict(kind='gla_clip', worker_python=sys.executable,
+                        clip_checkpoint=str(root / 'missing.pt'), variants=['domain'])
+            atomic_json(root / 'gla.json', spec)
+            args = self.arguments(root, prepared, '--gla-clip-config', str(root / 'gla.json'))
+            with contextlib.redirect_stdout(io.StringIO()):
+                config = configure(args)
+            self.assertEqual(config['segmenters']['gla_clip'], spec)
+            diagnostic = config['configure_diagnostics']['gla_clip']
+            self.assertFalse(diagnostic['runtime_and_weights_validated'])
+
     def stock_checkout(self, root):
         for relative in (*STOCK_REQUIRED_FILES, "configs/stock_lposs.yaml"):
             path = root / relative
