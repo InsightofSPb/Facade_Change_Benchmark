@@ -22,6 +22,27 @@ def reply(data):
     return commons.Reply(json.dumps(data).encode(), commons.EXAMPLE_TIME)
 
 
+def continued_a(*pages):
+    """Override A's imageinfo on successive pages. None simulates a missing page."""
+    def respond(params, key, attempt):
+        original = EXAMPLE(params, key, attempt)
+        if params.get("pageids") != 101 or "imageinfo" not in params.get("prop", ""):
+            return original
+        index = int(params.get("iicontinue", 0))
+        if pages[index] is None:
+            return reply({"query": {"pages": []}})
+        data = json.loads(original.body)
+        page = data["query"]["pages"][0]
+        changes = dict(pages[index])
+        page["title"] = changes.pop("title", page["title"])
+        page["imageinfo"][0].update(changes)
+        if index + 1 < len(pages):
+            data["continue"] = {"continue": "||", "iicontinue": str(index + 1)}
+        return reply(data)
+
+    return respond
+
+
 def hashes(root):
     return {p.relative_to(root): sha256(p) for p in root.rglob("*") if p.is_file()}
 
@@ -125,6 +146,48 @@ class CommonsTests(unittest.TestCase):
         self.assertEqual(hashes(first / "raw"), hashes(replay / "raw"))
         self.assertEqual(hashes(first), frozen)
         self.assertEqual(hashes(self.parent), before)
+
+    def test_invalid_cutoff_and_evidence_offsets_fail_before_collection(self):
+        for index, (field, stamp) in enumerate((
+                ("--as-of", "2026-12-17T23:59:59-10:60"),
+                ("--as-of", "2026-12-17T23:59:59+00:60"),
+                ("--as-of", "2026-12-17T23:59:59+24:00"),
+                ("--as-of", "2026-12-17T23:59:59-24:00"),
+                ("available_at", "2026-12-18T00:30:00+00:60"),
+                ("version_timestamp", "2021-05-01T07:00:00-00:60"))):
+            with self.subTest(field=field, stamp=stamp):
+                flags = ["--as-of", stamp]
+                if field != "--as-of":
+                    hints = copy.deepcopy(commons.EXAMPLE_HINTS)
+                    hints[CORNER]["availability"][0][field] = stamp
+                    path = self.root / f"bad-{index}.json"
+                    write_json(path, hints)
+                    flags = ["--hints", str(path)]
+                out = self.collect(f"bad-{index}", "--example", *flags, error="Invalid UTC offset")
+                self.assertIn(field, read_json(out / "run.json")["error"])
+                for name in (*commons.OUTPUTS, "raw"):
+                    self.assertFalse((out / name).exists())
+
+    def test_inclusive_cutoff_in_utc_and_signed_offsets(self):
+        control = self.collect("control", "--example", "--as-of", "2026-12-17T23:59:59-10:00")
+        summary = read_json(control / "summary.json")
+        self.assertEqual(summary["available_by_cutoff_fraction"], 1 / 3)
+        self.assertEqual(commons._utc("2026-12-18T23:58:59.125+23:59"),
+                         "2026-12-17T23:59:59.125000Z")
+        self.assertEqual(commons._utc("2026-12-17T00:00:59-23:59"), AS_OF)
+        for index, (stamp, eligible) in enumerate((
+                (AS_OF, True), ("2026-12-18T02:59:59+03:00", True),
+                ("2026-12-17T23:59:59.000001Z", False), ("2026-12-18T00:00:00Z", False))):
+            with self.subTest(stamp=stamp):
+                hints = copy.deepcopy(commons.EXAMPLE_HINTS)
+                hints[CORNER]["availability"][0]["available_at"] = stamp
+                path = self.root / f"proof-{index}.json"
+                write_json(path, hints)
+                out = self.collect(f"boundary-{index}", "--example", "--hints", str(path))
+                a = read_json(out / "candidates.json")[0]
+                self.assertEqual(a["availability"]["eligible_by_cutoff"], eligible)
+                self.assertEqual(read_json(out / "summary.json")["available_by_cutoff_fraction"],
+                                 1 / 3 if eligible else 0)
 
     def test_shared_queries_coordinates_and_link_preservation(self):
         rows = copy.deepcopy(self.rows)
@@ -284,6 +347,96 @@ class CommonsTests(unittest.TestCase):
             self.assertIsNone(summary["discovery_fraction"])
             self.assertEqual(read_json(out / "buildings.json")[1]["commons_status"],
                              "source_unavailable")
+
+    def test_equivalent_revisions_share_id_and_all_request_references(self):
+        original = self.collect("standard", "--example")
+        expected = read_json(original / "candidates.json")[0]
+        for index, alternate in enumerate((
+                {"timestamp": "2021-05-01T08:00:00+00:00"},
+                {"sha1": "A" * 40},
+                {"timestamp": "2021-05-01T11:00:00.000+03:00"})):
+            with self.subTest(alternate=alternate):
+                alone = self.collect(f"alone-{index}", "--example", fixture=continued_a(alternate))
+                single = read_json(alone / "candidates.json")[0]
+                self.assertEqual(single["candidate_id"], expected["candidate_id"])
+                self.assertEqual(single["availability"], expected["availability"])
+                self.assertEqual(single["version_timestamp"],
+                                 alternate.get("timestamp", expected["version_timestamp"]))
+                self.assertEqual(single["reported_sha1"], alternate.get("sha1", "a" * 40))
+                first = self.collect(f"pair-{index}", "--example",
+                                     fixture=continued_a({}, alternate))
+                other = self.collect(f"reverse-{index}", "--example",
+                                     fixture=continued_a(alternate, {}))
+                for name in ("candidates.json", "buildings.json", "summary.json"):
+                    self.assertEqual((first / name).read_bytes(), (other / name).read_bytes())
+                files = read_json(first / "candidates.json")
+                self.assertEqual([f["page_id"] for f in files], [101, 202])
+                a = files[0]
+                self.assertEqual(a["candidate_id"], expected["candidate_id"])
+                self.assertEqual(a["availability"], expected["availability"])
+                self.assertEqual(a["reasons"], expected["reasons"])
+                self.assertEqual(len(a["reasons"][CORNER]), 4)
+                self.assertNotIn("conflicting_metadata", a["warnings"])
+                self.assertEqual(len(read_json(first / "buildings.json")[0]["links"]), 1)
+                self.assertEqual(read_json(first / "summary.json")["candidate_versions"], 2)
+                requests = [r for r in read_json(first / "responses.json")
+                            if r["request_id"] in a["metadata_requests"]]
+                self.assertEqual(len(requests), 2)
+                for r in requests:
+                    self.assertEqual(sha256(first / r["path"]), r["sha256"])
+                raw = read_json(first / requests[1]["path"])["query"]["pages"][0]["imageinfo"][0]
+                self.assertEqual({k: raw[k] for k in alternate}, alternate)
+
+    def test_continued_aliases_and_missing_page_replay(self):
+        alternate = {"title": "File:Another A.jpg", "timestamp": "2021-05-01T08:00:00+00:00",
+                     "sha1": "A" * 40}
+        for name, pages in (("entire", ({}, alternate)), ("interrupted", ({}, alternate, None))):
+            with self.subTest(name=name):
+                out = self.collect(name, "--example", fixture=continued_a(*pages))
+                files = read_json(out / "candidates.json")
+                self.assertEqual([f["page_id"] for f in files], [101, 202])
+                a = files[0]
+                self.assertEqual(a["aliases"], ["File:Another A.jpg", "File:Synthetic A.jpg"])
+                self.assertEqual(len(a["metadata_requests"]), 2)
+                summary = read_json(out / "summary.json")
+                self.assertEqual(summary["buildings_with_candidates"], 2)
+                self.assertEqual(summary["buildings_with_available_candidates"], 1)
+                self.assertEqual(summary["incomplete"], name == "interrupted")
+                if name == "interrupted":
+                    self.assertIsNone(summary["discovery_fraction"])
+                    self.assertIsNone(summary["available_by_cutoff_fraction"])
+                    self.assertTrue(read_json(out / "buildings.json")[0]["incomplete"])
+                replay = self.collect(f"{name}-replay", "--replay", str(out), fixture=None)
+                for path in commons.OUTPUTS:
+                    self.assertEqual((out / path).read_bytes(), (replay / path).read_bytes())
+                self.assertEqual(hashes(out / "raw"), hashes(replay / "raw"))
+
+    def test_reupload_with_same_hash_needs_its_own_evidence(self):
+        later = "2021-05-01T08:00:00.000001Z"
+        out = self.collect("reupload", "--example", fixture=continued_a({}, {"timestamp": later}))
+        versions = [a for a in read_json(out / "candidates.json") if a["page_id"] == 101]
+        self.assertEqual(len({a["candidate_id"] for a in versions}), 2)
+        self.assertEqual({a["reported_sha1"] for a in versions}, {"a" * 40})
+        self.assertEqual({a["version_timestamp"]: a["availability"]["eligible_by_cutoff"]
+                          for a in versions}, {"2021-05-01T08:00:00Z": True, later: False})
+        self.assertEqual(len(read_json(out / "buildings.json")[0]["links"]), 2)
+
+    def test_invalid_remote_dates_keep_raw_values_and_unconfirmed_versions_separate(self):
+        stamps = ("2021-05-01T09:00:00+00:60", "2021-05-01T07:00:00-00:60")
+        fields = {"DateTimeOriginal": {"value": stamps[0]},
+                  "PublicationDate": {"value": stamps[1]}}
+        fixture = continued_a(*({"timestamp": stamp, "extmetadata": fields} for stamp in stamps))
+        out = self.collect("invalid-dates", "--example", fixture=fixture)
+        rows = [a for a in read_json(out / "candidates.json") if a["page_id"] == 101]
+        self.assertEqual({a["version_timestamp"] for a in rows}, set(stamps))
+        self.assertEqual(len({a["candidate_id"] for a in rows}), 2)
+        for a in rows:
+            self.assertFalse(a["availability"]["eligible_by_cutoff"])
+            self.assertIn("unconfirmed_file_version", a["warnings"])
+            for field, stamp in zip(("capture_date", "publication_date"), stamps):
+                self.assertEqual(a[field]["raw"], stamp)
+                self.assertEqual(a[field]["precision"], "unknown")
+                self.assertIn("unsupported_date:" + a[field]["source"], a["warnings"])
 
     def test_revised_file_unconfirmed_version_and_unsupported_date(self):
         def versions(params, key, attempt):

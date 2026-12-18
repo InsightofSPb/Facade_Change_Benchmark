@@ -40,12 +40,22 @@ def _json(raw):
     return strict_json_decoder().decode(raw.decode("utf-8"))
 
 
-def _utc(value):
+def _utc(value, field="timestamp"):
     if not isinstance(value, str) or not re.fullmatch(
             r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)", value):
-        raise ValueError("Expected an ISO timestamp with time zone")
-    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return instant.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        raise ValueError(f"Expected an ISO timestamp with time zone for {field}")
+    if not value.endswith("Z"):
+        # datetime can silently carry excess offset minutes into the hour.
+        hours, minutes = map(int, value[-5:].split(":"))
+        if hours > 23 or minutes > 59:
+            raise ValueError(f"Invalid UTC offset {value[-6:]} for {field} "
+                             "(hours 00–23, minutes 00–59)")
+    try:
+        fmt = "%Y-%m-%dT%H:%M:%S" + (".%f" if "." in value else "") + "%z"
+        instant = datetime.strptime(value, fmt).astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid ISO timestamp for {field}") from exc
+    return instant.isoformat().replace("+00:00", "Z")
 
 
 def _now():
@@ -152,8 +162,8 @@ def _hints(hints, rows):
             if (not _page_id(item["page_id"]) or item["page_id"] not in ids
                     or not geo._text(item["source"]) or not _valid_sha1(item["sha1"])):
                 raise ValueError("Availability needs a hinted page, SHA-1 and source")
-            version = _utc(item["version_timestamp"])
-            available = _utc(item["available_at"])
+            version = _utc(item["version_timestamp"], "availability.version_timestamp")
+            available = _utc(item["available_at"], "availability.available_at")
             if _instant(available) < _instant(version):
                 raise ValueError("Availability cannot predate the documented file version")
             evidence[item["page_id"]].append({**item, "version_timestamp": version,
@@ -429,19 +439,28 @@ def _date_range(raw, source, warnings):
     return result
 
 
-def _availability(page_id, info, evidence, observed, cutoff, warnings):
-    """A dated public snapshot must bind this exact page, revision time and SHA-1."""
+def _revision(page_id, info):
+    """Normalize valid revision evidence without changing the reported values."""
     try:
-        version = _utc(info.get("timestamp"))
-        if not _valid_sha1(info.get("sha1")) or _instant(version) > _instant(observed):
-            raise ValueError
-    except (ValueError, OverflowError):
+        stamp = _utc(info.get("timestamp"))
+    except ValueError:
+        stamp = None
+    if stamp is not None and _valid_sha1(info.get("sha1")):
+        return {"page_id": page_id, "timestamp": stamp, "sha1": info["sha1"].lower()}
+    # Different malformed records must not share an all-null identity.
+    return {"page_id": page_id, "unconfirmed": info}
+
+
+def _availability(revision, evidence, observed, cutoff, warnings):
+    """A dated public snapshot must bind this exact page, revision time and SHA-1."""
+    if "unconfirmed" in revision or _instant(revision["timestamp"]) > _instant(observed):
         warnings.add("unconfirmed_file_version")
         return {"first_known_available_at": None, "basis": None, "source": None,
                 "eligible_by_cutoff": False, "reason": "unconfirmed_version"}
     known, source, basis = observed, "imageinfo", "collection_time"
-    for proof in sorted(evidence.get(page_id, []), key=digest):
-        if (proof["version_timestamp"] != version or proof["sha1"].lower() != info["sha1"].lower()
+    for proof in sorted(evidence.get(revision["page_id"], []), key=digest):
+        if (proof["version_timestamp"] != revision["timestamp"]
+                or proof["sha1"].lower() != revision["sha1"]
                 or _instant(proof["available_at"]) > _instant(observed)):
             warnings.add("inapplicable_availability_hint")
         elif _instant(proof["available_at"]) <= _instant(known):
@@ -453,14 +472,20 @@ def _availability(page_id, info, evidence, observed, cutoff, warnings):
             else "first_evidence_after_cutoff"}
 
 
-def _candidate(page_id, versions, reasons, aliases, locations, evidence, cutoff):
+def _candidate(candidate_id, versions, reasons, aliases, locations, evidence, cutoff):
     # Same file revision can be reported more than once. Pick deterministically
     # and retain every request reference, including conflicting metadata.
-    page, info, entry = min(versions, key=lambda v: (_instant(v[2]["received_at"]),
-                                                    digest(v[1]), v[2]["request_id"]))
+    def representative_key(record):
+        page, info, entry = record
+        return (_instant(entry["received_at"]), digest(info), page["title"],
+                digest(page.get("coordinates")), entry["request_id"])
+
+    page, info, entry = min(versions, key=representative_key)
     observed = entry["received_at"]
     warnings = {r["outcome"] for _, _, r in versions if r["outcome"] != "ok"}
-    if len({digest(i) for _, i, _ in versions}) > 1:
+    metadata = {digest({k: v for k, v in i.items() if k not in ("timestamp", "sha1")})
+                for _, i, _ in versions}
+    if len(metadata) > 1:
         warnings.add("conflicting_metadata")
     ext = info.get("extmetadata")
     ext = ext if isinstance(ext, dict) else {}
@@ -483,11 +508,11 @@ def _candidate(page_id, versions, reasons, aliases, locations, evidence, cutoff)
                     and v.get("name") == "DateTimeOriginal"), None)
     capture = _date_range(raw, source if raw is not None else None, warnings)
     publication = _date_range(field("PublicationDate"), "extmetadata.PublicationDate", warnings)
-    available = _availability(page_id, info, evidence, observed, cutoff, warnings)
-    revision = {"page_id": page_id, "timestamp": info.get("timestamp"), "sha1": info.get("sha1")}
+    revision = _revision(page["pageid"], info)
+    available = _availability(revision, evidence, observed, cutoff, warnings)
     return {
-        "candidate_id": f"commons/{page_id}/" + digest(revision),
-        "page_id": page_id, "title": page["title"],
+        "candidate_id": candidate_id,
+        "page_id": page["pageid"], "title": page["title"],
         "aliases": sorted(aliases | {p["title"] for p, _, _ in versions}),
         "source_page_url": info.get("descriptionurl"), "media_url": info.get("url"),
         "reported_sha1": info.get("sha1"), "media_sha256": None,
@@ -536,15 +561,15 @@ def _discover(client, queries, evidence, cutoff):
             metadata[number] = _metadata_query(number, reasons[number])
             for page, entry in client.fetch(metadata[number]):
                 for info in page["imageinfo"]:
-                    version = digest([info.get("timestamp"), info.get("sha1")])
-                    versions[number][version].append((page, info, entry))
+                    candidate_id = f"commons/{number}/" + digest(_revision(number, info))
+                    versions[number][candidate_id].append((page, info, entry))
 
     candidates = []
     for number, owners in sorted(reasons.items()):
         metadata[number]["registry_ids"] = sorted(owners)
         queries.append(metadata[number])
-        for _, group in sorted(versions[number].items()):
-            candidates.append(_candidate(number, group, owners, aliases[number],
+        for candidate_id, group in sorted(versions[number].items()):
+            candidates.append(_candidate(candidate_id, group, owners, aliases[number],
                                          locations[number], evidence, cutoff))
     return candidates
 
@@ -660,7 +685,7 @@ def _settings(options):
 
 
 def _inputs(args, parent, rows, fingerprints):
-    as_of = _utc(args.as_of)
+    as_of = _utc(args.as_of, "--as-of")
     options = {k: getattr(args, k) for k in LIMITS if getattr(args, k) is not None}
     if args.replay:
         if options or args.hints:
