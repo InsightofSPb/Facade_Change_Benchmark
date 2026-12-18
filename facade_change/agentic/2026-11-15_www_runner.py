@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import time
+from types import SimpleNamespace
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -30,6 +31,8 @@ from .store import _id, reject_forbidden, temporal_value
 qa = importlib.import_module(".2026-11-10_questions", __package__)
 archive = importlib.import_module(".2026-11-15_www_archive", __package__)
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
+policy = importlib.import_module(".2026-12-17_www_policy", __package__)
+template = importlib.import_module(".2026-12-17_www_template", __package__)
 CONDITIONS = ("photos_only", "fixed_retrieval", "bounded_agentic_retrieval")
 TASKS = {"earliest_evidence", "temporal_change", "archival_qa"}
 PROTOCOL = {"max_local_images": 6, "max_archive_records": 4, "max_archive_images": 2,
@@ -112,8 +115,24 @@ def stage_system(condition, stage):
     return ACTION_SYSTEM if stage == "choose_action" else FINAL_SYSTEM
 
 
-def valid_conditions(contract):
+def comparison(contract):
+    """Opt-in comparisons share strict request verification and offline support metrics."""
+    return "diagnostic" in contract or policy.D in contract
+
+
+def valid_conditions(contract, *, replay=False):
     modes = contract["conditions"]
+    if template.E in contract and not template.matches(contract, implementation_hashes(), replay=replay):
+        return False
+    if policy.D in contract:
+        rule = contract[policy.D]
+        expected = template.MODES if template.E in contract else policy.MODES
+        return ("diagnostic" not in contract and tuple(modes) == expected
+                and bool(contract["archive_index_sha256"]) and isinstance(rule, dict)
+                and policy.matches(contract, replay=replay)
+                and isinstance(rule["decisions"], dict)
+                and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v)
+                        for v in (rule["policy_sha256"], *rule["decisions"].values())))
     if "diagnostic" in contract:
         binding = contract["diagnostic"]
         return (tuple(modes) == controls.MODES and bool(contract["archive_index_sha256"])
@@ -207,18 +226,52 @@ def _prepare(question, out, fingerprints, protocol):
     common = masks[compared[0]] & masks[compared[-1]]
     if question["task"] == "temporal_change" and (len(set(compared)) != 2 or len(required_dates) < 2):
         raise ValueError("Temporal QA needs two distinct dated observations")
-    path = out / "common_support.npy"
-    np.save(path, common, allow_pickle=False)
+    path = out / "common_support.npy" if out is not None else None
+    if path is not None:
+        np.save(path, common, allow_pickle=False)
     support_record = {"evidence_id": "support-" + digest([question["question_id"], compared])[:20],
         "geometry": {"crop_shape": list(common.shape), "anchor_sha256": question["frame"]["anchor_sha256"],
                      "bbox_xyxy": question["frame"]["anchor_bbox_xyxy"]}}
     preparation = {"question": question, "selected_observations": [r["observation_id"] for r in selected],
         "omitted_observations": omitted, "selection_policy": "one per required date, then date/ID order; never drop a required date",
-        "compared_observations": compared, "common_support_path": str(path), "common_support_sha256": sha256(path),
+        "compared_observations": compared, "common_support_path": str(path) if path else None,
+        "common_support_sha256": sha256(path) if path else None,
         "common_pixels": int(common.sum()), "reference_pixels": int(masks[compared[0]].sum()),
         "source_pixels": int(masks[compared[-1]].sum())}
-    write_json(out / "preparation.json", preparation)
+    if out is not None:
+        write_json(out / "preparation.json", preparation)
     return preparation, evidence, common, support_record
+
+
+def freeze_policy(contract, questions, fingerprints):
+    """Verify the public input files and pin D's choices before any worker exists."""
+    preparations = (_prepare(q, None, fingerprints, contract["protocol"])[0] for q in questions)
+    policy.freeze(contract, questions, preparations)
+    if template.E in contract["conditions"]:
+        template.freeze(contract)
+
+
+def search_choice(contract, mode, question, prepared):
+    """Both D/E arms must match the very same frozen D decision digest."""
+    route = policy.D if mode == template.E else mode
+    return policy.checked_choice(contract, route, question, prepared)
+
+
+def verify_template_answer(question, prepared, exposure, folder, result, raw, answer, fingerprints):
+    """Replay the final successful request on both offline validation and reuse."""
+    ledger = result.get("source_costs", result["costs"])
+    if not ledger.get("calls"):
+        raise ValueError("Missing E request ledger")
+    entry = ledger["calls"][-1]
+    path = folder / "calls" / Path(entry["artifact"]).name
+    call = qa.read_bound(path, fingerprints, entry["sha256"])
+    if (answer != result["answer"] or answer["status"] != result["status"]
+            or call["role"] != "qwen" or call["response"]["status"] != "ok"
+            or call["request"]["geometry"]["question_id"] != question["question_id"]
+            or parse_reply(call["response"]["text"]) != raw):
+        raise ValueError("E answer is not backed by the saved final request")
+    check = template.verify_request(question, prepared, exposure, call["request"]["messages"])
+    template.validate(answer, check)
 
 
 def _text(text):
@@ -575,7 +628,8 @@ def _expose_archive(search, match, remaining_images):
 
 
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
-               protocol, budgets, out, contract_sha, journal, *, oracle=None):
+               protocol, budgets, out, contract_sha, journal, *, oracle=None, search_decision=None,
+               paired_e=False):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -604,10 +658,13 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                                "worker_starts", "retries", "qwen_requests", "retrieval_rounds", "presented_images",
                                "budget_input_tokens", "budget_output_tokens", "budget_images")}
     costs.update(elapsed_seconds=0., calls=[], incomplete=False)
+    if search_decision and search_decision["budget_blocked"]:
+        costs["retrieval_blocked"] = "archive_record_limit"
     seen_images, tools = set(), []
     invalid = rounds = archive_images = 0
     stage = "choose_action" if condition == "bounded_agentic_retrieval" else "answer"
     abstention_reason = None
+    evidence_check = None
 
     def control():
         archive_ids = [key for key, row in evidence.items() if row["origin"] == "archive"]
@@ -669,17 +726,41 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                     'Это значения ответа, не описание схемы. Кавычки внутри строк экранируй по правилам JSON.')
         return value
 
-    def persist():
+    def persist(*, costs_only=False):
         costs["elapsed_seconds"] = time.monotonic() - started
         costs["unique_presented_images"] = len(seen_images)
         costs["repeated_images"] = costs["presented_images"] - len(seen_images)
-        write_json(out / "messages.json", messages)
-        write_json(out / "exposure.json", {"evidence": evidence, "tools": tools})
-        write_json(out / "costs.json", costs)
+        if not costs_only:
+            write_json(out / "messages.json", messages)
+            exposure = {"evidence": evidence, "tools": tools}
+            if search_decision:
+                exposure["search_decision"] = search_decision
+            if evidence_check is not None:
+                exposure["evidence_check"] = evidence_check
+            write_json(out / "exposure.json", exposure)
+        pending = "pending_retrieval" in costs or any(c.get("pending") for c in costs["calls"])
+        snapshot = {**costs, "incomplete": True} if pending else costs
+        write_json(out / "costs.json", snapshot)
+
+    def call_path(role):
+        return out / "calls" / f"{len(costs['calls']):03d}-{role}.json"
+
+    def request_worker(role, request):
+        # A dispatched request can lack both a reply and usage. The normal account
+        # callback replaces this pending entry at the same index on return.
+        costs["calls"].append({"artifact": str(call_path(role)), "role": role,
+                               "pending": True, "request": request})
+        persist(costs_only=role == "jina")
+        try:
+            response = pool.call(role, request)
+        except BaseException:
+            costs["incomplete"] = True
+            raise
+        costs["calls"].pop()
+        return response
 
     def account(role, request, response):
-        index = len(costs["calls"])
-        path = out / "calls" / f"{index:03d}-{role}.json"
+        path = call_path(role)
         write_json(path, {"role": role, "request": request, "response": response})
         usage = response.get("usage", {})
         for key in ("model_calls", "input_tokens", "output_tokens", "images", "cache_hits", "model_loads", "worker_starts", "retries"):
@@ -731,22 +812,38 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         remaining = protocol["max_archive_records"] - sum(r["origin"] == "archive" for r in evidence.values())
         if remaining <= 0:
             raise ValueError("Additional evidence cap exhausted")
+        if search_decision and time.monotonic() - started >= budgets["max_seconds"]:
+            costs["retrieval_blocked"] = "time_budget_exhausted"
+            raise RuntimeError("QA time budget exhausted before retrieval")
         rounds += 1
         costs["retrieval_rounds"] += 1
         arguments = {"query": query, "observation_id": observation_id, "limit": remaining if fixed else min(2, remaining)}
+        worker = pool
+        if search_decision:
+            # One atomic checkpoint at dispatch, even if there are no eligible
+            # records or the first embedding never returns.
+            costs["pending_retrieval"] = arguments
+            persist(costs_only=True)
+            worker = SimpleNamespace(call=request_worker)
         journal.event("agent_tool_requested", case_id=question["question_id"], mode=condition, name="archive_search", arguments=arguments)
         try:
-            if time.monotonic() - started >= budgets["max_seconds"]:
+            if not search_decision and time.monotonic() - started >= budgets["max_seconds"]:
                 raise RuntimeError("QA time budget exhausted before retrieval")
-            result = ({"status": "no_matches", "matches": [], "reason": "explicit_empty_archive_plumbing_check"} if search is None else
-                search.search(question, query, local[observation_id]["image_path"] if observation_id else None, pool,
-                              arguments["limit"], exposed=evidence, on_call=account, deadline=started + budgets["max_seconds"]))
+            if search is None:
+                result = {"status": "no_matches", "matches": [],
+                          "reason": "explicit_empty_archive_plumbing_check"}
+            else:
+                image = local[observation_id]["image_path"] if observation_id else None
+                result = search.search(question, query, image, worker, arguments["limit"],
+                                       exposed=evidence, on_call=account,
+                                       deadline=started + budgets["max_seconds"])
             if policy is not None:
                 result = controls.select(result, search.records, policy, arguments["limit"])
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             tool = {"arguments": arguments, "error": str(exc), "status": "error"}
             tools.append(tool)
             write_json(out / f"retrieval-{rounds:02d}.json", tool)
+            costs.pop("pending_retrieval", None)
             journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition,
                           name="archive_search", status="error", error=str(exc))
             raise RuntimeError("Archive retrieval failed: " + str(exc)) from exc
@@ -754,6 +851,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         tool = {"arguments": arguments, "result": result}
         tools.append(tool)
         write_json(out / f"retrieval-{rounds:02d}.json", tool)
+        costs.pop("pending_retrieval", None)
         journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition, name="archive_search", status=result["status"])
         persist()
 
@@ -769,10 +867,13 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             write_json(out / "fixed_query_policy.json", {"original_characters": original_length, "used_characters": len(query),
                                                          "policy": "bounded question prefix + preserved building and required dates"})
             retrieve(query, prepared["selected_observations"][-1], fixed=True)
-        elif condition == controls.PLUS:
-            policy = controls.query_policy(question, protocol["max_query_chars"])
-            write_json(out / "fixed_query_policy.json", policy)
-            retrieve(policy["query"], prepared["selected_observations"][-1], fixed=True, policy=policy)
+        elif condition == controls.PLUS or (condition in template.MODES and search_decision["action"] == "search"):
+            query_policy = controls.query_policy(question, protocol["max_query_chars"])
+            write_json(out / "fixed_query_policy.json", query_policy)
+            retrieve(query_policy["query"], prepared["selected_observations"][-1],
+                     fixed=True, policy=query_policy)
+        elif condition == policy.D and search_decision["action"] == "abstain":
+            abstention_reason = "Нет общей геометрической поддержки для сравнения требуемых дат."
         elif condition == controls.ORACLE:
             reason = controls.unavailable(search, question, oracle, protocol)
             if not reason:
@@ -782,6 +883,10 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                           "control_unavailable": reason}
             else:
                 persist()
+        if condition == template.E:
+            evidence_check = template.check(question, prepared, search_decision, evidence, messages)
+            abstention_reason = template.limitation(evidence_check)
+            persist()
         while result is None:
             if stage == "choose_action" and (
                 rounds >= protocol["max_retrieval_rounds"] or
@@ -809,7 +914,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                 "geometry": {"www_contract_sha256": contract_sha, "question_id": question["question_id"], "frame": question["frame"]}}
             costs["qwen_requests"] += 1
             journal.event("agent_model_requested", case_id=question["question_id"], mode=condition, role="qwen", op="generate", stage=stage)
-            response = pool.call("qwen", request)
+            response = request_worker("qwen", request) if paired_e else pool.call("qwen", request)
             account("qwen", request, response)
             journal.event("agent_model_returned", case_id=question["question_id"], mode=condition, role="qwen", op="generate",
                           status=response.get("status"), error=response.get("error"), usage=response.get("usage", {}))
@@ -835,6 +940,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                     if abstention_reason is not None and value.get("decision") not in {"insufficient_data", "incomparable"}:
                         raise ValueError("The selected abstention requires insufficient_data or incomparable")
                     answer = validate_answer(value, question, evidence, prepared, common, support_record, protocol)
+                    if evidence_check is not None:
+                        template.validate(answer, evidence_check)
                     write_json(out / "final_raw.json", parsing["parsed"])
                     result = {"status": answer["status"], "decision": answer["decision"], "answer": answer}
                 elif value.get("type") == "retrieve":
@@ -869,6 +976,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             finally:
                 write_json(out / f"reply-{costs['qwen_requests']:03d}.json", parsing)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        if "pending_retrieval" in costs:
+            costs["incomplete"] = True
         result = {"status": "error", "decision": None, "answer": None, "error": f"{type(exc).__name__}: {exc}"}
     persist()
     result.update(question_id=question["question_id"], task=question["task"], condition=condition,
@@ -892,10 +1001,15 @@ def _overlay(out, box, record, index, *, reviewed=False):
     return path
 
 
-def execution_contract(path, config, archive_sha, conditions, protocol, budgets, synthetic=False, identity_source=None,
-                       condition_major=False):
+def implementation_hashes():
     source_files = [Path(__file__), Path(archive.__file__), Path(qa.__file__)] + [Path(__file__).with_name(name + ".py")
                     for name in ("models", "model_worker", "reasoning", "coordinates", "store", "retrieval", "config", "2026-11-16_www_identity")]
+    # Keys are relative to agentic/, also for the shared transport decoder.
+    return {**{p.name: sha256(p) for p in source_files}, "../io.py": sha256(Path(__file__).parents[1] / "io.py")}
+
+
+def execution_contract(path, config, archive_sha, conditions, protocol, budgets, synthetic=False, identity_source=None,
+                       condition_major=False):
     return {"schema_version": 1, "questions_sha256": sha256(path), "archive_index_sha256": archive_sha,
         "conditions": list(conditions), "protocol": protocol, "budgets": budgets, "config": config,
         "execution_order": "conditions_first" if condition_major else "questions_first",
@@ -904,18 +1018,14 @@ def execution_contract(path, config, archive_sha, conditions, protocol, budgets,
             "choose_action_sha256": digest(ACTION_SYSTEM), "answer_sha256": digest(FINAL_SYSTEM)},
         "agentic_action_protocol": "model-selected retrieve/answer/abstain or complete final; final-only after retrieval cap; all calls charged to unchanged budgets",
         "action_transport_revision": "2026-11-17-null-unused-query-v6",
-        # Keys are relative to agentic/, also for the shared transport decoder.
-        "implementation_sha256": {
-            **{p.name: sha256(p) for p in source_files},
-            "../io.py": sha256(Path(__file__).parents[1] / "io.py"),
-        },
+        "implementation_sha256": implementation_hashes(),
         "synthetic_fixture": synthetic, "answer_schema": sorted(ANSWER_KEYS), "optional_answer_fields": {"boxes": []},
         **({"identity_source": identity_source} if identity_source else {})}
 
 
 def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=False, conditions=CONDITIONS,
         protocol=None, resume_from=None, pool_factory=None, synthetic=False, progress=None, identity_map=None,
-        condition_major=False, diagnostic=None):
+        condition_major=False, diagnostic=None, policy_d=None, policy_e=None):
     path = Path(questions_path).expanduser().resolve()
     public = public_questions(path)
     if not public["questions"] or not valid_conditions({"conditions": conditions}):
@@ -924,6 +1034,12 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         if tuple(conditions) != CONDITIONS or not archive_index:
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = controls.MODES
+    manifest = policy_e if policy_e is not None else policy_d
+    if manifest is not None:
+        if ((policy_d is not None and policy_e is not None)
+                or tuple(conditions) != CONDITIONS or not archive_index):
+            raise ValueError("Use one policy comparison with a frozen index and no other mode flags")
+        conditions = template.MODES if policy_e is not None else policy.MODES
     protocol, budgets = protocol_config(config, protocol)
     if "qwen" not in config["models"]:
         raise ValueError("The pinned Qwen answer model is required")
@@ -942,6 +1058,9 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                                   synthetic, identities.source, condition_major)
     if diagnostic is not None:
         selected = controls.read_binding(diagnostic, contract, public["questions"], fingerprints)
+    if manifest is not None:
+        freeze_policy(contract, public["questions"], fingerprints)
+        plan_link = policy.read_plan(manifest, contract, fingerprints)
     if resume_from:
         old = Path(resume_from).expanduser().resolve()
         previous = read_json(old / "run.json")
@@ -953,6 +1072,9 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         if diagnostic is not None:
             controls.verify_plan_link(old, previous, Path(diagnostic).expanduser().resolve().parent, fingerprints)
             resume_from = old
+        if manifest is not None:
+            policy.verify_link(old, previous, contract, plan_link, fingerprints)
+            resume_from = old
     journal = new_run(out, contract, "www_task_qa", progress)
     factory = pool_factory or ModelPool
     results, sections = [], []
@@ -960,7 +1082,10 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
     try:
         write_json(journal.out / "contract.json", contract)
         write_json(journal.out / "questions.json", public)
-        if diagnostic is not None:
+        if manifest is not None:
+            journal.record["policy_plan"] = plan_link
+            write_json(journal.out / "run.json", journal.record)
+        if diagnostic is not None or manifest is not None:
             # Keep the plan manifest even if a worker fails before the final input snapshot.
             write_json(journal.out / "input_hashes.json", fingerprints.files)
         with factory({r: config["models"][r] for r in ("qwen", "jina") if r in config["models"]}, journal.out / "workers",
@@ -995,12 +1120,21 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                     journal.event("mode_started", case_id=question["question_id"], mode=condition)
                     prior = Path(resume_from) / "questions" / question["question_id"] / condition if resume_from else None
                     cached = read_json(prior / "result.json") if prior and (prior / "result.json").is_file() else None
+                    decision = (search_choice(contract, condition, question, prepared)
+                                if manifest is not None else None)
                     if cached and cached["status"] in {"completed", "abstained"}:
                         source_costs = cached.get("source_costs", cached["costs"])
                         if not all(_resources_valid(c.get("provenance", {}).get("resources", [])) for c in source_costs["calls"]):
                             raise ValueError("Resume model resources changed")
-                        exposed = read_json(prior / "exposure.json")["evidence"]
-                        validate_answer(read_json(prior / "final_raw.json"), question, exposed, prepared, common, support_record, protocol)
+                        exposure = read_json(prior / "exposure.json")
+                        if decision and exposure.get("search_decision") != decision:
+                            raise ValueError("Resume search decision differs from the frozen plan")
+                        exposed = exposure["evidence"]
+                        raw = read_json(prior / "final_raw.json")
+                        answer = validate_answer(raw, question, exposed, prepared, common, support_record, protocol)
+                        if condition == template.E:
+                            verify_template_answer(question, prepared, exposure, prior, cached,
+                                                   raw, answer, fingerprints)
                         shutil.copytree(prior, destination)
                         result = {**cached, "source_costs": source_costs, "costs": {"model_calls": 0, "input_tokens": 0,
                             "output_tokens": 0, "images": 0, "elapsed_seconds": 0., "cache_hits": 1},
@@ -1011,6 +1145,10 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                     else:
                         kwargs = ({"oracle": selected[question["question_id"]]}
                                   if condition == controls.ORACLE else {})
+                        if decision:
+                            kwargs["search_decision"] = decision
+                        if policy_e is not None:
+                            kwargs["paired_e"] = True
                         result = _condition(
                             question, condition, prepared, local, common, support_record, search, pool,
                             config, protocol, budgets, destination, digest(contract), journal, **kwargs)
@@ -1059,6 +1197,11 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
             summary["unavailable_controls"] = dict(Counter(
                 r["control_unavailable"] for r in results if r.get("control_unavailable")))
             summary["comparison_scope"] = "diagnostic_known_sources"
+        if manifest is not None:
+            summary["comparison_scope"] = "fixed_plus_vs_policy_d" if policy_e is None else "policy_d_vs_policy_e"
+            summary["policy_version"] = policy.VERSION
+            if policy_e is not None:
+                summary["template_version"] = template.VERSION
         write_json(journal.out / "summary.json", summary)
         complete_run(journal, summary["status"], summary=summary)
         return summary

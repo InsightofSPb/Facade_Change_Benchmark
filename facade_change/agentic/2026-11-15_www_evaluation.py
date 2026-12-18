@@ -28,6 +28,10 @@ PAIRED_CONTRASTS = (("photos_only", "fixed_retrieval"), ("fixed_retrieval", "bou
 
 
 def contrasts_for(contract):
+    if runner.template.E in contract:
+        return (runner.template.MODES,)
+    if runner.policy.D in contract:
+        return (runner.policy.MODES,)
     if "diagnostic" in contract:
         fixed, plus, oracle = runner.controls.MODES
         return ((fixed, plus), (fixed, oracle), (plus, oracle))
@@ -45,7 +49,8 @@ def _reference_corpus(labels, corpus_sha256, identity_source=None):
 
 def plan(questions_path, answers_path, inventory_path, config, out, *, archive_index=None,
          allow_empty_archive=False, protocol=None, synthetic=False, identity_map=None, include_reviewed=False,
-         conditions=runner.CONDITIONS, condition_major=False, diagnostic=False):
+         conditions=runner.CONDITIONS, condition_major=False, diagnostic=False, policy_d=False,
+         policy_e=False):
     """Freeze reviewed stratum/cohort membership before any model outcomes exist."""
     fingerprints = Fingerprints()
     identities = runner.archive.identity.Identities(identity_map, fingerprints)
@@ -92,10 +97,17 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = runner.controls.MODES
         selected = runner.controls.selection(public["questions"], labels, archive)
+    if policy_d or policy_e:
+        if (policy_d and policy_e) or tuple(conditions) != runner.CONDITIONS or archive is None:
+            raise ValueError("Use one policy comparison with a frozen index and no other mode flags")
+        conditions = runner.template.MODES if policy_e else runner.policy.MODES
+        runner.policy.check_review(labels, corpus_sha, archive.records)
     contract = runner.execution_contract(questions_path, config, archive.sha256 if archive else None,
                                          conditions, protocol, budgets, synthetic, identities.source, condition_major)
     if diagnostic:
         runner.controls.freeze(contract, public["questions"], selected)
+    if policy_d or policy_e:
+        runner.freeze_policy(contract, public["questions"], fingerprints)
     journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
         "inventory_sha256": sha256(inventory_path), "execution_contract_sha256": digest(contract)}, "www_cohort_freeze")
     try:
@@ -284,6 +296,9 @@ def validated_result(saved, folder, question, prepared, common, support, protoco
         if result["status"] in {"completed", "abstained"}:
             raw = qa.read_bound(folder / "final_raw.json", fingerprints)
             answer = runner.validate_answer(raw, question, exposed, prepared, common, support, protocol)
+            if result.get("condition") == runner.template.E:
+                runner.verify_template_answer(question, prepared, exposure, folder, result,
+                                              raw, answer, fingerprints)
             if answer != result["answer"] or answer["status"] != result["status"]:
                 raise ValueError("Saved answer differs from its validated raw final JSON")
     except PrivateEvidenceError:
@@ -326,9 +341,10 @@ def structured_case(question, condition, label, result, member, physical_buildin
     return row
 
 
-def checked_cohort(questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints):
+def checked_cohort(questions_path, answers_path, public, labels, plan_doc, record, contract, fingerprints,
+                   *, replay=False):
     """Check a frozen plan against the terminal run and the original reviewed export."""
-    if not runner.valid_conditions(contract):
+    if not runner.valid_conditions(contract, replay=replay):
         raise ValueError("Unknown/duplicate conditions in the saved execution contract")
     if record.get("status") not in {"completed", "completed_with_errors", "failed", "interrupted"}:
         raise ValueError("Score only a terminal immutable inference run")
@@ -341,6 +357,9 @@ def checked_cohort(questions_path, answers_path, public, labels, plan_doc, recor
     identities = (runner.archive.identity.Identities(identity_source["path"], fingerprints, identity_source["sha256"])
                   if identity_source else runner.archive.identity.Identities())
     _reference_corpus(labels, plan_doc.get("archive_corpus_sha256"), identity_source)
+    if runner.policy.D in contract:
+        runner.policy.verify_policy(contract, public["questions"], replay=replay)
+        runner.policy.check_review(labels, plan_doc["archive_corpus_sha256"])
     members = {}
     for row in plan_doc["cases"]:
         if row["question_id"] in members:
@@ -395,8 +414,11 @@ def score(questions_path, answers_path, run_path, plan_path, out):
     record = qa.read_bound(root / "run.json", fingerprints)
     contract = qa.read_bound(root / "contract.json", fingerprints)
     conditions = contract["conditions"]
-    diagnostic = "diagnostic" in contract
-    if diagnostic:
+    paired_policy = runner.policy.D in contract
+    diagnostic = runner.comparison(contract)
+    if paired_policy:
+        runner.policy.verify_private_plan(root, record, contract, Path(plan_path).resolve(), fingerprints)
+    elif diagnostic:
         plan_root = Path(plan_path).resolve().parent
         selection = qa.read_bound(plan_root / runner.controls.BINDING, fingerprints)
         if (digest(selection) != contract["diagnostic"]["selection_sha256"]
@@ -439,6 +461,10 @@ def score(questions_path, answers_path, run_path, plan_path, out):
                 gold_panels.append({"title": identifier, "caption": "Reviewed events on saved region_crop_pixels; geometric support is not localization accuracy.", "panels": images})
             for condition in conditions:
                 folder = root / "questions" / identifier / condition
+                if paired_policy and (identifier, condition) in results:
+                    choice = runner.search_choice(contract, condition, question, prepared)
+                    if qa.read_bound(folder / "exposure.json", fingerprints).get("search_decision") != choice:
+                        raise ValueError("Search decision differs from the frozen plan")
                 result, exposed = validated_result(results.get((identifier, condition)), folder, question,
                                                    prepared, common, support, contract["protocol"], fingerprints)
                 normalized[identifier, condition] = result
@@ -521,7 +547,10 @@ def score(questions_path, answers_path, run_path, plan_path, out):
             input_sha256=fingerprints.files)
         if diagnostic:
             report["citation_scope"] = "ID validity only. See www diagnose for verified delivery and Hit@K."
-            report["diagnostic"] = contract["diagnostic"]
+            key = runner.policy.D if paired_policy else "diagnostic"
+            report[key] = contract[key]
+            if runner.template.E in contract:
+                report[runner.template.E] = contract[runner.template.E]
         write_json(journal.out / "metrics.private.json", report)
         write_json(journal.out / "annotation-diagnostics.private.json", annotation_report)
         write_static_gallery(gold_root, "PRIVATE — reviewed localization, never an inference input", gold_panels)
