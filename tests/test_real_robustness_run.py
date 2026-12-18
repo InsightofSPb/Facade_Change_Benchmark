@@ -773,11 +773,11 @@ class LayerRunTests(unittest.TestCase):
         # Withhold only evaluation labels, after the unchanged inputs have been authenticated.
         score = runner._score_layers
 
-        def unlabelled(store, scorer, meta, inputs, frozen, summary, *, head):
+        def unlabelled(store, scorer, meta, inputs, frozen, summary, **kwargs):
             if meta["cohort"] == "matrix":
                 inputs = dict(inputs, labels=np.full_like(inputs["labels"], 255),
                               evaluable=np.zeros_like(inputs["support"]))
-            score(store, scorer, meta, inputs, frozen, summary, head=head)
+            score(store, scorer, meta, inputs, frozen, summary, **kwargs)
 
         hidden = self.root / "unlabelled"
         with patch.object(runner, "_score_layers", unlabelled):
@@ -876,6 +876,64 @@ class LayerRunTests(unittest.TestCase):
                 ap = np.mean([y[x >= value].mean() for value in x[y == 1]])
                 self.assertAlmostEqual(row["average_precision"], ap)
         self._check_hidden_labels(frozen, layer_weights=self.weights, layer_head="diagnostic")
+
+    def test_invalid_head_calibration_keeps_completed_controls(self):
+        import torch
+
+        head = runner._diagnostic_head()
+
+        def invalid(x):
+            return torch.full_like(x[:, :1], float("nan"))
+
+        with patch.object(runner, "_diagnostic_head", return_value=head), \
+                patch.object(head, "forward", invalid):
+            self._check_head_failure("fixture-val-H0", "shift_0", ValueError, "diagnostic head",
+                                     prior_heads=0)
+
+    def test_late_head_failure_keeps_completed_controls(self):
+        import torch
+
+        original = runner._head_scores
+
+        def corrupt(sources, row, support, head):
+            if row["hypothesis"] == "H1" and row["condition"] == "shadow":
+                with torch.no_grad():
+                    head.output.bias.zero_()
+            return original(sources, row, support, head)
+
+        with patch.object(runner, "_head_scores", corrupt):
+            self._check_head_failure("fixture-train-H1", "shadow", RuntimeError,
+                                     "parameters changed", prior_heads=6)
+
+    def _check_head_failure(self, pair_id, condition, error, message, prior_heads):
+        runner.controls(self.controls, synthetic=True)
+        with self.assertRaisesRegex(error, message) as caught:
+            runner.compare_layers(self.out, controls_run=self.controls, layer_weights=self.weights,
+                                  layer_head="diagnostic")
+        run = read_json(self.out / "run.json")
+        self.assertEqual(run["status"], "failed")
+        self.assertFalse((self.out / "thresholds.json").exists())
+        units = [read_json(p) for p in (self.out / "units").glob("*.json")]
+        case = [u for u in units if (u["pair_id"], u["condition"]) == (pair_id, condition)]
+        config = run["config"]
+        self.assertEqual(sum(u["variant"] == config["head"]["variant"] for u in units),
+                         prior_heads)
+        self.assertCountEqual([u["variant"] for u in case], [
+            "block_2", "block_5", "block_8", "block_11",
+            config["mean"]["variant"], config["weighted"]["variant"]])
+        for unit in case:
+            self.assertEqual(unit["status"], "completed")
+            self.assertEqual(sha256(self.out / unit["artifact_path"]), unit["artifact_sha256"])
+        self.assertCountEqual([p.stem for p in (self.out / "maps").glob("*.npz")],
+                              [u["unit_id"] for u in units])
+        events = [json.loads(s) for s in (self.out / "events.jsonl").read_text().splitlines()]
+        completed = [e["unit_id"] for e in events if e["event_type"] == "unit_completed"]
+        self.assertCountEqual(completed, [u["unit_id"] for u in units])
+        self.assertEqual(events[-1]["event_type"], "failed")
+        unavailable = [e for e in events if e["event_type"].endswith("_unavailable")]
+        self.assertEqual([(e["event_type"], e["pair_id"], e["condition"]) for e in unavailable],
+                         [("head_unavailable", pair_id, condition)])
+        self.assertEqual(unavailable[0]["reason"], str(caught.exception))
 
     def test_cli_frozen_controls_and_shared_extraction(self):
         runner.controls(self.controls, synthetic=True)
@@ -977,6 +1035,12 @@ class LayerRunTests(unittest.TestCase):
         missing_maps = [r for r in summary["per_pair"] if "block_index" not in r]
         self.assertEqual(len(missing_maps), 18)
         self.assertEqual(sum(r.get("aggregation") == "pointwise_head" for r in missing_maps), 6)
+        events = [json.loads(s) for s in (self.out / "events.jsonl").read_text().splitlines()]
+        affected = [(r["pair_id"], r["condition"]) for r in summary["per_pair"]
+                    if r.get("block_index") == 5]
+        for name in ("mean", "weighted", "head"):
+            self.assertCountEqual([(e["pair_id"], e["condition"]) for e in events
+                                   if e["event_type"] == f"{name}_unavailable"], affected)
         for row in missing_maps:
             self.assertEqual(row["status"], "unavailable")
             self.assertIn("block_5", row["reason"])
@@ -1083,6 +1147,9 @@ class LayerRunTests(unittest.TestCase):
         parity = next(e for e in events if e["event_type"] == "final_layer_parity")
         self.assertGreater(parity["max_abs_error"], parity["atol"])
         self.assertEqual(parity["shared_pixels"], 1500)
+        unavailable = [e["event_type"] for e in events if e["event_type"].endswith("_unavailable")]
+        self.assertEqual(unavailable,
+                         ["mean_unavailable", "weighted_unavailable", "head_unavailable"])
 
     def _local_baseline(self, name, source, snapshot, adapter):
         prepared, baseline = self.root / f"prepared-{name}", self.root / f"baseline-{name}"

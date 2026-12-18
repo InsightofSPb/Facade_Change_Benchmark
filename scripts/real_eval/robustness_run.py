@@ -1053,13 +1053,15 @@ def _run_layers(store, fp, contract, _x1):
         head = _diagnostic_head() if "head" in config else None
         frozen = {}
         for meta, inputs in cases:
+            # A fatal error only affects aggregates without a recorded outcome for this case.
+            pending = [name for name in ("mean", "weighted", "head") if name in config]
             try:
-                _score_layers(store, scorer, meta, inputs, frozen, summary, head=head)
+                _score_layers(store, scorer, meta, inputs, frozen, summary,
+                              pending=pending, head=head)
             except (ValueError, RuntimeError) as exc:
-                for name in ("mean", "weighted", "head"):
-                    if name in config:
-                        store.event(f"{name}_unavailable", pair_id=meta["pair_id"],
-                                    condition=meta["condition"], reason=str(exc))
+                for name in pending:
+                    store.event(f"{name}_unavailable", pair_id=meta["pair_id"],
+                                condition=meta["condition"], reason=str(exc))
                 raise
         if not config["substitute"]:
             if _source_provenance(config["source_root"]) != scorer.metadata["sources"]:
@@ -1072,7 +1074,7 @@ def _run_layers(store, fp, contract, _x1):
         scorer.close()
 
 
-def _score_layers(store, scorer, meta, inputs, frozen, summary, *, head=None):
+def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head=None):
     from .robustness_prepare import array_sha256
     from .robustness_report import final_layer_parity
 
@@ -1117,9 +1119,7 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary, *, head=None):
         saved = _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
         sources.append((saved, maps[index]))
 
-    for name in ("mean", "weighted", "head"):
-        if name not in config:
-            continue
+    for name in pending.copy():
         spec = config[name]
         key = spec.get("head_spec_sha256") or spec.get("weight_spec_sha256", spec["variant"])
         row = unit_row(key, spec)
@@ -1145,12 +1145,13 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary, *, head=None):
             store.event(f"{name}_unavailable", pair_id=row["pair_id"],
                         condition=row["condition"], reason=row["reason"])
             summary["per_pair"].append(row)
-            continue
-        cost_field = "head_seconds" if name == "head" else "aggregation_seconds"
-        row[cost_field] = time.perf_counter() - started
-        row.update(scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
-        output = _validated_output(dict(scores=scores), support, "dinov2")
-        _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+        else:
+            cost_field = "head_seconds" if name == "head" else "aggregation_seconds"
+            row[cost_field] = time.perf_counter() - started
+            row.update(scores_sha256=array_sha256(scores), support_sha256=array_sha256(support))
+            output = _validated_output(dict(scores=scores), support, "dinov2")
+            _save_layer(store, scorer, row, spec, dict(inputs, **output), frozen, summary)
+        pending.remove(name)
 
 
 def _check_layer_inputs(sources, row, support):
