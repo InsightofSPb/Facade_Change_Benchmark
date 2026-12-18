@@ -1742,7 +1742,7 @@ class PolicyDTest(PolicyFixture, unittest.TestCase):
         self.assertFalse(policy.local_scope(changes["restricted"], policy.LEGACY_VERSION))
         self.assertTrue(policy.local_scope(changes["earlier"], policy.LEGACY_VERSION))
         contract = read_json(run / "contract.json")
-        self.assertEqual(contract[self.rule]["version"], "2026-12-18-v3")
+        self.assertEqual(contract[self.rule]["version"], "2026-12-18-v4")
         contract[self.rule]["version"] = policy.LEGACY_VERSION
         questions = read_json(root / "public/questions.json")["questions"]
         with self.assertRaisesRegex(ValueError, r"Different B\+/D implementation"):
@@ -1752,18 +1752,32 @@ class PolicyDTest(PolicyFixture, unittest.TestCase):
         policy = demo.runner.policy
         modifier = "Что сообщает документ? Не используй архивные фотографии."
         self.assertFalse(policy.local_scope(modifier, policy.VERSION))
-        self.assertTrue(policy.local_scope(modifier, policy.PREVIOUS_VERSION))
+        self.assertFalse(policy.local_scope(modifier, policy.V3))
+        self.assertTrue(policy.local_scope(modifier, policy.V2))
         self.assertTrue(policy.local_scope(modifier, policy.LEGACY_VERSION))
         self.assertFalse(policy.local_scope("Ответьте без использования архивных снимков.", policy.VERSION))
+        for ban in ("Don't use the archive.", "Don’t use the archive.", "Answer without using the archive."):
+            for version in (policy.LEGACY_VERSION, policy.V2, policy.V3):
+                self.assertFalse(policy.local_scope(ban, version))
+            for task in ("temporal_change", "earliest_evidence"):
+                self.assertFalse(policy.local_scope(ban, policy.VERSION, task=task))
         for task in ("temporal_change", "earliest_evidence"):
-            self.assertEqual(policy.local_scope(modifier, policy.VERSION, task=task),
-                             policy.local_scope(modifier, policy.PREVIOUS_VERSION, task=task))
+            self.assertTrue(policy.local_scope(modifier, policy.VERSION, task=task))
         for text in ("Не используй архив.", "Не ищи в архиве.", "Do not use the archive.",
                      "Не используй архив. " + modifier, modifier + " Не ищи в архиве.",
                      "Не используй архив. Фотографии приложены.",
-                     "Do not use the archive. Do not use archival photographs."):
+                     "Do not use the archive. Do not use archival photographs.",
+                     "Don't use the archive.", "Don’t use the archive.",
+                     "DON’T   USE\tthe\nARCHIVE.", "Answer without using the archive.",
+                     "Don't use archival photographs. Don't use the archive.",
+                     "Don't use the archive. Don't use archival photographs."):
             with self.subTest(text=text):
                 self.assertTrue(policy.local_scope(text, policy.VERSION))
+        for text in ("Don't use archival photographs.", "Answer without using archival photographs.",
+                     "Don’t use the photograph. Check the archive.",
+                     "Answer without using captions. What does the archive say?"):
+            with self.subTest(text=text):
+                self.assertFalse(policy.local_scope(text, policy.VERSION))
 
     def test_public_scope_invalid_inputs_and_stale_review(self):
         root = self.root / "original"
@@ -1836,20 +1850,26 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
         self.assertEqual(data["summary"]["quality_status"], "available", data.get("issues"))
         contract = read_json(root / "inference/contract.json")
         self.assertEqual(contract, read_json(root / "plan/plan.private.json")["execution_contract"])
-        self.assertEqual(contract[self.rule]["version"], "2026-12-18-v3")
-        self.assertEqual(contract[self.template]["version"], "2026-12-18-v3")
+        self.assertEqual(contract[self.rule]["version"], "2026-12-18-v4")
+        self.assertEqual(contract[self.template]["version"], "2026-12-18-v4")
         self.assertEqual(contract[self.template]["route"], contract[self.rule]["version"])
         self.assertEqual(contract[self.rule]["public_terms"], demo.runner.policy.public_terms())
+        self.assertIn("archival_qa_ban", contract[self.rule]["public_terms"])
         self.assertEqual(contract[self.template]["public_terms"]["photo_exclusion"],
                          contract[self.rule]["public_terms"]["photo_exclusion"])
         self.assertEqual(contract[self.rule]["public_terms"]["photo_exclusion"],
                          demo.runner.policy.PHOTO_EXCLUSION.pattern)
         with patch.dict(contract[self.rule]["public_terms"], photo_exclusion="changed"):
             self.assertFalse(demo.runner.valid_conditions(contract))
-        with patch.dict(contract[self.template], route="2026-12-17-v2"):
+        with patch.dict(contract[self.rule]["public_terms"], archival_qa_ban="changed"):
             self.assertFalse(demo.runner.valid_conditions(contract))
-        with patch.dict(contract[self.template], version="2026-12-17-v2"):
-            self.assertFalse(demo.runner.valid_conditions(contract, replay=True))
+        for prior in (demo.runner.policy.V2, demo.runner.policy.V3):
+            with patch.dict(contract[self.template], route=prior):
+                self.assertFalse(demo.runner.valid_conditions(contract))
+            with patch.dict(contract[self.template], version=prior):
+                self.assertFalse(demo.runner.valid_conditions(contract, replay=True))
+            with patch.dict(contract[self.rule], version=prior):
+                self.assertFalse(demo.runner.valid_conditions(contract, replay=True))
         for module in (demo.runner.policy, demo.runner.template):
             path = Path(module.__file__)
             self.assertEqual(contract["implementation_sha256"][path.name], sha256(path))
@@ -1980,6 +2000,8 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
             ("archive_ru", "Что сообщает документ? Не используй архивные фотографии."),
             ("old_ru", "Что сообщает документ? Не используй старые фотографии."),
             ("archive_en", "What does the document say? Do not use archival photographs."),
+            ("contracted", "What does the document say? Don't use archival photographs."),
+            ("without", "What does the document say? Answer without using archival photographs."),
         ):
             questions, data = self._wording_run(name, question)
             for qid, source in (("document", "doc-b5"), ("photo", "early")):
@@ -1989,6 +2011,13 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
                         row, = [r for r in data["cases"] if (r["question_id"], r["condition"]) == (qid, mode)]
                         self.assertEqual(row["search_decision"]["reason"], "open_archive_task")
                         self.assertEqual((row["search_dispatched"], row["new_searches"]), ("yes", 1))
+                        arm = questions / qid / mode
+                        self.assertEqual(len(list((arm / "calls").glob("*-jina.json"))), 2)
+                        if qid == "document":
+                            self.assertEqual(row["delivered_passage_ids"], [source])
+                            self.assertEqual((row["answer_decision"], row["citations"]), ("supported", [source]))
+                        else:
+                            self.assertIn(source, row["delivered_image_ids"])
                     state = retrieval_state(folder)
                     self.assertEqual(retrieval_state(questions / qid / self.rule), state)
                     self.assertEqual(prior.setdefault(qid, state), state)
@@ -2040,18 +2069,47 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
             ("search", "Что сообщает документ? Не ищи в архиве."),
             ("english", "What does the document say? Do not use the archive."),
             ("both", "Что сообщает документ? Не используй архивные фотографии. Не ищи в архиве."),
+            ("contracted", "What does the document say? Don't use the archive."),
+            ("curly", "What does the document say? Don’t use the archive."),
+            ("without", "What does the document say? Answer without using the archive."),
+            ("combined", "What does the document say? Don't use archival photographs. Don't use the archive."),
         ):
             questions, data = self._wording_run(name, text)
+            public = read_json(questions.parent / "questions.json")["questions"]
+            observations = {q["question_id"]: q["observations"] for q in public}
+            frozen = read_json(questions.parent / "contract.json")[self.rule]
             cases = {(r["question_id"], r["condition"]): r for r in data["cases"]}
             for qid, mode in (("document", self.rule), ("document", self.template),
                               ("photo", self.rule), ("photo", self.template)):
                 with self.subTest(wording=name, case=qid, mode=mode):
                     row = cases[qid, mode]
                     self.assertEqual(row["search_decision"]["reason"], "explicit_local_only")
+                    self.assertEqual(digest(row["search_decision"]), frozen["decisions"][qid])
                     self.assertEqual((row["search_dispatched"], row["new_searches"]), ("no", 0))
                     folder = questions / qid / mode
                     self.assertFalse(list(folder.glob("retrieval-*.json")))
                     self.assertFalse(list((folder / "calls").glob("*-jina.json")))
+                    costs = read_json(folder / "costs.json")
+                    self.assertEqual(costs["retrieval_rounds"], 0)
+                    self.assertEqual([call["role"] for call in costs["calls"]], ["qwen"])
+                    messages = self.request(folder)["messages"]
+                    self.assertEqual(len(messages), 3)  # System, local input, final control.
+                    self.assertEqual(json.loads(messages[1]["content"][0]["text"])["question"], text)
+                    control = json.loads(messages[-1]["content"][0]["text"])
+                    self.assertEqual(control["archive_state"]["exposed_archive_evidence_ids"], [])
+                    self.assertEqual(control["archive_state"]["search_status"], "not_searched")
+                    local = {o["observation_id"]: o["rgb_sha256"] for o in observations[qid]}
+                    metadata, images = demo.runner.template.request_blocks(messages)
+                    self.assertEqual(len(local), 2)
+                    self.assertEqual(set(metadata), set(local))
+                    self.assertTrue(all(v["origin"] == "local_photo" for v in metadata.values()))
+                    self.assertEqual({k: sha256(path) for k, path in images.items()}, local)
+                    self.assertCountEqual(row["delivered_image_ids"], local)
+                    self.assertEqual(row["delivered_passage_ids"], [])
+                    saved = json.dumps(messages)
+                    for token in ("doc-b5", "early", "source_excerpt", "source_page_url", "proof"):
+                        self.assertNotIn(token, saved)
+                    self.assertEqual((row["answer_decision"], row["citations"]), ("insufficient_data", []))
                     if mode == self.template:
                         self.assertEqual(row["evidence_check"]["requirement"], "document_passage")
                         self.assertEqual(row["final_action"], "abstain_only")
@@ -2073,7 +2131,7 @@ class PolicyETest(PolicyFixture, unittest.TestCase):
                      "What does the document say? Don't use the archival photographs."):
             question = {"task": "archival_qa", "question": text}
             self.assertEqual(demo.runner.template.requirement(question, {}), "document_passage")
-        previous = {"version": demo.runner.policy.PREVIOUS_VERSION}
+        previous = {"version": demo.runner.policy.V2}
         for text, expected in (("Do not use photographs.", "document_passage"),
                                ("Do not use archival photographs.", "archive_photo"),
                                ("Не используй архивные фотографии.", "archive_photo")):

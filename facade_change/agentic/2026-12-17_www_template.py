@@ -11,11 +11,14 @@ from ..io import sha256
 policy = importlib.import_module(".2026-12-17_www_policy", __package__)
 E = "policy_e"
 MODES = (policy.D, E)
-VERSION = "2026-12-18-v3"
-PREVIOUS_VERSION = "2026-12-17-v2"
-_V2_SHA256 = "9fbb12a3cd12973248f5f53ca6f773a677790d3a000b5396dbd1b5e94da6104b"
+VERSION = "2026-12-18-v4"
+# The reviewed v2 and v3 pairs used the same version label for D and E.
+_REPLAY_HASHES = {
+    policy.V2: ("9fbb12a3cd12973248f5f53ca6f773a677790d3a000b5396dbd1b5e94da6104b", policy.V2_PAIRED_RUNNER_SHA256),
+    policy.V3: ("4cb93d6340bedfb902cf183265e5f7bb2cfb72d38b8227f2f9b75487f9f54cae", policy.V3_RUNNER_SHA256),
+}
 NODES = {
-    "route": "verified local preparation and D v3",
+    "route": "verified local preparation and D v4",
     "search": "search intent, one round if time and record budgets permit",
     "context": "local branch, record limit or completed search",
     "check": "E only, selected blocks meet the public task requirement",
@@ -42,13 +45,19 @@ LIMITATIONS = {
 }
 
 
-def specification(*, previous=False):
+def _version(route):
+    return route if route in _REPLAY_HASHES else VERSION
+
+
+def specification(*, route=None):
+    route = route or policy.VERSION
     nodes = dict(NODES)
-    if previous:
+    if route == policy.V2:
         nodes["route"] = "verified local preparation and D v2"
-    exclusion = _V2_PHOTO_EXCLUSION if previous else policy.PHOTO_EXCLUSION
-    return {"version": PREVIOUS_VERSION if previous else VERSION,
-            "route": policy.PREVIOUS_VERSION if previous else policy.VERSION, "nodes": nodes,
+    elif route == policy.V3:
+        nodes["route"] = "verified local preparation and D v3"
+    exclusion = _V2_PHOTO_EXCLUSION if route == policy.V2 else policy.PHOTO_EXCLUSION
+    return {"version": _version(route), "route": route, "nodes": nodes,
             "public_terms": {"photo": policy.PHOTO.pattern, "photo_exclusion": exclusion.pattern,
                              "document": DOCUMENT.pattern, "archive": ARCHIVE.pattern},
             "requirements": list(LIMITATIONS), "abstention_decisions": list(ABSTAIN)}
@@ -61,16 +70,19 @@ def freeze(contract):
 
 def matches(contract, implementation, *, replay=False):
     hashes = contract.get("implementation_sha256", {})
-    route = contract.get(policy.D)
-    if not isinstance(route, dict):
+    rule = contract.get(policy.D)
+    if not isinstance(rule, dict):
         return False
-    previous = replay and route.get("version") == policy.PREVIOUS_VERSION
-    expected = specification(previous=previous)
-    if previous:
-        implementation = {**implementation, "2026-11-15_www_runner.py": policy.V2_PAIRED_RUNNER_SHA256}
-    return (tuple(contract["conditions"]) == MODES and contract[E] == expected
-            and route.get("version") == expected["route"]
-            and hashes.get(Path(__file__).name) == (_V2_SHA256 if previous else sha256(__file__))
+    route = rule.get("version")
+    if route == policy.VERSION:
+        template_hash = sha256(__file__)
+    elif replay and isinstance(route, str) and route in _REPLAY_HASHES:
+        template_hash, runner_hash = _REPLAY_HASHES[route]
+        implementation = {**implementation, "2026-11-15_www_runner.py": runner_hash}
+    else:
+        return False
+    return (tuple(contract["conditions"]) == MODES and contract[E] == specification(route=route)
+            and hashes.get(Path(__file__).name) == template_hash
             and all(hashes.get(name) == value for name, value in implementation.items()))
 
 
@@ -101,8 +113,7 @@ def requirement(question, decision):
             return "dated_archive_photo"
         return "dated_photo"
     # Scope each exclusion to its own photo term. Other positive photo mentions still need pixels.
-    previous = decision.get("version") == policy.PREVIOUS_VERSION
-    exclusion = _V2_PHOTO_EXCLUSION if previous else policy.PHOTO_EXCLUSION
+    exclusion = _V2_PHOTO_EXCLUSION if decision.get("version") == policy.V2 else policy.PHOTO_EXCLUSION
     remaining, excluded = exclusion.subn(" ", text)
     if policy.PHOTO.search(remaining):
         return "archive_photo"
@@ -148,7 +159,7 @@ def check(question, preparation, decision, evidence, messages):
         "document_passage": passages,
         "archive_content": photos + passages,
     }[need]
-    version = PREVIOUS_VERSION if decision.get("version") == policy.PREVIOUS_VERSION else VERSION
+    version = _version(decision.get("version"))
     return {"version": version, "requirement": need, "input_ids": list(metadata),
             "local_ids": local, "photo_ids": photos, "dated_photo_ids": dated,
             "passage_ids": passages, "usable_ids": usable,

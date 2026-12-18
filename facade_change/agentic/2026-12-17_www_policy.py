@@ -9,8 +9,9 @@ from ..history_features import digest
 from ..io import read_json, sha256
 
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
-VERSION = "2026-12-18-v3"
-PREVIOUS_VERSION = "2026-12-17-v2"
+VERSION = "2026-12-18-v4"
+V3 = "2026-12-18-v3"
+V2 = "2026-12-17-v2"
 LEGACY_VERSION = "2026-12-17-v1"
 # Read-only replay of reviewed implementations. D v2 ran in both B+/D and D/E.
 _LEGACY_SHA256 = {
@@ -20,6 +21,8 @@ _LEGACY_SHA256 = {
 _V2_POLICY_SHA256 = "3a20e5e89ad80ef517d65a41635a8c7c5a7e177825ac4d4da167cb7e4d1e5587"
 _V2_RUNNER_SHA256 = "703801d9ca26df18e90b3a9113b694767adab53f06824c6e5067c15f97b81cca"
 V2_PAIRED_RUNNER_SHA256 = "502cf614abe88ad129b3d6e59ebae812a310e523d4e36e3ac1a9ca55d7661e90"
+_V3_POLICY_SHA256 = "c13a55f3fadd1e0688e99e8324d02f894ce1fdd6ede7f355ecf1c502eee2755d"
+V3_RUNNER_SHA256 = "c8c157898a072f5fd055c9f149b43bd0deb5581a1e077d6fc156911a68de3711"
 D = "policy_d"
 MODES = (controls.PLUS, D)
 
@@ -51,6 +54,8 @@ _PROHIBITION = re.compile(
     r"|(?:только|исключительно) (?:по |на |из )?(?:двум|двух|два) "
     r"(?:предоставленн|показанн|приложенн)\w* (?:снимк|фото|наблюдени|изображени)\w*)\b"
 )
+# Only archival QA adds these forms. The object must be the whole word "archive".
+_ARCHIVAL_QA_BAN = re.compile(r"\b(?:don['’]t use|without using) (?:the )?archive\b")
 _REQUEST = re.compile(
     r"\b(?:(?:проверь(?:те)?|ищи(?:те)?|поищи(?:те)?) (?:в )?архив\w*"
     r"|(?:check|search|consult) (?:in )?(?:the )?archive)\b"
@@ -60,12 +65,17 @@ _REQUEST = re.compile(
 def local_scope(text, version, *, task="archival_qa"):
     """Decide whether the public wording rules out searching the archive."""
     text = " ".join(text.casefold().split())
-    if version == VERSION and task == "archival_qa":
+    if task == "archival_qa" and version in (V3, VERSION):
         text = PHOTO_EXCLUSION.sub(" ", text)
     negations = ("не ", "not ", "не только ", "not only ")
-    explicit_scope = version in (VERSION, PREVIOUS_VERSION)
-    if explicit_scope and any(not text[:m.start()].endswith(negations)
-                              for m in _PROHIBITION.finditer(text)):
+
+    def prohibited(pattern):
+        return any(not text[:m.start()].endswith(negations) for m in pattern.finditer(text))
+
+    if task == "archival_qa" and version == VERSION and prohibited(_ARCHIVAL_QA_BAN):
+        return True
+    explicit_scope = version in (V2, V3, VERSION)
+    if explicit_scope and prohibited(_PROHIBITION):
         return True
     requested = explicit_scope and _REQUEST.search(text)
     for match in _LOCAL.finditer(text):
@@ -108,9 +118,12 @@ def choice(mode, question, prepared, protocol, *, version=None):
             "budget_blocked": action == "skip"}
 
 
-def public_terms():
-    return {"local": _LOCAL.pattern, "prohibition": _PROHIBITION.pattern,
-            "request": _REQUEST.pattern, "photo_exclusion": PHOTO_EXCLUSION.pattern}
+def public_terms(*, version=None):
+    terms = {"local": _LOCAL.pattern, "prohibition": _PROHIBITION.pattern,
+             "request": _REQUEST.pattern, "photo_exclusion": PHOTO_EXCLUSION.pattern}
+    if version is None or version == VERSION:
+        terms["archival_qa_ban"] = _ARCHIVAL_QA_BAN.pattern
+    return terms
 
 
 def freeze(contract, questions, preparations):
@@ -132,15 +145,16 @@ def matches(contract, *, replay=False):
     if hashes.get(Path(controls.__file__).name) != sha256(controls.__file__):
         return False
     runner = Path(__file__).with_name("2026-11-15_www_runner.py")
-    if rule.get("version") == VERSION:
-        return (set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms()
-                and hashes.get(Path(__file__).name) == sha256(__file__)
-                and hashes.get(runner.name) == sha256(runner))
+    version = rule.get("version")
+    if version == VERSION or (replay and version == V3):
+        return (set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms(version=version)
+                and hashes.get(Path(__file__).name) == (_V3_POLICY_SHA256 if version == V3 else sha256(__file__))
+                and hashes.get(runner.name) == (V3_RUNNER_SHA256 if version == V3 else sha256(runner)))
     if not replay or set(rule) != keys:
         return False
-    if rule["version"] == LEGACY_VERSION:
+    if version == LEGACY_VERSION:
         return all(hashes.get(k) == v for k, v in _LEGACY_SHA256.items())
-    return (rule["version"] == PREVIOUS_VERSION and hashes.get(Path(__file__).name) == _V2_POLICY_SHA256
+    return (version == V2 and hashes.get(Path(__file__).name) == _V2_POLICY_SHA256
             and hashes.get(runner.name) in (_V2_RUNNER_SHA256, V2_PAIRED_RUNNER_SHA256))
 
 
