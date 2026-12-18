@@ -1,5 +1,186 @@
 # OVS и семантика после широкого прогона
 
+## S1-005 · GLA-CLIP на одном исходном RGB
+
+Флаг `s1-compare --include-gla-clip` добавляет самостоятельный результат
+S1.12 (`gla_clip`). При обоих флагах уточнения ожидаются шесть результатов.
+Без нового флага сравнение пропускает GLA-CLIP, даже если в JSON есть
+его ресурсы. В парных маршрутах и при уточнении рамок он не участвует.
+Отдельный процесс загружается после LPOSS и завершается до текстового
+и геометрических запросов SAM3. Правила DINO, LPOSS и YOLOE описаны ниже.
+
+### Зафиксированный вариант
+
+За основу взят вариант VOC20 без порога из работы Lee et al.
+*Looking Beyond the Window*. Проверены [команда авторов](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/predict.sh),
+[настройки запуска](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/eval.py#L87-L120),
+[вариант изображения](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/configs/cfg_voc20.py)
+и [сегментатор](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/gla_clip_segmentor.py).
+Используем только модель. Вместо классов VOC20 передаём зафиксированные
+фразы `vocabularies.domain`. Датасеты авторов, цикл тестирования, пути к
+кадру и аннотациям не нужны.
+
+| Параметры | Значения |
+|---|---|
+| Модели | Встроенный в GLA-CLIP `open_clip`, OpenAI ViT-B/16, DINO ViT-B/8, FP16, без FARE |
+| Из `predict.sh` | `CLIP_type=ProxyCLIP`, включены `KV_token_extension`, `proxy_sim`, `token_norm`, `dynamic_beta`, `dynamic_gamma` |
+| Изменения относительно значений по умолчанию в `eval.py` | `mini_iters=2` вместо 5, `initial_crit_pos=0.6` вместо 0.55, `beta_alpha=0.3` вместо 0.2, `gamma_alpha=30` вместо 1 |
+| Остальные настройки | `lbl_size=(28,28)`, `smoothing=False`, `beta=1.2`, `gamma=3`, `temperature=1`, `cutting_hp=0`, `logit_scale=40`, `prob_thd=0` |
+
+1. Входом служит RGB uint8 без поворота EXIF. Сохраняем пропорции при
+   масштабировании OpenCV с билинейной интерполяцией. Ограничения составляют
+   2048 по длинной и 336 по короткой стороне, округление через `int(n+0.5)`.
+   Порядок каналов уже RGB, поэтому пропускаем преобразование BGR → RGB.
+   До передачи тензора NCHW вычитаем (122.771, 116.746, 104.094) и делим
+   на (68.501, 66.632, 70.323). Нормализация ветки DINO остаётся авторской.
+2. Один вызов `predict` с `SegDataSample`, исходным `ori_shape` и нейтральным
+   `img_path=frame.png`. Внутри `forward_kv_expansion` берёт окна 224×224
+   с шагом 112, сдвигает последние к правой и нижней границе, дополняет нулями
+   до кратности 56 и усредняет логиты перекрытий. Если дополненное окно
+   несовместимо с токенами 224×224, останавливаем этот метод. Авторский код
+   возвращает логиты на исходную сетку билинейно, `align_corners=False`.
+   Внешних кропов и повторного масштабирования маски нет.
+3. Для каждого класса создаётся одна строка с разделителем `; `. Повторы,
+   разделители в самой фразе, концевые пробелы и переводы строк запрещены.
+   Проверяем обратное чтение через `get_cls_idx` и порядок `query_idx`.
+   Для каждой фразы используются 80 авторских шаблонов. После softmax по
+   запросам авторы берут максимум по синонимам. Готовые оценки из
+   `seg_logits.data` сохраняются в float32 без повторного softmax или
+   перенормировки. Сумма по классам может быть меньше единицы.
+4. Выбирается ровно один класс на пиксель по argmax, при равенстве побеждает
+   первый канал словаря. Сверяем с `pred_sem_seg`. Фон не добавляем.
+   Такой прогноз не выражает перекрытия классов, сохранённые в разметке.
+   Метрики считают на всей известной валидной сетке. Классы за пределами
+   словаря остаются `unsupported_class`, неопределённые доли — `null`.
+
+### Офлайн-проверка на CPU
+
+Выполните в готовом окружении из корня репозитория. Для повтора смените
+имя каталога в обеих командах Python. Подстановки находятся только в тестах.
+Вместо модели внутри изолированного процесса работает сценарный объект
+с запретом сетевых вызовов. Действуют подготовка RGB и проверка выхода
+адаптера, протокол worker, кеш и оценка S1.
+
+```bash
+python -s -B -m unittest tests.test_semantic_adapters tests.test_semantic_remote tests.test_semantic_routes tests.test_semantic_config tests.test_semantic_report -v
+python -s -B - <<'PY'
+from tests.test_semantic_adapters import FrameComparisonTests
+FrameComparisonTests().gla_clip_example('runs/2026-12-18-s1-005-example-001')
+PY
+python -s -B - <<'PY'
+from pathlib import Path
+import numpy as np
+from scripts.real_eval.robustness_common import read_json, sha256
+out = Path('runs/2026-12-18-s1-005-example-001/compare')
+run = read_json(out / 'run.json')
+assert (run['status'], run['records'], run['grid']['known_pixels']) == ('completed', 6, 22)
+for name, expected in run['artifact_sha256'].items():
+    assert sha256(out / name) == expected, name
+units = [read_json(out / 'units' / (key + '.json')) for key in run['units']]
+unit, = [u for u in units if u['segmenter'] == 'gla_clip']
+channel, = [r['channel'] for r in unit['head'] if r['category_id'] == 42]
+with np.load(unit['cache_artifact']) as arrays:
+    assert arrays['scores'].dtype == np.float32 and arrays['covered'].all()
+    assert (arrays['predictions'].sum(axis=0) == 1).all()
+    print('DEFECT (y,x)', np.argwhere(arrays['predictions'][channel]).tolist())
+print('ID 42', next(r for r in unit['metrics'] if r['class_id'] == 42))
+PY
+```
+
+Пример сохраняет процедурные входы рядом с `compare/`. В нём ожидаются
+`run.json`, `resolved_config.json`, `preflight.json`, `events.jsonl`,
+`metrics.json`, `coverage.csv`, `per_unit.csv`, `units/`, `cache/` и отдельные
+файлы рамок S1-004. Ниже перечислены поля результата GLA-CLIP.
+
+- `head[].queries` связывает запрос с именем, ID и каналом. Поле
+  `spatial_protocol.geometry` хранит размеры, масштаб, сетку, общие поля
+  `window_pad_lrtb` и проверенный список полуоткрытых `windows_xyxy` на
+  масштабированной сетке. Для сопоставления центров используйте
+  `(native + 0.5) * scale_xy - 0.5`.
+- В NPZ лежат `scores`, `predictions`, `extra__winner` и `covered`.
+  В `cache/records/<cache_key>.json` сохранены рецепт, SHA-256 ресурсов,
+  исходников, RGB, словаря и нормализованного тензора. В `coverage.csv`
+  проверяйте `tie_pixels`, `init_seconds`, `elapsed_seconds`, `wall_seconds`
+  и `peak_memory_bytes` (пусто, когда измерение недоступно).
+- На кадре 4×7 после resize получается 336×588, сетка 2×5. Последнее окно
+  `[364,112,588,336)`. Покрыты 28 пикселей, оцениваются 22. Для ID 42
+  известные положительные точки (x,y) — (3,1) и (1,2), прогноз на этой
+  области — (3,1) и (4,1). Получаем TP/FP/FN = 1/1/1, F1 = 1/2 и IoU = 1/3.
+  В отдельном тесте синим отмечен правый нижний угол. Для ID (17,17,42)
+  вероятности (0.30,0.25,0.45) дают оценки (0.30,0.45) и победителя 42.
+
+### Отдельно дома после разрешения · пока не выполнено
+
+Вставьте в `segmenters.gla_clip` объект ниже. Его также можно передать
+отдельным JSON через `configure --gla-clip-config /private/gla.json`
+при подготовке новой конфигурации. Проверьте, что в итоговом JSON есть
+`vocabularies.domain`, DINO, LPOSS, SAM3 и `detectors.yoloe` по инструкциям
+ниже. Все пути и ID кадра условны.
+
+```json
+{
+  "kind": "gla_clip",
+  "worker_python": "/private/gla-env/bin/python",
+  "source_root": "/private/GLA-CLIP",
+  "clip_checkpoint": "/private/weights/ViT-B-16.pt",
+  "dino_source_root": "/private/dino",
+  "dino_checkpoint": "/private/weights/dino_vitbase8_pretrain.pth",
+  "dino_sha256": "<64 hex characters from the trusted weight inventory>",
+  "device": "cuda:0",
+  "variants": ["domain"],
+  "confidence": 0
+}
+```
+
+- Нужны чистые локальные исходники [GLA-CLIP `63d674626cb1ddc566e3177b9cb5b2dc7a212158`](https://github.com/2btlFe/GLA-CLIP/tree/63d674626cb1ddc566e3177b9cb5b2dc7a212158)
+  со встроенными `open_clip/tokenizer.py`, `open_clip/bpe_simple_vocab_16e6.txt.gz`,
+  `prompts/imagenet_template.py` и [DINO `7c446df5b9f45747937fb0d72314eb9f7b66930a`](https://github.com/facebookresearch/dino/blob/7c446df5b9f45747937fb0d72314eb9f7b66930a/hubconf.py).
+  Веса ViT-B/16 сверяются с SHA-256 из
+  [опубликованного URL](https://github.com/2btlFe/GLA-CLIP/blob/63d674626cb1ddc566e3177b9cb5b2dc7a212158/open_clip/pretrained.py#L164).
+  Для DINO укажите SHA-256 проверенного ViT-B/8 по доверенной описи.
+  В изолированном процессе разрешены только эти два локальных источника.
+  Вызов Hub заменяется локальным `dino_vitb8(pretrained=False)` со строгой
+  загрузкой state dict через `weights_only=True`.
+- В целевом интерпретаторе сверьте версии и пути PyTorch, torchvision,
+  MMEngine, MMCV, MMSegmentation, OpenCV и зависимостей из исходников авторов,
+  включая `ipdb`, `ftfy`, `regex` и `timm`. Убедитесь, что чистый checkout
+  и локальный Python соответствуют записи S1.12 в `preflight.json`.
+  Статус `resources_checked` оставляет `compatible=null`.
+- Выполните первую команду. При ошибках ресурсов, несовпадении словаря,
+  манифеста, контрольных сумм или версии остановитесь. Перед второй
+  командой проверьте `nvidia-smi` и свободную память с учётом числа окон.
+  Не останавливайте чужие процессы. Выберите один разрешённый TRAIN или VAL кадр.
+
+```bash
+python -s -B -m scripts.real_eval.semantic_routes s1-check --preflight \
+  --config /private/semantic.json --out runs/2026-12-18-s1-005-check-001
+python -s -B -m scripts.real_eval.semantic_routes s1-compare \
+  --config /private/semantic.json --dataset /private/semantic_crop_index/dataset.json \
+  --split val --image-id 123 --include-gla-clip --refine-lposs 2 --refine-yoloe 2 \
+  --out runs/2026-12-18-s1-005-frame-001
+```
+
+Если GLA-CLIP недоступен при проверке ресурсов, пять исправных маршрутов
+сохраняются, итог — `incomplete`, код 2. Сбой загрузки или некорректный
+ответ дают код 1 без публикации прогноза GLA-CLIP. Проверьте причину
+в `run.json`, `coverage.csv`, `events.jsonl` и логах worker. Повторяйте
+только в новом каталоге.
+
+Для независимой сверки запустите на том же одобренном RGB модель из
+указанной ревизии напрямую с теми же локальными весами и строками
+синонимов. Возьмите настройки VOC20 и флаги из таблицы. Через штатные
+`Resize`, `SegDataPreProcessor` и `GLA_CLIPSegmentation.predict` получите
+результат для одного `SegDataSample` без GT и цикла тестирования.
+Сверьте порядок фраз, `query_idx`, размер и нормализацию тензора, каждое
+окно `model_cfg.bbox_list` в порядке (x1,x2,y1,y2) и возврат на исходную
+сетку. Сопоставьте `seg_logits.data.float()` с `scores` по каналам
+и `pred_sem_seg.data[0]` с `extra__winner` попиксельно. Зафиксируйте
+максимальную абсолютную ошибку оценок, число расхождений меток и ничьих.
+При несовместимости ресурсов, порядка, геометрии, оценок или необъяснённых
+различиях меток остановитесь. Реальные веса, GPU, это сопоставление и
+качество на фасадах не проверялись. Полная матрица Python 3.9/3.12
+остаётся для интеграции.
+
 ## S1-004 · рамки YOLOE и LPOSS для одного SAM3
 
 У `s1-compare` появился флаг `--refine-yoloe MAX_PER_CLASS` (1–16).

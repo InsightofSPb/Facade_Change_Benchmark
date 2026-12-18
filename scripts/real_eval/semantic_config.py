@@ -116,7 +116,10 @@ def _asset_diagnostics(segmenters):
     result = {}
     for name, spec in segmenters.items():
         missing = []
-        for key in ("worker_python", "source_root", "checkpoint", "training_run", "current_manifest"):
+        paths = ("worker_python", "source_root", "checkpoint", "training_run", "current_manifest")
+        if spec.get("kind") == "gla_clip":
+            paths += ("clip_checkpoint", "dino_source_root", "dino_checkpoint")
+        for key in paths:
             if key in spec and (not spec[key] or not Path(spec[key]).exists()):
                 missing.append({"field": key, "path": spec[key]})
         if spec.get("kind") in {"stock_maskclip", "stock_lposs"} and spec.get("source_root"):
@@ -218,6 +221,8 @@ def add_configure_parser(subparsers):
     parser.add_argument("--sam3-python", default="/home/sasha/miniconda3/envs/sam3_facades_20260907/bin/python")
     parser.add_argument("--sam3-checkpoint", default="models/sam3.pt")
     parser.add_argument("--expanded-vocabulary", help="Точный пользовательский словарь JSON/YAML")
+    parser.add_argument("--gla-clip-config",
+                        help="Локальный JSON раздела segmenters.gla_clip для S1.12")
     parser.add_argument("--device", default="cuda:0")
     return parser
 
@@ -375,6 +380,13 @@ def configure(args):
                            "checkpoint": _absolute(args.sam3_checkpoint, repo), "device": device,
                            "confidence_threshold": .25, "mask_threshold": .5, "precision": "bfloat16",
                            "variants": variants.copy()}
+    if getattr(args, "gla_clip_config", None):
+        from facade_change.io import strict_json_decoder
+        path = Path(args.gla_clip_config).expanduser()
+        spec = strict_json_decoder().decode(path.read_text(encoding="utf-8"))
+        if not isinstance(spec, dict) or spec.get("kind") != "gla_clip":
+            raise ValueError("Expected the segmenters.gla_clip object with kind=gla_clip")
+        segmenters["gla_clip"] = spec
     domain, expanded, vocabulary_origin = _vocabularies(manifest["categories"], args.expanded_vocabulary)
     diagnostics = _asset_diagnostics(segmenters)
     reuse = args.reuse_run or []
