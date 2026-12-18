@@ -1,7 +1,9 @@
 """S1 CPU checks and the explicit, isolated one-image comparison."""
 from __future__ import annotations
 
+from collections import defaultdict
 import importlib
+from itertools import combinations
 from pathlib import Path
 import time
 
@@ -9,6 +11,7 @@ import numpy as np
 
 from facade_change.methods.dinov2 import _source_provenance
 from facade_change.segmentation.data import PreparedData, rasterize_annotations
+from facade_change.segmentation.metrics import aggregate_metrics
 from facade_change.semantic_training import audit_semantic_leakage
 from . import semantic_adapters as adapters
 from . import semantic_remote as remote
@@ -612,6 +615,7 @@ COMPARISON = (
 )
 REFINED = 'lposs_sam3'
 YOLOE_REFINED = 'yoloe_sam3'
+BATCH_METHODS = tuple(name for _, name, _ in COMPARISON) + (REFINED, YOLOE_REFINED)
 WORKER_OPTIONS = {
     GLA: set(adapters.gla_clip.PATHS) | {'dino_sha256'},
     DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
@@ -1291,3 +1295,145 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
     run['reason'] = {r['segmenter']: r['reason'] for r in coverage if r['reason']} or (
         'No common evaluable classes')
     return 'incomplete', 1 if any(r['status'] == 'failed' for r in coverage) else 2
+
+
+def _building(image):
+    value = image.get('building_id')
+    if image.get('metadata_status') == 'reviewed' and value is not None:
+        return str(value).strip().casefold() or None
+    return None
+
+
+def _diagnostic_only(run, method):
+    if run['image']['split'] == 'train' or _building(run['image']) is None:
+        return True
+    audit = run.get('checkpoint_origin_audit', {})
+    return method == DINO and not audit.get(
+        'checkpoint_train_holdout_identity_disjointness_verified', False)
+
+
+def _reason(row):
+    if row.get('status') in ('unsupported_class', 'no_evaluable_pixels'):
+        return row['status']
+    if row['f1'] is None:
+        return 'no positives in either prediction or reference'
+    return None
+
+
+def _undefined_metrics(row):
+    reasons = {}
+    for name in (*report.METRICS, 'coverage_fraction', 'pixel_reach'):
+        if name in row and row[name] is None:
+            if row.get('status', 'evaluated') != 'evaluated':
+                reasons[name] = row['status']
+            elif name in ('recall', 'pixel_reach'):
+                reasons[name] = 'no reference positives'
+            elif name == 'fpr':
+                reasons[name] = 'no reference negatives'
+            else:
+                reasons[name] = 'zero denominator'
+    return reasons
+
+
+def _pool_class(rows, category):
+    """One native count vector per matched frame, no fictitious building IDs."""
+    if not rows:
+        return {}
+    diagnostic = {r['building_id'] for r in rows if r['diagnostic_only']}
+    records = [dict(image_id=r['image_id'], building_id=r['building_id'],
+                    counts=[[r['tp'], r['fp'], r['fn']]]) for r in rows]
+    pooled = aggregate_metrics(records, [category])
+    return {b['building_id']: dict(b['classes'][0], frame_count=b['image_count'],
+                                   diagnostic_only=b['building_id'] in diagnostic)
+            for b in pooled['per_building']}
+
+
+def _class_results(header, rows):
+    category = dict(id=header['class_id'], name=header['class_name'])
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row['building_id']].append(row)
+    buildings = []
+    for key, result in _pool_class(rows, category).items():
+        members = grouped[key]
+        counts = {field: sum(r[field] for r in members)
+                  for field in ('valid_pixels', 'covered_known_pixels', 'tn')}
+        current = dict(header, building_id=key, building_count=1, **counts)
+        for field in ('tp', 'fp', 'fn', 'f1', 'iou', 'frame_count', 'diagnostic_only'):
+            current[field] = result[field]
+        current.update(coverage_fraction=counts['covered_known_pixels'] / counts['valid_pixels'],
+                       fpr=current['fp'] / (current['fp'] + current['tn'])
+                       if current['fp'] + current['tn'] else None,
+                       undefined_reason=_reason(current))
+        if 'fn_inside_boxes' in members[0]:
+            for field in ('fn_inside_boxes', 'fn_outside_boxes', 'gt_positive_pixels_reached'):
+                current[field] = sum(r[field] for r in members)
+            positives = current['tp'] + current['fn']
+            current['pixel_reach'] = (current['gt_positive_pixels_reached'] / positives
+                                      if positives else None)
+        current['undefined_metrics'] = _undefined_metrics(current)
+        buildings.append(current)
+    defined = [b for b in buildings if b['f1'] is not None]
+    summary = dict(header, frame_count=len(rows), building_count=len(buildings),
+                   diagnostic_only=any(r['diagnostic_only'] for r in rows),
+                   defined_buildings=len(defined),
+                   defined_frames=sum(b['frame_count'] for b in defined),
+                   f1=report._mean(b['f1'] for b in defined),
+                   iou=report._mean(b['iou'] for b in defined),
+                   coverage_fraction=report._mean(b['coverage_fraction'] for b in buildings),
+                   undefined_reason=None if defined else (
+                       'zero denominator' if rows else 'no evaluated frames with known building'))
+    return buildings, summary
+
+
+def _matched_results(header, first, second):
+    """Intersect frame IDs before pooling. Undefined scores have no paired delta."""
+    category = dict(id=header['class_id'], name=header['class_name'])
+    common = first.keys() & second.keys()
+    sides = [_pool_class([side[k] for k in common], category) for side in (first, second)]
+    paired = []
+    for key, left in sides[0].items():
+        right = sides[1][key]
+        row = dict(header, building_id=key, frame_count=left['frame_count'], building_count=1,
+                   diagnostic_only=left['diagnostic_only'] or right['diagnostic_only'])
+        for metric in ('f1', 'iou'):
+            a, b = left[metric], right[metric]
+            row['left_' + metric], row['right_' + metric] = a, b
+            row['delta_' + metric] = None if a is None or b is None else b - a
+        row['undefined_reason'] = 'undefined side' if row['delta_f1'] is None else None
+        paired.append(row)
+    defined = [b for b in paired if b['delta_f1'] is not None]
+    summary = dict(header, frame_count=len(common), building_count=len(paired),
+                   left_only=len(first) - len(common), right_only=len(second) - len(common),
+                   diagnostic_only=any(b['diagnostic_only'] for b in paired),
+                   defined_buildings=len(defined),
+                   defined_frames=sum(b['frame_count'] for b in defined),
+                   delta_f1=report._mean(b['delta_f1'] for b in defined),
+                   delta_iou=report._mean(b['delta_iou'] for b in defined),
+                   undefined_reason=None if defined else (
+                       'undefined side' if common else 'no matching frame/class keys'))
+    return paired, summary
+
+
+def _batch_metrics(rows, categories):
+    indexed = defaultdict(dict)
+    for row in rows:
+        if row['building_id'] is not None and row['status'] == 'evaluated':
+            indexed[row['class_id'], row['segmenter']][row['image_id']] = row
+    buildings, classes, matches, differences = [], [], [], []
+    for category in categories:
+        key = category['id']
+        header = dict(class_id=key, class_name=category['name'])
+        for name in BATCH_METHODS:
+            detail, summary = _class_results(dict(header, segmenter=name),
+                                             list(indexed[key, name].values()))
+            buildings.extend(detail)
+            classes.append(summary)
+        for left, right in combinations(BATCH_METHODS, 2):
+            detail, summary = _matched_results(dict(header, left=left, right=right),
+                                               indexed[key, left], indexed[key, right])
+            matches.extend(detail)
+            differences.append(summary)
+    return dict(aggregation='sum counts per building, equal mean of defined building scores',
+                delta_sign='right_minus_left', per_building=buildings, per_class=classes,
+                paired_by_building=matches, paired_differences=differences)

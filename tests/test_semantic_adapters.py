@@ -2173,5 +2173,28 @@ worker.main()
         self.assertIn('Conflicting', run['reason']['sam3'])
 
 
+class BatchComparisonTests(unittest.TestCase):
+    def test_building_weights_and_match_before_grouping(self):
+        def row(image, building, method, tp, fn):
+            return dict(image_id=image, building_id=building, segmenter=method,
+                        class_id=42, status='evaluated', tp=tp, fp=0, fn=fn, tn=0,
+                        covered_known_pixels=tp + fn, valid_pixels=tp + fn, diagnostic_only=False)
+
+        rows = [row(1, 'a', s1.DINO, 9, 0), row(2, 'a', s1.DINO, 0, 1),
+                row(3, 'b', s1.DINO, 0, 1), row(2, 'a', 'sam3', 1, 0),
+                row(3, 'b', 'sam3', 0, 1), row(4, None, 'sam3', 99, 0)]
+        result = s1._batch_metrics(rows, [dict(id=42, name='DEFECT')])
+        dino = result['per_class'][0]
+        self.assertEqual((dino['frame_count'], dino['building_count']), (3, 2))
+        self.assertAlmostEqual(dino['f1'], 9 / 19)
+        self.assertAlmostEqual(dino['iou'], .45)
+        pair, = [p for p in result['paired_differences']
+                 if p['left'] == s1.DINO and p['right'] == 'sam3']
+        self.assertEqual((pair['frame_count'], pair['building_count'], pair['left_only']),
+                         (2, 2, 1))
+        self.assertEqual((pair['delta_f1'], pair['delta_iou']), (.5, .5))
+
+
+
 if __name__ == "__main__":
     unittest.main()
