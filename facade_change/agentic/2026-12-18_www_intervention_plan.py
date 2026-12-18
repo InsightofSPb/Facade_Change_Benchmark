@@ -21,6 +21,7 @@ archive, policy = runner.archive, runner.policy
 require = diag.require
 
 VERSION = "2026-12-18-v1"
+SCORING_REVISION = "2026-12-18-v2"
 VARIANTS = ("Original", "Relocated", "Removed", "Distractor", "Restored", "Oracle")
 PAIRS = [["Original", "Relocated"], ["Original", "Removed"], ["Removed", "Distractor"],
          ["Removed", "Restored"], ["Original", "Restored"], ["Relocated", "Oracle"]]
@@ -122,6 +123,7 @@ def sources(spec, fp):
     selected = {}
     groups = {row["group"]: row for row in audit["groups"]}
     run.members = {}
+    run.reviewed_equivalents = {}
     group_ids = set()
     for case in spec["cases"]:
         qid = case["question_id"]
@@ -140,6 +142,7 @@ def sources(spec, fp):
         group_ids.update(r["group"] for r in traces)
         require(len(group_ids) == 1, "different_diagnosed_cohorts")
         run.members[qid] = {"cohort": spec["cohort"], "archival_stratum": label["archival_stratum"]}
+        run.reviewed_equivalents[qid] = label.get("equivalent_observation_ids", [])
         dates = case["task_dates"]
         require(dates and len(dates) == len(set(dates)) and set(dates) <= set(question["task_dates"]),
                 "invalid_fixed_task_dates")
@@ -273,9 +276,44 @@ def check_family(case, question, pool, fp):
     return list(local), kept, dates
 
 
-def membership(case, question, pool, fp):
+def score_label(case, name, candidates, dates, copies):
+    """Freeze one reviewed interval for all earliest IDs before any responses."""
+    first = min((temporal_value(dates[k]) for k in candidates), default=None)
+    earliest = [k for k in candidates if temporal_value(dates[k]) == first]
+    if earliest:
+        # The target (or first declared independent support) represents a tie
+        # only after checking the full capture interval, including precision.
+        primary = earliest[0]
+        interval = qa.earliest_interval({"present_by": dates[primary]})
+        for key in earliest[1:] + copies:
+            require(qa.earliest_interval({"present_by": dates[key]}) == interval,
+                    f"incompatible_earliest_intervals {case['question_id']} {name}: "
+                    f"{primary}={dates[primary]}, {key}={dates[key]} "
+                    "require identical documented intervals and precision")
+        label = {"assessment": "earliest_presence", "earliest_observation_id": primary,
+                 "present_by": dates[primary], "equivalent_observation_ids": earliest[1:] + copies}
+    else:
+        label = {"assessment": "insufficient_evidence"}
+
+    # The parent already authorizes these exact copies. Explicit entries
+    # must agree with their own source dates. Keep the approved rubric intact.
+    rubric = case["rubrics"][name]
+    expected = {k: dates[k] for k in earliest}
+    expected.update({k: dates[k] for k in copies if k in rubric["claims"]})
+    require(rubric == {"claims": expected, "refusals": [] if earliest else ["insufficient_data"]},
+            "unsupported_claim_date_or_refusal")
+    return label
+
+
+def membership(case, question, pool, fp, *, reviewed_equivalents=()):
     local, kept, dates = check_family(case, question, pool, fp)
     target, mirror = case["local_target"], case["archive_target"]
+    # check_family has verified question ownership, family, detail, SHA and dates.
+    # Independent same-date photos must be declared separately as alternatives.
+    copies = [k for k in local if k != target and k in reviewed_equivalents and k not in kept]
+    require(all(case["sources"][k] == case["sources"][target] for k in copies)
+            and set(reviewed_equivalents) <= {target, *copies, *case["alternatives"]},
+            "reviewed_equivalent_requires_exact_copy_or_independent_support")
     background = case["background"]
     require(set(case["rubrics"]) == set(VARIANTS), "missing_rubric")
     for name in VARIANTS:
@@ -284,14 +322,10 @@ def membership(case, question, pool, fp):
         photos = local if original else kept
         extra = [mirror] if relocated else [case["distractor"]] if name == "Distractor" else []
         records = sorted(background + extra)
-        claims = ([target] if original else [mirror] if relocated else []) + case["alternatives"]
-        if claims:
-            first = min(temporal_value(dates[k]) for k in claims)
-            claims = [k for k in claims if temporal_value(dates[k]) == first]
-        require(case["rubrics"][name] == {"claims": {k: dates[k] for k in claims},
-                                         "refusals": [] if claims else ["insufficient_data"]},
-                "unsupported_claim_date_or_refusal")
-        yield name, photos, records
+        candidates = [target] if original else [mirror] if relocated else []
+        candidates.extend(case["alternatives"])
+        label = score_label(case, name, candidates, dates, copies if original else [])
+        yield name, photos, records, label
 
 
 def corpus_for(pool, records):
@@ -406,7 +440,9 @@ def build(link, out, *, create):
                               "rubrics"}, "invalid_case_or_budget_override")
         qid = case["question_id"]
         question = selected[qid]
-        for name, photos, records in membership(case, question, pool, fp):
+        variants = membership(case, question, pool, fp,
+                              reviewed_equivalents=run.reviewed_equivalents[qid])
+        for name, photos, records, label in variants:
             key = digest([VERSION, link["sha256"], qid, name])
             root = out / "inputs" / key
             q, path, index = project(root, public, question, photos, records, pool, raw, fp, create)
@@ -416,7 +452,7 @@ def build(link, out, *, create):
             mode, contract, binding = freeze_cell(
                 q, path, search, name, config, spec, case["archive_target"], review["bindings"][qid], fp)
             cells.append({"key": key, "question_id": qid, "condition": name, "mode": mode,
-                          "local": photos, "archive": records,
+                          "local": photos, "archive": records, "score_label": label,
                           "blocked_clues": target_clues(case, pool) if name in {"Removed", "Distractor"} else [],
                           "excluded": sorted(set(case["sources"]) - set(photos + records)),
                           "corpus_sha256": search.index["corpus_sha256"], "binding": binding,
@@ -426,6 +462,7 @@ def build(link, out, *, create):
                                                  diag.factual.costs, runner.template)]
     code += [Path(__file__), Path(__file__).with_name("2026-12-18_www_interventions.py")]
     return qa._private("www_intervention_plan", version=VERSION, spec=link, input_sha256=inputs,
+                       scoring_revision=SCORING_REVISION,
                        approval=reference(approval), cohort=spec["cohort"], cutoff=spec["cutoff"],
                        parent=run.source, members=run.members, pool=spec["pool"],
                        synthetic_fixture=pool.synthetic, cases=spec["cases"], cells=cells,

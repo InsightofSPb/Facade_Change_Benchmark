@@ -2411,6 +2411,188 @@ class InterventionTests(unittest.TestCase):
         self.workflow.prepare(path, self.root / "plan")
         return self.plan.reference(self.root / "plan/run.json")
 
+    def spec_variant(self, source, name, spec):
+        """Rebind only the synthetic spec. The reviewed archive projection stays identical."""
+        path = self.root / (name + ".json")
+        write_json(path, spec)
+        approval = read_json(source.with_suffix(".approval.json"))
+        write_json(path.with_suffix(".approval.json"), {**approval, "spec_sha256": sha256(path)})
+        return path
+
+    def compare(self, path, name, *, pool=None):
+        root = self.root / name
+        self.cli(root / "plan", "--spec", path)
+        link = self.plan.reference(root / "plan/run.json")
+        self.workflow.execute(link, root / "execution", fixture=pool or self.fixture.ScriptedPool)
+        self.cli(root / "report", "--readback", root / "execution/run.json")
+        report = read_json(root / "report/results.private.json")
+        self.assertEqual(report["summary"]["eligible"], 12)
+        return report, read_json(root / "plan/plan.private.json")
+
+    def copy_fixture(self, reviewed):
+        protocol = demo.runner.protocol_config
+
+        def capacity(config, overrides=None):
+            return protocol(config, {**(overrides or {}), "max_local_images": 3})
+
+        def add_copy(path, data):
+            data = copy.deepcopy(data)
+            if path.name == "candidates.json":
+                photos = data["candidates"][0]["observations"]
+                target = next(o for o in photos if o["date"] == "2009")
+                photos.append({**target, "observation_id": "copy-2009"})
+            elif path.name == "decisions.json" and reviewed:
+                data["decisions"][0]["label"]["equivalent_observation_ids"] = ["copy-2009"]
+            elif path.name == "cases.json":
+                case = data["cases"][0]
+                case["sources"]["copy-2009"] = dict(case["sources"][case["local_target"]])
+            write_json(path, data)
+
+        with patch.object(self.fixture, "write_json", add_copy), \
+                patch.object(demo.runner, "protocol_config", capacity):
+            return self.fixture.fixture(self.root / "source")
+
+    def test_reviewed_exact_copy_explicit_and_implicit(self):
+        source = self.copy_fixture(reviewed=True)
+        parent = read_json(source.parent / "score/metrics.private.json")
+        self.assertTrue(parent["cases"][0]["correct"])
+        spec = read_json(source)
+        for name in ("Original", "Restored"):
+            spec["cases"][0]["rubrics"][name]["claims"]["copy-2009"] = "2009"
+        explicit = self.spec_variant(source, "expanded", spec)
+        for path, folder in ((source, "implicit"), (explicit, "explicit")):
+            with self.subTest(folder=folder):
+                report, plan = self.compare(path, folder)
+                cells = {c["condition"]: c for c in plan["cells"] if c["question_id"] == "q0"}
+                rows = {r["condition"]: r for r in report["rows"] if r["question_id"] == "q0"}
+                for name in ("Original", "Restored"):
+                    label = cells[name]["score_label"]
+                    self.assertEqual(label["earliest_observation_id"], "earliest-2009")
+                    self.assertEqual(label["equivalent_observation_ids"], ["copy-2009"])
+                    row = rows[name]
+                    self.assertTrue(row["correct"])
+                    self.assertFalse(row["unsupported"])
+                    self.assertEqual(row["observation_ids"], ["copy-2009"])
+                    self.assertEqual(row["cited_ids"], ["copy-2009"])
+                    self.assertEqual((row["citations"], row["valid_citations"]), (1, 1))
+                    self.assertEqual(row["target_id"], "earliest-2009")
+                    self.assertEqual(row["target_cited"], "no")
+                    final = row["calls"][-1]["call_index"]
+                    sent = {d["evidence_id"]: d for d in row["delivery"]
+                            if d["call_index"] == final}
+                    for key in ("copy-2009", "earliest-2009"):
+                        self.assertEqual(sent[key]["image"], "yes")
+                        self.assertEqual(sent[key]["image_sha256"], row["asset_sha256"])
+                    self.assertEqual(sent["copy-2009"]["cited"], "yes")
+                    self.assertEqual(sent["earliest-2009"]["cited"], "no")
+                for name in ("Relocated", "Removed", "Distractor", "Oracle"):
+                    self.assertEqual(cells[name]["local"], ["earliest-2015"])
+                    self.assertNotIn("copy-2009", json.dumps(cells[name]["score_label"]))
+                    delivered = {d["evidence_id"] for d in rows[name]["delivery"]}
+                    self.assertNotIn("copy-2009", delivered)
+                for name in ("Relocated", "Oracle"):
+                    self.assertEqual(rows[name]["cited_ids"], ["cq0"])
+                    self.assertEqual(rows[name]["target_image"], "yes")
+                rec = report["summary"]["recovery"]
+                counts = rec["original_correct"], rec["changed"], rec["recovered"]
+                self.assertEqual(counts, (2, 2, 2))
+                self.assertEqual(rec["after_appropriate_refusal"], 1)
+                self.assertTrue(rows["Removed"]["legitimate_abstention"])
+
+    def test_family_alone_cannot_authorize_a_copy(self):
+        source = self.copy_fixture(reviewed=False)
+        spec = read_json(source)
+        for name in ("Original", "Restored"):
+            spec["cases"][0]["rubrics"][name]["claims"]["copy-2009"] = "2009"
+        path = self.spec_variant(source, "unreviewed", spec)
+        error = self.cli(self.root / "blocked", "--spec", path, status=2)
+        self.assertIn("unsupported_claim_date_or_refusal", error)
+        spec["cases"][0]["sources"]["copy-2009"]["family"] = "different"
+        path = self.spec_variant(source, "misclassified", spec)
+        error = self.cli(self.root / "wrong-family", "--spec", path, status=2)
+        self.assertIn("ambiguous_duplicate_bytes", error)
+
+    def tied_specs(self, date, precision):
+        def add_tie(path, data):
+            if path.name == "package.json":
+                record = next(r for r in data["records"] if r["evidence_id"] == "bq1")
+                record["observation_date"].update(start=date, end=date, precision=precision)
+            elif path.name == "cases.json":
+                case = data["cases"][1]
+                case["sources"]["bq1"]["detail"] = case["detail"]
+                case["alternatives"].append("bq1")
+                for name, rubric in case["rubrics"].items():
+                    if name in ("Removed", "Distractor"):
+                        rubric["claims"].clear()
+                    rubric["claims"]["bq1"] = date
+            write_json(path, data)
+
+        with patch.object(self.fixture, "write_json", add_tie):
+            source = self.fixture.fixture(self.root / "source")
+        reverse = read_json(source)
+        for rubric in reverse["cases"][1]["rubrics"].values():
+            rubric["claims"] = dict(reversed(list(rubric["claims"].items())))
+        self.assertEqual(reverse, read_json(source))
+        path = self.spec_variant(source, "reversed", reverse)
+        self.assertNotEqual(sha256(path), sha256(source))
+        return source, path
+
+    def test_mixed_precision_earliest_tie_fails_before_execution(self):
+        specs = self.tied_specs("2009-12-31", "day")
+        reasons = []
+        blocked = AssertionError("inference")
+        with patch.object(self.fixture.ScriptedPool, "call", side_effect=blocked):
+            for n, path in enumerate(specs):
+                out = self.root / f"reject-{n}"
+                message = self.cli(out, "--spec", path, "--plan-only", status=2)
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "failed")
+                reasons.append(record["error"])
+                self.assertIn("incompatible_earliest_intervals", message)
+                self.assertIn("2009-12-31", message)
+                self.assertFalse((out / "plan.private.json").exists())
+                self.assertFalse(list(out.rglob("calls")))
+        self.assertEqual(reasons[0], reasons[1])
+
+    def test_same_precision_ties_preserve_each_permitted_id(self):
+        results = []
+        for n, path in enumerate(self.tied_specs("2009", "year")):
+            report, plan = self.compare(path, f"tie-{n}")
+            rows = {r["condition"]: r for r in report["rows"] if r["question_id"] == "q1"}
+            for name in ("Original", "Relocated", "Restored", "Oracle"):
+                row = rows[name]
+                self.assertTrue(row["correct"])
+                self.assertFalse(row["unsupported"])
+                self.assertEqual(row["cited_ids"], ["cq1" if name == "Oracle" else "bq1"])
+                self.assertEqual(row["date_interval"]["precision"], "year")
+            self.assertEqual(rows["Relocated"]["target_image"], "no")
+            labels = [c["score_label"] for c in plan["cells"]]
+            results.append((labels, report["summary"], report["pairs"]))
+        self.assertEqual(results[0], results[1])
+
+    def test_same_date_does_not_ground_an_undelivered_citation(self):
+        class ExtraCitation(self.fixture.ScriptedPool):
+            def respond(self, role, payload):
+                response = super().respond(role, payload)
+                if role == "qwen":
+                    metadata, images = demo.runner.template.request_blocks(payload["messages"])
+                    if "cq1" in metadata and "cq1" not in images:
+                        answer = json.loads(response["text"])
+                        answer["citations"].append("cq1")
+                        response["text"] = json.dumps(answer)
+                return response
+
+        path, _ = self.tied_specs("2009", "year")
+        report, _ = self.compare(path, "extra", pool=ExtraCitation)
+        row, = [r for r in report["rows"]
+                if r["question_id"] == "q1" and r["condition"] == "Relocated"]
+        self.assertEqual(row["observation_ids"], ["bq1"])
+        self.assertEqual(row["cited_ids"], ["bq1", "cq1"])
+        self.assertEqual((row["citations"], row["valid_citations"]), (2, 2))
+        self.assertEqual((row["target_cited"], row["target_image"]), ("yes", "no"))
+        self.assertFalse(row["correct"])
+        self.assertTrue(row["unsupported"])
+
     def test_six_variants_twice_and_hand_counted_pairs(self):
         for n in range(2):
             root = self.root / str(n)
@@ -2441,6 +2623,9 @@ class InterventionTests(unittest.TestCase):
             self.assertTrue(rows["q0", "Removed"]["legitimate_abstention"])
             self.assertTrue(rows["q0", "Distractor"]["unsupported"])
             self.assertEqual(rows["q1", "Distractor"]["date_interval"]["start"], "2015")
+            self.assertEqual(rows["q1", "Distractor"]["cited_ids"], ["change-2015"])
+            self.assertTrue(rows["q1", "Distractor"]["correct"])
+            self.assertFalse(rows["q1", "Distractor"]["unsupported"])
             self.assertEqual(sum(r["unsupported"] for r in rows.values()), 3)
             self.assertEqual(sum(r["refusal"] for r in rows.values()), 1)
             self.assertTrue(all(r["eligible"] and r["costs"]["cache_hits"] == 0 for r in rows.values()))
@@ -2489,6 +2674,7 @@ class InterventionTests(unittest.TestCase):
                 self.assertTrue(calls)
                 requests = json.dumps([read_json(p)["request"] for p in calls], ensure_ascii=False)
                 for secret in ("PRIVATE_CANARY", "PRIVATE_NOTES", "rubrics", "supporting_evidence_ids",
+                               "score_label", "equivalent_observation_ids",
                                "reference_answer", "oracle_evidence_id", "earliest_observation_id"):
                     self.assertNotIn(secret, requests)
                 if name in {"Removed", "Distractor"}:

@@ -77,6 +77,9 @@ def load_plan(link, fp):
     record, _ = checked_record(link, PLAN, fp)
     root = Path(link["path"]).parent
     manifest = qa.read_bound(root / "plan.private.json", fp, record["summary"]["plan_sha256"])
+    require(manifest.get("scoring_revision") == plan.SCORING_REVISION,
+            "incompatible_intervention_scoring: prepare a new plan for reviewed IDs "
+            "and date precision")
     require(manifest == plan.build(record["config"]["spec"], root, create=False),
             "plan_inputs_or_implementation_changed")
     for path, expected in manifest["input_sha256"].items():
@@ -209,7 +212,8 @@ def read_cell(root, execution, cell, case, manifest, fp, missing):
     row.update(target_rank=hit.get("rank"), target_hit=hit.get("returned", diag.NO) if rounds else diag.NA,
                target_excerpt=metadata.get(target, {}).get("source_excerpt"))
     row.update(target_image=diag.state(target in shown), target_metadata=diag.state(target in metadata))
-    return score_cell(row, q, case, result, manifest["members"][qid], local, exposed, shown)
+    return score_cell(row, q, case, result, manifest["members"][qid], local, exposed, shown,
+                      label=cell["score_label"])
 
 
 def verify_delivery(folder, read, cell, target, search, local, exposed, row):
@@ -256,23 +260,17 @@ def verify_delivery(folder, read, cell, target, search, local, exposed, row):
     return metadata, shown
 
 
-def score_cell(row, q, case, result, member, local, exposed, shown):
+def score_cell(row, q, case, result, member, local, exposed, shown, *, label):
     name = row["condition"]
     rubric = case["rubrics"][name]
     answer = result["answer"]
     refused = result["status"] == "abstained"
-    claims = rubric["claims"]
-    if claims:
-        key = next(iter(claims))
-        label = {"assessment": "earliest_presence", "earliest_observation_id": key,
-                 "present_by": claims[key], "equivalent_observation_ids": list(claims)}
-    else:
-        label = {"assessment": "insufficient_evidence"}
     score = metrics.structured_case(q, name, label, result, member, row["physical_building_id"],
                                     local, exposed, diagnostic=True)
     cited = answer["citations"]
     # A later independent observation can support a date while missing an earlier one.
-    supports = set(claims) | set(case["alternatives"])
+    supports = set(rubric["claims"]) | set(case["alternatives"])
+    supports.update(label.get("equivalent_observation_ids", ()))
     grounded = set(cited) <= supports & set(shown)
     if refused:
         grounded = (answer["decision"] in rubric["refusals"] and not answer["observation_ids"]
