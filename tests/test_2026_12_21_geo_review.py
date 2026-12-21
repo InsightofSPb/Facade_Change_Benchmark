@@ -123,6 +123,10 @@ class ReviewTests(unittest.TestCase):
         before = [upstream.hashes(p) for p in inputs]
         flags = ["--mapillary-run", run, "--commons-run", commons]
         out = self.collect("offline", *flags, registry=self.t.registry)
+        hashes = read_json(out / "run.json")["input_sha256"]
+        self.assertEqual(hashes, {**read_json(run / "run.json")["input_sha256"],
+                                  "mapillary": sha256(run / "run.json")})
+        self.assertEqual(hashes["archive"], sha256(archive))
         summary = read_json(out / "summary.json")
         self.assertEqual(summary["comparison"], read_json(run / "summary.json")["comparison"])
         self.assertEqual([v["new_ids"] for v in summary["comparison"].values()], [[A], [B], [C]])
@@ -180,6 +184,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_p1_deduplication_order_and_review(self):
         out = self.collect("prep", *self.flags)
+        prepared, = read_json(out / "review.json")["pairs"]
         pairs = out / "pairs.json"
         pair, = read_json(pairs)["pairs"]
         self.assertEqual((pair["pair_id"], pair["registry_id"], pair["wall_candidate_id"]),
@@ -211,6 +216,7 @@ class ReviewTests(unittest.TestCase):
         replay = self.collect("geometry", *flags)
         self.assertEqual((replay / "pairs.json").read_bytes(), pairs.read_bytes())
         result, = read_json(replay / "review.json")["pairs"]
+        self.assertEqual(result["review_context_sha256"], prepared["review_context_sha256"])
         self.assertEqual(result["decision"], "pending")
         self.assertTrue(result["potential_overlap"])
         self.assertEqual((result["side"], result["segment"]), ("courtyard", [0, 0, 0]))
@@ -224,6 +230,7 @@ class ReviewTests(unittest.TestCase):
                          sha256(cd[1]))
 
         evidence = {"pair_id": "p1", "reviewer": "synthetic", "independent": True,
+                    "review_context_sha256": prepared["review_context_sha256"],
                     "reference_sha256": pair["reference"]["sha256"],
                     "source_sha256": pair["source"]["sha256"], "basis": "controlled source views",
                     "building": "confirmed", "wall": "confirmed", "common_region": "confirmed",
@@ -366,6 +373,25 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(pair["source"]["image_id"], "mapillary:201")
         self.assertEqual(pair["reference"]["image_id"], "local:early")
         self.assertIn("same_pass", read_json(out / "review.json")["buildings"][2]["reasons"])
+        hit = next(h for h in read_json(source / "candidates.json") if h["image_id"] == "201")
+        before = upstream.hashes(source)
+        for tag in ("a", "z"):
+            with self.subTest(copy=tag):
+                path = self.files / (tag + "-copy.png")
+                shutil.copyfile(self.files / late["path"], path)
+                alias = dict(anchor, image_id="local:copy", source_ref="copied-201",
+                             group_id="copy", path=path.name, sha256=late["sha256"],
+                             captured_at=hit["captured_at"],
+                             available_at=hit["first_known_available_at"])
+                rows = [alias, *reversed(data["observations"])]
+                write_json(manifest, dict(data, observations=rows))
+                run = self.collect("linked-" + tag, *flags, registry=self.t.registry)
+                pairs = read_json(run / "pairs.json")["pairs"]
+                self.assertEqual([p["source"]["sha256"] for p in pairs], [late["sha256"]])
+                reasons = read_json(run / "review.json")["buildings"][2]["reasons"]
+                self.assertIn("duplicate_bytes", reasons)
+                self.assertIn("same_pass", reasons)
+        self.assertEqual(upstream.hashes(source), before)
         for name, update, error in (
                 ("pass", {"group_id": "another"}, "provenance"),
                 ("origin", {"source_ref": "a" * 64}, "provenance"),
@@ -375,3 +401,121 @@ class ReviewTests(unittest.TestCase):
             altered = dict(data, observations=[anchor, {**frames[0], **update}])
             write_json(manifest, altered)
             self.collect(name, *flags, registry=self.t.registry, error=error)
+
+    def test_local_copy_connects_passes_without_losing_independent_dates(self):
+        early, late, _, other, _, delayed = self.media["observations"]
+        copy = self.files / "a-copy.png"
+        shutil.copyfile(self.files / late["path"], copy)
+        alias = dict(late, image_id="local:alias", source_ref="alias", group_id="alias",
+                     path=copy.name)
+        sibling = dict(other, group_id=late["group_id"], wall_candidate_id="wall-a",
+                       side=late["side"], segment=late["segment"])
+        independent = dict(delayed, image_id="local:independent", available_at=CUTOFF)
+        for extra in ([], [independent]):
+            rows = [early, late, sibling, alias, *extra]
+            expected = {late["sha256"]} | {f["sha256"] for f in extra}
+            for reverse in (False, True):
+                with self.subTest(extra=bool(extra), reverse=reverse):
+                    ordered = rows[::-1] if reverse else rows
+                    write_json(self.manifest, dict(self.media, observations=ordered))
+                    run = self.collect(f"copies-{len(extra)}-{reverse}", *self.flags)
+                    pairs = read_json(run / "pairs.json")["pairs"]
+                    self.assertEqual(len(pairs), len(expected))
+                    self.assertEqual({p["source"]["sha256"] for p in pairs}, expected)
+                    self.assertEqual({p["reference"]["image_id"] for p in pairs}, {"local:early"})
+
+    def test_only_evidence_available_by_cutoff_can_veto_a_pair(self):
+        early, late, _, other, _, delayed = self.media["observations"]
+        base = [early, late]
+        write_json(self.manifest, dict(self.media, observations=base))
+        prep = self.collect("original", *self.flags)
+        original, = read_json(prep / "review.json")["pairs"]
+        alias = dict(delayed, path=late["path"], sha256=late["sha256"], wall_candidate_id="wall-x")
+        sibling = dict(other, group_id=late["group_id"], captured_at="2023-01-01T00:00:01Z",
+                       available_at=delayed["available_at"])
+        for kind, conflict, why in (
+                ("copy", alias, "conflicting_copy_metadata"),
+                ("wall", dict(sibling, side=late["side"], segment=late["segment"]),
+                 "ambiguous_wall"),
+                ("side", dict(sibling, wall_candidate_id="wall-a"), "ambiguous_view")):
+            for reverse in (False, True):
+                for when in ("after", "at"):
+                    with self.subTest(kind=kind, reverse=reverse, when=when):
+                        extra = dict(conflict)
+                        if when == "at":
+                            extra["available_at"] = CUTOFF
+                        entries = [*base, extra]
+                        if reverse:
+                            entries.reverse()
+                        write_json(self.manifest, dict(self.media, observations=entries))
+                        run = self.collect(f"{kind}-{when}-{reverse}", *self.flags)
+                        report = read_json(run / "review.json")
+                        if when == "at":
+                            self.assertEqual(report["pairs"], [])
+                            self.assertIn(why, report["buildings"][1]["reasons"])
+                            continue
+                        obs = read_json(run / "observations.json")
+                        withheld, = [f for o in obs for f in o["frames"]
+                                     if f["image_id"] == extra["image_id"]]
+                        self.assertFalse(withheld["eligible_by_time"])
+                        self.assertIn("availability_after_cutoff", withheld["reasons"])
+                        self.assertEqual((run / "pairs.json").read_bytes(),
+                                         (prep / "pairs.json").read_bytes())
+                        self.assertEqual(report["pairs"], [original])
+                        self.assertNotIn(why, report["buildings"][1]["reasons"])
+        for flag, change, error in (("owner", {"registry_id": C}, "Conflicting registry"),
+                                    ("hash", {"sha256": "a" * 64}, "Hash mismatch")):
+            write_json(self.manifest, dict(self.media, observations=[*base, {**alias, **change}]))
+            self.collect("invalid-late-" + flag, *self.flags, error=error)
+
+    def test_independent_review_binds_the_exact_view_and_source(self):
+        early, late = self.media["observations"][:2]
+        base = [early, late]
+        write_json(self.manifest, dict(self.media, observations=base))
+        prep = self.collect("prep", *self.flags)
+        pair, = read_json(prep / "review.json")["pairs"]
+        binding = pair["review_context_sha256"]
+        pairs = prep / "pairs.json"
+        cd = self.cd("producer", registration(pairs))
+        proof = self.root / "proof.json"
+        item = {"pair_id": "p1", "reviewer": "synthetic", "independent": True,
+                "reference_sha256": early["sha256"], "source_sha256": late["sha256"],
+                "building": "confirmed", "wall": "confirmed", "common_region": "confirmed",
+                "basis": "courtyard edge 0 only", "region": "central pier"}
+        for name, rows, verdict in (
+                ("reordered", base[::-1], "confirmed"),
+                ("edge", [dict(f, segment=[0, 0, 1]) for f in base], "confirmed"),
+                ("side", [dict(f, side="street") for f in base], "confirmed"),
+                ("pass", [dict(early, group_id="another"), late], "confirmed"),
+                ("origin", [early, dict(late, source_ref="another")], "confirmed"),
+                ("stale-rejection", [early, dict(late, group_id="another")], "rejected"),
+                ("missing", base, "confirmed")):
+            with self.subTest(case=name):
+                evidence = dict(item, wall=verdict)
+                if name != "missing":
+                    evidence["review_context_sha256"] = binding
+                write_json(proof, {"schema": "geo-004-reviews-v1", "pairs_sha256": sha256(pairs),
+                                   "reviews": [evidence]})
+                write_json(self.manifest, dict(self.media, observations=rows))
+                run = self.collect(name, *self.flags, *cd, "--reviews", proof)
+                self.assertEqual((run / "pairs.json").read_bytes(), pairs.read_bytes())
+                result, = read_json(run / "review.json")["pairs"]
+                self.assertTrue(result["potential_overlap"])
+                ids = read_json(run / "summary.json")["stages"]["confirmed"]["ids"]
+                if name == "reordered":
+                    self.assertEqual((result["decision"], ids), ("confirmed", [B]))
+                    self.assertEqual(result["review_context_sha256"], binding)
+                else:
+                    self.assertEqual((result["decision"], ids), ("pending", []))
+                    self.assertTrue(all(result[k] == "pending" for k in review.AXES))
+                    self.assertIsNone(result["evidence"])
+                    if name == "missing":
+                        self.assertEqual(result["reason"], "missing_review_context")
+                    else:
+                        self.assertEqual(result["reason"], "review_context_mismatch")
+                        self.assertNotEqual(result["review_context_sha256"], binding)
+        self.assertRegex(binding, "^[0-9a-f]{64}$")
+        write_json(proof, {"schema": "geo-004-reviews-v1", "pairs_sha256": sha256(pairs),
+                           "reviews": [dict(item, review_context_sha256="bad")]})
+        self.collect("invalid-binding", *self.flags, *cd, "--reviews", proof,
+                     error="Invalid review_context_sha256")

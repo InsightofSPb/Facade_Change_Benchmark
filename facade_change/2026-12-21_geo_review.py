@@ -238,17 +238,13 @@ def _segment(row, segment, side):
 
 def _local_frame(row, local, manifest_hash):
     image, key = row["image_id"], row["registry_id"]
-    side, segment = row["side"], row["segment"]
     _require(geo._text(image[6:]) and geo._text(row.get("group_id")),
              "Expected a local image and original pass ID")
     group = "local:" + row["group_id"]
     if group not in local:
-        local[group] = _observation("local", group, [key], [], {"manifest_sha256": manifest_hash},
-                                    side, segment)
+        local[group] = _observation("local", group, [key], [], {"manifest_sha256": manifest_hash})
     obs = local[group]
     _require(obs["registry_ids"] == [key], "Conflicting building for local pass")
-    if (side, segment) != (obs["side"], obs["segment"]):
-        obs["reasons"].append("ambiguous_view")
     frame = {k: row.get(k) for k in ("image_id", "camera", "captured_at", "published_at",
                                       "available_at", "side", "segment")}
     value = frame["captured_at"]
@@ -340,69 +336,112 @@ def _order(frame):
     return normalized_name(Path(frame["path"]).name), frame["sha256"], frame["image_id"]
 
 
-def _exchange(observations, registry_hash, cutoff):
+def _at_cutoff(obs, limit):
+    """Keep the full audit, but infer the view only from dated evidence at the cutoff."""
+    current = []
+    for frame in obs["frames"]:
+        frame["reasons"] = _time_reasons(frame, limit)
+        frame["eligible_by_time"] = not frame["reasons"]
+        if frame["eligible_by_time"]:
+            current.append(frame)
+    if obs["provider"] == "local":
+        # A wholly withheld pass can still report its original view for the audit.
+        frames = current or obs["frames"]
+        views = {(f["side"], tuple(f["segment"] or ())) for f in frames}
+        if len(views) == 1:
+            segment = frames[0]["segment"]
+            obs.update(side=frames[0]["side"], segment=segment,
+                       ring=segment[1] if segment else None)
+        elif current:
+            obs["reasons"].append("ambiguous_view")
+    walls = {f.get("wall_candidate_id") for f in current} - {None}
+    if len(walls) > 1:
+        obs["reasons"].append("ambiguous_wall")
+    return current
+
+
+def _candidates(observations, limit):
     owners, copies = defaultdict(set), defaultdict(list)
     for obs in observations:
-        for f in obs["frames"]:
+        for f in _at_cutoff(obs, limit):
             owners[f["image_id"]].update(obs["registry_ids"])
+        for f in obs["frames"]:
             if f.get("rights") == "approved":
                 copies[f["sha256"]].append((obs, f))
     for items in copies.values():
         if len(items) == 1:
             continue
+        # A typed identity conflict is an integrity error even on a withheld file.
         _require(len({k for o, _ in items for k in o["registry_ids"]}) == 1,
                  "Conflicting registry IDs for identical media")
+        current = [(o, f) for o, f in items if f["eligible_by_time"]]
         views = {(o["side"], tuple(o["segment"] or ()), f["wall_candidate_id"],
-                  _bounds(f["captured_at"])) for o, f in items}
+                  _bounds(f["captured_at"])) for o, f in current}
         if len(views) > 1:
-            for _, f in items:
+            for _, f in current:
                 f["copy_conflict"] = True
-    candidates = []
-    limit = instant(cutoff)
+                f["reasons"].append("conflicting_copy_metadata")
     for obs in observations:
-        if any(len(owners[f["image_id"]]) != 1 for f in obs["frames"]):
+        if any(len(owners[f["image_id"]]) > 1 for f in obs["frames"] if f["eligible_by_time"]):
             obs["reasons"].append("ambiguous_building")
         if obs["side"] == "unknown" or obs["segment"] is None:
             obs["reasons"].append("unknown_side_or_segment")
-        walls = {f.get("wall_candidate_id") for f in obs["frames"]} - {None}
-        if len(walls) > 1:
-            obs["reasons"].append("ambiguous_wall")
         obs["reasons"] = sorted(set(obs["reasons"]))
         for f in obs["frames"]:
-            reasons = _time_reasons(f, limit)
-            f["eligible_by_time"] = not reasons
             if "rights" not in f:
-                reasons.append("metadata_only")
+                f["reasons"].append("metadata_only")
             elif f["rights"] != "approved":
-                reasons.append("rights_not_approved")
+                f["reasons"].append("rights_not_approved")
             if not f.get("wall_candidate_id"):
-                reasons.append("no_wall_hypothesis")
-            if f.get("copy_conflict"):
-                reasons.append("conflicting_copy_metadata")
-            f["reasons"] = reasons
-            if not reasons and not obs["reasons"]:
-                candidates.append((obs, f))
+                f["reasons"].append("no_wall_hypothesis")
+            if not f["reasons"] and not obs["reasons"]:
+                yield obs, f
 
-    # A pass contributes at most one view. Collapse aliases before selecting the anchor.
-    used, passes, views = {}, set(), defaultdict(list)
-    for obs, frame in sorted(candidates, key=lambda item: _order(item[1])):
-        original = used.setdefault(frame["sha256"], frame["image_id"])
-        if original != frame["image_id"]:
-            frame["duplicate_of"] = original
-            frame["reasons"].append("duplicate_bytes")
-        elif obs["group_id"] in passes:
-            frame["reasons"].append("same_pass")
-        else:
-            passes.add(obs["group_id"])
-            key = (obs["registry_ids"][0], frame["wall_candidate_id"], obs["side"],
-                   tuple(obs["segment"]))
-            views[key].append(frame)
+
+def _passes(candidates):
+    """A shared frame links entire passes, including through a chain of copies."""
+    members, groups = defaultdict(list), defaultdict(set)
+    for obs, frame in candidates:
+        members[obs["group_id"]].append((obs, frame))
+        groups[frame["sha256"]].add(obs["group_id"])
+    while members:
+        _, pending = members.popitem()
+        connected = []
+        while pending:
+            obs, frame = pending.pop()
+            connected.append((obs, frame))
+            for group in groups.pop(frame["sha256"], ()):
+                pending.extend(members.pop(group, ()))
+        connected.sort(key=lambda item: _order(item[1]))
+        original = {}
+        for index, (_, frame) in enumerate(connected):
+            first = original.setdefault(frame["sha256"], frame["image_id"])
+            if first != frame["image_id"]:
+                frame["duplicate_of"] = first
+                frame["reasons"].append("duplicate_bytes")
+            elif index:
+                frame["reasons"].append("same_pass")
+        yield connected
+
+
+def _exchange(observations, registry_hash, cutoff):
+    views = defaultdict(list)
+    for members in _passes(_candidates(observations, instant(cutoff))):
+        obs, frame = members[0]
+        frame["pass_context_sha256"] = digest([
+            {"group_id": o["group_id"], "source_ref": f["source_ref"],
+             "image_id": f["image_id"], "sha256": f["sha256"], "camera": f["camera"],
+             "side": o["side"], "segment": o["segment"],
+             "courtyard": f.get("hint", {}).get("courtyard")} for o, f in members])
+        key = (obs["registry_ids"][0], frame["wall_candidate_id"], obs["side"],
+               tuple(obs["segment"]))
+        views[key].append(frame)
 
     pairs = []
     for (key, wall, _, _), frames in sorted(views.items()):
         # Same first-anchor protocol as preparation.prepare_dataset.
         by_year = defaultdict(list)
-        for frame in frames:
+        for frame in sorted(frames, key=_order):
             by_year[_bounds(frame["captured_at"])[0].year].append(frame)
         years = sorted(by_year)
         # Frames of a pass and equal-year alternatives were ordered by name and SHA.
@@ -506,7 +545,8 @@ def _reviews(args, pairs, observed, checksum, hashes, fp):
                  and isinstance(doc["reviews"], list), "Review pair digest or schema mismatch")
         for item in doc["reviews"]:
             geo._fields(item, {"pair_id", "reference_sha256", "source_sha256", *AXES},
-                        "pair review", {"reviewer", "independent", "basis", "region", "risks"})
+                        "pair review", {"review_context_sha256", "reviewer", "independent",
+                                        "basis", "region", "risks"})
             key = item["pair_id"]
             _require(key in by_id and key not in evidence, "Unknown or duplicate review")
             for role in ("reference", "source"):
@@ -515,12 +555,29 @@ def _reviews(args, pairs, observed, checksum, hashes, fp):
             _require(all(item[k] in ("confirmed", "rejected", "pending") for k in AXES)
                      and isinstance(item.get("risks", []), list)
                      and all(map(geo._text, item.get("risks", []))), "Invalid review decision")
+            if "review_context_sha256" in item:
+                binding = item["review_context_sha256"]
+                _require(geo._text(binding) and re.fullmatch("[0-9a-f]{64}", binding),
+                         "Invalid review_context_sha256")
             evidence[key] = item
 
-    views = {f["image_id"]: o for o in observed for f in o["frames"] if f.get("pair_ids")}
+    views = {f["image_id"]: (o, f) for o in observed for f in o["frames"] if f.get("pair_ids")}
     reviews = []
     for key, pair in by_id.items():
+        frames = {role: views[pair[role]["image_id"]] for role in ("reference", "source")}
+        view = frames["reference"][0]
+        groups = {role: obs["group_id"] for role, (obs, _) in frames.items()}
+        # CD can reuse the same pixel geometry even if the reviewed GEO hypothesis changed.
+        context = digest({"pair": pair, "as_of": args.as_of, "registry": hashes["registry"],
+                          "snapshot": hashes["snapshot"], "area": hashes["area"],
+                          "passes": {role: f["pass_context_sha256"]
+                                     for role, (_, f) in frames.items()}})
         item = evidence.get(key, {})
+        invalid = None
+        if item and item.get("review_context_sha256") != context:
+            invalid = ("review_context_mismatch" if "review_context_sha256" in item
+                       else "missing_review_context")
+            item = {}
         independent = (item.get("independent") is True and geo._text(item.get("reviewer"))
                        and geo._text(item.get("basis")))
         decisions = {k: item[k] if independent else "pending" for k in AXES}
@@ -533,13 +590,11 @@ def _reviews(args, pairs, observed, checksum, hashes, fp):
         elif all(v == "confirmed" for v in decisions.values()):
             decision, reason = "confirmed", "independent_review"
         else:
-            decision, reason = "pending", "missing_independent_evidence"
+            decision, reason = "pending", invalid or "missing_independent_evidence"
         # A geometrically successful method cannot decide any of the three axes.
         potential = any(r.get("quality_passed") is True for r in methods[key])
-        view = views[pair["reference"]["image_id"]]
-        groups = {role: views[pair[role]["image_id"]]["group_id"]
-                  for role in ("reference", "source")}
         reviews.append({"pair_id": key, "registry_id": pair["registry_id"],
+                        "review_context_sha256": context,
                         "side": view["side"], "segment": view["segment"], "groups": groups,
                         "wall_candidate_id": pair["wall_candidate_id"], "methods": methods[key],
                         "potential_overlap": potential, "evidence": item or None, **decisions,
