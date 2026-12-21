@@ -2411,16 +2411,26 @@ class InterventionTests(unittest.TestCase):
     def inventory(*roots):
         return {p: sha256(p) for root in roots for p in root.rglob("*") if p.is_file()}
 
-    def screen(self, root, audit, out, status=0):
+    def screen(self, root, audit, out, status=0, *, materials=False):
+        before = self.inventory(out) if status and out.exists() else None
         log = io.StringIO()
+        args = ["--run", str(root), "--diagnosis", str(audit), "--out", str(out)]
+        if materials:
+            args.append("--review-materials")
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
-            code = self.review.main(["--run", str(root), "--diagnosis", str(audit),
-                                     "--out", str(out)])
+            code = self.review.main(args)
         self.assertEqual(code, status)
         self.assertNotIn(str(self.root), log.getvalue())
         self.assertNotIn("PRIVATE_", log.getvalue())
+        if materials:
+            messages = ("Verify input fingerprints:",
+                        "Cannot verify the saved audit or use this destination.")
+            self.assertTrue(all(line.startswith(messages) for line in log.getvalue().splitlines()))
         if status:
-            self.assertFalse((out / "review.private.json").exists())
+            if before is None:
+                self.assertFalse(out.exists())
+            else:
+                self.assertTrue(self.inventory(out) == before)
             return None
         self.assertEqual(out.stat().st_mode & 0o077, 0)
         return read_json(out / "review.private.json")
@@ -2519,6 +2529,225 @@ class InterventionTests(unittest.TestCase):
         forbidden = {"result.json", "results.json", "execution"}
         self.assertFalse(any(p.name in forbidden for p in out.rglob("*")))
         self.assertEqual(self.inventory(root, audit), before)
+
+    def test_abc_review_materials_blind_and_bound(self):
+        original_import = demo.archive.import_archive
+        respond = self.fixture.ScriptedPool.respond
+
+        def reversed_import(package, out):
+            data = read_json(package)
+            data["records"].reverse()
+            write_json(package, data)
+            return original_import(package, out)
+
+        def abstain(pool, role, payload):
+            result = respond(pool, role, payload)
+            if role == "qwen":
+                answer = json.loads(result["text"])
+                answer.update(decision="insufficient_data", answer_text="PRIVATE_RESPONSE",
+                              limitations=["No observation selected"], citations=[],
+                              observation_ids=[], date_interval=None)
+                result["text"] = json.dumps(answer)
+            return result
+
+        # Vary inputs only at creation time. All three runs have real, independent bindings.
+        roots = [self.root / key / "source" for key in ("control", "reversed", "abstained")]
+        modes = demo.runner.CONDITIONS
+        self.fixture.fixture(roots[0], conditions=modes)
+        with patch.object(demo.archive, "import_archive", reversed_import):
+            self.fixture.fixture(roots[1], conditions=modes)
+        with patch.object(self.fixture.ScriptedPool, "respond", abstain):
+            self.fixture.fixture(roots[2], conditions=modes)
+        self.block_scripted_workers()
+
+        groups, scores, provenance = [], [], []
+        filename = "2026-12-21-materials.private.json"
+        for root in roots:
+            base = root.parent
+            audit = base / "audit/diagnosis.private.json"
+            before = self.inventory(root, audit.parent)
+            with contextlib.ExitStack() as restore:
+                for name in ("cases.json", "cases.approval.json"):
+                    saved = (root / name).rename(base / name)
+                    restore.callback(saved.rename, root / name)
+                plain, out = base / "plain", base / "with-materials"
+                self.screen(root, audit, plain)
+                self.screen(root, audit, out, materials=True)
+                names = {"review.private.json", "pairs.private.json"}
+                self.assertEqual({p.name for p in plain.iterdir()}, names)
+                self.assertEqual({p.name for p in out.iterdir()}, names | {filename})
+                for name in names:
+                    self.assertEqual(sha256(plain / name), sha256(out / name))
+                scores.append(read_json(plain / "pairs.private.json")["pairs"])
+                self.assertEqual((out / filename).stat().st_mode & 0o077, 0)
+                raw = (out / filename).read_text(encoding="utf-8")
+                keys = set()
+                data = json.loads(raw, object_hook=lambda obj: keys.update(obj) or obj)
+                self.assertTrue(keys.isdisjoint({
+                    "answer", "answer_text", "reference_answer", "private_notes", "correct",
+                    "condition", "rank", "hits", "citations", "assessment", "decision", "pairs",
+                    "earliest_observation_id", "archive_target", "local_target", "distractor",
+                    "family", "detail", "task_dates", "rubrics", "claims", "approval", "path",
+                }))
+                self.assertFalse("PRIVATE_" in raw or str(self.root) in raw)
+                self.assertEqual(data["access"], qa.PRIVATE)
+                bindings = data["provenance"]
+                for key, path in (("parent", root / "inference/run.json"), ("diagnosis", audit),
+                                  ("archive_corpus", root / "archive/corpus.json"),
+                                  ("archive_index", root / "index/index.json"),
+                                  ("index_run", root / "index/run.json"),
+                                  ("index_calls", root / "index/calls.json"),
+                                  ("import_run", root / "archive/run.json"),
+                                  ("record_hashes", root / "archive/record_hashes.json")):
+                    self.assertEqual(bindings[key + "_sha256"], sha256(path))
+                provenance.append(bindings)
+                group, = data["groups"]
+                groups.append(group)
+                self.assertEqual(len(group["archive"]), 5)
+                ledger = read_json(root / "archive/record_hashes.json")
+                self.assertEqual({r["evidence_id"]: r["record_sha256"] for r in group["archive"]},
+                                 ledger)
+                with self.assertRaisesRegex(diagnostic.Conflict, "invalid_spec"):
+                    self.plan.build(self.plan.reference(out / filename), base / "unused",
+                                    create=False)
+            self.assertTrue(self.inventory(root, audit.parent) == before)
+
+        self.assertNotEqual(provenance[0]["archive_corpus_sha256"],
+                            provenance[1]["archive_corpus_sha256"])
+        self.assertNotEqual(scores[0], scores[2])
+        self.assertTrue(groups[0] == groups[1] == groups[2])
+        group = groups[0]
+        self.assertEqual(len(group["rows"]), 2)
+        self.assertEqual(len({r["physical_building_id"] for r in group["rows"]}), 2)
+        self.assertEqual(len(group["byte_matches"]), 2)
+        pool = diagnostic.by_evidence(group["archive"])
+        for kind in ("archive_images", "archive_text"):
+            self.assertTrue(group["manual_candidates"][kind] == sorted(pool))
+        for row in group["rows"]:
+            self.assertEqual(len(row["local"]), 2)
+            eligible = set(row["eligible_archive_ids"])
+            excluded = diagnostic.by_evidence(row["excluded_archive"])
+            self.assertTrue(eligible.isdisjoint(excluded))
+            self.assertTrue(eligible | excluded.keys() == pool.keys())
+            self.assertTrue(all(e["reason"] for e in excluded.values()))
+            qid = row["question_id"]
+            match, = [m for m in group["byte_matches"]
+                      if any(ref.get("question_id") == qid for ref in m["sources"])]
+            local, mirror = match["sources"]
+            self.assertTrue(mirror["evidence_id"] == "c" + qid)
+            self.assertTrue(mirror["evidence_id"] in eligible)
+            photo, = [p for p in row["local"] if p["observation_id"] == local["observation_id"]]
+            self.assertEqual(photo["rgb_sha256"], match["sha256"])
+            self.assertEqual(pool[mirror["evidence_id"]]["assets"][0]["sha256"], match["sha256"])
+            self.assertEqual(match["date_status"], "consistent")
+
+    def test_abc_review_materials_incomplete_sources(self):
+        root, other = self.root / "source", self.root / "local-only/source"
+        self.fixture.fixture(root, conditions=demo.runner.CONDITIONS)
+        review = qa.review
+
+        def local_only(candidates, decisions, *args, **kwargs):
+            inputs = read_json(decisions)
+            for item in inputs["decisions"]:
+                item["label"]["question_scope"] = "supplied_observations"
+            write_json(decisions, inputs)
+            return review(candidates, decisions, *args, **kwargs)
+
+        with patch.object(qa, "review", local_only):
+            self.fixture.fixture(other, conditions=demo.runner.CONDITIONS)
+        self.block_scripted_workers()
+        audit = self.root / "audit/diagnosis.private.json"
+        second = other.parent / "audit/diagnosis.private.json"
+        before = self.inventory(root, audit.parent, other.parent)
+
+        def check_empty(src, diagnosis, out, state):
+            report = self.screen(src, diagnosis, out, materials=True)
+            group, = read_json(out / self.review.MATERIALS)["groups"]
+            self.assertFalse(group["archive"] or group["byte_matches"])
+            self.assertEqual([r["disposition"] for r in group["rows"]], [state, state])
+            self.assertTrue(all("local" not in r for r in group["rows"]))
+            keys = ("question_id", "physical_building_id", "disposition", "reason")
+            self.assertTrue(group["rows"] == [diagnostic.fields(r, *keys) for r in report["rows"]])
+
+        check_empty(other, second, self.root / "empty", "ineligible")
+        self.screen(root, second, self.root / "foreign", status=2, materials=True)
+        self.screen(root, audit, root / "nested", status=2, materials=True)
+        self.screen(root, audit, audit.parent / "nested", status=2, materials=True)
+        call = next((root / "inference/questions").glob("*/photos_only/calls/*.json"))
+        for name, path in (("trace", call), ("index", root / "index/run.json"),
+                           ("journal", root / "index/calls.json")):
+            with contextlib.ExitStack() as restore:
+                saved = path.rename(self.root / ("withheld-" + name))
+                restore.callback(saved.rename, path)
+                source = audit
+                if name == "trace":
+                    source = self.root / "fresh/diagnosis.private.json"
+                    self.cli(source.parent, "--run", root, action="diagnose")
+                check_empty(root, source, self.root / name, "blocked")
+            self.assertTrue(self.inventory(root, audit.parent, other.parent) == before)
+
+    def test_abc_review_materials_reject_inconsistent_sources(self):
+        root = self.root / "source"
+        self.fixture.fixture(root, conditions=demo.runner.CONDITIONS)
+        self.block_scripted_workers()
+        audit = self.root / "audit/diagnosis.private.json"
+        before = self.inventory(root, audit.parent)
+        out = self.root / "materials"
+        self.screen(root, audit, out, materials=True)
+        self.screen(root, audit, out, status=2, materials=True)
+        self.screen(root, audit, out / "nested", status=2, materials=True)
+        repeat = self.root / "repeat"
+        self.screen(root, audit, repeat, materials=True)
+        filename = self.review.MATERIALS
+        self.assertEqual(sha256(out / filename), sha256(repeat / filename))
+
+        asset = next((root / "archive/assets").iterdir())
+        for path in (asset, root / "archive/record_hashes.json"):
+            original = path.read_bytes()
+            try:
+                path.write_bytes(original + b"\n")
+                failed = self.root / ("reject-" + path.suffix)
+                self.screen(root, audit, failed, status=2, materials=True)
+                self.assertFalse(failed.exists())
+            finally:
+                path.write_bytes(original)
+
+        # Even a self-consistent journal must describe the entries in this exact index.
+        calls, manifest = root / "index/calls.json", root / "index/run.json"
+        with contextlib.ExitStack() as restore:
+            for path in (calls, manifest):
+                restore.callback(path.write_bytes, path.read_bytes())
+            write_json(calls, list(reversed(read_json(calls))))
+            journal = read_json(manifest)
+            journal["artifact_sha256"]["calls.json"] = sha256(calls)
+            write_json(manifest, journal)
+            self.screen(root, audit, self.root / "wrong-calls", status=2, materials=True)
+
+        # Test inconsistent joins in memory, without rewriting the frozen inputs.
+        _, run, _ = self.review.bound_audit(root, audit, Fingerprints())
+        record = next(iter(run.archive.records.values()))
+        with patch.dict(record, available_at="2099"):
+            with self.assertRaisesRegex(ValueError, "frozen corpus cutoff"):
+                self.review.archive_inventory(run, {})
+        question = copy.deepcopy(next(iter(run.questions.values())))
+        seen = {}
+        self.review.local_inventory(run, question, seen)
+        with patch.dict(question, view_id="another-view"):
+            with self.assertRaisesRegex(diagnostic.Conflict, "different_observation_binding"):
+                self.review.local_inventory(run, question, seen)
+        question["observations"][0]["observation_id"] = record["evidence_id"]
+        with self.assertRaisesRegex(diagnostic.Conflict, "ambiguous_local_archive_id"):
+            self.review.local_inventory(run, question, {})
+        group, = read_json(out / filename)["groups"]
+        first = group["byte_matches"][0]
+        mirror = first["sources"][1]["evidence_id"]
+        archive = diagnostic.by_evidence(group["archive"])
+        for date, status in (("2011", "conflicting"), (None, "ambiguous")):
+            archive[mirror]["observation_date"].update(
+                start=date, end=date, precision="year" if date else "unknown")
+            matches = self.review.byte_matches(group["rows"], group["archive"])
+            self.assertEqual(matches[0]["date_status"], status)
+        self.assertTrue(self.inventory(root, audit.parent) == before)
 
     def test_abc_requires_bound_index_provenance(self):
         root, audit = self.root / "source", self.root / "audit"
