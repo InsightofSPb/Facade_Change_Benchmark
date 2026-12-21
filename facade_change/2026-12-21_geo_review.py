@@ -471,26 +471,29 @@ def _exchange(observations, registry_hash, cutoff):
 def _validate_result(row):
     geo._fields(row, {"pair_id", "method", "status", "reason", *MEASURES}, "CD method")
     status, passed = row["status"], row["quality_passed"]
-    _require(status in ("completed", "unavailable", "failed") and geo._text(row["method"])
-             and (geo._text(row["reason"]) or status == "completed" and row["reason"] is None)
-             and (passed is None or type(passed) is bool), "Invalid method status or quality")
+    _require(status in ("completed", "unavailable", "failed") and geo._text(row["method"]),
+             "Invalid CD method or status")
+    if status != "completed":
+        _require(geo._text(row["reason"]) and all(row[k] is None for k in MEASURES),
+                 "A failed or unavailable method needs a reason and null measurements")
+        return
+
+    # A measured rejection is still a completed method, with a reason and its native fit.
+    _require(type(passed) is bool, "Invalid method quality")
+    _require(geo._text(row["reason"]) or (passed and row["reason"] is None),
+             "Invalid method reason")
     pixels, overlap = row["reference_pixels"], row["overlap_pixels"]
-    _require(pixels is None or type(pixels) is int and pixels > 0, "Invalid reference pixels")
-    _require(overlap is None or (type(overlap) is int and pixels is not None
-                                 and 0 <= overlap <= pixels), "Invalid overlap pixels")
+    _require(type(pixels) is int and pixels > 0, "Invalid reference pixels")
+    _require(type(overlap) is int and 0 < overlap <= pixels, "Invalid overlap pixels")
     for name in ("source_inlier_hull_fraction", "reference_inlier_hull_fraction"):
-        _require(row[name] is None or mp._number(row[name], 0, 1), "Invalid inlier hull fraction")
+        _require(mp._number(row[name], 0, 1), "Invalid inlier hull fraction")
     matrix = row["source_to_reference"]
-    if matrix is not None:
-        _require(isinstance(matrix, list) and len(matrix) == 3 and all(
-            isinstance(r, list) and len(r) == 3 and all(type(x) in (int, float) for x in r)
-            for r in matrix), "Expected a 3x3 native source_to_reference matrix")
-        values = np.asarray(matrix, dtype=float)
-        _require(np.isfinite(values).all() and np.linalg.matrix_rank(values) == 3,
-                 "Invalid or singular native matrix")
-    if passed:
-        _require(status == "completed" and matrix is not None and overlap,
-                 "Inconsistent positive registration metrics")
+    _require(isinstance(matrix, list) and len(matrix) == 3 and all(
+        isinstance(r, list) and len(r) == 3 and all(type(x) in (int, float) for x in r)
+        for r in matrix), "Expected a 3x3 native source_to_reference matrix")
+    values = np.asarray(matrix, dtype=float)
+    _require(np.isfinite(values).all() and np.linalg.matrix_rank(values) == 3,
+             "Invalid or singular native matrix")
 
 
 def _check_native(row, pair, root):
@@ -506,26 +509,55 @@ def _check_native(row, pair, root):
             expanded_canvas((height, width), shape("source"), row["source_to_reference"])
 
 
+def _read_registration(args, checksum, hashes, fp):
+    """Bind the diagnostic batch to this exchange before reading its method outcomes."""
+    manifest = args.cd_manifest
+    hashes["cd_manifest"] = fp.add(manifest)
+    run = _read(manifest)
+    _require(isinstance(run, dict) and run.get("kind") == "diagnostic_registration_batch",
+             "Invalid CD batch kind")
+    terminal = ("diagnostic_completed_needs_review", "diagnostic_completed_with_issues")
+    _require(run.get("status") in terminal, "Invalid CD batch status")
+    config = run.get("config")
+    _require(isinstance(config, dict) and config.get("pairs_sha256") == checksum,
+             "CD pair digest mismatch in config.pairs_sha256")
+    # The pair digest already binds the registry and cutoff. Check any explicit copies too.
+    if "registry_sha256" in config:
+        _require(config["registry_sha256"] == hashes["registry"], "CD registry mismatch")
+    if "as_of" in config:
+        _require(config["as_of"] == args.as_of, "CD cutoff mismatch")
+
+    name = args.cd_results.relative_to(manifest.parent).as_posix()
+    path = _file(manifest.parent, name)
+    index = run.get("artifact_sha256")
+    _require(isinstance(index, dict) and geo._text(index.get(name)), "Missing CD artifact digest")
+    hashes["cd_results"] = fp.add(path, index[name])
+    _require(hashes["cd_results"] == run.get("registration_sha256"),
+             "CD registration_sha256 mismatch")
+    doc = _read(path)
+    geo._fields(doc, {"schema", "pairs_sha256", "results"}, "CD registration")
+    _require(doc["schema"] == "geo-cd-registration-v1" and doc["pairs_sha256"] == checksum
+             and isinstance(doc["results"], list), "CD pair digest or schema mismatch")
+    selected = None
+    if "methods" in config:
+        names = config["methods"]
+        _require(isinstance(names, list) and all(map(geo._text, names))
+                 and len(set(names)) == len(names), "Invalid CD method list")
+        selected = set(names)
+    return doc["results"], selected
+
+
 def _diagnostics(args, by_id, checksum, hashes, fp):
     results, methods = defaultdict(dict), set(args.method)
     _require(all(map(geo._text, methods)), "Empty method ID")
     if args.cd_results:
-        manifest = args.cd_manifest
-        hashes["cd_manifest"] = fp.add(manifest)
-        run = _read(manifest)
-        _require(run["status"] == "completed", "Expected a completed CD run")
-        name = args.cd_results.relative_to(manifest.parent).as_posix()
-        path = _file(manifest.parent, name)
-        expected = run["artifact_sha256"].get(name)
-        _require(geo._text(expected), "Missing CD artifact digest")
-        hashes["cd_results"] = fp.add(path, expected)
-        doc = _read(path)
-        geo._fields(doc, {"schema", "pairs_sha256", "results"}, "CD registration")
-        _require(doc["schema"] == "geo-cd-registration-v1" and doc["pairs_sha256"] == checksum
-                 and isinstance(doc["results"], list), "CD pair digest or schema mismatch")
-        for row in doc["results"]:
+        rows, selected = _read_registration(args, checksum, hashes, fp)
+        if selected is not None:
+            methods.update(selected)
+        for row in rows:
             _validate_result(row)
             key, method = row["pair_id"], row["method"]
+            _require(selected is None or method in selected, "Undeclared CD method")
             _require(key in by_id and method not in results[key], "Unknown or duplicate CD row")
             _check_native(row, by_id[key], args.media_root)
             results[key][method] = row

@@ -66,6 +66,21 @@ def registration(pairs):
     return {"schema": "geo-cd-registration-v1", "pairs_sha256": sha256(pairs), "results": [row]}
 
 
+def write_cd_fixture(root, doc, context, **overrides):
+    """Create a fresh synthetic CD-009 batch without importing the sibling checkout."""
+    root.mkdir()
+    path = root / "registration.json"
+    write_json(path, doc)
+    fingerprint = sha256(path)
+    config = {"pairs_sha256": doc["pairs_sha256"], "registry_sha256": context["registry_sha256"],
+              "as_of": context["as_of"], "methods": sorted({r["method"] for r in doc["results"]})}
+    config.update(overrides.pop("config", {}))
+    write_json(root / "run.json", {"kind": "diagnostic_registration_batch",
+                                   "status": "diagnostic_completed_needs_review",
+                                   "config": config, "registration_sha256": fingerprint,
+                                   "artifact_sha256": {path.name: fingerprint}, **overrides})
+
+
 class ReviewTests(unittest.TestCase):
     def setUp(self):
         self.t = upstream.MapillaryTests()
@@ -92,8 +107,8 @@ class ReviewTests(unittest.TestCase):
                     review.main(argv)
                 self.assertNotEqual(exc.exception.code, 0)
                 self.assertRegex(err.getvalue(), error)
-                self.assertFalse((out / "pairs.json").exists())
-                self.assertFalse((out / "summary.json").exists())
+                for artifact in ("observations.json", "pairs.json", "review.json", "summary.json"):
+                    self.assertFalse((out / artifact).exists())
             else:
                 review.main(argv)
                 self.assertEqual(json.loads(stdout.getvalue()), read_json(out / "summary.json"))
@@ -106,14 +121,10 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(sha256(out / path), checksum)
         return out
 
-    def cd(self, name, doc):
+    def cd(self, name, doc, **overrides):
         root = self.root / name
-        root.mkdir()
-        path = root / "registration.json"
-        write_json(path, doc)
-        write_json(root / "run.json", {"status": "completed",
-                                       "artifact_sha256": {path.name: sha256(path)}})
-        return ["--cd-results", path, "--cd-manifest", root / "run.json"]
+        write_cd_fixture(root, doc, self.media, **overrides)
+        return ["--cd-results", root / "registration.json", "--cd-manifest", root / "run.json"]
 
     def test_frozen_three_source_replay_without_media(self):
         archive, commons = self.t.baselines()
@@ -446,6 +457,78 @@ class ReviewTests(unittest.TestCase):
         (self.files / "late.png").write_bytes(b"substitution")
         self.collect("changed", *self.flags, error="Hash mismatch")
 
+    def test_diagnostic_batches_preserve_method_outcomes(self):
+        pairs = self.collect("prepared", *self.flags) / "pairs.json"
+        doc = registration(pairs)
+        sift = dict(doc["results"][0], method="sift")
+        cascade = dict(sift, method="cascade")
+        rejected = dict(sift, quality_passed=False, reason="too few inliers")
+        missing = dict(pair_id="p1", method="superpoint_lightglue", status="unavailable",
+                       reason="no configuration", **dict.fromkeys(review.MEASURES))
+        clean = "diagnostic_completed_needs_review"
+        issues = "diagnostic_completed_with_issues"
+        for name, status, rows, potential in (
+                ("single", clean, [sift], True),
+                ("both", clean, [sift, cascade], True),
+                ("mixed", issues, [sift, missing], True),
+                ("rejected", issues, [rejected], False)):
+            with self.subTest(case=name):
+                cd = self.cd("cd-" + name, dict(doc, results=rows), status=status)
+                before = upstream.hashes(cd[1].parent)
+                out = self.collect(name, *self.flags, *cd, "--method", "absent")
+                self.assertEqual(upstream.hashes(cd[1].parent), before)
+                inputs = read_json(out / "run.json")["input_sha256"]
+                self.assertEqual(inputs["cd_manifest"], sha256(cd[3]))
+                self.assertEqual(inputs["cd_results"], sha256(cd[1]))
+                self.assertEqual((out / "pairs.json").read_bytes(), pairs.read_bytes())
+                result, = read_json(out / "review.json")["pairs"]
+                methods = {r["method"]: r for r in result["methods"]}
+                self.assertEqual(methods.pop("absent")["status"], "pending")
+                self.assertEqual(methods, {r["method"]: r for r in rows})
+                self.assertIs(result["potential_overlap"], potential)
+                for field in (*review.AXES, "decision"):
+                    self.assertEqual(result[field], "pending")
+                summary = read_json(out / "summary.json")
+                self.assertEqual(summary["stages"]["confirmed"]["count"], 0)
+                self.assertIsNone(summary["verified_photo_coverage"])
+                self.assertIsNone(summary["verified_wall_coverage"])
+
+    def test_only_terminal_diagnostic_batches_can_publish_a_review(self):
+        doc = registration(self.collect("prepared", *self.flags) / "pairs.json")
+        for status in ("completed", "verifying", "diagnostic_interrupted", "interrupted",
+                       "failed", "completed_with_issues", "diagnostic_unknown"):
+            with self.subTest(status=status):
+                cd = self.cd("cd-" + status, doc, status=status)
+                self.collect(status, *self.flags, *cd, error="CD batch status")
+        for status in ("completed", "diagnostic_completed_needs_review",
+                       "diagnostic_completed_with_issues"):
+            with self.subTest(wrong_kind=status):
+                cd = self.cd("other-" + status, doc, kind="alignment_and_data_batch",
+                             status=status)
+                self.collect("wrong-" + status, *self.flags, *cd, error="CD batch kind")
+
+    def test_cd_batch_and_registration_digests_are_independent(self):
+        pairs = self.collect("prepared", *self.flags) / "pairs.json"
+        doc = registration(pairs)
+        stale = "0" * 64
+        for name, result, overrides, error in (
+                ("index", doc, {"artifact_sha256": {"registration.json": stale}}, "Hash mismatch"),
+                ("path", doc, {"artifact_sha256": {"elsewhere/registration.json": stale}},
+                 "Missing CD artifact digest"),
+                ("top", doc, {"registration_sha256": stale}, "registration_sha256"),
+                ("config", doc, {"config": {"pairs_sha256": stale}}, "config.pairs_sha256"),
+                ("document", dict(doc, pairs_sha256=stale),
+                 {"config": {"pairs_sha256": sha256(pairs)}}, "pair digest"),
+                ("registry", doc, {"config": {"registry_sha256": stale}}, "CD registry mismatch"),
+                ("cutoff", doc, {"config": {"as_of": EARLY}}, "CD cutoff mismatch"),
+                ("method", doc, {"config": {"methods": ["other"]}}, "Undeclared CD method"),
+                ("repeated", doc, {"config": {"methods": ["fixture"] * 2}}, "CD method list")):
+            with self.subTest(case=name):
+                cd = self.cd("cd-" + name, result, **overrides)
+                before = upstream.hashes(cd[1].parent)
+                self.collect("read-" + name, *self.flags, *cd, error=error)
+                self.assertEqual(upstream.hashes(cd[1].parent), before)
+
     def test_registration_contract_and_review_bindings(self):
         pairs = self.collect("prepared", *self.flags) / "pairs.json"
         doc = registration(pairs)
@@ -455,6 +538,12 @@ class ReviewTests(unittest.TestCase):
                 ("singular", {"source_to_reference": [[1, 0, 0]] * 3}, "singular"),
                 ("boolean", {"source_to_reference": [[True, 0, 0], *BACK[1:]]}, "3x3"),
                 ("quality", {"quality_passed": 1}, "quality"),
+                ("unmeasured", {"quality_passed": None}, "quality"),
+                ("unexplained", {"quality_passed": False}, "reason"),
+                ("failed-metrics", {"status": "failed", "reason": "no fit",
+                                    "quality_passed": None}, "measurements"),
+                ("unavailable-gate", {"status": "unavailable", "reason": "no config"},
+                 "measurements"),
                 ("hull", {"reference_inlier_hull_fraction": 2}, "hull"),
                 ("pixels", {"overlap_pixels": 100000}, "overlap"),
                 ("enlarged", {"reference_pixels": 100000}, "native reference"),
@@ -473,7 +562,8 @@ class ReviewTests(unittest.TestCase):
                    **dict.fromkeys(review.MEASURES)}
                   for status, method, reason in (("failed", "a", "no_fit"),
                                                  ("unavailable", "b", "no_weights"))]
-        flags = self.cd("cd-incomplete", {**doc, "results": others})
+        flags = self.cd("cd-incomplete", {**doc, "results": others},
+                        status="diagnostic_completed_with_issues")
         pending = self.collect("no-fit", *self.flags, *flags)
         result, = read_json(pending / "review.json")["pairs"]
         self.assertEqual(result["methods"], others)
