@@ -101,6 +101,7 @@ class Diagnostics:
         self.checks = checks
         self.event = event
         self.shifts = {}
+        self.parent_shifts = {}
         self.installed = {}
         self.errors = []
         self.cache = Cache(out / 'cache', event=event)
@@ -172,26 +173,35 @@ class Diagnostics:
         return self._record(folder / 'cache', key, inventory[marker],
                             bindings[marker]['digest'], inventory[archive])
 
-    def _restore_shift(self, old, key, control_key):
+    def index_parent(self, frames):
+        """Find candidates before any S1 retry can install a new marker for the same RGB."""
+        for frame in frames:
+            shift = frame.get('s2', {}).get('shift', {})
+            control = frame['methods'][s1.DINO]
+            if shift.get('status') == 'completed' and control.get('status') == 'completed':
+                pair = shift.get('cache_key'), control.get('cache_key')
+                self.parent_shifts.setdefault(pair, frame)
+
+    def _restore_shift(self, frame, key, control_key, zero, moved):
         """Copy once. Every linked frame must still agree with both copies."""
+        old = frame['s2']['shift']
+        control = frame['methods'][s1.DINO]
         root = Path(self.run['resume_from'])
         parent = json.loads(_verified_bytes(root / 'run.json', self.run['parent_run_sha256']))
         inventory = parent['artifact_sha256']
         marker, archive = f'cache/records/{key}.json', f'cache/objects/{key}.npz'
-        if (old['cache_key'] != key or old['control_key'] != control_key
+        if (control['status'] != 'completed' or control.get('cache_key') != control_key
+                or old['cache_key'] != key or old['control_key'] != control_key
+                or old['original'] != zero or old['shifted'] != moved
                 or old['artifact_sha256'] != inventory[archive]):
             raise ValueError(f'Stale shifted prediction binding: {key}')
         evidence = dict(file_sha256=inventory[marker], marker_sha256=old['marker_sha256'],
                         artifact_sha256=inventory[archive])
-        if key in self.installed:
-            if self.installed[key] != evidence:
-                raise ValueError(f'Conflicting shared shift: {key}')
-            for relative in (marker, archive):
-                _verified_bytes(root / relative, inventory[relative])
-        else:
-            for relative in (marker, archive):
-                if (root / relative).resolve() != root / relative:
-                    raise ValueError(f'Non-regular parent evidence: {relative}')
+        if key in self.installed and self.installed[key] != evidence:
+            raise ValueError(f'Conflicting shared shift: {key}')
+        self._record(root / 'cache', key, **evidence)
+        _verified_bytes(root / archive, inventory[archive])
+        if key not in self.installed:
             s1.visual.copy_native(self.cache, root, inventory, key)
         return evidence
 
@@ -230,6 +240,8 @@ class Diagnostics:
                     preparation_sha256=self.run['s2_grid']['preparation_sha256'])
         key = self.cache.key(spec)
         old = (previous or {}).get('s2', {}).get('shift', {})
+        if old.get('status') != 'completed':
+            previous = self.parent_shifts.get((key, binding['cache_key']))
         root = self.cache.root
         marker, archive = root / f'records/{key}.json', root / f'objects/{key}.npz'
         if key not in self.installed:
@@ -237,8 +249,8 @@ class Diagnostics:
                 if path.parent.resolve() != path.parent or os.path.lexists(path):
                     raise ValueError(f'Unexpected shifted destination: {path}')
         evidence = self.installed.get(key)
-        if old.get('status') == 'completed':
-            evidence = self._restore_shift(old, key, binding['cache_key'])
+        if previous is not None:
+            evidence = self._restore_shift(previous, key, binding['cache_key'], zero, moved)
         reused = evidence is not None
         if reused:
             record = self._record(root, key, **evidence)

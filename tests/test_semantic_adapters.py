@@ -3640,7 +3640,7 @@ worker.main()
     def test_late_external_marker(self):
         self._late_evidence('sam3', external=True)
 
-    def test_shared_shift_resume(self):
+    def _shared_case(self):
         from PIL import Image
 
         case = BatchComparisonTests()
@@ -3654,6 +3654,10 @@ worker.main()
                               building_id=case.images[0]['building_id'])
         case.write_images()
         self.assertNotEqual(*[item['sha256'] for item in case.images])
+        return case, opts
+
+    def test_shared_shift_resume(self):
+        case, opts = self._shared_case()
         with self.workers(case.fixture):
             clean = case.invoke('clean', options=opts)
         before = case.file_hashes(self.root / 'clean')
@@ -3665,24 +3669,150 @@ worker.main()
         self.assertEqual(before, case.file_hashes(self.root / 'clean'))
         self.assertEqual(again['counts']['reused'], 2)
         self.assertTrue(all(f['s2']['shift']['reused'] for f in again['frames']))
-        for folder, batch in [('clean', clean), ('again', again)]:
-            self.assertEqual((batch['records'], batch['comparison_complete']), (12, True))
-            a, b = batch['frames']
-            self.assertEqual(a['rgb_sha256'], b['rgb_sha256'])
-            self.assertNotEqual(a['s2']['evaluation_key'], b['s2']['evaluation_key'])
-            shifts = [f['s2']['shift'] for f in (a, b)]
-            self.assertNotEqual(shifts[0]['support_sha256'], shifts[1]['support_sha256'])
-            key, = {s['cache_key'] for s in shifts}
-            for subdir in ('objects', 'records'):
-                files = (self.root / folder / 'cache' / subdir).iterdir()
-                self.assertEqual([p.stem for p in files], [key])
-            for frame, expected in [(a, (7, 24, 20, 8)), (b, (2, 22, 19, 7))]:
-                self.assertEqual(frame['s2']['shift']['status'], 'completed')
-                row, = [r for r in frame['s2']['classes'] if r['class_id'] == 42
-                        and r['grid'] == 'shifted']
-                self.assertEqual((frame['image_id'], row['scores']['valid_pixels'],
-                                  row['change']['near']['support'],
-                                  row['change']['far']['support']), expected)
+        for name, batch in [('clean', clean), ('again', again)]:
+            self.assertTrue(batch['comparison_complete'])
+            self._check_shared_rows(name, batch, {7: (24, 20, 8), 2: (22, 19, 7)},
+                                    resumed=name == 'again')
+
+    def _change_mask(self):
+        path = self.root / 'valid.npy'
+        valid = np.load(path)
+        self.assertTrue(valid[0, 1])
+        valid[0, 1] = False
+        np.save(path, valid)
+
+    def _check_shared_rows(self, name, batch, expected, *, resumed):
+        self.assertEqual((batch['records'], batch['s2']['errors']), (12, []))
+        frames = batch['frames']
+        self.assertEqual(len({f['rgb_sha256'] for f in frames}), 1)
+        self.assertEqual(len({f['s2']['evaluation_key'] for f in frames}), 2)
+        self.assertEqual(len({f['s2']['shift']['support_sha256'] for f in frames}), 2)
+        cache = self.root / name / 'cache'
+        archive, = (cache / 'objects').iterdir()
+        marker, = (cache / 'records').iterdir()
+        self.assertEqual(marker.stem, archive.stem)
+        for index, frame in enumerate(frames):
+            shift = frame['s2']['shift']
+            self.assertEqual(shift['status'], 'completed')
+            self.assertEqual(shift['reused'], resumed or index == 1)
+            self.assertEqual(shift['cache_key'], marker.stem)
+            self.assertEqual(shift['control_key'], frame['methods'][s1.DINO]['cache_key'])
+            self.assertEqual(shift['marker_sha256'], digest(read_json(marker)))
+            self.assertEqual(shift['artifact_sha256'], sha256(archive))
+            row, = [r for r in frame['s2']['classes'] if r['class_id'] == 42
+                    and r['grid'] == 'shifted']
+            self.assertEqual((row['scores']['valid_pixels'], row['change']['near']['support'],
+                              row['change']['far']['support']), expected[frame['image_id']])
+        pooled, = [r for r in batch['s2']['per_building'] if r['class_id'] == 42
+                   and r['grid'] == 'shifted']
+        self.assertEqual((pooled['frames'], pooled['seam_frames']), (2, 2))
+        return pooled
+
+    def test_shared_shift_mask_retry(self):
+        case, opts = self._shared_case()
+        orders = {'first': ('2', '7'), 'last': ('7', '2')}
+        expected = {2: (21, 18, 7), 7: (24, 20, 8)}
+        with self.workers(case.fixture):
+            for name, ids in orders.items():
+                case.invoke(name, ids, options=opts)
+            saved = {name: case.file_hashes(self.root / name) for name in orders}
+            self._change_mask()
+            fresh = case.invoke('fresh', orders['first'], options=opts)
+            reference = self._check_shared_rows('fresh', fresh, expected, resumed=False)
+            self.assertEqual((reference['near']['comparable'], reference['far']['comparable']),
+                             (38, 15))
+            self.assertEqual([reference['counts'][k] for k in ('tp', 'fp', 'fn')], [2, 4, 2])
+            self.assertEqual(reference['metrics']['f1'], .4)
+            for parent, ids in orders.items():
+                name = parent + '-retry'
+                with self.subTest(order=ids):
+                    with patch.object(s1, '_native_prediction',
+                                      wraps=s1._native_prediction) as native:
+                        retry = case.invoke(name, ids, options=opts, resume=parent)
+                    self.assertTrue(retry['comparison_complete'])
+                    self.assertEqual({f['image_id']: f['reused'] for f in retry['frames']},
+                                     {2: False, 7: True})
+                    self.assertFalse(any('s2_offset' in call.args[1]['preflight']['config']
+                                         for call in native.call_args_list))
+                    pooled = self._check_shared_rows(name, retry, expected, resumed=True)
+                    self.assertEqual(pooled, reference)
+                    before = case.file_hashes(self.root / name)
+                    same = name + '-same'
+                    with patch.object(s1, '_native_prediction') as native, \
+                            patch.object(routes.SemanticPool, '_infer') as infer:
+                        replay = case.invoke(same, ids, options=opts, resume=name)
+                    native.assert_not_called()
+                    infer.assert_not_called()
+                    self.assertEqual(replay['counts']['reused'], 2)
+                    run = read_json(self.root / same / 'run.json')
+                    self.assertFalse(run['inference_performed'])
+                    again = self._check_shared_rows(same, replay, expected, resumed=True)
+                    self.assertEqual(again, reference)
+                    self.assertEqual(before, case.file_hashes(self.root / name))
+            self.assertEqual(saved, {name: case.file_hashes(self.root / name) for name in orders})
+
+    def test_shared_shift_after_first_failure(self):
+        case, opts = self._shared_case()
+        predict = s1._native_prediction
+        attempts = []
+
+        def fail_once(pool, check, *args, **kwargs):
+            if 's2_offset' in check['preflight']['config']:
+                attempts.append(True)
+                if len(attempts) == 1:
+                    raise RuntimeError('first shift failed')
+            return predict(pool, check, *args, **kwargs)
+
+        with self.workers(case.fixture), patch.object(s1, '_native_prediction', fail_once):
+            first = case.invoke('first', options=opts, code=1)
+            self.assertEqual([f['s2']['shift']['status'] for f in first['frames']],
+                             ['failed', 'completed'])
+            self.assertEqual(first['records'], 12)
+            before = case.file_hashes(self.root / 'first')
+            retry = case.invoke('retry', options=opts, resume='first')
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(before, case.file_hashes(self.root / 'first'))
+        self.assertEqual(retry['counts']['reused'], 2)
+        self.assertFalse(read_json(self.root / 'retry/run.json')['inference_performed'])
+        self._check_shared_rows('retry', retry, {7: (24, 20, 8), 2: (22, 19, 7)}, resumed=True)
+
+    def test_shared_shift_unknown_first(self):
+        case, opts = self._shared_case()
+        coco = case.fixture.coco
+        coco['annotations'] = [a for a in coco['annotations'] if a['image_id'] != 7]
+        atomic_json(self.root / 'coco.json', coco)
+        with self.workers(case.fixture):
+            first = case.invoke('first', options=opts, code=2)
+            before = case.file_hashes(self.root / 'first')
+            retry = case.invoke('retry', options=opts, resume='first', code=2)
+        self.assertEqual(before, case.file_hashes(self.root / 'first'))
+        for name, batch in [('first', first), ('retry', retry)]:
+            self.assertFalse(batch['comparison_complete'])
+            pooled = self._check_shared_rows(name, batch, {7: (0, 20, 8), 2: (22, 19, 7)},
+                                             resumed=name == 'retry')
+            self.assertEqual(pooled['supervised_frames'], 1)
+
+    def test_shared_shift_damaged_parent_on_mask_retry(self):
+        case, opts = self._shared_case()
+        ids = ('2', '7')
+        with self.workers(case.fixture):
+            case.invoke('first', ids, options=opts)
+            self._change_mask()
+            marker, = (self.root / 'first/cache/records').iterdir()
+            record = read_json(marker)
+            record['metadata']['changed'] = True
+            atomic_json(marker, record)
+            before = case.file_hashes(self.root / 'first')
+            retry = case.invoke('retry', ids, options=opts, resume='first', code=1)
+        self.assertEqual(before, case.file_hashes(self.root / 'first'))
+        self.assertEqual((retry['records'], retry['comparison_complete']), (12, False))
+        self.assertTrue(retry['s2']['errors'])
+        for frame in retry['frames']:
+            self.assertEqual(frame['records'], 6)
+            self.assertEqual(frame['s2']['shift']['status'], 'failed')
+            self.assertEqual({r['segmenter'] for r in frame['s2']['classes']},
+                             set(s1.BATCH_METHODS))
+            self.assertFalse(any('change' in r for r in frame['s2']['classes']))
 
     def test_grid_stitch_and_phase(self):
         import torch

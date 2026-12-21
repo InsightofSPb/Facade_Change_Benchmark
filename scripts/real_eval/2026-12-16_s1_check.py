@@ -1977,6 +1977,8 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
         for name in ('history_features.py', '2026-10-14_temporal_experiment.py'):
             run['evaluation_sources'][name] = sources[name]
     previous = _resume_frames(run, event)
+    if grid:
+        grid.index_parent(previous.values())
     pending = []
     interrupted = False
     try:
@@ -2015,7 +2017,7 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
                 interrupted = True
                 break
             if grid and not integrity_error:
-                grid.shift(folder, child, old if reused or replay else None)
+                grid.shift(folder, child, old)
     except KeyboardInterrupt:
         interrupted = True
 
