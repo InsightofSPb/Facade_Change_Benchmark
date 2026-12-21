@@ -331,6 +331,20 @@ def _area(x=0, y=0, size=10):
     return polygon([[a / 1000, b / 1000] for a, b in box(x, y, size, size)])
 
 
+def _district_with_untagged_outer(second_id=None):
+    root = _district()
+    root.remove(root.find("relation[@id='90']"))
+    root.remove(root.find("way[@id='14']"))
+    outer = root.find("way[@id='10']")
+    for tag in outer.findall("tag"):
+        outer.remove(tag)
+    if second_id is not None:
+        other = copy.deepcopy(root.find("relation[@id='10']"))
+        other.set("id", str(second_id))
+        root.append(other)
+    return root
+
+
 def _adjacent(tag_on):
     root = ET.Element("osm", version="0.6")
     points = [(1, 1), (3, 1), (3, 4), (1, 4), (5, 1), (5, 4)]
@@ -453,6 +467,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(len(queries), 6)
         self.assertTrue(all(q["outcome"] == "not_attempted" for q in queries))
         planned = read_json(plan / "summary.json")
+        self.assertEqual(planned["buildings"], 3)
         self.assertEqual(planned["commons_status"]["not_searched"], 3)
         self.assertIsNone(planned["discovery_fraction"])
         for row in read_json(plan / "buildings.json"):
@@ -469,6 +484,51 @@ class PreparationTests(unittest.TestCase):
             for filename, expected in record["artifact_sha256"].items():
                 self.assertEqual(sha256(folder / filename), expected)
 
+    def test_single_and_repeated_root_keep_registry_and_plan_denominators(self):
+        for name, second_id in (("single", None), ("same_id", 10)):
+            with self.subTest(name=name):
+                self.osm.write_bytes(ET.tostring(_district_with_untagged_outer(second_id)))
+                register = self.register(name)
+                audit = read_json(self.root / name / "audit.json")
+                self.assertEqual(audit["repeats"], {"relation/10": 1} if second_id else {})
+                rows = read_json(register / "registry.json")
+                self.assertEqual([r["registry_id"] for r in rows],
+                                 ["osm/relation/10", "osm/way/11", "osm/way/12"])
+                summary = read_json(register / "summary.json")
+                self.assertEqual(summary["photo_coverage"]["denominator"], 3)
+                plan = read_json(self.plan(register) / "summary.json")
+                self.assertEqual((plan["buildings"], plan["queries"]), (3, 5))
+
+    def test_same_outer_with_different_inner_ways_keeps_distinct_roots(self):
+        for name, nodes in (("same_shape", [20, 21, 22, 23, 20]),
+                            ("different_hole", [30, 31, 32, 33, 30])):
+            with self.subTest(name=name):
+                root = _district_with_untagged_outer(110)
+                other = root.find("relation[@id='110']")
+                for member in other.findall("member[@role='inner']"):
+                    other.remove(member)
+                _osm_way(root, 22, nodes)
+                ET.SubElement(other, "member", type="way", role="inner", ref="22")
+                self.osm.write_bytes(ET.tostring(root))
+                rows = read_json(self.register(name) / "registry.json")
+                self.assertEqual([r["registry_id"] for r in rows],
+                                 ["osm/relation/10", "osm/relation/110",
+                                  "osm/way/11", "osm/way/12"])
+                self.assertEqual(rows[0]["geometry"] == rows[1]["geometry"], name == "same_shape")
+
+    def test_explicit_part_can_share_complete_membership_with_its_root(self):
+        root = _district_with_untagged_outer(110)
+        group = _osm_relation(root, 90, "building", [("outline", 10), ("part", 110)])
+        for member in group.findall("member"):
+            member.set("type", "relation")
+        self.osm.write_bytes(ET.tostring(root))
+        register = self.register("linked")
+        rows = read_json(register / "registry.json")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0]["source_ids"], ["relation/10", "relation/110"])
+        summary = read_json(register / "summary.json")
+        self.assertEqual(summary["dispositions"]["linked_part"], 1)
+
     def test_shared_outer_tags_do_not_create_address_or_heritage_links(self):
         ids = ["osm/relation/11", "osm/relation/12"]
         for name, tag_on in (("bare", None), ("west", 101), ("shared", 102)):
@@ -483,6 +543,7 @@ class PreparationTests(unittest.TestCase):
                     for left in (1, 3)])
                 west = tag_on == 101
                 summary = read_json(register / "summary.json")
+                self.assertEqual(summary["photo_coverage"]["denominator"], 2)
                 self.assertEqual(summary["addressless_buildings"], 1 if west else 2)
                 self.assertEqual([r["addresses"] for r in rows],
                                  [["Boundary St 9"] if west else [], []])
@@ -703,14 +764,51 @@ class PreparationTests(unittest.TestCase):
     def rejected(self, name, message, **options):
         with self.assertRaisesRegex(ValueError, message):
             self.prepare(name, **options)
-        out = self.root / name
+        self.assert_failed_preparation(self.root / name, message)
+
+    def assert_failed_preparation(self, out, message):
         record = read_json(out / "run.json")
         self.assertEqual(record["status"], "failed")
-        events = (out / "events.jsonl").read_bytes().splitlines()
-        self.assertEqual(json.loads(events[-1])["event_type"], "failed")
+        events = [json.loads(line) for line in (out / "events.jsonl").read_bytes().splitlines()]
+        self.assertEqual(events[-1]["event_type"], "failed")
+        self.assertEqual(events[-1]["error"], record["error"])
+        self.assertNotIn("artifact_saved", [event["event_type"] for event in events])
         self.assertRegex(record["error"], message)
-        for filename in ("buildings.geojson", "snapshot.json", "area.geojson", "registry.json"):
+        for filename in ("buildings.geojson", "snapshot.json", "area.geojson",
+                         "audit.json", "registry.json"):
             self.assertFalse((out / filename).exists())
+        return record
+
+    def test_identical_root_membership_stops_before_publication(self):
+        message = r"relation/10 and relation/110.*identical outer and inner.*[Rr]eview"
+        reasons = set()
+        for name in ("two_ids", "members_reversed", "reversed", "different_address"):
+            with self.subTest(name=name):
+                root = _district_with_untagged_outer(110)
+                other = root.find("relation[@id='110']")
+                if name == "members_reversed":
+                    other[:] = [*other.findall("tag"), *reversed(other.findall("member"))]
+                elif name == "reversed":
+                    other[:] = list(reversed(other))
+                    root[:] = list(reversed(root))
+                elif name == "different_address":
+                    other.find("tag[@k='addr:full']").set("v", "Other St 4")
+                raw, area = ET.tostring(root), self.area.read_bytes()
+                self.osm.write_bytes(raw)
+                out, stderr = self.root / name, io.StringIO()
+                with redirect_stderr(stderr), redirect_stdout(io.StringIO()), \
+                        self.assertRaises(SystemExit) as error:
+                    prepare.main(["--osm", str(self.osm), "--area", str(self.area),
+                                  "--snapshot-date", "2026-12-17", "--source-ref", "SYNTHETIC",
+                                  "--out", str(out)])
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual((self.osm.read_bytes(), self.area.read_bytes()), (raw, area))
+                record = self.assert_failed_preparation(out, message)
+                self.assertIn(record["error"], stderr.getvalue())
+                reasons.add(record["error"])
+                self.assertEqual(record["input_sha256"],
+                                 {"osm": sha256(self.osm), "area": sha256(self.area)})
+        self.assertEqual(len(reasons), 1)
 
     def test_conflicting_id_missing_references_and_broken_rings_fail_closed(self):
         for name, message in (("conflict", "way/10.*conflicting"),

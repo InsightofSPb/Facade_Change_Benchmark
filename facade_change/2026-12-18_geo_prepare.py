@@ -251,6 +251,7 @@ def _outer_metadata(objects, outer_ways, part_roots):
 def _assemble(objects):
     roles, outlines, parents = _roles(objects)
     shapes, members, fragments = {}, {}, set()
+    root_by_members = {}
     outer_ways = defaultdict(set)
     used = set(roles)
     used.update(group for groups in outlines.values() for group in groups)
@@ -268,6 +269,14 @@ def _assemble(objects):
             shapes[key] = _multipolygon(objects, item.members)
         except ValueError as exc:
             raise ValueError(f"{key}: {exc}") from exc
+        if roles[key] == "building":
+            # _object sorts (role, typed way ID) pairs, including every inner ring.
+            first = root_by_members.setdefault(item.members, key)
+            if first != key:
+                raise ValueError(
+                    f"{first} and {key} are building roots with identical outer and inner "
+                    "way references. Review both relations in the source export."
+                )
         for role, ref in item.members:
             used.add(ref)
             nodes = objects[ref].nodes
