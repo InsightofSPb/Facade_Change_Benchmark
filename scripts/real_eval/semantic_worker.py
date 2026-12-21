@@ -1,7 +1,8 @@
 """Isolated semantic inference protocol: native uint8 RGB in, class maps out.
 
-Model imports happen only after init. Ordinary predict accepts RGB alone.
+Only RNS imports the upstream model in preflight. Ordinary predict accepts RGB alone.
 Only refine_boxes accepts predicted prompts. Evaluator arrays stay in the parent.
+Only predict_rns accepts approved TRAIN images and single-label support maps.
 """
 from __future__ import annotations
 
@@ -105,6 +106,9 @@ def validate_prediction(result, shape):
 
 
 def _make_segmenter(config, vocabulary):
+    if config.get("kind") == "rns":
+        module = importlib.import_module(".2026-12-21_rns_worker", __package__)
+        return module.Segmenter(config, vocabulary)
     from scripts.real_eval.semantic_adapters import make_segmenter
     return make_segmenter(config, vocabulary)
 
@@ -130,12 +134,16 @@ def _environment():
 
 
 def preflight_once(requests, responses):
-    """Resolve assets/package source in this interpreter without model imports."""
+    """Resolve assets in this interpreter. Only RNS imports the pinned model here."""
     from scripts.real_eval.semantic_adapters import preflight
     config = json.load(requests)
     if not isinstance(config, dict):
         raise ValueError("Preflight config must be a JSON object")
-    result = preflight(config)
+    if config.get("kind") == "rns":
+        module = importlib.import_module(".2026-12-21_rns_worker", __package__)
+        result = module.preflight(config)
+    else:
+        result = preflight(config)
     if result["config"].get("kind") == "sam3" and not result.get("sources", {}).get("sam3"):
         result["ok"] = False
         result["errors"].append("SAM3 source package unavailable in selected worker environment")
@@ -171,7 +179,7 @@ def serve(requests, responses):
                                             "worker_environment": worker_environment,
                                             "init_seconds": init_seconds}}
                 elif operation in ("predict", "refine_boxes", "detect_boxes", "encode_visual",
-                                   "detect_visual"):
+                                   "detect_visual", "predict_rns"):
                     fields = {"id", "operation", "input_path", "output_path"}
                     if operation == "detect_visual":
                         fields.add("channels")
@@ -182,6 +190,8 @@ def serve(requests, responses):
                         raise ValueError("Predict accepts only RGB archive paths")
                     if segmenter is None:
                         raise ValueError("Worker is not initialized")
+                    if (operation == "predict_rns") != (config.get("kind") == "rns"):
+                        raise ValueError("RNS requires its own TRAIN request")
                     detector = operation in ("detect_boxes", "encode_visual", "detect_visual")
                     if detector != (config.get("kind") == "yoloe"):
                         raise ValueError("Only a YOLOE worker can serve detector requests")
@@ -189,7 +199,11 @@ def serve(requests, responses):
                     if detector and bool(extra) != bool(config.get("s1_visual")):
                         raise ValueError("YOLOE worker condition differs from request")
                     with np.load(request["input_path"], allow_pickle=False) as archive:
-                        if archive.files != (["rgb", extra] if extra else ["rgb"]):
+                        expected = ["rgb", extra] if extra else ["rgb"]
+                        if operation == "predict_rns":
+                            for i in range(len(config["support"])):
+                                expected.extend([f"train_{i}", f"map_{i}"])
+                        if archive.files != expected:
                             raise ValueError("Semantic input archive must contain only rgb")
                         rgb = validate_rgb(archive["rgb"].copy())
                         auxiliary = archive[extra] if extra else None
@@ -215,6 +229,10 @@ def serve(requests, responses):
                             rgb, auxiliary, request["channels"])
                     elif operation == "detect_boxes":
                         arrays, details = segmenter.detect_boxes(rgb)
+                    elif operation == "predict_rns":
+                        with np.load(request["input_path"], allow_pickle=False) as archive:
+                            result = segmenter.predict_rns(rgb, archive)
+                        details = result["metadata"]
                     else:
                         result = (segmenter.predict(rgb) if operation == "predict"
                                   else segmenter.refine_boxes(rgb, batch))
@@ -260,7 +278,9 @@ def serve(requests, responses):
             except Exception as error:
                 traceback.print_exc(file=sys.stderr)
                 reason = f"{type(error).__name__}: {error}"
-                if operation == "refine_boxes" and isinstance(error, NotImplementedError):
+                if ((operation == "refine_boxes" and isinstance(error, NotImplementedError))
+                        or (operation == "predict_rns" and isinstance(
+                            error, getattr(segmenter, "MissingSupport", ())))):
                     encoded = json.dumps({"id": request_id, "ok": True, "blocked": reason})
                 else:
                     encoded = json.dumps({"id": request_id, "ok": False, "error": reason})

@@ -142,9 +142,11 @@ def _overlap(left, right, fields):
     return any(set(left[k]).intersection(right[k]) for k in fields)
 
 
-def _inputs(data, key, category):
+def _inputs(data, key, category, *, visual=True):
     rgb, packed, opaque = data.load_image(key)
     mask = opaque & ((packed & (1 << data.category_to_channel[category])) != 0)
+    if not visual:
+        return rgb, mask, dict(rgb_sha256=hash_array(rgb), mask_sha256=hash_array(mask))
     image, prompt = yoloe.visual_inputs(rgb, mask)
     return rgb, mask, dict(rgb_sha256=hash_array(rgb), mask_sha256=hash_array(mask),
                            image_tensor_sha256=hash_array(image),
@@ -157,7 +159,7 @@ def _owners(data):
     return {_token(k): v for k, v in split['building_assignments'].items()}
 
 
-def _resolve(data, head, candidates, owners, fp):
+def _resolve(data, head, candidates, owners, fp, *, visual=True):
     if set(candidates) != {c['category_id'] for c in head}:
         raise ValueError('Expected TRAIN candidates for every domain channel')
     classes = []
@@ -170,7 +172,7 @@ def _resolve(data, head, candidates, owners, fp):
         for key in ids:
             identity = _identity(data, key, 'train', owners, fp)
             group = identity['building_group']
-            _, _, hashes = _inputs(data, key, category)
+            _, _, hashes = _inputs(data, key, category, visual=visual)
             identity['pixels'].append(hashes['rgb_sha256'])
             if any(_overlap(identity, old, ('ids', 'hashes', 'pixels')) for old in seen):
                 raise ValueError(f'Repeated TRAIN example: {key!r}')
@@ -214,7 +216,7 @@ def _condition(classes, name, count):
 class SupportBank:
     """Resolve all examples before preflight. Only new work can trigger encoding."""
 
-    def __init__(self, data, head, targets, manifest):
+    def __init__(self, data, head, targets, manifest, *, visual=True):
         self.data = data
         self.vectors = {}
         self.encodings = []
@@ -231,7 +233,7 @@ class SupportBank:
             self.targets[key] = _identity(data, key, 'val', owners, fp)
         candidates = {c['category_id']: [e['image_id'] for e in c['examples']]
                       for c in frozen['classes']}
-        expected = _resolve(data, head, candidates, owners, fp)
+        expected = _resolve(data, head, candidates, owners, fp, visual=visual)
         if digest(frozen) != digest(_manifest(expected)):
             raise ValueError('Frozen TRAIN examples, class order or dataset hashes differ')
         # Check even unused tails of a short list against every target.
@@ -252,7 +254,7 @@ class SupportBank:
                                 f"VAL IDs {target['ids']})")
         fp.verify()
         self.conditions = {name: _condition(expected['classes'], name, count)
-                           for name, count in MODES.items()}
+                           for name, count in MODES.items() if visual}
         recipe = {k: v for k, v in data.config.items() if k != 'source_coco_sha256'}
         self.plan = dict(manifest=manifest, resolved=expected, modes=self.conditions,
                          dataset_recipe_sha256=digest(recipe),
@@ -311,7 +313,9 @@ def same_inputs(previous, run):
         hashes = {k: v for k, v in data['sha256'].items() if k not in ('source_coco', 'dataset')}
         return dict(data, sha256=hashes)
 
-    if 'visual_support' not in run:
+    if previous.get('rns_support') != run.get('rns_support'):
+        return False
+    if 'visual_support' not in run and 'rns_support' not in run:
         # S2 can also rescore a six-control batch, with the same dataset recipe.
         if 's2_grid' not in run:
             return False

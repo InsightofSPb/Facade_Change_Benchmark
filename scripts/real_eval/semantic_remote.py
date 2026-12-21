@@ -28,14 +28,17 @@ def _worker_launch(config):
     env = os.environ.copy()
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if config.get("kind") == "rns":
+        env.update(PYTHONPATH=str(root), HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                   GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
     command = [str(executable), "-s", "-u", "-B", "-m", "scripts.real_eval.semantic_worker"]
     return executable, root, env, command
 
 
 def preflight_remote(config, timeout=120):
-    """Hash local assets and versions in the selected CPU-only interpreter.
+    """Hash local assets and versions in the selected interpreter.
 
-    This does not construct a segmenter or import Torch/CUDA. Adapter failures
+    Only opt-in RNS checks Torch/CUDA and GPU FAISS. Adapter failures
     return ``ok: false``; interpreter/protocol failures raise with their stderr.
     """
     config = dict(config)
@@ -115,6 +118,11 @@ class SemanticPool(RemotePool):
     def predict(self, config, vocabulary, rgb):
         return self._infer(config, vocabulary, rgb, "predict")
 
+    def predict_rns(self, config, vocabulary, rgb, support):
+        if config.get("kind") != "rns" or support is None:
+            raise ValueError("RNS requires an approved TRAIN pool")
+        return self._infer(config, vocabulary, rgb, "predict_rns", support=support)
+
     def detect_boxes(self, config, vocabulary, rgb):
         if config.get("kind") != "yoloe":
             raise ValueError("detect_boxes requires a YOLOE worker")
@@ -137,17 +145,20 @@ class SemanticPool(RemotePool):
         validate_proposals(proposals, rgb, vocabulary)
         return self._infer(config, vocabulary, rgb, "refine_boxes", proposals=proposals)
 
-    def _infer(self, config, vocabulary, rgb, operation, extra=None, **payload):
+    def _infer(self, config, vocabulary, rgb, operation, extra=None, support=None, **payload):
         rgb = validate_rgb(rgb)
         self.activate(config, vocabulary)
         started = time.perf_counter()
         try:
             with tempfile.TemporaryDirectory(prefix="facade-semantic-rgb-") as folder:
                 source, target = Path(folder) / "input.npz", Path(folder) / "output.npz"
-                np.savez(source, rgb=rgb, **(extra or {}))
+                if operation == "predict_rns":
+                    support.write(source, rgb)
+                else:
+                    np.savez(source, rgb=rgb, **(extra or {}))
                 response = self._request(operation, input_path=str(source),
                                          output_path=str(target), **payload)
-                if operation == "refine_boxes" and "blocked" in response:
+                if operation in ("refine_boxes", "predict_rns") and "blocked" in response:
                     raise NotImplementedError(response["blocked"])
                 if not target.is_file():
                     raise ValueError("Worker did not save the requested semantic output")
