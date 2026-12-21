@@ -101,6 +101,45 @@ def _training_origin(config, current_manifest=None):
             "warnings": warnings}
 
 
+def crop_grid(shape, size, stride, offset=0):
+    """Use the training partition on a lattice with phase offset in native pixels."""
+    from ..preparation import semantic_crop_boxes
+    from ..segmentation.train import ownership_masks
+
+    height, width = shape
+    if type(offset) is not int or offset not in (0, stride // 2):
+        raise ValueError("Expected zero or half-stride crop phase")
+    # The predecessor of the first positive origin supplies context at the left/top.
+    # Never move or split an axis that already fits in a single window.
+    prefix = stride - offset if offset else 0
+    left = prefix if width > size else 0
+    top = prefix if height > size else 0
+    boxes = semantic_crop_boxes(width + left, height + top, size, stride)
+    rows = [dict(crop_id=str(i), x=x, y=y, width=w, height=h)
+            for i, (x, y, w, h) in enumerate(boxes)]
+    masks = ownership_masks(rows, width + left, height + top, size)
+    grid = dict(shape_hw=[height, width], crop_size=size, stride=stride, offset=offset,
+                padding="edge", padding_ltrb=[left, top, max(0, size - width),
+                                              max(0, size - height)],
+                windows_xywh=[[r["x"] - left, r["y"] - top, r["width"], r["height"]]
+                              for r in rows])
+    return grid, rows, masks
+
+
+def native_owners(grid, masks):
+    """Clip the actual crop ownership masks, excluding exterior padding."""
+    owners = np.full(grid["shape_hw"], -1, np.int32)
+    for i, (x, y, w, h) in enumerate(grid["windows_xywh"]):
+        view = owners[max(0, y):y+h, max(0, x):x+w]
+        select = masks[str(i)][max(0, -y):h, max(0, -x):w]
+        if (view[select] != -1).any():
+            raise ValueError("Duplicate semantic crop owner")
+        view[select] = i
+    if (owners < 0).any():
+        raise ValueError("Incomplete semantic crop ownership")
+    return owners
+
+
 class SemanticDINOScorer:
     """Frozen semantic delta; uncertainty is exported separately and never gates it."""
 
@@ -182,25 +221,27 @@ class SemanticDINOScorer:
             "source_compatibility": source_compatibility,
         }
 
-    def _probabilities(self, rgb):
+    def _probabilities(self, rgb, *, offset=0, audit=None):
         import torch
-        from ..preparation import semantic_crop_boxes
-        from ..segmentation.train import ownership_masks
 
         height, width = rgb.shape[:2]
-        rows = [{"crop_id": str(index), "x": x, "y": y, "width": w, "height": h}
-                for index, (x, y, w, h) in enumerate(semantic_crop_boxes(
-                    width, height, self.crop_size, self.crop_stride))]
-        ownership = ownership_masks(rows, width, height, self.crop_size)
+        grid, rows, ownership = crop_grid((height, width), self.crop_size, self.crop_stride,
+                                          offset)
+        if audit is not None:
+            audit.update(grid=grid, owners=native_owners(grid, ownership))
+        left, top = grid["padding_ltrb"][:2]
         probabilities = np.empty((self.metadata["num_classes"], height, width), np.float32)
         with torch.inference_mode():
             for start in range(0, len(rows), self.batch_size):
                 batch = rows[start:start + self.batch_size]
                 tiles = []
                 for row in batch:
-                    x, y, w, h = (row[key] for key in ("x", "y", "width", "height"))
-                    tiles.append(np.pad(rgb[y:y+h, x:x+w],
-                                        ((0, self.crop_size-h), (0, self.crop_size-w), (0, 0)), mode="edge"))
+                    x, y = row["x"] - left, row["y"] - top
+                    w, h = row["width"], row["height"]
+                    tile = rgb[max(0, y):y+h, max(0, x):x+w]
+                    padding = ((max(0, -y), self.crop_size - h),
+                               (max(0, -x), self.crop_size - w), (0, 0))
+                    tiles.append(np.pad(tile, padding, mode="edge"))
                 inputs = torch.from_numpy(np.stack(tiles)).permute(0, 3, 1, 2).to(
                     device=self.device, dtype=torch.float32) / 255.
                 logits = self.model(inputs)
@@ -209,9 +250,12 @@ class SemanticDINOScorer:
                     raise RuntimeError("Semantic head returned invalid native-crop logits")
                 outputs = logits.float().sigmoid().cpu().numpy()
                 for row, output in zip(batch, outputs):
-                    x, y, w, h = (row[key] for key in ("x", "y", "width", "height"))
-                    owner = ownership[row["crop_id"]][:h, :w]
-                    probabilities[:, y:y+h, x:x+w][:, owner] = output[:, :h, :w][:, owner]
+                    x, y = row["x"] - left, row["y"] - top
+                    w, h = row["width"], row["height"]
+                    clip = np.s_[max(0, -y):h, max(0, -x):w]
+                    owner = ownership[row["crop_id"]][clip]
+                    view = probabilities[:, max(0, y):y+h, max(0, x):x+w]
+                    view[:, owner] = output[(slice(None), *clip)][:, owner]
         return probabilities
 
     def __call__(self, reference, source, support):

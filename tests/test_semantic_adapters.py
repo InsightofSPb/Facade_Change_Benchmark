@@ -3499,5 +3499,297 @@ class VisualSupportTests(unittest.TestCase):
                              for p in batch['paired_by_building']))
 
 
+class GridDiagnosticsTests(unittest.TestCase):
+    """Run the native DINO scorer with synthetic logits, including the worker boundary."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prepare(Path(tmp.name))
+
+    def prepare(self, root):
+        self.root = root
+        self.s2 = importlib.import_module('scripts.real_eval.2026-12-21_s2_grid')
+        self.config = dict(schema='s2-grid-v1', class_ids=[42, 17, 57], linear_class_ids=[42],
+                           connectivity=8, area_edges_px2=[8, 32], seam_width_px=1,
+                           boundary_tolerance_px=1, path_tolerance_px=1)
+        self.path = root / '2026-12-21-s2-grid.json'
+        atomic_json(self.path, self.config)
+
+    @contextmanager
+    def workers(self, fixture):
+        # Replace only initialization of the frozen model. Keep real adapter, crop decisions,
+        # subprocess, tensor transport, timing, provenance and native cache.
+        launch = s1.remote._worker_launch
+        predict = s1.remote.SemanticPool.predict
+
+        def command(config):
+            exe, root, env, cmd = launch(config)
+            if config['kind'] == s1.DINO and 's1_assets_sha256' in config:
+                cmd = [str(exe), '-s', '-B', '-u', '-c', """
+import importlib
+from pathlib import Path
+import torch
+from scripts.real_eval import semantic_worker as worker
+from scripts.real_eval.robustness_common import read_json
+dino = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
+
+class Frozen(torch.nn.Module):
+    def forward(self, inputs):
+        red = inputs[:, 0]
+        return torch.stack([red - .9, torch.ones_like(red)], dim=1)
+
+def init(self, training_run, current_manifest, crop_size, crop_stride, **options):
+    training = read_json(Path(training_run) / 'config.json')
+    self.model, self.device, self.batch_size = Frozen().eval(), 'cpu', 2
+    self.crop_size, self.crop_stride = crop_size, crop_stride
+    self.metadata = dict(num_classes=2, categories=training['categories'],
+                         category_to_channel=training['category_to_channel'],
+                         checkpoint_origin_audit=dino._training_origin(training, current_manifest),
+                         crop_size=crop_size, crop_stride=crop_stride)
+
+dino.SemanticDINOScorer.__init__ = init
+worker.main()
+"""]
+            return exe, root, env, cmd
+
+        with patch.object(s1.remote, '_worker_launch', command), \
+                patch.object(fixture, 'predict', predict):
+            yield
+
+    def test_grid_stitch_and_phase(self):
+        import torch
+
+        scorer = self.s2.dino.SemanticDINOScorer
+        worker = scorer.__new__(scorer)
+        worker.crop_size, worker.crop_stride = 5, 4
+        worker.metadata = dict(num_classes=1)
+        worker.device, worker.batch_size = 'cpu', 2
+        rgb = np.arange(3 * 12 * 3, dtype=np.uint8).reshape(3, 12, 3)
+
+        def run(offset):
+            audit = {}
+            mask = worker._probabilities(rgb, offset=offset, audit=audit)[0] >= .5
+            return mask, audit['owners']
+
+        worker.model = lambda x: x[:, :1] - .2
+        first, zero = run(0)
+        again, same = run(0)
+        moved, shift = run(2)
+        np.testing.assert_array_equal(first, rgb[..., 0] >= 51)
+        np.testing.assert_array_equal(first, again)
+        np.testing.assert_array_equal(zero, same)
+        np.testing.assert_array_equal(first, moved)
+        np.testing.assert_array_equal(zero, [[0] * 4 + [1] * 4 + [2] * 4] * 3)
+        np.testing.assert_array_equal(shift, [[0] * 2 + [1] * 4 + [2] * 3 + [3] * 3] * 3)
+        valid = np.ones_like(first)
+        m = self.s2.metrics
+        for target, owners in ((again, same), (moved, shift)):
+            band = m.seam_band(zero, owners, 1)
+            result = m.disagreement(first, target, valid, band, valid)
+            self.assertEqual((result['near']['rate'], result['far']['rate']), (0., 0.))
+
+        def edge(inputs):
+            logits = -torch.ones_like(inputs[:, :1])
+            logits[:, :, :, 1] = 1
+            return logits
+
+        worker.model = edge
+        first, zero = run(0)
+        moved, shift = run(2)
+        # The last zero window starts at 7, yet owns only columns 8..11.
+        self.assertEqual(np.flatnonzero(first[0]).tolist(), [1, 5, 8])
+        self.assertEqual(np.flatnonzero(moved[0]).tolist(), [3, 7])
+        band = m.seam_band(zero, shift, 1)
+        result = m.disagreement(first, moved, valid, band, valid)
+        for key, pair in (('near', (15, 27)), ('far', (0, 9))):
+            self.assertEqual((result[key]['changed'], result[key]['comparable']), pair)
+        self.assertEqual(result['near_minus_far'], 15 / 27)
+        cover = valid.copy()
+        cover[0, 1] = False
+        lost = m.disagreement(first, moved, valid, band, cover)
+        self.assertEqual((lost['near']['changed'], lost['near']['lost']), (14, 1))
+        empty = m.disagreement(first, moved, valid, valid, valid)
+        self.assertIsNone(empty['near_minus_far'])
+        self.assertIsNone(empty['far']['rate'])
+
+    def test_control_resume_rescore_and_stale_shift(self):
+        case = BatchComparisonTests()
+        case.prepare_batch(self.root)
+        opts = [*case.options, '--s2-grid', str(self.path)]
+        with self.workers(case.fixture):
+            original = case.invoke('original', ['2'])
+            batch = case.invoke('diagnostic', ['2'], options=opts)
+        before, frame = original['frames'][0], batch['frames'][0]
+        self.assertEqual(batch['records'], 6)
+        self.assertEqual(batch['classes'], original['classes'])
+        for name in s1.BATCH_METHODS:
+            for field in ('cache_key', 'artifact_sha256', 'proposals_sha256'):
+                self.assertEqual(before['methods'][name].get(field),
+                                 frame['methods'][name].get(field))
+        diag = frame['s2']
+        shift = diag['shift']
+        self.assertEqual(shift['shifted']['offset'], 1)
+        self.assertEqual(shift['shifted']['padding_ltrb'], [2, 0, 0, 0])
+        self.assertEqual(shift['status'], 'completed')
+        self.assertNotEqual(shift['cache_key'], shift['control_key'])
+        for name in (s1.GLA, 'lposs_stock', 'sam3', s1.YOLOE_REFINED, s1.REFINED):
+            self.assertEqual(diag['methods'][name]['status'], 'not_applicable')
+            self.assertTrue(diag['methods'][name]['reason'])
+        changed = [r['change'] for r in diag['classes'] if 'change' in r]
+        self.assertEqual(len(changed), 2)
+        for change in changed:
+            self.assertEqual(change['near']['changed'] + change['far']['changed'], 0)
+            self.assertEqual(change['near']['comparable'] + change['far']['comparable'], 26)
+        self.assertTrue(batch['s2']['macro_by_building'])
+        saved = case.file_hashes(self.root / 'diagnostic')
+        with patch.object(routes.SemanticPool, '_infer', side_effect=AssertionError), \
+                patch.object(s1, '_native_prediction', side_effect=AssertionError):
+            same = case.invoke('same', ['2'], options=opts, resume='diagnostic')
+            self.assertEqual(same['counts']['reused'], 1)
+            self.assertTrue(same['frames'][0]['s2']['shift']['reused'])
+            self.assertEqual(same['frames'][0]['s2']['classes'], diag['classes'])
+            atomic_json(self.path, dict(self.config, boundary_tolerance_px=0))
+            scored = case.invoke('tolerance', ['2'], options=opts, resume='same')
+            self.assertNotEqual(scored['frames'][0]['s2']['evaluation_key'],
+                                diag['evaluation_key'])
+            case.fixture.coco['annotations'].pop(2)
+            atomic_json(self.root / 'coco.json', case.fixture.coco)
+            labeled = case.invoke('labels', ['2'], options=opts, resume='tolerance')
+        new = labeled['frames'][0]
+        self.assertFalse(read_json(self.root / 'labels/run.json')['inference_performed'])
+        self.assertNotEqual(scored['frames'][0]['s2']['evaluation_key'],
+                            new['s2']['evaluation_key'])
+        self.assertNotEqual(diag['classes'], new['s2']['classes'])
+        self.assertEqual([r['change'] for r in new['s2']['classes'] if 'change' in r], changed)
+        for name in s1.BATCH_METHODS:
+            self.assertEqual(new['methods'][name]['artifact_sha256'],
+                             frame['methods'][name]['artifact_sha256'])
+        self.assertEqual(new['s2']['shift']['artifact_sha256'], shift['artifact_sha256'])
+        with patch.object(s1, '_native_prediction', side_effect=AssertionError):
+            coco = self.root / 'coco.json'
+            atomic_json(coco, dict(case.fixture.coco, annotations=[]))
+            unknown = case.invoke('unknown', ['2'], options=opts, resume='labels', code=2)
+            rows = unknown['frames'][0]['s2']['classes']
+            self.assertFalse(any(r['scores'].get('valid_pixels') for r in rows))
+            self.assertEqual([r['change'] for r in rows if 'change' in r], changed)
+            atomic_json(coco, case.fixture.coco)
+            back = case.invoke('known', ['2'], options=opts, resume='unknown')
+            self.assertEqual(back['frames'][0]['s2']['classes'], new['s2']['classes'])
+        self.assertEqual(saved, case.file_hashes(self.root / 'diagnostic'))
+        path = self.root / 'labels/cache/objects' / (shift['cache_key'] + '.npz')
+        path.write_bytes(b'corrupt')
+        stale = case.invoke('stale', ['2'], options=opts, resume='labels', code=1)
+        self.assertEqual(stale['records'], 6)
+        self.assertEqual(stale['frames'][0]['s2']['shift']['status'], 'failed')
+        self.assertFalse(any('change' in r for r in stale['frames'][0]['s2']['classes']))
+
+    def test_region_boundary_empty_and_unknown(self):
+        m = self.s2.metrics
+        target = np.zeros((5, 11), bool)
+        target[2, 2:9] = True
+        valid = np.ones_like(target)
+        missing = target.copy()
+        missing[2, 5] = False
+        empty = np.zeros_like(valid)
+
+        def score(gt, pred, known):
+            labels = np.where(known, gt, 255).astype(np.uint8)
+            row = dict(class_id=42, status='evaluated' if known.any() else 'no_evaluable_pixels',
+                       **m.binary.evaluate_mask(pred, labels))
+            return m.supervised(row, gt, pred, known, pred, self.config)
+
+        row = score(target, missing, valid)
+        self.assertEqual([row[k] for k in ('tp', 'fp', 'fn', 'recall', 'iou', 'f1')],
+                         [6, 0, 1, 6/7, 6/7, 12/13])
+        self.assertEqual(row['valid_pixels'], 55)
+        self.assertEqual(row['lost_known'], 49)
+        small = row['area_bins'][0]
+        self.assertEqual((small['regions'], small['region_recall'], small['pixel_recall']),
+                         (1, 1, 6/7))
+        self.assertEqual(row['endpoint_connectivity']['fraction'], 0.)
+        exact = score(target, target, valid)
+        self.assertEqual(exact['native_boundary']['f1'], 1.)
+        self.assertEqual(exact['endpoint_connectivity']['fraction'], 1.)
+        missed = score(target, empty, valid)
+        self.assertTrue(missed['empty_prediction'])
+        self.assertEqual((missed['fn'], missed['native_boundary']['f1']), (7, 0.))
+        negative = score(empty, empty, valid)
+        self.assertTrue(negative['absent_gt'])
+        self.assertIsNone(negative['f1'])
+        self.assertEqual(negative['fpr'], 0.)
+        unknown = score(target, target, empty)
+        self.assertEqual((unknown['valid_pixels'], unknown['status']), (0, 'no_evaluable_pixels'))
+        self.assertIsNone(unknown['f1'])
+        self.assertIsNone(m.boundary(target, target, target, 1)['f1'])
+        border = score(target, target, target)
+        self.assertEqual(border['area_bins'][0]['truncated'], 1)
+        self.assertEqual(border['endpoint_connectivity']['paths'], 0)
+        self.assertIsNotNone(border['endpoint_connectivity']['reason'])
+        thick = target.copy()
+        thick[1, 2:9] = True
+        self.assertIsNone(score(thick, thick, valid)['endpoint_connectivity']['fraction'])
+
+        def frame(building, result):
+            item = dict(segmenter='fixture', class_id=42, grid='control', scores=result)
+            return dict(building_id=building, s2=dict(classes=[item]))
+
+        grouped = m.aggregate([frame('a', exact), frame('a', exact), frame('b', missed),
+                               frame('b', unknown), frame(None, exact)])
+        macro, = grouped['macro_by_building']
+        self.assertEqual(macro['metrics']['f1'], dict(mean=.5, contributors=2))
+        self.assertEqual(grouped['per_building'][0]['supervised_frames'], 2)
+
+    def test_visual_controls_survive_shift_failure(self):
+        case = VisualSupportTests()
+        case.prepare(self.root)
+        case.options.extend(['--s2-grid', str(self.path)])
+        original = s1._native_prediction
+
+        def fail_shift(pool, check, *args, **kwargs):
+            if 's2_offset' in check['preflight']['config']:
+                raise RuntimeError('failed shift only')
+            return original(pool, check, *args, **kwargs)
+
+        with self.workers(case.case.fixture):
+            with patch.object(s1, '_native_prediction', fail_shift):
+                failed = case.invoke('failed', ids=['2'], code=1)
+            retry = case.invoke('retry', ids=['2'], resume='failed')
+        self.assertEqual((failed['records'], failed['visual_comparison']['exact_frame_classes']),
+                         (8, 1))
+        self.assertEqual(failed['frames'][0]['s2']['shift']['status'], 'failed')
+        self.assertEqual(retry['counts']['reused'], 1)
+        self.assertFalse(retry['visual_comparison']['support_forwards'])
+        diag = retry['frames'][0]['s2']
+        self.assertEqual(diag['shift']['status'], 'completed')
+        for name in (case.one, case.five):
+            self.assertEqual(diag['methods'][name]['status'], 'not_applicable')
+            row, = [r for r in diag['classes'] if r['segmenter'] == name and r['class_id'] == 42]
+            self.assertEqual(row['scores']['fn_inside_boxes'] + row['scores']['fn_outside_boxes'],
+                             row['scores']['fn'])
+            self.assertIn('native_boundary', row['scores'])
+            self.assertNotIn('boundary_f1', row['scores'])
+
+    def test_config_and_single_window(self):
+        for field, value in (('schema', 'unknown'), ('class_ids', [3]),
+                             ('linear_class_ids', [11]), ('area_edges_px2', [8, 4]),
+                             ('connectivity', True), ('seam_width_px', 0),
+                             ('path_tolerance_px', -1), ('offset', 8)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.s2.validate(dict(self.config, **{field: value}),
+                                 [dict(id=i) for i in self.config['class_ids']])
+        grid = dict(crop_size=5, crop_stride=3)
+        initial, zero = self.s2.layout((4, 4), grid, 0, 'rgb')
+        shifted, moved = self.s2.layout((4, 4), grid, 1, 'rgb')
+        self.assertEqual(initial['windows_xywh'], shifted['windows_xywh'])
+        np.testing.assert_array_equal(zero, moved)
+        self.assertFalse(self.s2.metrics.seam_band(zero, moved, 1).any())
+        large = dict(crop_size=512, crop_stride=448)
+        plan, owners = self.s2.layout((1043, 1425), large, 224, 'rgb')
+        self.assertEqual(plan['padding_ltrb'], [224, 224, 0, 0])
+        self.assertEqual(plan['windows_xywh'][-1], [913, 531, 512, 512])
+        self.assertEqual((owners >= 0).sum(), 1043 * 1425)
+
+
 if __name__ == "__main__":
     unittest.main()

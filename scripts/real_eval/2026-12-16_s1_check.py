@@ -1091,12 +1091,16 @@ def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
                         peak_memory_bytes=metadata.get('peak_memory_bytes'))
 
 
-def _save_native(check, arrays, metadata, cache, run, refinement=None):
+def _native_spec(check, run):
     # Native exports do not depend on GT or on which other models are available.
-    spec = dict(stage='segmentation_native', schema='S1-002', code=run['source_sha256'],
+    return dict(stage='segmentation_native', schema='S1-002', code=run['source_sha256'],
                 rgb=run['rgb_sha256'], model=check['preflight'],
                 vocabulary=check['vocabulary'], score_kind=check['score_kind'],
                 decision_rule=check['decision_rule'], confidence=check['confidence'])
+
+
+def _save_native(check, arrays, metadata, cache, run, refinement=None):
+    spec = _native_spec(check, run)
     if check['kind'] == GLA:
         verified = metadata['method_metadata']
         spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],
@@ -1797,7 +1801,7 @@ def _method_summary(frames, requested, name):
                 peak_memory_bytes=max(peaks, default=None))
 
 
-def _finish_batch(out, run, frames, rows, interrupted, started):
+def _finish_batch(out, run, frames, rows, interrupted, started, diagnostics=None):
     requested = len(run['images'])
     counts = {s: sum(f['status'] == s for f in frames)
               for s in ('completed', 'unavailable', 'failed', 'interrupted')}
@@ -1815,12 +1819,18 @@ def _finish_batch(out, run, frames, rows, interrupted, started):
     else:
         status, code = 'completed', 0
     reasons = {str(f['image_id']): f['reason'] for f in frames if f['reason']}
+    if diagnostics and diagnostics['errors']:
+        reasons['s2'] = diagnostics['errors']
+        if not interrupted:
+            status, code = 'incomplete', 1
     run.update(counts=counts, records=sum(f['records'] for f in frames),
                comparison_complete=code == 0,
                diagnostic_only=any(f['diagnostic_only'] for f in frames),
                peak_memory_bytes=max(peaks, default=None), reason=reasons or (
                    'KeyboardInterrupt' if interrupted else None))
     summary = _batch_metrics(rows, run['categories'], names)
+    if diagnostics:
+        summary['s2'] = diagnostics
     if 'visual_support' in run:
         comparison, exact = visual.comparison(run, frames, rows, YOLOE_METHODS)
         matched = {r['class_id'] for r in exact}
@@ -1851,6 +1861,11 @@ def _resume_frames(run, event):
         raise ValueError('Expected a finalized S1-006 batch for --resume-from')
     if sha256(path) != previous['artifact_sha256'].get('batch.json'):
         raise ValueError('Parent batch.json SHA-256 mismatch')
+    if 's2_grid' in run and 's2_grid' in previous:
+        contract = root / 'experiment_contract.json'
+        if (sha256(contract) != previous['artifact_sha256'].get(contract.name)
+                or read_json(contract)['s2_grid'] != previous['s2_grid']):
+            raise ValueError('Parent S2 experiment contract mismatch')
     run['parent_run_sha256'] = sha256(root / 'run.json')
     for field in ('source_sha256', 'evaluation_sources', 'config_revision', 'input_config',
                   'dataset_provenance', 'ontology_sha256', 'preflight_sha256'):
@@ -1873,7 +1888,12 @@ def _verified_frame(entry, batch, config, data, mask, checks):
     saved = read_json(path)
     folder = path.parent
     key = entry['image_id']
-    if (saved['status'] != 'completed' or not saved['comparison_complete']
+    # An all-unknown S2 frame can have a complete native cache but no S1 scores.
+    # Only allow its predictions to be rescored after an explicit label revision.
+    rescore_unknown = ('s2_grid' in batch and 'rescore_dataset' in batch
+                       and saved['status'] == 'incomplete' and saved['exit_code'] == 2
+                       and saved['grid']['known_pixels'] == 0)
+    if (not (rescore_unknown or (saved['status'] == 'completed' and saved['comparison_complete']))
             or saved['records'] != len(checks) or saved['image'] != data.images[key]
             or saved['config_revision'] != digest(config) or saved['config'] != config
             or saved['source_sha256'] != batch['source_sha256']
@@ -1916,6 +1936,7 @@ def _verified_frame(entry, batch, config, data, mask, checks):
 def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
     started = time.monotonic()
     data, masks = _batch_selection(run)
+    grid = None
     bank = None
     manifest = run['config']['selection'].get('yoloe_visual_support')
     if manifest:
@@ -1925,8 +1946,6 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
         bank = visual.SupportBank(data, head, run['images'], manifest)
         run['visual_support'] = bank.plan
         run['support_forwards'] = bank.encodings
-        store.contract(dict(support=bank.plan, inputs=bank.fingerprints.files,
-                            config_revision=run['config_revision']))
         run['images'] = [dict(row, building_id=bank.targets[row['image_id']]['building_group'])
                          for row in run['images']]
     checks = _frame_checks(run['config'], run['categories'], data.metadata,
@@ -1937,6 +1956,18 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
             if not condition['active_channels']:
                 checks[name].update(status='unavailable', reason='No class has enough examples')
     run['preflight_sha256'] = digest(checks)
+    if 's2_grid' in run:
+        s2 = importlib.import_module('.2026-12-21_s2_grid', __package__)
+        grid = s2.Diagnostics(out, run, data, masks, checks, event)
+    if bank or grid:
+        inputs = dict(bank.fingerprints.files) if bank else {}
+        contract = dict(inputs=inputs, config_revision=run['config_revision'])
+        if bank:
+            contract['support'] = bank.plan
+        if grid:
+            inputs.update(grid.fingerprints.files)
+            contract.update(s2_grid=run['s2_grid'], preflight_sha256=run['preflight_sha256'])
+        store.contract(contract)
     sources = run['environment']['source_sha256']
     run['evaluation_sources'] = {name: sources[name] for name in (
         'io.py', 'segmentation/data.py', 'segmentation/metrics.py',
@@ -1955,7 +1986,9 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
             event('frame_started', image_id=key)
             old = previous.get(key)
             child, integrity_error = None, None
-            if old and old['status'] == 'completed':
+            if old and (old['status'] == 'completed' or (
+                    grid and 'rescore_dataset' in run and old['status'] == 'unavailable'
+                    and old['records'] == len(checks) and old['grid']['known_pixels'] == 0)):
                 try:
                     child = _verified_frame(old, run, config, data, masks.get(key), checks)
                 except (OSError, ValueError, KeyError, TypeError) as error:
@@ -1981,6 +2014,8 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
             if child['exit_code'] == 130:
                 interrupted = True
                 break
+            if grid and not integrity_error:
+                grid.shift(folder, child, old if reused or replay else None)
     except KeyboardInterrupt:
         interrupted = True
 
@@ -2018,4 +2053,10 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
                   run_path=entry['run_path'], run_sha256=committed)
     frames = [entry for entry, _ in results]
     rows = [row for _, metrics in results for row in metrics]
-    return _finish_batch(out, run, frames, rows, interrupted, started)
+    diagnostics = None
+    if grid:
+        try:
+            diagnostics = grid.evaluate(frames, rows, interrupted)
+        except KeyboardInterrupt:
+            interrupted = True
+    return _finish_batch(out, run, frames, rows, interrupted, started, diagnostics)
