@@ -8,8 +8,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
-from .pipeline import ALIGNMENT_METHODS, LIGHTGLUE, MatcherUnavailable, run_pair, select_pair
+from .io import finish_record, new_directory, run_record, sha256, write_json
+from .pipeline import (ALIGNMENT_METHODS, LIGHTGLUE, MatcherUnavailable,
+                       PairIntegrityError, read_json_snapshot, require_digest,
+                       run_pair, select_pair)
 from .preparation import validate_partitions
 
 
@@ -160,6 +162,118 @@ def comparison_page(out, pairs, methods, rows, derivatives):
     (out / 'comparison.html').write_text('\n'.join(parts), encoding='utf-8')
 
 
+def _bind_child(out, row, issued, pair, inputs, images):
+    """Check the exact child record, including the observations used for each role."""
+    folder = out / row["path"]
+    path = folder / "run.json"
+    label = f"Pair {pair['pair_id']}: {path}"
+    if not issued and not folder.exists() and row["status"] == "failed":
+        # A method can fail before creating any output.
+        return
+
+    def read_issued(name):
+        file = folder / name
+        try:
+            data, digest = read_json_snapshot(file)
+        except (OSError, ValueError) as exc:
+            raise PairIntegrityError(f"{label}: cannot read {file}: {exc}") from exc
+        if digest != issued.get(name):
+            raise PairIntegrityError(f"{label}: changed or missing {file}")
+        return data
+
+    child = read_issued("run.json")
+    if child["artifact_sha256"] != {k: v for k, v in issued.items() if k != "run.json"}:
+        raise PairIntegrityError(f"{label}: changed child record or artifact index")
+
+    temporal = images is not None
+    kind = "pair_alignment" if temporal else "diagnostic_registration"
+    if child.get("kind") != kind:
+        raise PairIntegrityError(f"{label}: inconsistent child kind")
+    config = child["config"]
+    expected = inputs if temporal else {
+        "pair_id": pair["pair_id"], "pairs_sha256": inputs["pairs_sha256"]}
+    for key, value in {**expected, "method": row["method"]}.items():
+        if config.get(key) != value:
+            raise PairIntegrityError(f"{label}: inconsistent {key}")
+    for role in ("reference", "source"):
+        image_id = str(pair[role + "_id"])
+        selected = images[image_id] if temporal else pair[role]
+        if config.get(role + "_id") != image_id:
+            raise PairIntegrityError(f"{label}: inconsistent {role} ID")
+        # A failure during input validation may precede observation selection.
+        if "observations" not in child and row["status"] == "failed":
+            continue
+        if child.get("observations", {}).get(role) != selected:
+            raise PairIntegrityError(f"{label}: inconsistent {role} observation")
+
+    status = row["status"]
+    if status in ("passed", "rejected"):
+        status = "completed_needs_review" if status == "passed" else "completed_rejected"
+        if not temporal:
+            status = "diagnostic_" + status
+        for name in ("geometry.json", "overlap.png", "diagnostics.json"):
+            if name not in issued:
+                raise PairIntegrityError(f"{label}: missing {name}")
+        if read_issued("diagnostics.json") != row["diagnostics"]:
+            raise PairIntegrityError(f"{label}: inconsistent diagnostics.json")
+    else:
+        row["attempts"] = child.get("attempts", [])
+    if child["status"] != status:
+        raise PairIntegrityError(f"{label}: inconsistent child status")
+
+
+def _publish_registration(out, record, exchange, rows, pairs, methods):
+    """Do not overwrite a missing or substituted partial exchange."""
+    path = out / "registration.json"
+    if "registration_sha256" in record:
+        require_digest(path, record["registration_sha256"], "Previous registration")
+    config = record["config"]
+    try:
+        document = exchange.registration(rows, config, pairs, methods)
+    except ValueError as exc:
+        raise PairIntegrityError(f"{config['pairs_path']} -> {path}: {exc}") from exc
+    write_json(path, document)
+    saved, fingerprint = exchange.read_document(path)
+    if saved != document:
+        raise PairIntegrityError(f"Unexpected registration projection in {path}")
+    record["registration_sha256"] = fingerprint
+    return document
+
+
+def _verify_selection(config):
+    if "pairs_path" in config:
+        require_digest(config["pairs_path"], config["pairs_sha256"], "GEO candidates")
+    else:
+        pair_ids = ", ".join(p["pair_id"] for p in config["pairs"])
+        require_digest(config["manifest_path"], config["manifest_sha256"],
+                       f"Temporal selection ({pair_ids})")
+
+
+def _finish_batch(out, record, status, expected_files, report):
+    # Let the existing run writer index the actual files, but never advertise
+    # completion or publish review credit before checking that index.
+    finish_record(out, record, "verifying")
+    index = record["artifact_sha256"]
+    child_dirs = {name.rsplit("/", 1)[0] for name in expected_files if name.endswith("/run.json")}
+    for name in index.keys() - expected_files.keys():
+        if name.rpartition("/")[0] in child_dirs:
+            raise PairIntegrityError(f"Undeclared child evidence: {out / name}")
+    for name, issued in expected_files.items():
+        if index.get(name) != issued:
+            raise PairIntegrityError(
+                f"Missing or changed batch evidence: {out / name} "
+                f"(expected {issued}, indexed {index.get(name)})")
+        # An early child may have changed while later files were being indexed.
+        require_digest(out / name, issued, "Final batch evidence")
+    if index.get("registration.json") != record.get("registration_sha256"):
+        raise PairIntegrityError(f"Inconsistent registration digest: {out / 'registration.json'}")
+    _verify_selection(record["config"])
+    write_json(out / "evaluation.json", report)
+    index["evaluation.json"] = sha256(out / "evaluation.json")
+    record["status"] = status
+    write_json(out / "run.json", record)
+
+
 def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all",
               checkpoint="auto", device="cpu", max_side=1024, ransac_threshold=3., confidence=.4,
               seed=42, max_canvas_pixels=50_000_000, max_canvas_side=16000,
@@ -180,6 +294,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         raise ValueError("crop_method must be a selected sift, loftr or cascade")
     if crops and not crop_methods:
         raise ValueError("LightGlue is comparison-only")
+    images = None
     if geo_pairs is not None:
         if (manifest_path is not None or pairs or split != "all" or allow_inferred_metadata
                 or crops or crop_method or controls or limit < 0):
@@ -194,9 +309,10 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         if crop_methods:
             crop_method = crop_method or ("cascade" if "cascade" in methods else crop_methods[0])
         manifest_path = Path(manifest_path).expanduser().resolve()
-        manifest = read_json(manifest_path)
+        manifest, digest = read_json_snapshot(manifest_path)
         selected = batch_pairs(manifest, pairs, limit, split, allow_inferred_metadata)
-        inputs = {"manifest_path": str(manifest_path), "manifest_sha256": sha256(manifest_path)}
+        inputs = {"manifest_path": str(manifest_path), "manifest_sha256": digest}
+        images = {str(image["image_id"]): image.copy() for image in manifest["images"]}
     options = {"checkpoint": str(checkpoint) if isinstance(checkpoint, Path) else checkpoint,
                "device": device, "max_side": max_side,
                "ransac_threshold": ransac_threshold, "confidence": confidence, "seed": seed,
@@ -219,6 +335,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
     record = run_record(kind, config)
     write_json(out / "run.json", record)
     rows, derivatives, matchers = [], {}, {}
+    expected_files = {}
     rgb_comparisons = []
     try:
         if device.startswith("cuda") and any(method != "sift" for method in methods):
@@ -234,31 +351,37 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
             print(f"Pair {index}/{len(selected)}: {label} {pair['pair_id']}", flush=True)
             # Arbitrary external IDs never enter a filesystem path.
             suffix = pair["pair_id"] if geo_pairs is None else f"{index:06d}"
-            selection = {} if geo_pairs is None else {"_candidate": pair}
+            selection = ({"_manifest_snapshot": (manifest, inputs["manifest_sha256"])}
+                         if geo_pairs is None else {"_candidate": pair})
             pair_results = {}
             for method in methods:
                 relative = f"{method}/pair-{suffix}"
                 row = {"pair_id": pair["pair_id"], "method": method, "path": relative}
+                issued = {}
                 try:
                     metrics = run_pair(manifest_path, pair["reference_id"], pair["source_id"], out / relative,
-                                       method=method, matchers=matchers, **options, **selection)
+                                       method=method, matchers=matchers, _issued=issued,
+                                       **options, **selection)
                     row.update(status="passed" if metrics["quality_gate"]["passed"] else "rejected", diagnostics=metrics)
                     pair_results[method] = row
                     print(f"  {method}: {row['status']}; {metrics['inliers']} inliers", flush=True)
+                except PairIntegrityError as exc:
+                    raise PairIntegrityError(f"Pair {pair['pair_id']} ({method}): {exc}") from exc
                 except Exception as exc:
                     status = "unavailable" if isinstance(exc, MatcherUnavailable) else "failed"
                     row.update(status=status, error=f"{type(exc).__name__}: {exc}")
-                    child = out / relative / "run.json"
-                    if child.is_file():
-                        row["attempts"] = read_json(child).get("attempts", [])
                     print(f"  {method}: {row['error']}", flush=True)
+                _bind_child(out, row, issued, pair, inputs, images)
+                expected_files.update({f"{relative}/{k}": v for k, v in issued.items()})
                 rows.append(row)
                 write_json(out / "results.json", rows)
                 if geo_pairs is not None:
-                    document = exchange.registration(rows, config, selected, methods)
-                    write_json(out / "registration.json", document)
+                    document = _publish_registration(
+                        out, record, exchange, rows, selected, methods)
                 write_batch_summary(out, selected, methods, rows, derivatives)
                 comparison_page(out, selected, methods, rows, derivatives)
+            if geo_pairs is None:
+                require_digest(manifest_path, inputs["manifest_sha256"], f"Pair {pair['pair_id']}")
             rgb_comparisons.append(evaluation.common_rgb(out, pair["pair_id"], index, pair_results))
             write_json(out / "rgb_diff.json", rgb_comparisons)
             if crops:
@@ -288,16 +411,16 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                 write_json(out / "derivatives.json", derivatives)
                 comparison_page(out, selected, methods, rows, derivatives)
         if geo_pairs is not None:
-            saved, fingerprint = exchange.read_document(out / "registration.json")
-            if (saved != document or sha256(inputs["pairs_path"]) != inputs["pairs_sha256"]
-                    or exchange.validate_registration(
-                        saved, inputs["pairs_sha256"], selected, methods)):
-                raise ValueError("Changed or incomplete diagnostic exchange")
-            record["registration_sha256"] = fingerprint
+            if exchange.validate_registration(document, inputs["pairs_sha256"], selected, methods):
+                raise PairIntegrityError(f"Incomplete registration: {out / 'registration.json'}")
+            expected_files["registration.json"] = record["registration_sha256"]
+        _verify_selection(config)
+        for name, issued in expected_files.items():
+            if name.endswith("/run.json") or name == "registration.json":
+                require_digest(out / name, issued, "Before evaluation")
         # Only now, with every H and routing decision frozen, open the review file.
         digest = inputs.get("pairs_sha256") or inputs["manifest_sha256"]
         report = evaluation.evaluate(selected, methods, rows, digest, judgments)
-        write_json(out / "evaluation.json", report)
         record["judgments_sha256"] = report["judgments_sha256"]
         summary = write_batch_summary(out, selected, methods, rows, derivatives)
         with (out / 'results.csv').open('w', newline='', encoding='utf-8') as handle:
@@ -317,7 +440,9 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         issues = (summary['failed_runs'] + summary['unavailable_runs']
                   + summary['rejected_runs'] + summary['derivative_failures'])
         status = 'completed_with_issues' if issues else 'completed_needs_review'
-        finish_record(out, record, status if geo_pairs is None else 'diagnostic_' + status)
+        if geo_pairs is not None:
+            status = 'diagnostic_' + status
+        _finish_batch(out, record, status, expected_files, report)
         return summary
     except KeyboardInterrupt:
         write_batch_summary(out, selected, methods, rows, derivatives)

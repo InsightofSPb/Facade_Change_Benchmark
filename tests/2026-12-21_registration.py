@@ -1,8 +1,10 @@
 """Procedural CPU controls. All learned components here are test doubles."""
 import copy
 import importlib
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
+from facade_change import batch, pipeline
 from facade_change.alignment import align, make_proxy
 from facade_change.batch import run_batch
 from facade_change.cli import main, parser
@@ -26,6 +29,7 @@ except ImportError:
 
 lg = importlib.import_module("facade_change.2026-12-21_lightglue")
 exchange = importlib.import_module("facade_change.2026-12-21_registration")
+evaluation = importlib.import_module("facade_change.2026-12-21_alignment_evaluation")
 METHOD = "superpoint_lightglue"
 
 
@@ -447,3 +451,146 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(groups["osm/way/11"][METHOD]["positive_acceptance"], 1)
         self.assertIsNone(groups["osm/way/12"][METHOD]["positive_acceptance"])
         self.assertEqual(groups["osm/way/12"][METHOD]["unresolved"], 1)
+
+    def _assert_integrity_failure(self, out, args, path):
+        errors = io.StringIO()
+        with redirect_stderr(errors), redirect_stdout(io.StringIO()):
+            rc = main(["batch", "--out", str(out), "--limit", "0", *args])
+        run = read_json(out / "run.json")
+        self.assertEqual(rc, 1)
+        self.assertEqual(run["status"], "failed")
+        self.assertIn(path, run["error"])
+        self.assertIn(path, errors.getvalue())
+        self.assertFalse((out / "evaluation.json").exists())
+        return run
+
+    def test_temporal_binding_restored_single_and_changed_child(self):
+        pair = read_json(self.path)["pairs"][0]
+        frames = [
+            dict(image_id=i, image_path=str(self.media / pair[role]["path"]),
+                 sha256=pair[role]["sha256"], width=256, height=192, year=2019 + 4 * i,
+                 image_status="ready", metadata_status="reviewed", split="val",
+                 building_id="b1", view_id="w1")
+            for i, role in enumerate(("reference", "source"))]
+        data = {"preparation": {}, "images": frames,
+                "pairs": [{"reference_id": 0, "source_id": 1}]}
+        for case in ("restored", "single", "changed-child"):
+            out = self.root / case
+            path = self.root / f"{case}-manifest.json"
+            write_json(path, data)
+            original = path.read_bytes()
+            review = self.root / f"{case}-review.json"
+            write_json(review, {
+                "schema": "cd-registration-review-v1", "pairs_sha256": sha256(path),
+                "reviews": [{"pair_id": "0-1", "identity": "positive"}]})
+            child = out / "sift/pair-0-1"
+            methods = ["sift", "cascade"] if case == "restored" else ["sift"]
+
+            def swap(*args, **kwargs):
+                try:
+                    result = run_pair(*args, **kwargs)
+                finally:
+                    if kwargs["method"] == "cascade":
+                        path.write_bytes(original)
+                if case == "changed-child":
+                    record = read_json(child / "run.json")
+                    record["observations"]["source"]["sha256"] = "0" * 64
+                    write_json(child / "run.json", record)
+                elif kwargs["method"] == "sift":
+                    changed = copy.deepcopy(data)
+                    for frame in changed["images"]:
+                        frame.update(split="dev", building_id="b2", view_id="w2")
+                    write_json(path, changed)
+                return result
+
+            args = ["--manifest", str(path), "--split", "val", "--judgments", str(review),
+                    "--crops", "--methods", *methods]
+            name = "sift/pair-0-1/run.json" if case == "changed-child" else path.name
+            with self.subTest(case=case), patch.object(batch, "run_pair", swap), patch.object(
+                    pipeline, "align", wraps=align) as matcher, patch(
+                    "facade_change.derived.build_crops") as crops, patch.object(
+                    evaluation, "evaluate", wraps=evaluation.evaluate) as evaluate:
+                run = self._assert_integrity_failure(out, args, name)
+                self.assertIn("0-1", run["error"])
+                self.assertTrue((child / "geometry.json").is_file())
+                self.assertEqual(matcher.call_count, 1)
+                crops.assert_not_called()
+                evaluate.assert_not_called()
+                if case == "restored":
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_one_method_geo_rejects_late_changes_before_publication(self):
+        evaluate = evaluation.evaluate
+        for name, change in (("registration.json", "shift"),
+                             ("registration.json", "whitespace"),
+                             ("registration.json", "remove"),
+                             ("sift/pair-000001/geometry.json", "shift"),
+                             ("sift/pair-000001/overlap.png", "remove"),
+                             ("sift/pair-000001/run.json", "whitespace"),
+                             ("pairs.json", "whitespace")):
+            out = self.root / (name.replace("/", "-") + change)
+            target = self.path if name == "pairs.json" else out / name
+
+            def corrupt(*args, **kwargs):
+                report = evaluate(*args, **kwargs)
+                if change == "remove":
+                    target.unlink()
+                elif change == "whitespace":
+                    target.write_bytes(target.read_bytes() + b" ")
+                else:
+                    doc = read_json(target)
+                    row = doc["results"][0] if name == "registration.json" else doc
+                    row["source_to_reference"][0][2] += 32
+                    write_json(target, doc)
+                return report
+
+            with self.subTest(name=name, change=change), patch.object(
+                    evaluation, "evaluate", corrupt):
+                run = self._assert_integrity_failure(out, [
+                    "--geo-pairs", str(self.path), "--media-root", str(self.media),
+                    "--methods", "sift"], name)
+                self.assertTrue((out / "sift/pair-000001/matches.csv").is_file())
+                if change == "remove":
+                    self.assertFalse(target.exists())
+                if name == "registration.json" and change != "remove":
+                    self.assertNotEqual(run["registration_sha256"], sha256(target))
+
+    def test_earlier_child_cannot_be_reindexed_during_later_pair(self):
+        data = read_json(self.path)
+        data["pairs"].append(dict(data["pairs"][0], pair_id="p2", wall_candidate_id="b"))
+        path = self.root / "two.json"
+        write_json(path, data)
+        out = self.root / "later"
+        first = out / "sift/pair-000001"
+
+        def replace_first(*args, **kwargs):
+            result = run_pair(*args, **kwargs)
+            if kwargs["_candidate"]["pair_id"] == "p2":
+                image = first / "overlap.png"
+                image.write_bytes(b"substitute")
+                child = read_json(first / "run.json")
+                child["artifact_sha256"][image.name] = sha256(image)
+                write_json(first / "run.json", child)
+            return result
+
+        with patch.object(batch, "run_pair", replace_first):
+            self._assert_integrity_failure(out, [
+                "--geo-pairs", str(path), "--media-root", str(self.media),
+                "--methods", "sift"], "sift/pair-000001/")
+        self.assertTrue((out / "sift/pair-000002/geometry.json").is_file())
+
+    def test_child_removed_during_final_indexing_has_no_metric_credit(self):
+        out = self.root / "indexing"
+        filename = "sift/pair-000001/geometry.json"
+        finish = batch.finish_record
+
+        def remove_indexed_geometry(folder, record, status, *args, **kwargs):
+            finish(folder, record, status, *args, **kwargs)
+            if status != "failed":
+                (folder / filename).unlink()
+
+        with patch.object(batch, "finish_record", remove_indexed_geometry):
+            self._assert_integrity_failure(out, [
+                "--geo-pairs", str(self.path), "--media-root", str(self.media),
+                "--methods", "sift"], filename)
+        self.assertTrue((out / "registration.json").is_file())

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import html
 import importlib
+import json
 import sys
 import time
 from pathlib import Path
@@ -13,11 +15,29 @@ from PIL import Image
 
 from .alignment import LoFTRMatcher, MatcherUnavailable, SIFTMatcher, align, timed
 from .geometry import absolute_residual, expanded_canvas, warp_pair
-from .io import finish_record, load_rgb, new_directory, read_json, run_record, sha256, write_json
+from .io import finish_record, load_rgb, new_directory, run_record, sha256, write_json
 
 
 LIGHTGLUE = "superpoint_lightglue"
 ALIGNMENT_METHODS = ("sift", "loftr", "cascade", LIGHTGLUE)
+
+
+class PairIntegrityError(ValueError):
+    """The selected inputs or issued evidence changed during a batch."""
+
+
+def read_json_snapshot(path):
+    raw = Path(path).read_bytes()
+    return json.loads(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest()
+
+
+def require_digest(path, expected, context):
+    try:
+        actual = sha256(path)
+    except OSError as exc:
+        raise PairIntegrityError(f"{context}: cannot read {path}: {exc}") from exc
+    if actual != expected:
+        raise PairIntegrityError(f"{context}: SHA-256 mismatch for {path}")
 
 
 def _matcher(name, device, checkpoint, confidence, trust_checkpoint,
@@ -191,7 +211,7 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
              allow_inferred_metadata=False, trust_checkpoint=False, download_weights=False,
              min_inliers=30, min_inlier_ratio=.2, min_hull_fraction=.1,
              min_overlap_fraction=.2, matchers=None, *, lightglue_config=None,
-             _candidate=None) -> dict:
+             _candidate=None, _manifest_snapshot=None, _issued=None) -> dict:
     if (manifest_path is None) == (_candidate is None):
         raise ValueError("Choose one temporal manifest or diagnostic candidate")
     config = {"reference_id": str(reference_id), "source_id": str(source_id), "method": method,
@@ -204,8 +224,9 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
                                      "min_hull_fraction": min_hull_fraction,
                                      "min_overlap_fraction": min_overlap_fraction}}
     if _candidate is None:
+        manifest, digest = _manifest_snapshot or read_json_snapshot(manifest_path)
         config.update(manifest_path=str(Path(manifest_path).resolve()),
-                      manifest_sha256=sha256(manifest_path))
+                      manifest_sha256=digest)
     else:
         config.update(pair_id=_candidate["pair_id"], pairs_sha256=_candidate["pairs_sha256"])
     if method == LIGHTGLUE and lightglue_config:
@@ -222,23 +243,27 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
                                  (min_inlier_ratio, min_hull_fraction, min_overlap_fraction)):
             raise ValueError("Quality gates require min_inliers >=4 and fractions in [0,1]")
         if _candidate is None:
-            manifest = read_json(manifest_path)
+            # Reuse the exact document selected by batch, even if the path
+            # changes again after this check. Never decode a replacement.
+            if _manifest_snapshot is not None:
+                require_digest(manifest_path, digest, "Selected manifest")
             reference, source = select_pair(
                 manifest, reference_id, source_id, allow_inferred_metadata)
         else:
             reference, source = _candidate["reference"], _candidate["source"]
             if (reference_id, source_id) != (reference["image_id"], source["image_id"]):
-                raise ValueError("Candidate roles changed")
+                raise PairIntegrityError("Candidate roles changed")
         record["observations"] = {"reference": reference, "source": source}
         arrays = []
         for row in (reference, source):
-            if sha256(row["image_path"]) != row["sha256"]:
-                raise ValueError(f"Image changed since manifest: {row['image_id']}")
+            require_digest(row["image_path"], row["sha256"],
+                           f"Image changed since manifest: {row['image_id']}")
             rgb, opaque = load_rgb(row["image_path"])
-            if sha256(row["image_path"]) != row["sha256"]:
-                raise ValueError(f"Image changed while decoding: {row['image_id']}")
+            require_digest(row["image_path"], row["sha256"],
+                           f"Image changed while decoding: {row['image_id']}")
             if _candidate is None and rgb.shape[:2] != (row["height"], row["width"]):
-                raise ValueError("Decoded dimensions differ from manifest")
+                raise PairIntegrityError(
+                    f"Decoded dimensions differ from manifest: {row['image_path']}")
             arrays.extend([rgb, opaque])
         for label, array in (("reference", arrays[0]), ("source", arrays[2])):
             preview = Image.fromarray(array)
@@ -324,3 +349,8 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
         status = "unavailable" if isinstance(exc, MatcherUnavailable) else "failed"
         finish_record(out, record, status, f"{type(exc).__name__}: {exc}")
         raise
+    finally:
+        # Pin the producer's index before returning control to the caller.
+        if _issued is not None and "artifact_sha256" in record:
+            _issued.update(record["artifact_sha256"])
+            _issued["run.json"] = sha256(out / "run.json")
