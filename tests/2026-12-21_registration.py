@@ -3,12 +3,12 @@ import copy
 import importlib
 import tempfile
 import unittest
+from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-import torch
 from PIL import Image
 
 from facade_change.alignment import align, make_proxy
@@ -16,6 +16,11 @@ from facade_change.batch import run_batch
 from facade_change.cli import main, parser
 from facade_change.geometry import transform_points
 from facade_change.io import read_json, sha256, write_json
+
+try:
+    import torch
+except ImportError:
+    torch = None
 
 
 lg = importlib.import_module("facade_change.2026-12-21_lightglue")
@@ -25,7 +30,7 @@ METHOD = "superpoint_lightglue"
 
 def scripted(source, reference, scores=None, indices=None):
     """Exercise the real adapter, replacing only the two neural components."""
-    points = iter((source, reference[::-1]))
+    points = cycle((source, reference[::-1]))
     n = len(source)
 
     class DetectorDouble:
@@ -45,6 +50,7 @@ def scripted(source, reference, scores=None, indices=None):
         return lg.SuperPointLightGlue(None)
 
 
+@unittest.skipUnless(torch, "CPU torch required for learned component doubles")
 class AdapterTests(unittest.TestCase):
     def test_local_constructor_binding_and_strict_legacy_keys(self):
         probe = torch.zeros(1)
@@ -165,6 +171,7 @@ def make_p1(root):
     return path, media
 
 
+@unittest.skipUnless(torch, "CPU torch required for learned component doubles")
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -226,6 +233,17 @@ class RegistrationTests(unittest.TestCase):
         self.assertFalse(exchange.validate_registration(reg, sha256(self.path), pairs, methods))
         self.assertEqual(run["summary"]["eligible_pairs"], 1)
         self.assertEqual(run["summary"]["attempted_runs"], 4)
+        scores = read_json(out / "rgb_diff.json")[0]
+        self.assertEqual(scores["common_pixels"], 253 * 190)
+        self.assertEqual(scores["reference_pixels"], 256 * 192)
+        self.assertEqual(set(scores["mean"]), {"sift", "cascade", METHOD})
+        self.assertEqual(scores["mean"][METHOD], 0)
+        report = read_json(out / "evaluation.json")["by_building"]["osm/way/11"]
+        for counts in report.values():
+            self.assertEqual(counts["unresolved"], 1)
+            self.assertIsNone(counts["positive_acceptance"])
+            self.assertIsNone(counts["negative_acceptance"])
+        self.assertEqual(report["loftr"]["unavailable"], 1)
         sift, missing, cascade, exact = reg["results"]
         self.assertTrue(sift["quality_passed"])
         self.assertEqual(missing["status"], "unavailable")
@@ -248,3 +266,159 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(exchange.validate_registration(
             dict(reg, results=[exact]), sha256(self.path), pairs, methods),
             {("p1", method) for method in methods if method != METHOD})
+
+    def batch(self, name, double, **options):
+        out = self.root / name
+        with patch.object(lg, "SuperPointLightGlue", return_value=double):
+            run_batch(None, out, geo_pairs=self.path, media_root=self.media,
+                      methods=[METHOD], limit=0, **options)
+        return out
+
+    def test_identity_degenerate_concentrated_and_zero_overlap(self):
+        bay = np.mgrid[10:30:3, 10:30:3].reshape(2, -1).T
+        line = np.tile(np.arange(40)[:, None], (1, 2))
+        for name, points, status in (("identity", GRID, "passed"),
+                                     ("bay", bay, "rejected"),
+                                     ("line", line, "failed"),
+                                     ("few", GRID[:7], "failed")):
+            with self.subTest(name=name):
+                out = self.batch(name, scripted(points, points))
+                row = read_json(out / "results.json")[0]
+                self.assertEqual(row["status"], status)
+                entry = read_json(out / "registration.json")["results"][0]
+                if status == "passed":
+                    np.testing.assert_allclose(entry["source_to_reference"], np.eye(3),
+                                               atol=1e-6)
+                    self.assertEqual(entry["overlap_pixels"], 256 * 192)
+                elif status == "rejected":
+                    self.assertFalse(entry["quality_passed"])
+                    self.assertIn("hull_fraction", entry["reason"])
+                    self.assertEqual(entry["status"], "completed")
+                else:
+                    self.assertEqual(row["attempts"][0]["diagnostics"]["raw_matches"],
+                                     len(points))
+                    self.assertIsNone(entry["quality_passed"])
+        # Valid nearest centres, but no fully opaque bilinear footprint.
+        data = read_json(self.path)
+        for role, offset in (("reference", (0, 0)), ("source", (3, 2))):
+            frame = data["pairs"][0][role]
+            path = self.media / frame["path"]
+            with Image.open(path) as image:
+                rgba = np.array(image.convert("RGBA"))
+            rgba[..., 3] = 0
+            x, y = (GRID + offset).T
+            rgba[y, x, 3] = 255
+            Image.fromarray(rgba).save(path)
+            frame["sha256"] = sha256(path)
+        masked = self.root / "masked.json"
+        write_json(masked, data)
+        self.path = masked
+        out = self.batch("empty", scripted(GRID + (3.4, 2.4), GRID))
+        row = read_json(out / "results.json")[0]
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempts"][0]["overlap_pixels"], 0)
+
+    def test_repeated_window_review_only_changes_evaluation(self):
+        data = read_json(self.path)
+        pair = data["pairs"][0]
+        tile = np.random.default_rng(2718).integers(
+            0, 256, size=(192, 32, 3), dtype=np.uint8)
+        early = np.tile(tile, (1, 8, 1))
+        late = np.zeros_like(early)
+        late[2:, 3:] = early[:-2, :-3]
+        for role, rgb in (("reference", early), ("source", late)):
+            path = self.media / (role + ".png")
+            Image.fromarray(rgb).save(path)
+            pair[role].update(path=path.name, sha256=sha256(path))
+        # Synthetic hypotheses only. The repeated bays differ by 32 native pixels.
+        cases = ("different_bay", "same_house", "similar_neighbour")
+        data["pairs"] = [dict(pair, pair_id=f"p{i + 1}", wall_candidate_id=f"wall-{i}")
+                         for i in range(len(cases))]
+        self.path = self.root / "repeated.json"
+        write_json(self.path, data)
+        labels = {"schema": "cd-registration-review-v1", "pairs_sha256": sha256(self.path),
+                  "reviews": [{"pair_id": f"p{i + 1}", "identity": "negative",
+                               "case": case} for i, case in enumerate(cases)]}
+        labels["reviews"][0]["landmarks"] = [
+            {"source": (p + (3, 2)).tolist(), "reference": p.tolist()} for p in PROBES]
+        before = None
+        for identity, negatives in (("negative", 3), ("positive", 2)):
+            review = self.root / f"{identity}.json"
+            labels["reviews"][0]["identity"] = identity
+            write_json(review, labels)
+            out = self.batch(identity, scripted(GRID + (35, 2), GRID), judgments=review)
+            result = read_json(out / "results.json")[0]
+            self.assertEqual(result["diagnostics"]["inlier_ratio"], 1)
+            self.assertLess(result["diagnostics"]["inlier_reprojection_median_px"], .01)
+            geometry = (sha256(out / "registration.json"),
+                        sha256(out / result["path"] / "geometry.json"))
+            if before is not None:
+                self.assertEqual(before, geometry)
+            before = geometry
+            report = read_json(out / "evaluation.json")
+            stats = report["by_building"]["osm/way/11"][METHOD]
+            self.assertEqual(stats["accepted_negatives"], negatives)
+            self.assertEqual(stats["reviewed_negatives"], negatives)
+            self.assertEqual(stats["accepted_positives"], 3 - negatives)
+            self.assertAlmostEqual(report["cases"][0]["landmark_max_px"], 32, places=3)
+
+    def test_opt_in_only_and_missing_model_preserves_sift(self):
+        defaults = parser().parse_args(["batch", "--manifest", "m", "--out", "out"])
+        self.assertEqual(defaults.methods, ["sift", "loftr", "cascade"])
+        self.assertEqual(parser().parse_args([
+            "align", "--manifest", "m", "--out", "out", "--reference-id", "0",
+            "--source-id", "1"]).method, "sift")
+        with self.assertRaises(ValueError):
+            run_batch(None, self.root / "no-crops", geo_pairs=self.path,
+                      media_root=self.media, methods=["sift"], crops=True)
+        out = self.root / "unavailable"
+        with patch.object(torch.hub, "load_state_dict_from_url",
+                          side_effect=AssertionError("download forbidden")) as url:
+            summary = run_batch(None, out, geo_pairs=self.path, media_root=self.media,
+                                methods=[METHOD, "sift", "cascade"])
+            url.assert_not_called()
+        self.assertEqual(summary["method_counts"][METHOD]["unavailable"], 1)
+        self.assertEqual(summary["passed_routing_gate"], 2)
+        self.assertEqual(summary["attempted_runs"], 3)
+        self.assertEqual(summary["eligible_pairs"], 1)
+        self.assertIsNone(read_json(out / "registration.json")["results"][0]["quality_passed"])
+
+    def test_common_pixels_with_different_canvases_and_partial_review(self):
+        # Two different canvas origins. Reusing either raw canvas grid would
+        # compare different reference pixels, even with identical array shapes.
+        first = scripted(GRID + (15, 4), GRID)
+        second = scripted(GRID, GRID + (10, 5))
+        data = read_json(self.path)
+        data["pairs"].append(dict(data["pairs"][0], pair_id="p2", registry_id="osm/way/12",
+                                  wall_candidate_id="wall-b"))
+        path = self.root / "two.json"
+        write_json(path, data)
+        review = self.root / "held-out.json"
+        write_json(review, {
+            "schema": "cd-registration-review-v1", "pairs_sha256": sha256(path),
+            "reviews": [{"pair_id": "p1", "identity": "positive"}]})
+        out = self.root / "compare"
+        with patch.object(lg, "SuperPointLightGlue", return_value=first), patch(
+                "facade_change.pipeline.LoFTRMatcher", return_value=second):
+            run_batch(None, out, geo_pairs=path, media_root=self.media,
+                      methods=[METHOD, "loftr"], judgments=review)
+        score = read_json(out / "rgb_diff.json")[0]
+        with Image.open(out / score["support"]) as image:
+            support = np.array(image, dtype=bool)
+        expected = np.zeros((192, 256), bool)
+        expected[5:-4, 10:-15] = True
+        np.testing.assert_array_equal(support, expected)
+        self.assertEqual(score["common_pixels"], int(expected.sum()))
+        self.assertAlmostEqual(score["coverage"], float(expected.mean()))
+        with Image.open(self.media / "early.png") as image:
+            early = np.array(image, dtype=float)
+        with Image.open(self.media / "late.png") as image:
+            late = np.array(image, dtype=float)
+        y, x = np.nonzero(expected)
+        for method, dx, dy in ((METHOD, 15, 4), ("loftr", -10, -5)):
+            mean = np.abs(early[y, x] - late[y + dy, x + dx]).mean() / 255
+            self.assertAlmostEqual(score["mean"][method], mean, places=6)
+        groups = read_json(out / "evaluation.json")["by_building"]
+        self.assertEqual(groups["osm/way/11"][METHOD]["positive_acceptance"], 1)
+        self.assertIsNone(groups["osm/way/12"][METHOD]["positive_acceptance"])
+        self.assertEqual(groups["osm/way/12"][METHOD]["unresolved"], 1)

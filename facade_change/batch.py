@@ -165,7 +165,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               min_inliers=30, min_inlier_ratio=.2, min_hull_fraction=.1, min_overlap_fraction=.2,
               crops=False, tile_size=256, stride=128, min_valid_fraction=.8,
               controls=0, crop_method=None, *, lightglue_config=None,
-              geo_pairs=None, media_root=None):
+              geo_pairs=None, media_root=None, judgments=None):
     methods = list(methods or ["sift", "loftr", "cascade"])
     if len(set(methods)) != len(methods) or not set(methods) <= set(ALIGNMENT_METHODS):
         raise ValueError(f"Expected unique methods from {ALIGNMENT_METHODS}")
@@ -208,11 +208,15 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               "methods": methods, "pairs": selected, "alignment": options, "crops": crops,
               "tile_size": tile_size, "stride": stride, "min_valid_fraction": min_valid_fraction,
               "controls_per_pair": controls, "crop_method": crop_method}
+    if judgments is not None:
+        config["judgments_path"] = str(judgments)
+    evaluation = importlib.import_module(".2026-12-21_alignment_evaluation", __package__)
     out = new_directory(out)
     kind = "alignment_and_data_batch" if geo_pairs is None else "diagnostic_registration_batch"
     record = run_record(kind, config)
     write_json(out / "run.json", record)
     rows, derivatives, matchers = [], {}, {}
+    rgb_comparisons = []
     try:
         if device.startswith("cuda") and any(method != "sift" for method in methods):
             if shutil.which("nvidia-smi"):
@@ -252,6 +256,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                     write_json(out / "registration.json", document)
                 write_batch_summary(out, selected, methods, rows, derivatives)
                 comparison_page(out, selected, methods, rows, derivatives)
+            rgb_comparisons.append(evaluation.common_rgb(out, pair["pair_id"], index, pair_results))
+            write_json(out / "rgb_diff.json", rgb_comparisons)
             if crops:
                 result = pair_results.get(crop_method)
                 derivative = {"alignment_method": crop_method}
@@ -278,6 +284,11 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                         print(f"  derivatives: {derivative['error']}", flush=True)
                 write_json(out / "derivatives.json", derivatives)
                 comparison_page(out, selected, methods, rows, derivatives)
+        # Only now, with every H and routing decision frozen, open the review file.
+        digest = inputs.get("pairs_sha256") or inputs["manifest_sha256"]
+        report = evaluation.evaluate(selected, methods, rows, digest, judgments)
+        write_json(out / "evaluation.json", report)
+        record["judgments_sha256"] = report["judgments_sha256"]
         summary = write_batch_summary(out, selected, methods, rows, derivatives)
         with (out / 'results.csv').open('w', newline='', encoding='utf-8') as handle:
             fields = ['pair_id', 'method', 'path', 'status', 'selected_method', 'matches', 'inliers', 'overlap_pixels', 'error']

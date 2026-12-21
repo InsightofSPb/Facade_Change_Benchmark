@@ -66,6 +66,7 @@ def parser():
     inputs.add_argument("--manifest", dest="manifest_path")
     inputs.add_argument("--geo-pairs", help="Private geo-cd-pairs-v1 diagnostic input")
     batch.add_argument("--media-root", help="Explicit local root for --geo-pairs")
+    batch.add_argument("--judgments", help="Independent identities and landmarks for evaluation only")
     batch.add_argument("--out", required=True)
     batch.add_argument("--methods", nargs="+", choices=ALIGNMENT_METHODS,
                        default=["sift", "loftr", "cascade"])
