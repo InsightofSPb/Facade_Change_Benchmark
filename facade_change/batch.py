@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
-from .pipeline import run_pair, select_pair
+from .pipeline import ALIGNMENT_METHODS, LIGHTGLUE, MatcherUnavailable, run_pair, select_pair
 from .preparation import validate_partitions
 
 
@@ -58,7 +58,8 @@ def comparison_counts(pairs, methods, rows):
     counts = {}
     for method in methods:
         statuses = [lookup.get((pair['pair_id'], method)) for pair in pairs]
-        counts[method] = {status: statuses.count(status) for status in ('passed', 'rejected', 'failed')}
+        counts[method] = {status: statuses.count(status)
+                          for status in ('passed', 'rejected', 'failed', 'unavailable')}
         counts[method].update(attempted=sum(status is not None for status in statuses),
                               not_attempted=statuses.count(None),
                               passed_fraction_of_eligible=statuses.count('passed') / len(pairs) if pairs else 0.)
@@ -81,6 +82,7 @@ def comparison_counts(pairs, methods, rows):
 def write_batch_summary(out, pairs, methods, rows, derivatives):
     summary = {'eligible_pairs': len(pairs), 'requested_methods': methods,
                'attempted_runs': len(rows), 'failed_runs': sum(r['status'] == 'failed' for r in rows),
+               'unavailable_runs': sum(r['status'] == 'unavailable' for r in rows),
                'rejected_runs': sum(r['status'] == 'rejected' for r in rows),
                'passed_routing_gate': sum(r['status'] == 'passed' for r in rows),
                'derivative_failures': sum('error' in d for d in derivatives.values()),
@@ -94,7 +96,8 @@ def write_batch_summary(out, pairs, methods, rows, derivatives):
              f"failed: {summary['failed_runs']}; derivative failures: {summary['derivative_failures']}"]
     for method, counts in summary['method_counts'].items():
         lines.append(f"{method}: passed {counts['passed']}/{len(pairs)}; rejected {counts['rejected']}; "
-                     f"failed {counts['failed']}; not attempted {counts['not_attempted']}")
+                     f"failed {counts['failed']}; unavailable {counts['unavailable']}; "
+                     f"not attempted {counts['not_attempted']}")
     if 'sift_loftr_comparison' in summary:
         counts = summary['sift_loftr_comparison']
         lines.append(f"SIFT/LoFTR: both passed {counts['passed_both']}; SIFT only {counts['sift_only']}; "
@@ -116,7 +119,7 @@ def comparison_page(out, pairs, methods, rows, derivatives):
              'physical visibility and dense registration need visual review.</p>',
              '<p>' + '; '.join(f"{html.escape(method)}: {counts['passed']}/{len(pairs)} passed, "
                               f"{counts['rejected']} rejected, {counts['failed']} failed, "
-                              f"{counts['not_attempted']} not attempted"
+                              f"{counts['unavailable']} unavailable, {counts['not_attempted']} not attempted"
                               for method, counts in comparison_counts(pairs, methods, rows)['method_counts'].items())
              + '</p>',
              '<table><tr><th>Pair</th>' + ''.join(f'<th>{html.escape(method)}</th>' for method in methods) + '</tr>']
@@ -136,7 +139,7 @@ def comparison_page(out, pairs, methods, rows, derivatives):
             if not row:
                 parts.append('<td>Not run</td>')
                 continue
-            if row['status'] == 'failed':
+            if row['status'] in ('failed', 'unavailable'):
                 parts.append('<td class="bad">' + html.escape(row['error']) + '</td>')
                 continue
             path = html.escape(row['path'], quote=True)
@@ -157,17 +160,21 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               allow_inferred_metadata=False, trust_checkpoint=False, download_weights=False,
               min_inliers=30, min_inlier_ratio=.2, min_hull_fraction=.1, min_overlap_fraction=.2,
               crops=False, tile_size=256, stride=128, min_valid_fraction=.8,
-              controls=0, crop_method=None):
+              controls=0, crop_method=None, *, lightglue_config=None):
     methods = list(methods or ["sift", "loftr", "cascade"])
-    if not methods or len(set(methods)) != len(methods) or any(m not in {"sift", "loftr", "cascade"} for m in methods):
-        raise ValueError("Methods must be a nonempty unique selection of sift, loftr, cascade")
+    if len(set(methods)) != len(methods) or not set(methods) <= set(ALIGNMENT_METHODS):
+        raise ValueError(f"Expected unique methods from {ALIGNMENT_METHODS}")
     if controls < 0 or (controls and not crops):
         raise ValueError("controls must be >=0 and requires --crops")
     if crops and (tile_size < 1 or stride < 1 or not 0 < min_valid_fraction <= 1):
         raise ValueError("Crops require positive tile size/stride and valid fraction in (0,1]")
-    crop_method = crop_method or ("cascade" if "cascade" in methods else methods[0])
-    if crop_method not in methods:
-        raise ValueError("crop_method must be included in methods")
+    crop_methods = [name for name in methods if name != LIGHTGLUE]
+    if crop_method is not None and crop_method not in crop_methods:
+        raise ValueError("crop_method must be a selected sift, loftr or cascade")
+    if crops and not crop_methods:
+        raise ValueError("LightGlue is comparison-only")
+    if crop_methods:
+        crop_method = crop_method or ("cascade" if "cascade" in methods else crop_methods[0])
     manifest_path = Path(manifest_path).expanduser().resolve()
     manifest = read_json(manifest_path)
     selected = batch_pairs(manifest, pairs, limit, split, allow_inferred_metadata)
@@ -178,6 +185,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                "trust_checkpoint": trust_checkpoint, "download_weights": download_weights,
                "min_inliers": min_inliers, "min_inlier_ratio": min_inlier_ratio,
                "min_hull_fraction": min_hull_fraction, "min_overlap_fraction": min_overlap_fraction}
+    if LIGHTGLUE in methods and lightglue_config:
+        options["lightglue_config"] = str(Path(lightglue_config).expanduser().resolve())
     config = {"manifest_path": str(manifest_path), "manifest_sha256": sha256(manifest_path),
               "methods": methods, "pairs": selected, "alignment": options, "crops": crops,
               "tile_size": tile_size, "stride": stride, "min_valid_fraction": min_valid_fraction,
@@ -208,7 +217,11 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                     pair_results[method] = row
                     print(f"  {method}: {row['status']}; {metrics['inliers']} inliers", flush=True)
                 except Exception as exc:
-                    row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    status = "unavailable" if isinstance(exc, MatcherUnavailable) else "failed"
+                    row.update(status=status, error=f"{type(exc).__name__}: {exc}")
+                    child = out / relative / "run.json"
+                    if child.is_file():
+                        row["attempts"] = read_json(child).get("attempts", [])
                     print(f"  {method}: {row['error']}", flush=True)
                 rows.append(row)
                 write_json(out / "results.json", rows)
@@ -249,7 +262,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                 values = row.get('diagnostics', {})
                 writer.writerow({key: row.get(key, values.get(key, '')) for key in fields})
         record['summary'] = summary
-        issues = summary['failed_runs'] + summary['rejected_runs'] + summary['derivative_failures']
+        issues = (summary['failed_runs'] + summary['unavailable_runs']
+                  + summary['rejected_runs'] + summary['derivative_failures'])
         finish_record(out, record, 'completed_with_issues' if issues else 'completed_needs_review')
         return summary
     except KeyboardInterrupt:

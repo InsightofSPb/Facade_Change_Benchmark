@@ -9,7 +9,7 @@ from types import FunctionType, SimpleNamespace
 
 import numpy as np
 
-from .alignment import Matches, valid_locations
+from .alignment import MatcherUnavailable, Matches, valid_locations
 from .io import sha256, strict_json_decoder
 
 
@@ -96,7 +96,7 @@ def _load_components(torch, config_path, device):
     payloads, metadata = _local_files(config_path)
     if device != "cpu":
         if not device.startswith("cuda") or not torch.cuda.is_available():
-            raise RuntimeError(f"Unavailable LightGlue device {device}")
+            raise MatcherUnavailable(f"Unavailable LightGlue device {device}")
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
         free, total = torch.cuda.mem_get_info(device)
