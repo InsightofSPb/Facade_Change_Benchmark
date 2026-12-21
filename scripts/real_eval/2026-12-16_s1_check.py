@@ -2051,12 +2051,13 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
             results.append((entry, []))
             event('frame_interrupted', image_id=image['image_id'], reason=entry['reason'],
                   run_path=entry['run_path'], run_sha256=committed)
-    frames = [entry for entry, _ in results]
-    rows = [row for _, metrics in results for row in metrics]
     diagnostics = None
     if grid:
         try:
-            diagnostics = grid.evaluate(frames, rows, interrupted)
+            diagnostics = grid.evaluate(results, interrupted)
         except KeyboardInterrupt:
             interrupted = True
+    # S2 can detect a late change to linked S1 evidence. Pool only surviving rows.
+    frames = [entry for entry, _ in results]
+    rows = [row for _, metrics in results for row in metrics]
     return _finish_batch(out, run, frames, rows, interrupted, started, diagnostics)

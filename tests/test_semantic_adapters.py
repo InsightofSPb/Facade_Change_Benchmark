@@ -3557,6 +3557,133 @@ worker.main()
                 patch.object(fixture, 'predict', predict):
             yield
 
+    def _late_evidence(self, owner, *, external=False):
+        case = BatchComparisonTests()
+        case.prepare_batch(self.root)
+        opts = [*case.options, '--s2-grid', str(self.path)]
+        original = s1._frame_result
+        paths = []
+
+        def read_frame(folder, child, *args):
+            if paths:
+                path = paths[0]
+                if external:
+                    record = read_json(path)
+                    record['metadata']['changed'] = True
+                    atomic_json(path, record)
+                else:
+                    with np.load(path, allow_pickle=False) as source:
+                        arrays = dict(source)
+                    if owner:
+                        arrays['scores'][0] = 0
+                        arrays['predictions'][0] = False
+                    else:
+                        arrays['support'][:] = False
+                    np.savez_compressed(path, **arrays)
+                paths.append(sha256(path))
+            entry, rows = original(folder, child, *args)
+            if not paths:
+                self.assertEqual(entry['image_id'], 7)
+                self.assertEqual(entry['reused'], external)
+                key = (entry['methods'][owner]['cache_key'] if owner
+                       else entry['input_cache_key'])
+                relative = f'records/{key}.json' if external else f'objects/{key}.npz'
+                paths.append(folder / 'cache' / relative)
+            return entry, rows
+
+        parent = 'parent' if external else None
+        with self.workers(case.fixture):
+            if parent:
+                case.invoke(parent, options=opts)
+            with patch.object(s1, '_frame_result', read_frame):
+                batch = case.invoke('late', options=opts, resume=parent, code=1)
+            path, changed = paths
+            self.assertEqual(sha256(path), changed)
+            failed, healthy = batch['frames']
+            keep = set(s1.BATCH_METHODS) - {owner} if owner else set()
+            self.assertEqual((batch['status'], batch['comparison_complete'], batch['records']),
+                             ('incomplete', False, len(keep) + 6))
+            self.assertEqual((failed['status'], failed['exit_code'], failed['records']),
+                             ('failed', 1, len(keep)))
+            self.assertEqual((healthy['status'], healthy['records']), ('completed', 6))
+            self.assertEqual(healthy['s2']['shift']['status'], 'completed')
+            issue, = batch['s2']['errors']
+            self.assertEqual((issue['image_id'], issue['segmenter']), (7, owner or 'shared input'))
+            self.assertIn(path.name, issue['reason'])
+            if owner:
+                self.assertIn(path.name, case.assert_rejected_method(batch, 7, owner))
+            self.assertEqual({r['segmenter'] for r in failed['s2']['classes']}, keep)
+            self.assertEqual(failed['s2']['shift']['status'],
+                             'completed' if s1.DINO in keep else 'failed')
+            for summary in (batch, batch['s2']):
+                self.assertEqual({r['segmenter'] for r in summary['per_building']
+                                  if r['building_id'] == 'b'}, keep)
+            self.assertEqual({r['segmenter'] for r in batch['classes'] if r['image_id'] == 7},
+                             keep)
+            self.assertTrue(all({r['left'], r['right']} <= keep
+                                for r in batch['paired_by_building'] if r['building_id'] == 'b'))
+            previous = [self.root / 'late']
+            if parent:
+                previous.append(self.root / parent)
+            before = [case.file_hashes(p) for p in previous]
+            retry = case.invoke('retry', options=opts, resume='late')
+            self.assertEqual((retry['records'], retry['comparison_complete']), (12, True))
+            self.assertEqual([f['reused'] for f in retry['frames']], [False, True])
+            self.assertEqual(before, [case.file_hashes(p) for p in previous])
+
+    def test_late_control_archive(self):
+        self._late_evidence(s1.DINO)
+
+    def test_late_shared_input(self):
+        self._late_evidence(None)
+
+    def test_late_external_marker(self):
+        self._late_evidence('sam3', external=True)
+
+    def test_shared_shift_resume(self):
+        from PIL import Image
+
+        case = BatchComparisonTests()
+        case.prepare_batch(self.root)
+        opts = [*case.options, '--s2-grid', str(self.path)]
+        with Image.open(self.root / 'frame.png') as source:
+            pixels = np.array(source)
+        pixels[0, 0, 3] = 255
+        Image.fromarray(pixels).save(self.root / 'second.png')
+        case.images[1].update(sha256=sha256(self.root / 'second.png'),
+                              building_id=case.images[0]['building_id'])
+        case.write_images()
+        self.assertNotEqual(*[item['sha256'] for item in case.images])
+        with self.workers(case.fixture):
+            clean = case.invoke('clean', options=opts)
+        before = case.file_hashes(self.root / 'clean')
+        with patch.object(s1, '_native_prediction', side_effect=AssertionError) as native, \
+                patch.object(routes.SemanticPool, '_infer', side_effect=AssertionError) as infer, \
+                patch.object(s1.visual, 'copy_native', wraps=s1.visual.copy_native) as transfer:
+            again = case.invoke('again', options=opts, resume='clean')
+        self.assertEqual((native.call_count, infer.call_count, transfer.call_count), (0, 0, 1))
+        self.assertEqual(before, case.file_hashes(self.root / 'clean'))
+        self.assertEqual(again['counts']['reused'], 2)
+        self.assertTrue(all(f['s2']['shift']['reused'] for f in again['frames']))
+        for folder, batch in [('clean', clean), ('again', again)]:
+            self.assertEqual((batch['records'], batch['comparison_complete']), (12, True))
+            a, b = batch['frames']
+            self.assertEqual(a['rgb_sha256'], b['rgb_sha256'])
+            self.assertNotEqual(a['s2']['evaluation_key'], b['s2']['evaluation_key'])
+            shifts = [f['s2']['shift'] for f in (a, b)]
+            self.assertNotEqual(shifts[0]['support_sha256'], shifts[1]['support_sha256'])
+            key, = {s['cache_key'] for s in shifts}
+            for subdir in ('objects', 'records'):
+                files = (self.root / folder / 'cache' / subdir).iterdir()
+                self.assertEqual([p.stem for p in files], [key])
+            for frame, expected in [(a, (7, 24, 20, 8)), (b, (2, 22, 19, 7))]:
+                self.assertEqual(frame['s2']['shift']['status'], 'completed')
+                row, = [r for r in frame['s2']['classes'] if r['class_id'] == 42
+                        and r['grid'] == 'shifted']
+                self.assertEqual((frame['image_id'], row['scores']['valid_pixels'],
+                                  row['change']['near']['support'],
+                                  row['change']['far']['support']), expected)
+
     def test_grid_stitch_and_phase(self):
         import torch
 
