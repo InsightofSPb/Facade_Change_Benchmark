@@ -162,8 +162,12 @@ def _mapillary_observations(hits, groups, buildings, source):
     for g in groups:
         key = g["registry_id"]
         frames = [frame(key, number) for number in g["image_ids"]]
+        # The raw pass spans all pages. Resolve its side from the checked GEO-003 links
+        # before attaching media, so eligible frames without pixels still count.
+        sides = {f["hint"]["side"] for f in frames if f["hint"]["eligible_by_cutoff"]}
+        side = sides.pop() if len(sides) == 1 else "unknown"
         yield _observation("mapillary", "mapillary:" + digest(g), [key], frames,
-                           {"run_sha256": source, "original_group": g}, g["side"], g["segment"])
+                           {"run_sha256": source, "original_group": g}, side, g["segment"])
     # Keep unresolved hypotheses, including frames with no usable heading.
     for key, number in sorted(links):
         link = links[key, number]

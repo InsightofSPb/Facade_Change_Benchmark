@@ -17,6 +17,7 @@ from tests import test_2026_12_21_geo_mapillary as upstream
 review = importlib.import_module("facade_change.2026-12-21_geo_review")
 A, B, C, CUTOFF = upstream.A, upstream.B, upstream.C, upstream.CUTOFF
 EARLY, LATE = "2019-01-01T00:00:00Z", "2023-01-01T00:00:00Z"
+AFTER = "2026-12-21T00:00:01Z"
 BACK = [[1, 0, -3], [0, 1, -2], [0, 0, 1]]
 
 
@@ -49,7 +50,7 @@ def make_control(root):
     add("other", early[::-1], LATE, wall_candidate_id="wall-b", segment=[0, 0, 1], side="street")
     add("uncertain", late[::-1], {"start": "2017-01-01T00:00:00Z", "end": EARLY},
         available_at=LATE)
-    add("delayed", early[:, ::-1], LATE, available_at="2026-12-21T00:00:01Z")
+    add("delayed", early[:, ::-1], LATE, available_at=AFTER)
     doc = {"schema": "geo-004-media-v1", "approved": True, "as_of": CUTOFF,
            "registry_sha256": sha256(registry / "registry.json"),
            "snapshot_sha256": sha256(registry / "inputs/snapshot.json"), "observations": rows}
@@ -160,6 +161,144 @@ class ReviewTests(unittest.TestCase):
         self.collect("changed-artifact", "--mapillary-run", changed, registry=self.t.registry,
                      error="Hash mismatch")
         self.assertEqual(before, [upstream.hashes(p) for p in inputs])
+
+    def _courtyard_boundary(self):
+        # Move the south edge of A's courtyard between the cameras, just south of B.
+        inputs = self.registry / "inputs"
+        buildings = read_json(inputs / "buildings.geojson")
+        owner, = [f for f in buildings["features"] if f["properties"]["osm_type"] == "relation"]
+        for point in owner["geometry"]["coordinates"][1]:
+            if point[1] == .002:
+                point[1] = .00295
+        paths = {"area": inputs / "area.geojson",
+                 "buildings": self.root / "2026-12-21-buildings.geojson",
+                 "snapshot": self.root / "2026-12-21-snapshot.json"}
+        write_json(paths["buildings"], buildings)
+        snapshot = read_json(inputs / "snapshot.json")
+        write_json(paths["snapshot"], dict(snapshot, buildings_sha256=sha256(paths["buildings"])))
+        self.registry = self.t.registry = self.root / "district"
+        with redirect_stdout(io.StringIO()):
+            review.geo.run(self.registry, paths)
+        self.media.update(registry_sha256=sha256(self.registry / "registry.json"),
+                          snapshot_sha256=sha256(self.registry / "inputs/snapshot.json"))
+        return upstream.frame(101, .0035, .00296), upstream.frame(102, .0035, .00294, ms=1000)
+
+    def _boundary_pass(self, name, first, second, received):
+        make_page = upstream.m._page
+        stamps = iter(["2026-12-20T23:59:57Z", "2026-12-20T23:59:58Z", received, AFTER])
+
+        def stamped(outcome, status=None, received=None):
+            return make_page(outcome, status, next(stamps))
+
+        page = upstream.page
+        with patch.object(upstream.m, "_page", side_effect=stamped):
+            saved = self.t.capture("mp-" + name, [page(), page(first, url=upstream.NEXT),
+                                                  second, page()])
+        frozen = self.t.unchanged_replay(saved, "replay-" + name)
+        before = upstream.hashes(frozen)
+        self.addCleanup(lambda: self.assertEqual(upstream.hashes(frozen), before))
+        return frozen
+
+    def _boundary_media(self, source, number, side):
+        early, media = self.media["observations"][:2]
+        frame = dict(image_id="mapillary:" + number, registry_id=B, side=side, segment=[0, 0, 0],
+                     source_ref=sha256(source / "run.json"), wall_candidate_id="wall-a",
+                     rights="approved", path=media["path"], sha256=media["sha256"])
+        write_json(self.manifest, dict(self.media, observations=[early, frame]))
+        return frame
+
+    def test_mapillary_pass_side_uses_all_and_only_eligible_hints(self):
+        inside, outside = self._courtyard_boundary()
+        page = upstream.page
+        for name, first, second, received, eligible, side in (
+                ("control", inside, page(), AFTER, ["101"], "courtyard"),
+                ("at", inside, page(outside), CUTOFF, ["101", "102"], "unknown"),
+                ("later", inside, page(outside), AFTER, ["101"], "courtyard"),
+                ("reverse", outside, page(inside), AFTER, ["102"], "unknown")):
+            with self.subTest(case=name):
+                source = self._boundary_pass(name, first, second, received)
+                group, = read_json(source / "observations.json")
+                self.assertEqual(group["eligible_image_ids"], eligible)
+                self.assertEqual(group["side"], "courtyard" if name == "control" else "unknown")
+                flags = ["--mapillary-run", source]
+                meta = self.collect("meta-" + name, *flags)
+                obs, = read_json(meta / "observations.json")
+                self.assertEqual(obs["provenance"], {"original_group": group,
+                                                     "run_sha256": sha256(source / "run.json")})
+                self.assertEqual(obs["group_id"], "mapillary:" + review.digest(group))
+                self.assertEqual(obs["segment"], group["segment"])
+                self.assertEqual([f["image_id"] for f in obs["frames"]],
+                                 ["mapillary:" + n for n in group["image_ids"]])
+                hits = {c["image_id"]: c for c in read_json(source / "candidates.json")}
+                for frame in obs["frames"]:
+                    hit = hits[frame["hint"]["image_id"]]
+                    self.assertEqual(frame["links"], hit["links"])
+                    self.assertEqual(frame["camera"]["camera_position"], hit["camera_position"])
+                    self.assertEqual(frame["reason"], hit["reason"])
+                    withheld = hit["image_id"] not in eligible
+                    self.assertEqual(frame["eligible_by_time"], not withheld)
+                    self.assertEqual("availability_after_cutoff" in frame["reasons"], withheld)
+                dated = read_json(meta / "summary.json")["stages"]["dated"]
+                self.assertEqual(dated["courtyard"], [B] if side == "courtyard" else [])
+                self.assertEqual(dated["unknown_only"], [B] if side == "unknown" else [])
+                self.assertEqual(obs["side"], side)
+
+                self._boundary_media(source, first["id"], side)
+                out = self.collect("media-" + name, *flags, *self.flags)
+                pairs = read_json(out / "pairs.json")["pairs"]
+                self.assertEqual(len(pairs), int(side == "courtyard"))
+                for claim in sorted({"courtyard", "street", "unknown"} - {side}):
+                    self._boundary_media(source, first["id"], claim)
+                    self.collect(name + "-" + claim, *flags, *self.flags,
+                                 error="side substitution")
+
+    def test_withheld_mapillary_media_is_checked_but_cannot_supply_a_pair(self):
+        inside, outside = self._courtyard_boundary()
+        source = self._boundary_pass("mixed", inside, upstream.page(outside), AFTER)
+        late = self._boundary_media(source, "102", "courtyard")
+        flags = ["--mapillary-run", source, *self.flags]
+        out = self.collect("withheld", *flags)
+        self.assertEqual(read_json(out / "pairs.json")["pairs"], [])
+        group, = [o for o in read_json(out / "observations.json") if o["provider"] == "mapillary"]
+        first, second = group["frames"]
+        self.assertIn("metadata_only", first["reasons"])
+        self.assertIn("availability_after_cutoff", second["reasons"])
+        for name, change, error in (
+                ("date", {"available_at": CUTOFF}, "date mismatch"),
+                ("owner", {"registry_id": C}, "provider image"),
+                ("hash", {"sha256": "a" * 64}, "Hash mismatch")):
+            write_json(self.manifest, dict(self.media, observations=[dict(late, **change)]))
+            self.collect("withheld-" + name, *flags, error=error)
+
+    def test_later_mapillary_page_keeps_exchange_but_changes_review_source(self):
+        inside, outside = self._courtyard_boundary()
+        control = self._boundary_pass("control", inside, upstream.page(), AFTER)
+        media = self._boundary_media(control, "101", "courtyard")
+        prep = self.collect("prep", "--mapillary-run", control, *self.flags)
+        pairs = prep / "pairs.json"
+        row, = read_json(prep / "review.json")["pairs"]
+        proof = self.root / "proof.json"
+        item = dict(pair_id="p1", reviewer="synthetic", independent=True, basis="courtyard",
+                    region="central pier", building="confirmed", wall="confirmed",
+                    common_region="confirmed", review_context_sha256=row["review_context_sha256"],
+                    reference_sha256=self.media["observations"][0]["sha256"],
+                    source_sha256=media["sha256"])
+        write_json(proof, dict(schema="geo-004-reviews-v1", pairs_sha256=sha256(pairs),
+                               reviews=[item]))
+        flags = [*self.flags, *self.cd("stub", registration(pairs)), "--reviews", proof]
+        verified = self.collect("verified", "--mapillary-run", control, *flags)
+        self.assertEqual(read_json(verified / "review.json")["pairs"][0]["decision"], "confirmed")
+        later = self._boundary_pass("later", inside, upstream.page(outside), AFTER)
+        self._boundary_media(later, "101", "courtyard")
+        out = self.collect("later", "--mapillary-run", later, *flags)
+        self.assertEqual((out / "pairs.json").read_bytes(), pairs.read_bytes())
+        result, = read_json(out / "review.json")["pairs"]
+        self.assertEqual(result["side"], "courtyard")
+        self.assertTrue(result["potential_overlap"])
+        self.assertNotEqual(result["review_context_sha256"], row["review_context_sha256"])
+        self.assertEqual((result["decision"], result["reason"]),
+                         ("pending", "review_context_mismatch"))
+        self.assertEqual(read_json(out / "summary.json")["stages"]["confirmed"]["ids"], [])
 
     def test_partial_unavailable_and_missing_sources(self):
         partial = self.t.capture("partial", [upstream.page(), upstream.page(),
