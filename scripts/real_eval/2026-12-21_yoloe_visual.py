@@ -193,9 +193,10 @@ def _manifest(resolved):
     return dict(resolved, classes=classes)
 
 
-def freeze(data, head, candidates):
-    """Create the small manifest from curated TRAIN IDs, without inspecting any target."""
-    return _manifest(_resolve(data, head, candidates, _owners(data), Fingerprints()))
+def freeze(data, head, candidates, *, visual=True):
+    """Freeze curated TRAIN IDs. Only visual prompts require the YOLOE grid check."""
+    return _manifest(_resolve(data, head, candidates, _owners(data), Fingerprints(),
+                              visual=visual))
 
 
 def _condition(classes, name, count):

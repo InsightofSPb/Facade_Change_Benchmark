@@ -4359,7 +4359,7 @@ class RNSTests(unittest.TestCase):
         atomic_json(self.root / 'coco.json', self.coco)
         data = PreparedData(self.root / 'dataset.json', splits=('train',))
         self.head = s1._project_head(self.visual.domain, data.categories)
-        frozen = s1.visual.freeze(data, self.head, self.candidates)
+        frozen = s1.visual.freeze(data, self.head, self.candidates, visual=False)
         atomic_json(self.visual.manifest, frozen)
 
     def invoke(self, name, **kwargs):
@@ -4510,6 +4510,148 @@ class RNSTests(unittest.TestCase):
         self.assertEqual(self.launches, ['preflight'])
         with self.assertRaisesRegex(ValueError, 'single text'):
             s1.rns.vocabulary(self.head, dict(self.spec['labels'], **{'17': 'a;b'}))
+
+    def test_reject_coverage_override_before_publication(self):
+        def compare(name, **options):
+            return self.invoke(name, ids=['2'], **options)
+
+        with patch.object(s1.rns, 'evidence', wraps=s1.rns.evidence) as verify:
+            clean = compare('clean')['frames'][0]['methods']['rns']
+        self.assertEqual(clean['covered_pixels'], 28)
+        check, arrays, meta, rgb_hash = verify.call_args.args
+        with self.assertRaisesRegex(ValueError, 'Unexpected RNS native arrays'):
+            extra = dict(arrays, extra__covered=arrays['covered'])
+            s1.rns.evidence(check, extra, meta, rgb_hash)
+        # A bad decision or partial coverage must also fail without an extra array.
+        for field in ('predictions', 'covered'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                altered = dict(arrays)
+                altered[field] = np.zeros_like(arrays[field])
+                s1.rns.evidence(check, altered, meta, rgb_hash)
+
+        original = s1.remote.SemanticPool._request
+
+        def inject(pool, operation, **payload):
+            response = original(pool, operation, **payload)
+            if operation == 'predict_rns':
+                path = payload['output_path']
+                with np.load(path, allow_pickle=False) as archive:
+                    values = dict(archive)
+                values['extra__covered'] = np.zeros(values['scores'].shape[1:], bool)
+                np.savez(path, **values)
+            return response
+
+        with patch.object(s1.remote.SemanticPool, '_request', inject):
+            bad = compare('bad', code=1)
+        self.assertEqual((bad['status'], bad['records']), ('incomplete', 6))
+        frame, = bad['frames']
+        self.assertEqual(frame['methods']['rns']['status'], 'failed')
+        folder = Path(frame['run_path']).parent
+        self.assertEqual(set(self.case.units(folder)), set(s1.BATCH_METHODS))
+        key = clean['cache_key']
+        self.assertFalse((folder / 'cache/records' / (key + '.json')).exists())
+        self.assertFalse((folder / 'cache/objects' / (key + '.npz')).exists())
+        self.assertFalse(any(r['frame_count'] for r in bad['paired_differences']
+                             if 'rns' in (r['left'], r['right'])))
+
+        self.launches.clear()
+        retry = compare('retry', resume='bad')
+        self.assertEqual((retry['records'], self.launches.count('init')), (7, 1))
+        restored = retry['frames'][0]['methods']['rns']
+        for field in ('cache_key', 'artifact_sha256', 'covered_pixels'):
+            self.assertEqual(restored[field], clean[field])
+        row = next(r for r in retry['classes'] if r['segmenter'] == 'rns' and r['class_id'] == 17)
+        self.assertEqual((row['tp'], row['fp'], row['fn'], row['f1']), (22, 0, 0, 1.))
+        with patch.object(s1, '_attempt_frame', side_effect=AssertionError):
+            replay = compare('replay', resume='retry')
+        self.assertEqual(replay['counts']['reused'], 1)
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_native_freeze_preserves_single_pixel(self):
+        from PIL import Image
+
+        path = self.root / 'train-89.png'
+        Image.fromarray(np.full((448, 448, 3), 113, np.uint8)).save(path)
+        row = next(r for r in self.case.images if r['image_id'] == 89)
+        row.update(width=448, sha256=sha256(path))
+        self.case.write_images()  # Keep the procedural crop records at 4 x 4.
+        row['height'] = 448
+        atomic_json(self.root / 'manifest.json', dict(images=self.case.images))
+        next(r for r in self.coco['images'] if r['id'] == 89).update(width=448, height=448)
+        self.coco['annotations'] = [
+            a for a in self.coco['annotations'] if (a['image_id'], a['category_id']) != (89, 42)]
+        self.coco['annotations'].append(dict(
+            id=894, image_id=89, category_id=42,
+            segmentation=[[102, 100, 103, 100, 103, 101, 102, 101]]))
+        atomic_json(self.root / 'coco.json', self.coco)
+        data = PreparedData(self.root / 'dataset.json', splits=('train',))
+        _, packed, opaque = data.load_image(89)
+        mask = opaque & (packed == 1 << data.category_to_channel[42])
+        np.testing.assert_array_equal(np.argwhere(mask), [[100, 102]])
+        candidates = {57: [88], 42: [89], 17: [88, 89, 92]}
+        with self.assertRaisesRegex(ValueError, 'disappears on the YOLOE prompt grid'):
+            s1.visual.freeze(data, self.head, candidates)
+        with patch.object(s1.visual.yoloe, 'visual_inputs', side_effect=AssertionError):
+            frozen = s1.visual.freeze(data, self.head, candidates, visual=False)
+            atomic_json(self.visual.manifest, frozen)
+            arrays, trace = self.request('pinned')
+        self.assertEqual(trace['class_ids'], [57, 42, 17])
+        self.assertEqual(trace['selected_counts'], [1, 1, 2])
+        self.assertEqual(trace['steps'], 700)
+        self.assertEqual(arrays['scores'].shape, (3, 5, 9))
+
+    def _unlabeled_target(self):
+        path = self.root / 'coco.json'
+        annotations = [a for a in self.coco['annotations'] if a['image_id'] != 7]
+        atomic_json(path, dict(self.coco, annotations=annotations))
+        first = self.invoke('unknown', ids=['7'], mask=[], code=2)
+        frame, = first['frames']
+        self.assertEqual((frame['status'], frame['records'], frame['grid']['known_pixels']),
+                         ('unavailable', 7, 0))
+        atomic_json(path, self.coco)
+        self.launches.clear()
+        return frame
+
+    def _check_first_labels(self):
+        before = self._unlabeled_target()
+        saved = self.case.file_hashes(self.root / 'unknown')
+        with patch.object(s1, '_native_prediction', wraps=s1._native_prediction) as infer:
+            scored = self.invoke('labeled', ids=['7'], mask=[], resume='unknown')
+        self.assertEqual(infer.call_count, 0)
+        self.assertNotIn('init', self.launches)
+        self.assertFalse(read_json(self.root / 'labeled/run.json')['inference_performed'])
+        after, = scored['frames']
+        self.assertEqual((after['records'], after['grid']['known_pixels']), (7, 23))
+        self.assertNotEqual(before['input_cache_key'], after['input_cache_key'])
+        for name, method in before['methods'].items():
+            self.assertTrue(after['methods'][name]['reused'])
+            for field in ('cache_key', 'artifact_sha256'):
+                self.assertEqual(after['methods'][name][field], method[field])
+        self.assertEqual(saved, self.case.file_hashes(self.root / 'unknown'))
+        return after
+
+    def test_rescore_first_labels(self):
+        self._check_first_labels()
+
+    def test_rescore_first_labels_with_grid(self):
+        grid = GridDiagnosticsTests()
+        grid.prepare(self.root)
+        self.options += ['--s2-grid', str(grid.path)]
+        with grid.workers(self.case.fixture):
+            after = self._check_first_labels()
+        self.assertTrue(after['s2']['shift']['reused'])
+
+    def test_first_labels_detect_damaged_archive(self):
+        frame = self._unlabeled_target()
+        folder = Path(frame['run_path']).parent
+        archive = Path(self.case.units(folder)['rns']['cache_artifact'])
+        archive.write_bytes(b'corrupt')
+        saved = self.case.file_hashes(self.root / 'unknown')
+        retry = self.invoke('retry', ids=['7'], mask=[], resume='unknown', code=1)
+        self.assertIn('Artifact SHA-256 mismatch', retry['frames'][0]['reason']['integrity'])
+        self.assertEqual(self.launches.count('init'), 1)
+        self.assertFalse(retry['frames'][0]['methods']['rns']['reused'])
+        self.assertEqual(saved, self.case.file_hashes(self.root / 'unknown'))
 
     def test_rescore_then_mask_and_source_invalidation(self):
         def compare(name, parent=None):

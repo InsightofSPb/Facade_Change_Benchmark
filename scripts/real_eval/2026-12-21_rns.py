@@ -137,6 +137,9 @@ def bindings(check):
 
 def evidence(check, arrays, meta, rgb_sha256):
     """Map observed rows back to TRAIN IDs without compacting absent image/class slots."""
+    if set(arrays) != {'scores', 'predictions', 'covered', 'extra__argmax',
+                       'extra__neighbors', 'extra__fit_rows'}:
+        raise ValueError('Unexpected RNS native arrays')
     details = meta['method_metadata']
     if (details['rgb_sha256'] != rgb_sha256 or details['support'] != bindings(check)
             or details['worker_environment'] != check['preflight']['environment']
@@ -171,9 +174,15 @@ def evidence(check, arrays, meta, rgb_sha256):
             or not np.array_equal(fitted, np.unique(neighbors))):
         raise ValueError('Empty or invalid RNS retrieval or fitting rows')
     winner = arrays['extra__argmax']
-    if (not np.array_equal(winner, arrays['scores'].argmax(0))
+    if (winner.dtype.kind not in 'iu' or not np.array_equal(winner, arrays['scores'].argmax(0))
             or not np.allclose(arrays['scores'].sum(0), 1., atol=1e-5)):
         raise ValueError('RNS scores or argmax differ from native output')
+    covered, predictions = arrays['covered'], arrays['predictions']
+    if covered.dtype != bool or covered.shape != winner.shape or not covered.all():
+        raise ValueError('RNS requires complete native coverage')
+    if (predictions.dtype != bool or predictions.shape != arrays['scores'].shape
+            or any(not np.array_equal(mask, winner == i) for i, mask in enumerate(predictions))):
+        raise ValueError('RNS predictions must be the one-hot native argmax')
     return dict(class_ids=ids, selected=selected, selected_counts=counts,
                 patch_hw=grid, fit_rows=fitted.tolist(), fit_samples=details['fit_samples'],
                 steps=details['steps'], seconds=details['seconds'])

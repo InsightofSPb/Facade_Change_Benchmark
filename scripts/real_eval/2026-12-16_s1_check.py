@@ -1899,6 +1899,12 @@ def _resume_frames(run, event):
     return {row['image_id']: row for row in read_json(path)['frames']}
 
 
+def _can_rescore_unknown(batch, frame):
+    """S2 and RNS can have complete native predictions before VAL labels arrive."""
+    return ('rescore_dataset' in batch and ('s2_grid' in batch or 'rns_support' in batch)
+            and frame['exit_code'] == 2 and frame['grid']['known_pixels'] == 0)
+
+
 def _verified_frame(entry, batch, config, data, mask, checks):
     """Check every file against the linked commit without opening a writable parent Cache."""
     path = Path(entry['run_path'])
@@ -1907,11 +1913,7 @@ def _verified_frame(entry, batch, config, data, mask, checks):
     saved = read_json(path)
     folder = path.parent
     key = entry['image_id']
-    # An all-unknown S2 frame can have a complete native cache but no S1 scores.
-    # Only allow its predictions to be rescored after an explicit label revision.
-    rescore_unknown = ('s2_grid' in batch and 'rescore_dataset' in batch
-                       and saved['status'] == 'incomplete' and saved['exit_code'] == 2
-                       and saved['grid']['known_pixels'] == 0)
+    rescore_unknown = saved['status'] == 'incomplete' and _can_rescore_unknown(batch, saved)
     if (not (rescore_unknown or (saved['status'] == 'completed' and saved['comparison_complete']))
             or saved['records'] != len(checks) or saved['image'] != data.images[key]
             or saved['config_revision'] != digest(config) or saved['config'] != config
@@ -2020,8 +2022,8 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
             old = previous.get(key)
             child, integrity_error = None, None
             if old and (old['status'] == 'completed' or (
-                    grid and 'rescore_dataset' in run and old['status'] == 'unavailable'
-                    and old['records'] == len(checks) and old['grid']['known_pixels'] == 0)):
+                    old['status'] == 'unavailable' and old['records'] == len(checks)
+                    and _can_rescore_unknown(run, old))):
                 try:
                     child = _verified_frame(old, run, config, data, masks.get(key), checks)
                 except (OSError, ValueError, KeyError, TypeError) as error:
