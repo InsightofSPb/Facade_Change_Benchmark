@@ -3163,6 +3163,180 @@ class VisualSupportTests(unittest.TestCase):
             preflight.assert_not_called()
             infer.assert_not_called()
 
+    def _ancestor(self, row, pixels):
+        from PIL import Image
+
+        path = self.root / '2026-12-21-ancestor.png'
+        Image.fromarray(pixels).save(path)
+        self.case.images.append(dict(row, image_id=777, image_path=path.name, sha256=sha256(path)))
+        self.coco['images'].append(dict(id=777, width=7, height=4))
+        self.freeze()
+        return path
+
+    def _link(self, row, **edges):
+        # Keep the clean class mask and RGB bindings. Only the lineage metadata changed.
+        row.update(is_derivative=True, **edges)
+        self.case.write_images()
+        frozen = read_json(self.manifest)
+        frozen['manifest_sha256'] = sha256(self.root / 'manifest.json')
+        atomic_json(self.manifest, frozen)
+
+    def _distinct_ancestor(self):
+        from PIL import Image
+
+        row = self.case.images[-1]
+        with Image.open(self.root / row['image_path']) as image:
+            pixels = np.array(image)
+        pixels[0, 0, 0] ^= 1
+        path = self._ancestor(row, pixels)
+        self._link(row, parent_image_id=777)
+        return path
+
+    def _assert_invalid_lineage(self, name, *details, resume=None):
+        with patch.object(s1, '_frame_checks', wraps=s1._frame_checks) as preflight, \
+                patch.object(s1, '_resume_frames', wraps=s1._resume_frames) as reuse:
+            run = self.invoke(name, resume=resume, code=1)
+        preflight.assert_not_called()
+        reuse.assert_not_called()
+        self.assertFalse(run['inference_performed'])
+        self.assertEqual((run['status'], run['records']), ('failed', 0))
+        self.assertFalse((self.root / name / 'batch.json').exists())
+        for detail in details:
+            self.assertIn(detail.casefold(), run['reason'].casefold())
+
+    def test_train_ancestor_decodes_to_second_val_target(self):
+        from PIL import Image
+
+        row = self.case.images[-1]
+        target = self.case.fixture.rgb
+        pixels = target.copy()
+        pixels[0, 0, 0] ^= 1
+        child = self.root / row['image_path']
+        Image.fromarray(pixels).save(child)
+        row['sha256'] = sha256(child)
+        source = self._ancestor(row, target)
+        self.assertNotEqual(sha256(source), sha256(self.root / 'frame.png'))
+        self.assertEqual((target != pixels).sum(), 1)
+        self._link(row, parent_image_id=777)
+        self._assert_invalid_lineage('copy', 'TRAIN 92', '777', 'VAL 2', 'RGB', hash_array(target))
+
+    def test_missing_derivative_parent_rejected(self):
+        self._link(self.case.images[-1], parent_image_id=777)
+        self._assert_invalid_lineage('missing', 'unresolved', '92', '777')
+
+    def test_changed_ancestor_prevents_resume(self):
+        from PIL import Image
+
+        path = self._distinct_ancestor()
+        first = self.invoke('first')
+        self.assertEqual(first['records'], 16)
+        saved = self.case.file_hashes(self.root / 'first')
+        Image.fromarray(self.case.fixture.rgb).save(path)
+        self.assertNotEqual(sha256(path), self.case.images[-1]['sha256'])
+        self._assert_invalid_lineage('changed', '777', path.name, 'hash mismatch', resume='first')
+        self.assertEqual(saved, self.case.file_hashes(self.root / 'first'))
+
+    def test_failed_detections_retain_support_cost(self):
+        self.weights.write_text('fail-five')
+        batch = self.invoke('cost', code=1)
+        summary = batch['visual_comparison']
+        self.assertEqual((batch['status'], batch['records']), ('incomplete', 14))
+        self.assertEqual(summary['exact_frame_classes'], 0)
+        self.assertFalse(any(r['segmenter'] == self.five for r in batch['classes']))
+        forwards = [r for r in summary['support_forwards'] if r['mode'] == self.five]
+        self.assertEqual([r['image_id'] for r in forwards], [89, 90, 91, 92])
+        cost = summary['cost'][self.five]
+        support = cost['support']
+        self.assertEqual((support['encoded'], support['reused']), (4, 6))
+        self.assertEqual(support['elapsed_seconds'], sum(r['elapsed_seconds'] for r in forwards))
+        self.assertIsNone(support['peak_memory_bytes'])
+        self.assertIsNone(cost['detector']['elapsed_seconds'])
+        self.assertIsNone(cost['sam3']['elapsed_seconds'])
+        self.assertEqual(cost['sam3']['prompts'], 0)
+        for frame in batch['frames']:
+            self.assertEqual(frame['methods'][self.five]['status'], 'failed')
+            for name in (*s1.BATCH_METHODS, self.one):
+                self.assertEqual(frame['methods'][name]['status'], 'completed')
+
+    def test_clean_derivative_resume_and_missing_file(self):
+        from PIL import Image
+
+        path = self._distinct_ancestor()
+        self.freeze()
+        first = self.invoke('first')
+        contract = read_json(self.root / 'first/experiment_contract.json')
+        self.assertEqual(contract['inputs'][str(path)], sha256(path))
+        example = contract['support']['resolved']['classes'][1]['examples'][-1]
+        self.assertIn(sha256(path), example['identity']['hashes'])
+        with Image.open(path) as image:
+            self.assertIn(hash_array(np.array(image)), example['identity']['pixels'])
+        with patch.object(s1, '_attempt_frame', side_effect=AssertionError), \
+                patch.object(routes.SemanticPool, '_infer', side_effect=AssertionError):
+            again = self.invoke('again', resume='first')
+        self.assertEqual(again['classes'], first['classes'])
+        self.assertEqual((again['counts']['reused'], again['records']), (2, 16))
+        summary = again['visual_comparison']
+        self.assertEqual(summary['exact_frame_classes'], 2)
+        self.assertFalse(summary['support_forwards'])
+        for name in (self.one, self.five):
+            cost = summary['cost'][name]['support']
+            self.assertEqual((cost['encoded'], cost['reused'], cost['elapsed_seconds']),
+                             (0, 0, None))
+        path.rename(self.root / '2026-12-21-moved.png')
+        self._assert_invalid_lineage('gone', '777', path.name, 'missing', resume='first')
+
+    def test_val_ancestor_by_hash_matches_train_rgb(self):
+        from PIL import Image
+
+        target = self.case.images[0]
+        train = self.case.images[-1]
+        with Image.open(self.root / train['image_path']) as image:
+            rgba = np.array(image.convert('RGBA'))
+        rgba[0, 0, 3] = 0
+        path = self._ancestor(target, rgba)
+        self.assertNotEqual(train['sha256'], sha256(path))
+        self._link(target, parent_sha256=sha256(path))
+        self._assert_invalid_lineage('reverse', 'VAL 2', '777', 'TRAIN 92', 'RGB')
+
+    def test_each_ancestry_edge_must_resolve(self):
+        row = self.case.images[-1]
+        path = self._distinct_ancestor()
+        self._link(row, parent_image_id=778, source_sha256=sha256(path))
+        self._assert_invalid_lineage('missing-id', 'unresolved', '778')
+        self._link(row, parent_image_id=777, source_sha256='1' * 64)
+        self._assert_invalid_lineage('missing-hash', 'unresolved', '1' * 64)
+
+    def test_ancestor_rechecked_at_publication(self):
+        path = self._distinct_ancestor()
+
+        def damage(kind, rgb):
+            if kind == s1.DINO:
+                path.write_bytes(b'changed during inference')
+
+        batch = self.invoke('late-parent', ids=['2'], fault=damage, code=1)
+        self.assertEqual((batch['status'], batch['records']), ('incomplete', 6))
+        self.assertEqual({r['segmenter'] for r in batch['classes']}, set(s1.BATCH_METHODS))
+        self.assertIn(path.name, batch['frames'][0]['reason']['integrity'])
+        self.assertFalse(batch['visual_comparison']['exact_frame_classes'])
+
+    def test_support_cost_survives_partial_encoding(self):
+        encode_one = s1.visual.SupportBank._encode_one
+
+        def fail_partway(bank, pool, options, vocabulary, example, category):
+            if example['image_id'] == 91:
+                raise RuntimeError('partial support failure')
+            return encode_one(bank, pool, options, vocabulary, example, category)
+
+        with patch.object(s1.visual.SupportBank, '_encode_one', fail_partway):
+            batch = self.invoke('partial-support', ids=['2'], code=1)
+        summary = batch['visual_comparison']
+        forwards = [r for r in summary['support_forwards'] if r['mode'] == self.five]
+        self.assertEqual([r['image_id'] for r in forwards], [89, 90])
+        cost = summary['cost'][self.five]['support']
+        self.assertEqual((cost['encoded'], cost['reused']), (2, 1))
+        self.assertEqual(cost['elapsed_seconds'], sum(r['elapsed_seconds'] for r in forwards))
+        self.assertEqual(batch['records'], 7)
+
     def test_unselected_ancestor_and_cyclic_lineage(self):
         source = self.case.images[-1]
         intermediate = dict(source, image_id=777, parent_image_id=2)

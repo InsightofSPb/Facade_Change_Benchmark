@@ -41,7 +41,51 @@ def _tokens(row, *fields):
     return values
 
 
-def _identity(data, key, split, owners, trail=()):
+def _verified_rgb(row, fp):
+    """Check the encoded file, then identify its native RGB independently of alpha."""
+    path = Path(row['image_path'])
+    label = f"{row['split'].upper()} {row['image_id']!r}"
+    try:
+        fp.add(path, row['sha256'])
+        rgb, _ = load_rgb(path)
+    except FileNotFoundError as error:
+        raise ValueError(f'Missing image file for {label} at {path}') from error
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Cannot verify {label} at {path} ({error})') from error
+    if rgb.shape[:2] != (row['height'], row['width']):
+        raise ValueError(f'Image dimensions differ for {label} at {path}')
+    return hash_array(rgb)
+
+
+def _parents(data, row):
+    """Match every declared edge before opening any linked files."""
+    ids = _tokens(row, 'source_image_id', 'parent_image_id', 'original_image_id',
+                  'source_image_ids', 'source_frame_id', 'original_frame_id')
+    hashes = _tokens(row, 'source_sha256', 'source_image_sha256', 'parent_sha256',
+                     'original_sha256', 'parent_image_sha256')
+    if not (ids or hashes):
+        if row.get('is_derivative'):
+            raise ValueError(f"Missing derivative lineage for image {row['image_id']!r}")
+        return []
+    missing_ids, missing_hashes = ids.copy(), hashes.copy()
+    parents = []
+    for key, item in data.images.items():
+        if item['split'] not in ('train', 'val'):
+            continue
+        key_id = str(key).strip().casefold()
+        checksum = item['sha256'].casefold()
+        if key_id not in ids and (checksum not in hashes or key == row['image_id']):
+            continue
+        missing_ids.discard(key_id)
+        missing_hashes.discard(checksum)
+        parents.append(key)
+    if missing_ids or missing_hashes:
+        raise ValueError(f"Unresolved lineage for image {row['image_id']!r} in TRAIN/VAL "
+                         f"(IDs {sorted(missing_ids)}, file SHA-256 {sorted(missing_hashes)})")
+    return parents
+
+
+def _identity(data, key, split, owners, fp, trail=()):
     _token(key)
     if key in trail:
         raise ValueError(f'Cyclic derivative lineage: {trail + (key,)}')
@@ -60,42 +104,33 @@ def _identity(data, key, split, owners, trail=()):
     groups = _tokens(row, 'building_id', 'physical_building_id', 'group_id',
                      'source_building_id', 'parent_building_id', 'building_group_id')
     views = _tokens(row, 'view_id', 'source_view_id', 'parent_view_id')
-    source_ids = _tokens(row, 'source_image_id', 'parent_image_id', 'original_image_id',
-                         'source_image_ids', 'source_frame_id', 'original_frame_id')
-    source_hashes = _tokens(row, 'source_sha256', 'source_image_sha256', 'parent_sha256',
-                            'original_sha256', 'parent_image_sha256')
-    pixels = _tokens(row, 'source_rgb_sha256', 'parent_rgb_sha256')
     ids = _tokens(row, 'image_id', 'frame_id')
     hashes = _tokens(row, 'sha256')
-    source_hashes -= hashes
-    source_ids.discard(_token(key))
-    if row.get('is_derivative') and not (source_ids or source_hashes or pixels):
-        raise ValueError('Missing derivative lineage')
-    # Resolve intermediate frames even when they were not selected for support or scoring.
-    # Only TRAIN/VAL metadata is inspected. An ancestor never becomes a model input.
-    if source_ids or source_hashes:
-        parent_groups = set()
-        for parent, item in data.images.items():
-            if (str(parent).strip().casefold() not in source_ids
-                    and item['sha256'].casefold() not in source_hashes):
-                continue
-            if item['split'] != split:
-                other = item['split'].upper()
-                raise ValueError(f'{split.upper()} {key} overlaps {other} {parent}')
-            ancestor = _identity(data, parent, split, owners, trail + (key,))
-            groups.update(ancestor['groups'])
-            views.update(ancestor['views'])
-            ids.update(ancestor['ids'])
-            hashes.update(ancestor['hashes'])
-            pixels.update(ancestor['pixels'])
-            parent_groups.add(ancestor['building_group'])
-        if len(parent_groups) > 1 or (parent_groups and group != building
-                                     and group not in parent_groups):
-            raise ValueError('Conflicting derivative building groups')
-        if parent_groups:
-            group, = parent_groups
-    ids.update(source_ids)
-    hashes.update(source_hashes)
+    pixels, parent_groups = set(), set()
+    for parent in _parents(data, row):
+        item = data.images[parent]
+        if item['split'] != split:
+            other = item['split'].upper()
+            raise ValueError(f'{split.upper()} {key} overlaps {other} {parent}')
+        ancestor = _identity(data, parent, split, owners, fp, trail + (key,))
+        groups.update(ancestor['groups'])
+        views.update(ancestor['views'])
+        ids.update(ancestor['ids'])
+        hashes.update(ancestor['hashes'])
+        pixels.update(ancestor['pixels'])
+        parent_groups.add(ancestor['building_group'])
+    missing = _tokens(row, 'source_rgb_sha256', 'parent_rgb_sha256') - pixels
+    if missing:
+        raise ValueError(f'Unresolved source RGB for image {key!r} ({sorted(missing)})')
+    # Selected TRAIN examples get their own digest from _inputs. Targets and intermediate
+    # files need only RGB, never the corresponding annotations or training transforms.
+    if trail or split == 'val':
+        pixels.add(_verified_rgb(row, fp))
+    if len(parent_groups) > 1 or (parent_groups and group != building
+                                 and group not in parent_groups):
+        raise ValueError('Conflicting derivative building groups')
+    if parent_groups:
+        group, = parent_groups
     if any(owners.get(g, split) != split for g in groups):
         raise ValueError('Conflicting physical group membership')
     return dict(building_id=building, building_group=group, groups=sorted(groups),
@@ -122,7 +157,7 @@ def _owners(data):
     return {_token(k): v for k, v in split['building_assignments'].items()}
 
 
-def _resolve(data, head, candidates, owners):
+def _resolve(data, head, candidates, owners, fp):
     if set(candidates) != {c['category_id'] for c in head}:
         raise ValueError('Expected TRAIN candidates for every domain channel')
     classes = []
@@ -133,7 +168,7 @@ def _resolve(data, head, candidates, owners):
         if len(ids) > 5 or len(set(ids)) != len(ids):
             raise ValueError('Use at most five distinct examples per class')
         for key in ids:
-            identity = _identity(data, key, 'train', owners)
+            identity = _identity(data, key, 'train', owners, fp)
             group = identity['building_group']
             _, _, hashes = _inputs(data, key, category)
             identity['pixels'].append(hashes['rgb_sha256'])
@@ -158,7 +193,7 @@ def _manifest(resolved):
 
 def freeze(data, head, candidates):
     """Create the small manifest from curated TRAIN IDs, without inspecting any target."""
-    return _manifest(_resolve(data, head, candidates, _owners(data)))
+    return _manifest(_resolve(data, head, candidates, _owners(data), Fingerprints()))
 
 
 def _condition(classes, name, count):
@@ -193,13 +228,10 @@ class SupportBank:
         self.targets = {}
         for row in targets:
             key = row['image_id']
-            target = _identity(data, key, 'val', owners)
-            fp.add(row['image_path'], row['sha256'])
-            target['pixels'].append(hash_array(load_rgb(Path(row['image_path']))[0]))
-            self.targets[key] = target
+            self.targets[key] = _identity(data, key, 'val', owners, fp)
         candidates = {c['category_id']: [e['image_id'] for e in c['examples']]
                       for c in frozen['classes']}
-        expected = _resolve(data, head, candidates, owners)
+        expected = _resolve(data, head, candidates, owners, fp)
         if digest(frozen) != digest(_manifest(expected)):
             raise ValueError('Frozen TRAIN examples, class order or dataset hashes differ')
         # Check even unused tails of a short list against every target.
@@ -210,8 +242,14 @@ class SupportBank:
                 fp.add(row['image_path'], row['sha256'])
                 identity = example['identity']
                 for target_id, target in self.targets.items():
-                    if _overlap(identity, target, ('groups', 'views', 'ids', 'hashes', 'pixels')):
-                        raise ValueError(f'TRAIN {key!r} overlaps VAL {target_id!r}')
+                    for field in ('groups', 'views', 'ids', 'hashes', 'pixels'):
+                        common = set(identity[field]).intersection(target[field])
+                        if common:
+                            label = 'decoded RGB SHA-256' if field == 'pixels' else field
+                            raise ValueError(
+                                f'TRAIN {key!r} overlaps VAL {target_id!r} on {label} '
+                                f"{min(common)} (TRAIN IDs {identity['ids']}, "
+                                f"VAL IDs {target['ids']})")
         fp.verify()
         self.conditions = {name: _condition(expected['classes'], name, count)
                            for name, count in MODES.items()}
@@ -234,29 +272,35 @@ class SupportBank:
         return arrays['vector'], meta
 
     def encode(self, pool, options, vocabulary, condition):
-        vectors, means, elapsed, peaks = [], [], [], []
+        mode = condition['mode']
+        start = len(self.encodings)
+        vectors, means = [], []
         for row in condition['classes']:
             if not row['used']:
                 continue
             members = []
             for example in row['examples']:
                 key = row['category_id'], example['image_id']
-                if key not in self.vectors:
+                # Record each completed operation immediately. A later support or target
+                # failure must not erase earlier work or charge another mode for it.
+                if key in self.vectors:
+                    vector, record = self.vectors[key]
+                    hits = record['reused_by']
+                    hits[mode] = hits.get(mode, 0) + 1
+                else:
                     vector, meta = self._encode_one(pool, options, vocabulary, example, key[0])
-                    self.vectors[key] = vector
-                    elapsed.append(meta['elapsed_seconds'])
-                    peak = meta['method_metadata'].get('peak_memory_bytes')
-                    self.encodings.append(dict(
-                        mode=condition['mode'], category_id=key[0], image_id=key[1],
+                    record = dict(
+                        mode=mode, category_id=key[0], image_id=key[1], reused_by={},
                         vector_sha256=hash_array(vector), elapsed_seconds=meta['elapsed_seconds'],
-                        request_seconds=meta['request_elapsed_seconds'], peak_memory_bytes=peak))
-                    if peak is not None:
-                        peaks.append(peak)
-                members.append(self.vectors[key])
+                        request_seconds=meta['request_elapsed_seconds'],
+                        peak_memory_bytes=meta['method_metadata'].get('peak_memory_bytes'))
+                    self.encodings.append(record)
+                    self.vectors[key] = vector, record
+                members.append(vector)
             means.append(yoloe.reduce_visual(members))
             vectors.extend(members)
-        cost = dict(encoded=len(elapsed), reused=len(vectors) - len(elapsed),
-                    elapsed_seconds=sum(elapsed), peak_memory_bytes=max(peaks, default=None))
+        new = self.encodings[start:]
+        cost = dict(_stage(new), encoded=len(new), reused=len(vectors) - len(new))
         arrays = dict(support_vectors=np.stack(vectors), class_embeddings=np.stack(means)[None])
         return arrays, cost
 
@@ -386,25 +430,26 @@ def instance_metrics(data, key, frame, rows, prompts, accepted):
                    boundary_reason=None if matches else 'no matched class box')
 
 
-def _cost(frames, name):
+def _stage(entries, prefix=''):
+    times = [a[prefix + 'elapsed_seconds'] for a in entries
+             if a.get(prefix + 'elapsed_seconds') is not None]
+    peaks = [a[prefix + 'peak_memory_bytes'] for a in entries
+             if a.get(prefix + 'peak_memory_bytes') is not None]
+    return dict(measured=len(times), elapsed_seconds=sum(times) if times else None,
+                peak_memory_bytes=max(peaks, default=None))
+
+
+def _cost(frames, name, forwards):
     attempts = [f['methods'][name] for f in frames]
     fresh = [a for a in attempts if not a.get('reused') and not a.get('native_reused')]
-    encoding = [a['support_encoding'] for a in fresh if a.get('support_encoding')]
-
-    def stage(entries, prefix=''):
-        times = [a[prefix + 'elapsed_seconds'] for a in entries
-                 if a.get(prefix + 'elapsed_seconds') is not None]
-        peaks = [a[prefix + 'peak_memory_bytes'] for a in entries
-                 if a.get(prefix + 'peak_memory_bytes') is not None]
-        return dict(measured=len(times), elapsed_seconds=sum(times) if times else None,
-                    peak_memory_bytes=max(peaks, default=None))
-
+    # The batch-local bank also sees partial attempts and reuses across modes.
+    encoded = [r for r in forwards if r['mode'] == name]
+    reused = sum(r['reused_by'].get(name, 0) for r in forwards)
     return dict(reused_frames=len(attempts) - len(fresh),
-                support=dict(stage(encoding), encoded=sum(a['encoded'] for a in encoding),
-                             reused=sum(a['reused'] for a in encoding)),
-                detector=stage(fresh, 'detector_'),
-                sam3=dict(stage(fresh), prompts=sum(a.get('selected_proposals', 0)
-                                                   for a in fresh)))
+                support=dict(_stage(encoded), encoded=len(encoded), reused=reused),
+                detector=_stage(fresh, 'detector_'),
+                sam3=dict(_stage(fresh), prompts=sum(a.get('selected_proposals', 0)
+                                                    for a in fresh)))
 
 
 def comparison(run, frames, rows, methods):
@@ -454,4 +499,5 @@ def comparison(run, frames, rows, methods):
                 support_forwards=run['support_forwards'],
                 matching='classwise native box IoU >= 0.50, greedy -IoU, annotation, prompt',
                 boundary='matched prompt union, known inner boundaries, Chebyshev <= 1 native px',
-                cost={name: _cost(frames, name) for name in methods}), exact
+                cost={name: _cost(frames, name, run['support_forwards'])
+                      for name in methods}), exact
