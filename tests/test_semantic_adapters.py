@@ -2339,10 +2339,39 @@ class BatchComparisonTests(unittest.TestCase):
                 raise KeyboardInterrupt
             return verify(folder, run, image, *args)
 
-        with patch.object(s1, '_frame_result', stop_readback):
-            checked = self.invoke('readback-stop', resume='continued', code=130)
-        self.assertEqual((checked['status'], checked['records']), ('interrupted', 6))
-        self.assertEqual([f['image_id'] for f in checked['frames']], [7])
+        for label, parent in [('readback-stop', None), ('linked-stop', 'continued')]:
+            self.fixture.calls.clear()
+            with patch.object(s1, '_frame_result', stop_readback):
+                checked = self.invoke(label, resume=parent, code=130)
+            self.assertEqual(len(self.fixture.calls), 0 if parent else 8)
+            self.assertEqual((checked['status'], checked['records']), ('interrupted', 6))
+            self.assertFalse(checked['comparison_complete'])
+            counts = checked['counts']
+            self.assertEqual((counts['requested'], counts['attempted'], counts['completed'],
+                              counts['interrupted']), (2, 2, 1, 1))
+            first, second = checked['frames']
+            self.assertEqual((first['image_id'], first['status']), (7, 'completed'))
+            self.assertEqual((second['image_id'], second['status']), (2, 'interrupted'))
+            self.assertEqual((second['records'], second['reused']), (0, False))
+            self.assertIn('verification', second['reason'])
+            self.assertEqual(checked['classes'], [r for r in resumed['classes']
+                                                  if r['image_id'] == 7])
+            for method in checked['methods']:
+                self.assertEqual((method['completed'], method['interrupted'],
+                                  method['not_attempted']), (1, 1, 0))
+            events = (self.root / label / 'events.jsonl').read_text().splitlines()
+            links = [e for e in map(json.loads, events) if e['event_type'] == 'frame_linked']
+            self.assertEqual(len(links), 2)
+            for frame, link in zip(checked['frames'], links):
+                for field in ('image_id', 'run_path', 'run_sha256'):
+                    self.assertEqual(frame[field], link[field])
+                self.assertEqual(sha256(frame['run_path']), frame['run_sha256'])
+
+        self.fixture.calls.clear()
+        retry = self.invoke('verified-retry', resume='readback-stop')
+        self.assertEqual([f['reused'] for f in retry['frames']], [True, False])
+        self.assertEqual((retry['records'], retry['classes']), (12, resumed['classes']))
+        self.assertEqual({h for _, _, h in self.fixture.calls}, {hash_array(self.fixture.rgb)})
 
         source = Path(resumed['frames'][0]['run_path']).parent
         archive = Path(self.units(source)[s1.GLA]['cache_artifact'])
@@ -2354,6 +2383,16 @@ class BatchComparisonTests(unittest.TestCase):
         self.assertEqual([f['reused'] for f in recovered['frames']], [False, True])
         self.assertEqual(recovered['records'], 12)
         self.assertFalse(recovered['comparison_complete'])
+
+    def test_interruption_before_second_frame_leaves_it_unattempted(self):
+        def stop(kind, rgb):
+            if kind == s1.DINO:
+                raise KeyboardInterrupt
+
+        result = self.invoke('early-stop', fault=stop, code=130)
+        self.assertEqual([f['image_id'] for f in result['frames']], [7])
+        self.assertEqual((result['counts']['attempted'], result['counts']['interrupted']), (1, 1))
+        self.assertTrue(all(m['not_attempted'] == 1 for m in result['methods']))
 
     def test_one_worker_failure_and_matched_deltas(self):
         def fail(kind, rgb):
@@ -2632,6 +2671,149 @@ class BatchComparisonTests(unittest.TestCase):
         self.assertEqual(Path(result['frames'][0]['run_path']).parent, folder)
         self.assertEqual(sha256(folder / 'run.json'), before)
         self.assertFalse(Path(self.units(folder)[s1.GLA]['cache_artifact']).exists())
+
+    def assert_refinement_counts(self, result, name):
+        row, = [r for r in result['classes'] if r['segmenter'] == name
+                and r['image_id'] == 2 and r['class_id'] == 42]
+        self.assertEqual((row['tp'], row['fp'], row['fn']), (1, 1, 1))
+        self.assertEqual((row['gt_positive_pixels_reached'], row['fn_inside_boxes'],
+                          row['fn_outside_boxes']), (1, 0, 1))
+
+    def test_shared_input_archive_bound_before_sam_and_clean_resume(self):
+        folder = self.root / 'input/frames/000002'
+        cache = folder / 'cache'
+
+        def truncate(kind, rgb):
+            if kind == 'sam3' and rgb[1, 4, 0] == 255:
+                marker, = [p for p in (cache / 'records').glob('*.json')
+                           if read_json(p)['spec']['stage'] == 's1_frame']
+                (cache / read_json(marker)['artifact_path']).write_bytes(b'truncated')
+
+        bad = self.invoke('input', code=1, fault=truncate)
+        good, damaged = bad['frames']
+        archive = cache / 'objects' / (damaged['input_cache_key'] + '.npz')
+        self.assertEqual((bad['status'], bad['comparison_complete']), ('incomplete', False))
+        self.assertEqual((bad['records'], good['image_id'], good['records']), (6, 7, 6))
+        self.assertEqual((damaged['image_id'], damaged['records'], damaged['exit_code']),
+                         (2, 0, 1))
+        self.assertEqual({r['image_id'] for r in bad['classes']}, {7})
+        for method in damaged['methods'].values():
+            self.assertEqual(method['status'], 'failed')
+            self.assertIn('shared input', method['reason'])
+            self.assertIn(str(archive), method['reason'])
+        self.assertEqual({p['building_id'] for p in bad['paired_by_building']}, {'b'})
+
+        repaired = self.invoke('input-retry', resume='input')
+        self.assertEqual(archive.read_bytes(), b'truncated')
+        self.assertEqual([f['reused'] for f in repaired['frames']], [True, False])
+        self.assertEqual(repaired['records'], 12)
+        self.assert_refinement_counts(repaired, s1.REFINED)
+        self.fixture.calls.clear()
+        clean = self.invoke('clean', resume='input-retry')
+        self.assertEqual(clean['counts']['reused'], 2)
+        self.assertEqual(clean['classes'], repaired['classes'])
+        self.assertFalse(self.fixture.calls)
+
+    def check_refinement_damage(self, name, change):
+        folder = self.root / 'first/frames/000001'
+        refine = routes.SemanticPool.refine_boxes
+        changed = []
+
+        def after_refinement(pool, options, vocabulary, rgb, batch):
+            result = refine(pool, options, vocabulary, rgb, batch)
+            if 'yoloe_sha256' in batch:
+                changed.append(change(folder))
+            return result
+
+        with patch.object(routes.SemanticPool, 'refine_boxes', after_refinement):
+            bad = self.invoke('first', ['2'], code=1)
+        path, = changed
+        observed = sha256(path)
+        inventory = read_json(folder / 'run.json')['artifact_sha256']
+        self.assertEqual(inventory[str(path.relative_to(folder))], observed)
+        reason = self.assert_rejected_method(bad, 2, name)
+        self.assertIn(str(path), reason)
+        self.assertFalse(any(r['segmenter'] == name for r in bad['per_building']))
+        self.assertFalse(any(name in (p['left'], p['right']) for p in bad['paired_by_building']))
+        self.fixture.calls.clear()
+        retry = self.invoke('retry', ['2'], resume='first')
+        self.assertTrue(self.fixture.calls)
+        self.assertEqual((retry['records'], retry['counts']['reused']), (6, 0))
+        self.assertEqual(sha256(path), observed)
+        self.assert_refinement_counts(retry, name)
+        return Path(retry['frames'][0]['run_path']).parent
+
+    def test_detector_archive_changed_after_geometry_request(self):
+        def truncate(folder):
+            marker, archive = self.fixture._detector_paths(folder)
+            self.assertEqual(sha256(archive), read_json(marker)['artifact_sha256'])
+            archive.write_bytes(b'truncated')
+            return archive
+
+        folder = self.check_refinement_damage(s1.YOLOE_REFINED, truncate)
+        marker, archive = self.fixture._detector_paths(folder)
+        self.assertEqual(sha256(archive), read_json(marker)['artifact_sha256'])
+
+    def test_changed_lposs_box_invalidates_only_its_refinement(self):
+        def move_box(folder):
+            path = folder / 'proposals.json'
+            box = read_json(path)['boxes'][0]
+            self.assertEqual((box['class_id'], box['xyxy']), (42, [2, 1, 5, 3]))
+            data = path.read_bytes()
+            offset = data.index(b'2', data.index(b'"xyxy":'))
+            path.write_bytes(data[:offset] + b'1' + data[offset + 1:])
+            self.assertEqual(read_json(path)['boxes'][0]['xyxy'], [1, 1, 5, 3])
+            return path
+
+        folder = self.check_refinement_damage(s1.REFINED, move_box)
+        self.assertEqual(read_json(folder / 'proposals.json')['boxes'][0]['xyxy'], [2, 1, 5, 3])
+
+    def test_yoloe_evidence_changed_or_missing_before_inventory(self):
+        finish = s1.finish_record
+
+        def close(folder, record, status):
+            marker, archive = self.fixture._detector_paths(folder)
+            path = {'marker': marker, 'archive': archive, 'boxes': folder / 'yoloe_proposals.json',
+                    'raw': folder / 'yoloe_detections.json'}[case]
+            if case == 'raw':
+                payload = read_json(path)
+                self.assertTrue(payload['raw_detections'])
+                atomic_json(path, dict(payload, raw_detections=[]))
+            else:
+                path.unlink()
+            finish(folder, record, status)
+
+        for case in ('marker', 'archive', 'boxes', 'raw'):
+            with self.subTest(case=case), patch.object(s1, 'finish_record', close):
+                bad = self.invoke(case, ['2'], code=1)
+                reason = self.assert_rejected_method(bad, 2, s1.YOLOE_REFINED)
+                self.assertIn('SHA-256 mismatch' if case == 'raw' else 'Missing', reason)
+
+    def test_verified_empty_boxes_and_missing_link_on_resume(self):
+        self.fixture.config['segmenters']['lposs_stock']['confidence'] = .99
+        (self.root / 'detector/fixture.pt').write_text('empty')
+        original = self.invoke('no-boxes', ['2'])
+        folder = Path(original['frames'][0]['run_path']).parent
+        for name in ('proposals.json', 'yoloe_proposals.json'):
+            self.assertEqual(read_json(folder / name)['boxes'], [])
+        for name in (s1.REFINED, s1.YOLOE_REFINED):
+            row, = [r for r in original['classes']
+                    if r['segmenter'] == name and r['class_id'] == 42]
+            self.assertEqual((row['gt_positive_pixels_reached'], row['fn']), (0, 2))
+        self.fixture.calls.clear()
+        linked = self.invoke('linked', ['2'], resume='no-boxes')
+        self.assertEqual((linked['records'], linked['counts']['reused']), (6, 1))
+        self.assertFalse(self.fixture.calls)
+
+        path = folder / 'proposals.json'
+        path.unlink()
+        repaired = self.invoke('discovery', ['2'], resume='linked', code=1)
+        self.assertFalse(path.exists())
+        self.assertTrue(self.fixture.calls)
+        self.assertEqual((repaired['status'], repaired['records']), ('incomplete', 6))
+        self.assertFalse(repaired['comparison_complete'])
+        self.assertIn(str(path), repaired['frames'][0]['reason']['integrity'])
+        self.assertIn(s1.REFINED, repaired['frames'][0]['reason']['integrity'])
 
     def test_fresh_dino_audit_must_match_training_origin(self):
         self.fixture.bind_training_image()

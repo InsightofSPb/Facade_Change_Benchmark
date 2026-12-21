@@ -665,6 +665,25 @@ def _frame_arrays(data, image_id, filename, run):
                 valid=support & (packed != 0))
 
 
+def _bind_cache_evidence(run, record, owner=None):
+    """Pin both halves of the original cache commit before another worker runs."""
+    if 'batch_id' not in run:
+        return
+    key = record['cache_key']
+    if record['artifact_path'] != f'objects/{key}.npz':
+        raise ValueError(f'Unexpected cache artifact path for {key}')
+    bindings = run['evidence_bindings']
+    # The complete marker covers its key, path, spec and array descriptions.
+    bindings[f'cache/records/{key}.json'] = dict(owner=owner, digest=digest(record))
+    bindings[f'cache/objects/{key}.npz'] = dict(owner=owner, digest=record['artifact_sha256'])
+
+
+def _publish_evidence(run, path, payload, owner):
+    if 'batch_id' in run:
+        run['evidence_bindings'][path.name] = dict(owner=owner, digest=digest(payload))
+    atomic_json(path, payload)
+
+
 def _selected_frame(selection, cache, run, data=None):
     split = selection['split']
     if data is None:
@@ -682,6 +701,7 @@ def _selected_frame(selection, cache, run, data=None):
                 split=split, image_id=image_id, dataset=data.metadata['sha256'])
     source = cache.put(spec, frame, dict(image=image, categories=categories,
                                          category_to_channel=mapping))
+    _bind_cache_evidence(run, source)
     run.update(cache_root=str(cache.root), input_cache_key=source['cache_key'],
                image=image, rgb_sha256=hashes['rgb'], ontology_sha256=ontology,
                categories=categories, category_to_channel=mapping,
@@ -1187,9 +1207,10 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
         event('method_started', segmenter='yoloe')
         try:
             detection = _detect_yoloe(pool, cache, yoloe, frame['rgb'], run['source_sha256'])
-            _, _, record, _ = detection
+            _, _, record, detector_parent = detection
             run['inference_performed'] = True
-            atomic_json(out / 'yoloe_detections.json', record)
+            _bind_cache_evidence(run, detector_parent, YOLOE_REFINED)
+            _publish_evidence(run, out / 'yoloe_detections.json', record, YOLOE_REFINED)
             event('method_completed', segmenter='yoloe', cache_key=record['yoloe_cache_key'])
         except Exception as error:
             detector_error = f'{type(error).__name__}: {error}'
@@ -1240,7 +1261,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
                                               batch=batch, keep_worker=reuse)
             if evidence is not None:
                 prompts = _prompt_results(evidence, arrays, meta)
-                atomic_json(prompt_path, prompts)
+                _publish_evidence(run, prompt_path, prompts, name)
                 classes = prompts['classes']
                 result.update(accepted_masks=sum(c['accepted_masks'] for c in classes),
                               rejected_prompts=sum(c['rejected_prompts'] for c in classes))
@@ -1250,8 +1271,8 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
                           reason=f'{type(error).__name__}: {error}',
                           wall_seconds=time.monotonic() - started)
             if evidence is not None:
-                atomic_json(prompt_path, dict(evidence, status=result['status'],
-                                              reason=result['reason']))
+                failed = dict(evidence, status=result['status'], reason=result['reason'])
+                _publish_evidence(run, prompt_path, failed, name)
             event('method_' + result['status'], segmenter=name, reason=result['reason'])
             continue
         if hash_array(frame['rgb']) != run['rgb_sha256']:
@@ -1505,7 +1526,7 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
                schema=batch['schema'], task='S1-005', mode='compare', seed=None,
                source_sha256=batch['source_sha256'], input_config=batch['input_config'],
                config_revision=digest(config), inference_performed=False, diagnostic_only=False,
-               reason=None, records=0, unit_bindings={})
+               reason=None, records=0, unit_bindings={}, evidence_bindings={})
     if mask:
         run['validity_mask'] = mask
 
@@ -1530,21 +1551,33 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
 
 def _artifact_errors(folder, run):
     """Attribute damaged files using the original bindings, never the damaged JSON."""
-    owners = {'proposals': REFINED, 'yoloe_proposals': YOLOE_REFINED,
-              'yoloe_detections': YOLOE_REFINED}
+    owners = {}
     for key, binding in run['unit_bindings'].items():
         owners[key] = owners[binding['cache_key']] = binding['segmenter']
         if binding['detector_key']:
             owners[binding['detector_key']] = YOLOE_REFINED
-    for relative, expected in run['artifact_sha256'].items():
+    inventory = run['artifact_sha256']
+    bindings = run['evidence_bindings']
+    # A deleted dependency may never have made it into the closing inventory.
+    for relative in dict.fromkeys((*bindings, *inventory)):
         path = folder / relative
+        binding = bindings.get(relative)
+        owner = binding['owner'] if binding else owners.get(path.stem)
         try:
-            if sha256(path) == expected:
-                continue
-            reason = f'Artifact SHA-256 mismatch: {path}'
-        except OSError as error:
-            reason = f'Cannot read artifact {path}: {error}'
-        yield owners.get(path.stem), reason
+            if relative not in inventory:
+                raise ValueError('Missing from frame inventory')
+            if binding and (path.is_symlink() or not path.is_file()):
+                raise ValueError('Missing or non-regular evidence file')
+            actual = sha256(path)
+            if actual != inventory[relative]:
+                raise ValueError('Artifact SHA-256 mismatch')
+            if binding:
+                published = digest(read_json(path)) if path.suffix == '.json' else actual
+                if published != binding['digest']:
+                    raise ValueError('Published evidence SHA-256 mismatch')
+        except (OSError, ValueError) as error:
+            label = owner or ('shared input' if binding else 'shared frame')
+            yield owner, f'{label}: {error}: {path}'
 
 
 def _published_unit(folder, run, key):
@@ -1570,15 +1603,20 @@ def _published_unit(folder, run, key):
     return unit
 
 
+def _frame_link(folder, image, committed):
+    return dict(image_id=image['image_id'], building_id=_building(image),
+                run_path=str(folder / 'run.json'), run_sha256=committed)
+
+
 def _frame_result(folder, run, image, reused, committed):
     """Only published units supply class counts, even after a partial attempt."""
     code = run['exit_code']
     status = {0: 'completed', 1: 'failed', 2: 'unavailable', 130: 'interrupted'}[code]
-    building = _building(image)
+    entry = _frame_link(folder, image, committed)
     results, rows, errors = {}, [], {}
     # A later worker may have changed an earlier frame, including an external link.
     issues = dict(_artifact_errors(folder, run))
-    path = folder / 'run.json'
+    path = Path(entry['run_path'])
     try:
         if sha256(path) != committed:
             issues[None] = f'Frame record SHA-256 mismatch: {path}'
@@ -1608,7 +1646,7 @@ def _frame_result(folder, run, image, reused, committed):
         method.update(unit=relative, cache_key=unit['cache_key'], diagnostic_only=diagnostic,
                       artifact_sha256=unit['artifact_sha256'], reused=reused)
         for row in unit['metrics']:
-            rows.append(dict(row, image_id=image['image_id'], building_id=building,
+            rows.append(dict(row, image_id=image['image_id'], building_id=entry['building_id'],
                              segmenter=name, unit_id=key, diagnostic_only=diagnostic,
                              undefined_reason=_reason(row),
                              undefined_metrics=_undefined_metrics(row)))
@@ -1622,10 +1660,8 @@ def _frame_result(folder, run, image, reused, committed):
         reason = dict(integrity=errors, comparison=reason)
     peaks = [r['peak_memory_bytes'] for r in results.values()
              if r.get('peak_memory_bytes') is not None]
-    entry = dict(image_id=image['image_id'], building_id=building, status=status,
-                 reason=reason, exit_code=code, reused=reused and not errors,
+    entry.update(status=status, reason=reason, exit_code=code, reused=reused and not errors,
                  records=run['records'] - len(errors),
-                 run_path=str(path), run_sha256=committed,
                  rgb_sha256=run.get('rgb_sha256'), input_cache_key=run.get('input_cache_key'),
                  grid=run.get('grid'), validity_mask=run.get('validity_mask'),
                  elapsed_seconds=run['elapsed_seconds'],
@@ -1634,6 +1670,22 @@ def _frame_result(folder, run, image, reused, committed):
                  diagnostic_only=any(r.get('diagnostic_only') for r in results.values()),
                  methods=results)
     return entry, rows
+
+
+def _unverified_frame(folder, child, image, committed, integrity_error):
+    """Keep an attempted link without accepting any unverified scores or timing."""
+    entry = _frame_link(folder, image, committed)
+    reason = 'KeyboardInterrupt during final verification'
+    if integrity_error or child['reason']:
+        reason = dict(verification=reason, integrity=integrity_error, comparison=child['reason'])
+    methods = {name: dict(status='interrupted', reason=reason, reused=False,
+                          elapsed_seconds=None, peak_memory_bytes=None)
+               for name in BATCH_METHODS}
+    entry.update(status='interrupted', exit_code=130, reason=reason, records=0, reused=False,
+                 methods=methods, diagnostic_only=False, elapsed_seconds=None,
+                 peak_memory_bytes=None, checkpoint_origin_audit=None, grid=None,
+                 input_cache_key=None, rgb_sha256=None, validity_mask=None)
+    return entry
 
 
 def _method_summary(frames, requested, name):
@@ -1805,17 +1857,24 @@ def compare_batch(out, run, event, variants, vocabulary_key):
         interrupted = True
 
     # Read scores only after every attempted worker has released its resources.
-    frames, rows = [], []
+    results = []
     try:
         for folder, child, image, reused, committed, integrity_error in pending:
             entry, metrics = _frame_result(folder, child, image, reused, committed)
             if integrity_error and child['exit_code'] != 130:
                 entry.update(status='failed', exit_code=1,
                              reason=dict(integrity=integrity_error, retry=entry['reason']))
-            frames.append(entry)
-            rows.extend(metrics)
+            results.append((entry, metrics))
             event('frame_' + entry['status'], image_id=image['image_id'], reason=entry['reason'],
                   run_path=entry['run_path'], run_sha256=entry['run_sha256'])
     except KeyboardInterrupt:
         interrupted = True
+        # All pending children were already linked, including any after this one.
+        for folder, child, image, _, committed, integrity_error in pending[len(results):]:
+            entry = _unverified_frame(folder, child, image, committed, integrity_error)
+            results.append((entry, []))
+            event('frame_interrupted', image_id=image['image_id'], reason=entry['reason'],
+                  run_path=entry['run_path'], run_sha256=committed)
+    frames = [entry for entry, _ in results]
+    rows = [row for _, metrics in results for row in metrics]
     return _finish_batch(out, run, frames, rows, interrupted, started)
