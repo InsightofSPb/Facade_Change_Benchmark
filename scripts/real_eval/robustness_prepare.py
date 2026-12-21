@@ -514,10 +514,17 @@ def synthetic_pairs(seed):
 def control_arrays(pair, spec):
     """Change one late observation on the fixed early grid. Only G enters scoring."""
     source = pair["source"]
-    a, b = pair["reference_opaque"], pair["source_opaque"]
-    h, w = a.shape
-    arrays = {key: pair[key] for key in ("reference", "target", "known", "small_change",
-                                        "reference_bits", "source_bits")}
+    joint = pair.get("support")
+    if joint is None:
+        late_support = pair["source_opaque"]
+        support = pair["reference_opaque"] & late_support
+        arrays = {key: pair[key] for key in ("reference", "target", "known", "small_change",
+                                            "reference_bits", "source_bits")}
+    else:
+        support = joint
+        arrays = {key: pair[key] for key in ("reference", "reference_bits", "source_bits")}
+        arrays.update(target=pair["labels"], known=pair["labels"] != 255)
+    h, w = support.shape
     if spec["kind"] == "shift_x":
         dx = spec["dx"]
         if type(dx) is not int or not 0 <= dx < w:
@@ -526,20 +533,30 @@ def control_arrays(pair, spec):
         sampler = FrameSampler({"source_to_reference": matrix})
         crop = (0, 0, w, h)
         source = sampler.warp(source, crop)
-        b = sampler.support(b, crop)
-        visible = pair["visible"] & a & b
+        if joint is None:
+            late_support = sampler.support(late_support, crop)
+            support = pair["reference_opaque"] & late_support
+        else:
+            support = joint & sampler.support(joint, crop)
+        unoccluded = support
         parameters = dict(spec, residual_source_to_reference=matrix, border="constant_zero")
     else:
-        effect = apply_nuisance(source, a & b, spec)
+        effect = apply_nuisance(source, support, spec)
         source = effect["rgb"]
-        visible = pair["visible"] & effect["true_visibility"]
+        unoccluded = effect["true_visibility"]
         parameters = effect["parameters"]
         arrays.update({key: effect[key] for key in ("nuisance_mask", "actual_change_mask", "alpha")})
-    support = a & b
-    eligible = support & visible & pair["known"]
-    arrays.update(source=source, support=support, true_visibility=visible,
-                  labels=np.where(eligible, pair["target"], 255).astype(np.uint8),
-                  reference_opaque=a, source_opaque=b)
+    arrays.update(source=source, support=support)
+    if joint is None:
+        visible = arrays["true_visibility"] = pair["visible"] & unoccluded
+    else:
+        # Only the introduced obstruction is known on a reviewed local pair.
+        visible = unoccluded
+        arrays["synthetic_occlusion"] = support & ~unoccluded
+    eligible = support & visible & arrays["known"]
+    arrays["labels"] = np.where(eligible, arrays["target"], 255).astype(np.uint8)
+    if joint is None:
+        arrays.update(reference_opaque=pair["reference_opaque"], source_opaque=late_support)
     return arrays, parameters
 
 
@@ -646,8 +663,15 @@ def prepare_controls(out, seed, passport, doc, external):
     return pairs, cases, history
 
 
-def layer_cases(config, fingerprints):
-    """Reconstruct the three existing controls or revalidate one reviewed VAL pair."""
+def _condition_case(meta, pair, spec):
+    arrays, parameters = control_arrays(pair, spec)
+    case = dict(meta, condition=spec["id"], nuisance_parameters=parameters,
+                shape_hw=list(arrays["support"].shape))
+    return case, arrays
+
+
+def layer_cases(config, fingerprints, *, current_run=None):
+    """Reconstruct controlled inputs or revalidate one reviewed VAL pair."""
     root = Path(config["baseline_run"])
     fingerprints.add(root / "run.json")
     run = read_json(root / "run.json")
@@ -664,31 +688,74 @@ def layer_cases(config, fingerprints):
         return read_json(path)
 
     summary = verified("summary.json")
+    full = config.get("all_conditions")
+    if full:
+        original = verified("experiment_contract.json")
+        if (root.name != run["run_id"] or summary["run_id"] != run["run_id"]
+                or summary["mode"] != config["mode"] or summary["status"] != "completed"
+                or previous != verified("request.json") or original["config"] != previous
+                or run["code_sha256"] != current_run["code_sha256"]
+                or original["code_sha256"] != run["code_sha256"]
+                or run["environment"] != current_run["environment"]
+                or previous["methods"] != ["rgb_diff", "ssim"]):
+            raise ValueError("Changed baseline identity, environment, code or request")
     if synthetic:
         if (previous["dataset"] != "CD-001-procedural-v1" or previous["seed"] != 42
                 or previous["fpr_target"] != config["fpr_target"]):
             raise ValueError("Expected CD-001 controls with seed 42 and the same FPR budget")
         specs = {s["id"]: s for s in CONTROL_SPECS}
+        if full and (previous["conditions"] != CONTROL_SPECS
+                     or previous["matrix_shape_hw"] != list(CONTROL_SHAPE)
+                     or verified("thresholds.json") != summary["calibration"]):
+            raise ValueError("Changed controls or frozen baseline thresholds")
         cases = []
         for meta, pair in synthetic_pairs(previous["seed"]):
             if meta["cohort"] not in ("calibration", "matrix"):
                 continue
+            if full:
+                source, = [p for p in original["pairs"] if p["pair_id"] == meta["pair_id"]]
+                path = source["artifact_path"]
+                if (any(source[k] != v for k, v in meta.items())
+                        or source["artifact_sha256"] != run["artifact_sha256"][path]):
+                    raise ValueError("Changed synthetic pair identity")
+                fingerprints.add(safe_path(root, path), source["artifact_sha256"])
+                with np.load(root / path, allow_pickle=False) as saved:
+                    if any(not np.array_equal(saved[k], v) for k, v in pair.items()):
+                        raise ValueError("Synthetic pair differs from its seed")
+                meta.update(building_id=meta["group_id"], seed=previous["seed"],
+                            source_artifact_sha256=source["artifact_sha256"],
+                            support_policy="per_frame_opaque",
+                            **{k: source[k] for k in ("reference_image_id", "source_image_id",
+                                                     "view_id")})
             conditions = ["shift_0"] if meta["cohort"] == "calibration" else config["conditions"]
             for condition in conditions:
-                arrays, _ = control_arrays(pair, specs[condition])
-                cases.append((dict(meta, domain="synthetic", condition=condition), arrays))
+                if full:
+                    cases.append(_condition_case(dict(meta, domain="synthetic"), pair,
+                                                 specs[condition]))
+                else:
+                    arrays, _ = control_arrays(pair, specs[condition])
+                    cases.append((dict(meta, domain="synthetic", condition=condition), arrays))
         rows = summary["per_pair"] + summary["diagnostics"]
     else:
         if (previous["pair_id"] != config["pair_id"] or summary["pair"]["split"] != "val"
                 or summary["pair"]["domain"] != "real"):
             raise ValueError("Expected the same reviewed real VAL pair. TEST is closed")
-        original = verified("experiment_contract.json")
+        if not full:
+            original = verified("experiment_contract.json")
         meta, arrays = reviewed_pair(previous["prepared"], previous["selection"],
                                      config["pair_id"], fingerprints)
         if (meta != summary["pair"] or any(fingerprints.files.get(path) != value
                                            for path, value in original["inputs"].items())):
             raise ValueError("Prepared pair or selection changed since score-pair")
+        if full and (original["pair"] != meta or original["operating_points"]
+                     or summary["input_sha256"] != original["input_sha256"]):
+            raise ValueError("Expected a verified local pair without operating points")
         meta["source_artifact_sha256"] = meta.pop("artifact_sha256")
-        cases = [(dict(meta, cohort="local", condition="original"), arrays)]
+        if full:
+            meta.update(cohort="local", support_policy="joint_intersection_shifted_joint",
+                        natural_visibility="unknown")
+            cases = [_condition_case(meta, arrays, spec) for spec in CONTROL_SPECS]
+        else:
+            cases = [(dict(meta, cohort="local", condition="original"), arrays)]
         rows = summary["per_pair"]
     return cases, rows, run["artifact_sha256"]
