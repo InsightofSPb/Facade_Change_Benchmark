@@ -46,7 +46,7 @@ class ScriptedPool(demo.SyntheticPool):
                                "reached_max_new_tokens": False}}
 
 
-def fixture(root, *, images=1):
+def fixture(root, *, images=1, conditions=("photos_only",), diagnose=plan.diag.diagnose):
     """Produce an original run and detached synthetic approval, never a real review."""
     _, package, config = demo.fixture(root / "fixture")
     data = read_json(package)
@@ -123,11 +123,11 @@ def fixture(root, *, images=1):
     protocol, budgets = runner.protocol_config(config, {"max_local_images": 2, "max_archive_images": images,
                                                         "max_archive_records": 2})
     questions, answers = root / "public/questions.json", root / "public/answers.private.json"
-    options = dict(archive_index=index, conditions=("photos_only",), protocol=protocol, synthetic=True)
+    options = dict(archive_index=index, conditions=conditions, protocol=protocol, synthetic=True)
     metrics.plan(questions, answers, root / "inventory/inventory.json", config, root / "plan", **options)
     runner.run(questions, config, root / "inference", pool_factory=ScriptedPool, **options)
     metrics.score(questions, answers, root / "inference", root / "plan/plan.private.json", root / "score")
-    plan.diag.diagnose(root, root.parent / "audit")
+    diagnose(root, root.parent / "audit")
     pool = archive.ArchiveSearch(index, config, Fingerprints(), synthetic=True)
     bindings = {}
     for case, row in zip(cases, rows):
