@@ -14,6 +14,7 @@ import time
 from collections import Counter, defaultdict
 from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -23,6 +24,7 @@ from .io import sha256, write_json
 
 commons = importlib.import_module(".2026-12-18_geo_commons", __package__)
 geo = commons.geo
+polygon = geo.geo
 utc, instant, decode = commons._utc, commons._instant, commons._json
 KIND = "mapillary_candidate_discovery"
 HOST = "graph.mapillary.com"
@@ -242,13 +244,35 @@ def _check_files(root, record, expected):
         raise ValueError("Missing or extra frozen evidence")
 
 
+def _check_traffic(record, mode, manifest):
+    """The contract retains the original mode, even across several offline replays."""
+    config = record["config"]
+    replay = config.get("replay")
+    capture = mode == "capture" and replay is None
+    example = mode == "example" and replay is None
+    if ("replay" not in config or digest(config) != record["config_sha256"]
+            or config.get("capture") is not capture or config.get("example") is not example
+            or (replay is not None and not geo._text(replay))
+            or ("replay_run_sha256" in record) != (replay is not None)):
+        raise ValueError("Inconsistent HTTP invocation, replay or contract mode")
+    attempts = record["summary"].get("requests")
+    if (not isinstance(manifest, list) or type(attempts) is not int or attempts != len(manifest)
+            or (mode == "plan" and attempts)):
+        raise ValueError("Recorded requests disagree with mode or response manifest")
+    actual = record.get("actual_http_requests")
+    expected = attempts if capture else 0
+    if type(actual) is not int or actual != expected:
+        raise ValueError(f"Invalid actual_http_requests, expected {expected} for this invocation")
+
+
 class Replay:
     """Consume exactly the requested sequence of previously sanitized pages."""
 
-    def __init__(self, root, record):
+    def __init__(self, root, record, mode):
         self.root = root
         self.hashes = record["artifact_sha256"]
         manifest = decode((root / "responses.json").read_bytes())
+        _check_traffic(record, mode, manifest)
         expected = {*OUTPUTS, "request.json", "experiment_contract.json", "events.jsonl",
                     ".run.lock"}
         for entry in manifest:
@@ -351,8 +375,9 @@ def _discover(client, queries, cutoff):
     candidates = []
     for number, hits in sorted(images.items()):
         variants = {digest(fields): fields for fields, _, _ in hits}
-        conflict = len(variants) > 1
+        # Keep each encoding for provenance. Only validated values decide agreement.
         fields = dict(variants[min(variants)])
+        conflict = any(v != fields for v in variants.values())
         if conflict:
             # Disagreeing fields remain available in the source records only.
             for name in FIELDS:
@@ -370,9 +395,9 @@ def _discover(client, queries, cutoff):
             reason = "first_evidence_after_cutoff"
         else:
             reason = "available_by_cutoff"
-        refs = {(e["request_id"], digest(raw)): {
-            "request_id": e["request_id"], "query_id": e["query_id"],
-            "registry_ids": ids, "fields_sha256": digest(raw)} for raw, e, ids in hits}
+        refs = [{"request_id": e["request_id"], "query_id": e["query_id"],
+                 "registry_ids": ids, "fields_sha256": digest(raw)} for raw, e, ids in hits]
+        refs.sort(key=lambda ref: (ref["request_id"], ref["fields_sha256"]))
         candidates.append({
             "provider": "Mapillary", "image_id": number, "sequence_id": fields["sequence"],
             "captured_at": captured, "capture_precision": "millisecond" if captured else None,
@@ -383,13 +408,50 @@ def _discover(client, queries, cutoff):
             "heading": fields["compass_angle"], "camera_type": fields["camera_type"],
             "conflicting_metadata": conflict,
             "source_fields": [variants[k] for k in sorted(variants)],
-            "links": [refs[k] for k in sorted(refs)], "assigned_registry_id": None,
-            "wall_id": None,
+            "links": refs, "assigned_registry_id": None, "wall_id": None,
         })
     return candidates
 
 
-def _proximity(row, image, radius):
+def _courtyards(rows, targets):
+    """Index whole-building enclosures on the registry grid. None marks ambiguity."""
+    shapes = {row["registry_id"]: polygon.polygons(row["geometry"]) for row in rows}
+    holes = [(key, part, ring, hole) for key, polygons in shapes.items()
+             for part, rings in enumerate(polygons) for ring, hole in enumerate(rings[1:], 1)]
+    contexts = defaultdict(list)
+    for key in targets:
+        polygons = shapes[key]
+        for owner, part, ring, hole in holes:
+            if key == owner:
+                continue
+            # A vertex test alone misses an edge crossing a concave courtyard.
+            if any(polygon._boundaries_meet(shell, hole) for shell, *_ in polygons):
+                contexts[key].append(None)
+                continue
+            inside = [polygon._inside(shell[0], hole) for shell, *_ in polygons]
+            if any(inside):
+                contexts[key].append((owner, part, ring, hole) if all(inside) else None)
+    return contexts
+
+
+def _side(key, part, ring, point, contexts):
+    if ring:
+        return {"side": "courtyard", "side_reason": "target_inner_ring",
+                "courtyard": {"registry_id": key, "part": part, "ring": ring}}
+    if not contexts:
+        return {"side": "street", "side_reason": "target_exterior"}
+    if len(contexts) == 1 and contexts[0] is not None:
+        owner, outer_part, inner_ring, hole = contexts[0]
+        # A camera need not lie on the OSM grid. Do not snap it across a boundary.
+        camera = tuple(Fraction(str(v)) * polygon.SCALE for v in point)
+        contact = any(polygon._intersect(a, b, camera, camera) for a, b in polygon._edges(hole))
+        if not contact and polygon._inside(camera, hole):
+            return {"side": "courtyard", "side_reason": "enclosing_courtyard",
+                    "courtyard": {"registry_id": owner, "part": outer_part, "ring": inner_ring}}
+    return {"side": "unknown", "side_reason": "uncertain_enclosure"}
+
+
+def _proximity(row, image, radius, contexts):
     """Local tangent plane. A ray/edge intersection is a review hint only."""
     point = image["camera_position"]
     kind = image["camera_type"]
@@ -404,7 +466,7 @@ def _proximity(row, image, radius):
     lon_scale = scale * math.cos(math.radians(lat))
     nearest, hits = math.inf, []
     for part, rings in enumerate(_parts(row)):
-        inside = [geo.geo._inside(point, ring) for ring in rings]
+        inside = [polygon._inside(point, ring) for ring in rings]
         for r, ring in enumerate(rings):
             facing = inside[r] if r else not inside[0]
             for i, (a, b) in enumerate(zip(ring, ring[1:])):
@@ -439,8 +501,8 @@ def _proximity(row, image, radius):
                   else "no_forward_intersection")
         return {**unknown, "reason": reason, "distance_m": round(nearest, 3)}
     distance, part, ring, edge = min(hits)
-    return {"side": "courtyard" if ring else "street", "segment": [part, ring, edge],
-            "distance_m": round(distance, 3),
+    context = _side(row["registry_id"], part, ring, point, contexts)
+    return {**context, "segment": [part, ring, edge], "distance_m": round(distance, 3),
             "reason": "panorama_nearest_boundary" if panorama else "heading_intersection"}
 
 
@@ -459,6 +521,8 @@ def _observations(key, links, images):
         if (previous and previous[1]["segment"] == link["segment"]
                 and gap <= POLICY["sequence_gap_seconds"]):
             group = previous[1]
+            if group["side"] != link["side"]:
+                group["side"] = "unknown"
         else:
             group = {"registry_id": key, "sequence_id": seq, "segment": link["segment"],
                      "side": link["side"], "image_ids": [], "eligible_image_ids": []}
@@ -474,6 +538,9 @@ def _observations(key, links, images):
 def _account(rows, queries, candidates, settings):
     by_building, links = defaultdict(list), defaultdict(list)
     registry = {r["registry_id"]: r for r in rows}
+    targets = {key for image in candidates for ref in image["links"]
+               for key in ref["registry_ids"]}
+    contexts = _courtyards(rows, targets) if targets else {}
     images = {image["image_id"]: image for image in candidates}
     for query in queries:
         for key in query["registry_ids"]:
@@ -484,7 +551,7 @@ def _account(rows, queries, candidates, settings):
             for key in ref["registry_ids"]:
                 reasons[key].add(ref["query_id"])
         for key in sorted(reasons):
-            hint = _proximity(registry[key], image, settings["padding_m"])
+            hint = _proximity(registry[key], image, settings["padding_m"], contexts[key])
             eligible = image["eligible_by_cutoff"] and hint["segment"] is not None
             links[key].append({"image_id": image["image_id"], "query_ids": sorted(reasons[key]),
                                "eligible_by_cutoff": eligible, **hint})
@@ -624,10 +691,13 @@ def _summary(queries, manifest, candidates, observations, buildings, baselines):
                    (b["registry_id"] for b in buildings if b["incomplete"]))
     comparison = _comparison(keys, {**baselines, "mapillary": source})
     eligible = [o for o in observations if o["eligible_image_ids"]]
-    courts = {o["registry_id"] for o in eligible if o["side"] == "courtyard"}
-    streets = {o["registry_id"] for o in eligible if o["side"] == "street"}
+    # A group may span the courtyard boundary. Count only its eligible frames.
+    sides = {b["registry_id"]: {link["side"] for link in b["links"] if link["eligible_by_cutoff"]}
+             for b in buildings}
+    courts = {key for key, seen in sides.items() if "courtyard" in seen}
+    court_only = {key for key, seen in sides.items() if seen == {"courtyard"}}
     added = comparison["mapillary"]["new_ids"]
-    new_courts = None if added is None else sorted(set(added) & (courts - streets))
+    new_courts = None if added is None else sorted(set(added) & court_only)
     counts = Counter(b["mapillary_status"] for b in buildings)
     return {
         "scope": "provisional candidate discovery only", "buildings": len(keys),
@@ -642,7 +712,7 @@ def _summary(queries, manifest, candidates, observations, buildings, baselines):
         "conflicting_images": sum(c["conflicting_metadata"] for c in candidates),
         "observations": len(observations), "eligible_observations": len(eligible),
         "eligible_courtyard_ids": sorted(courts),
-        "eligible_courtyard_only_ids": sorted(courts - streets),
+        "eligible_courtyard_only_ids": sorted(court_only),
         "new_courtyard_only_ids": new_courts,
         "comparison": comparison, "verified_photo_coverage": None, "verified_wall_coverage": None,
     }
@@ -672,7 +742,7 @@ def _inputs(args, parent, rows, fp):
                 or frozen["snapshot_sha256"] != snapshot
                 or record["input_sha256"] != _digests(parent, snapshot, original)):
             raise ValueError("Frozen registry, source, cutoff, settings or evidence mismatch")
-        replay = Replay(root, record)
+        replay = Replay(root, record, mode)
     baselines = dict(original)
     if args.archive_summary:
         baselines["archive"] = _archive(args.archive_summary.expanduser().resolve(), parent,

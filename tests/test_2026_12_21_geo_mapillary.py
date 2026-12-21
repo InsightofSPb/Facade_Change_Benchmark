@@ -2,7 +2,9 @@
 import importlib
 import io
 import json
+import math
 import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -123,7 +125,7 @@ class MapillaryTests(unittest.TestCase):
         self.assertEqual(read_json(replay / "run.json")["actual_http_requests"], 0)
         return replay
 
-    def baselines(self):
+    def baselines(self, empty_commons=False):
         doc = {"schema": "geo-003-archive-v1", "as_of": CUTOFF,
                "source_sha256": "b" * 64,
                "registry_sha256": sha256(self.registry / "registry.json"),
@@ -139,6 +141,8 @@ class MapillaryTests(unittest.TestCase):
         fixture = m.commons._example
 
         def only_b(params, key, attempt):
+            if empty_commons and params.get("list") == "geosearch":
+                return m.commons.Reply(b'{"query":{"geosearch":[]}}', m.commons.EXAMPLE_TIME)
             if params.get("list") == "search":
                 return m.commons.Reply(b'{"query":{"search":[]}}', m.commons.EXAMPLE_TIME)
             return fixture(params, key, attempt)
@@ -186,7 +190,10 @@ class MapillaryTests(unittest.TestCase):
         self.assertIsNone(original["comparison"]["mapillary"]["new_count"])
         compared = self.collect("compare", "--replay", example, "--archive-summary", archive,
                                 "--commons-run", commons)
-        comparison = read_json(compared / "summary.json")["comparison"]
+        summary = read_json(compared / "summary.json")
+        self.assertEqual(summary["eligible_courtyard_ids"], [B])
+        self.assertEqual(summary["new_courtyard_only_ids"], [])
+        comparison = summary["comparison"]
         for name, ids, added, fraction in (("archive", [A], A, 1 / 3),
                                            ("commons", [B], B, 2 / 3),
                                            ("mapillary", [B, C], C, 1)):
@@ -209,6 +216,46 @@ class MapillaryTests(unittest.TestCase):
                              (reordered / filename).read_bytes())
         self.assertEqual(before, hashes(commons))
 
+    def test_numeric_equivalence_keeps_page_evidence_and_increment(self):
+        archive, commons = self.baselines()
+        for i, (first, second) in enumerate(((0, 0.0), (0.0, 0), (0, -0.0), (0, 90))):
+            with self.subTest(first=first, second=second):
+                replies = [page(), page(), page(frame(201, heading=first), url=NEXT),
+                           page(frame(201, heading=second))]
+                out = self.capture(f"heading-{i}", replies, "--archive-summary", archive,
+                                   "--commons-run", commons)
+                hit, = read_json(out / "candidates.json")
+                summary = read_json(out / "summary.json")
+                gain = summary["comparison"]["mapillary"]
+                refs = {ref["request_id"]: ref["fields_sha256"] for ref in hit["links"]}
+                self.assertEqual(len(refs), 2)
+                for entry in read_json(out / "responses.json")[-2:]:
+                    fields, = read_json(out / entry["path"])["data"]
+                    self.assertEqual(refs[entry["request_id"]], m.digest(fields))
+                self.assertEqual({m.digest(v) for v in hit["source_fields"]}, set(refs.values()))
+                self.assertEqual(len(hit["source_fields"]), 2)
+                conflict = first != second
+                self.assertEqual(hit["conflicting_metadata"], conflict)
+                self.assertEqual(hit["eligible_by_cutoff"], not conflict)
+                self.assertEqual(summary["incomplete_buildings"], int(conflict))
+                self.assertEqual(summary["eligible_observations"], int(not conflict))
+                self.assertEqual(gain["new_ids"], None if conflict else [C])
+                self.assertEqual(gain["new_count"], None if conflict else 1)
+                self.assertEqual(gain["union_fraction"], None if conflict else 1.0)
+                self.unchanged_replay(out, f"heading-replay-{i}")
+
+    def test_coordinates_compare_exactly_and_other_field_types_stay_strict(self):
+        one = [frame(1, x=0, y=1), frame(2), frame(3), frame(4)]
+        two = [frame(1, x=-0.0, y=1.0), frame(2, x=math.nextafter(.0085, 1)),
+               frame(3, heading=False), frame(4, ms=0.0)]
+        out = self.capture("numbers", [page(), page(), page(*one, url=NEXT), page(*two)])
+        hits = read_json(out / "candidates.json")
+        self.assertEqual([h["conflicting_metadata"] for h in hits], [False, True, True, True])
+        self.assertIsNone(hits[1]["camera_position"])
+        self.assertIsNone(hits[2]["heading"])
+        self.assertIsNone(hits[3]["captured_at"])
+        self.assertIsNone(m._fields({**frame(5), "id": 5.0}))
+        self.unchanged_replay(out, "numbers-replay")
 
     def test_page_order_grouping_separate_sides_sequences_and_gap(self):
         south = [frame(1), frame(2, ms=1000)]
@@ -227,6 +274,81 @@ class MapillaryTests(unittest.TestCase):
             self.assertEqual((self.root / "normal" / filename).read_bytes(),
                              (self.root / "permuted" / filename).read_bytes())
 
+    def test_separate_courtyard_building_contributes_once(self):
+        archive, commons = self.baselines(empty_commons=True)
+        out = self.collect("nested", "--example", "--archive-summary", archive,
+                           "--commons-run", commons)
+        summary = read_json(out / "summary.json")
+        self.assertEqual(summary["buildings"], 3)
+        self.assertEqual(summary["comparison"]["commons"]["eligible_ids"], [])
+        self.assertEqual(summary["comparison"]["mapillary"]["new_ids"], [B, C])
+        self.assertEqual(summary["eligible_courtyard_ids"], [B])
+        self.assertEqual(summary["eligible_courtyard_only_ids"], [B])
+        self.assertEqual(summary["new_courtyard_only_ids"], [B])
+        self.assertIsNone(summary["verified_photo_coverage"])
+        self.assertIsNone(summary["verified_wall_coverage"])
+        b, c = read_json(out / "observations.json")
+        self.assertEqual((b["registry_id"], b["side"], b["segment"]), (B, "courtyard", [0, 0, 0]))
+        self.assertEqual(b["image_ids"], ["101"])
+        self.assertEqual((c["registry_id"], c["side"]), (C, "street"))
+        link, = read_json(out / "buildings.json")[1]["links"]
+        self.assertEqual(link["reason"], "heading_intersection")
+        self.assertEqual(link["side_reason"], "enclosing_courtyard")
+        self.assertEqual(link["courtyard"], {"registry_id": A, "part": 0, "ring": 1})
+        self.unchanged_replay(out, "nested-replay")
+
+    def test_uncertain_enclosure_does_not_establish_courtyard(self):
+        out = self.collect("stock", "--example")
+        queries = read_json(out / "query_log.json")
+        camera = read_json(out / "candidates.json")[0]
+        for case in ("two_owners", "camera_boundary", "camera_outside", "concave",
+                     "touching", "other_component", "no_heading"):
+            with self.subTest(case=case):
+                rows = read_json(self.registry / "registry.json")
+                owner, target, other = [r["geometry"] for r in rows]
+                hole = owner["coordinates"][1]
+                image = dict(camera)
+                if case == "two_owners":
+                    rows[2]["geometry"] = owner
+                elif case in ("camera_boundary", "camera_outside"):
+                    for point in hole:
+                        if point[1] == .002:
+                            point[1] = .00295 if case == "camera_boundary" else .00296
+                elif case == "concave":
+                    # Every target vertex is inside, but the north edge crosses the notch.
+                    owner["coordinates"][1] = [
+                        [.002, .002], [.006, .002], [.006, .006], [.0037, .006],
+                        [.0037, .0035], [.0033, .0035], [.0033, .006], [.002, .006], [.002, .002]]
+                elif case == "touching":
+                    for point in hole:
+                        if point[0] == .002:
+                            point[0] = .003
+                elif case == "other_component":
+                    rows[1]["geometry"] = {"type": "MultiPolygon",
+                                           "coordinates": [target["coordinates"],
+                                                           other["coordinates"]]}
+                else:
+                    image["heading"] = None
+                buildings, obs = m._account(rows, queries, [image], m._settings({}))
+                link, = buildings[1]["links"]
+                self.assertEqual(link["side"], "unknown")
+                if case == "no_heading":
+                    self.assertEqual(obs, [])
+                else:
+                    self.assertEqual(link["segment"], [0, 0, 0])
+                    self.assertEqual(obs[0]["registry_id"], B)
+                if case == "camera_boundary":
+                    # Entering the courtyard does not split a run along the same segment.
+                    inside = dict(image, image_id="102", camera_position=[.0035, .00296],
+                                  captured_at="2020-01-01T00:00:01.000Z")
+                    images = [image, inside]
+                    buildings, obs = m._account(rows, queries, images, m._settings({}))
+                    self.assertEqual([o["image_ids"] for o in obs], [["101", "102"]])
+                    self.assertEqual(obs[0]["side"], "unknown")
+                    summary = m._summary(queries, [], images, obs, buildings, {})
+                    self.assertEqual(summary["eligible_courtyard_ids"], [B])
+                    self.assertEqual(summary["eligible_courtyard_only_ids"], [])
+
     def test_hole_unknown_heading_panorama_and_unresolved_identity(self):
         court = frame(1, .00205, .004, 270)
         pano = frame(2, .00205, .004, 90, kind="spherical")
@@ -235,6 +357,7 @@ class MapillaryTests(unittest.TestCase):
         buildings = read_json(result / "buildings.json")
         self.assertEqual([x["side"] for x in buildings[0]["links"]], ["courtyard"] * 2)
         self.assertEqual(buildings[0]["links"][1]["reason"], "panorama_nearest_boundary")
+        self.assertEqual(buildings[0]["links"][0].get("side_reason"), "target_inner_ring")
         self.assertEqual([x["reason"] for x in buildings[2]["links"]],
                          ["unknown_heading", "no_forward_intersection"])
         self.assertEqual(buildings[2]["eligible_image_ids"], [])
@@ -345,6 +468,40 @@ class MapillaryTests(unittest.TestCase):
                 self.assertEqual(read_json(out / "query_log.json")[0]["outcome"], reason)
                 self.assertTrue(read_json(out / "summary.json")["incomplete"])
 
+    def test_replay_validates_http_counts_for_each_invocation(self):
+        plan = self.collect("plan")
+        example = self.collect("example", "--example")
+        budget = self.capture("budget", [], "--max-requests", 0)
+        self.unchanged_replay(budget, "budget-replay")
+        replies = [TimeoutError(SECRET), page(), page(), page(frame(1), url=NEXT),
+                   (500, {"error": SECRET})]
+        capture = self.capture("capture", replies)
+        replay = self.unchanged_replay(capture, "replay")
+        again = self.unchanged_replay(replay, "again")
+        for source in (capture, replay, again):
+            summary = read_json(source / "summary.json")
+            self.assertEqual(summary["requests"], 5)
+            self.assertTrue(summary["incomplete"])
+        bad_examples = ["missing", 999, -1, False, 0.0, "0", None]
+        for source, invalid in ((plan, [1]), (example, bad_examples),
+                                (budget, [1]), (capture, [0, 4, 5.0]), (replay, [5])):
+            for i, value in enumerate(invalid):
+                with self.subTest(source=source.name, value=value):
+                    name = f"{source.name}-{i}"
+                    copy = self.root / name
+                    shutil.copytree(source, copy)
+                    record = read_json(copy / "run.json")
+                    if value == "missing":
+                        del record["actual_http_requests"]
+                    else:
+                        record["actual_http_requests"] = value
+                    write_json(copy / "run.json", record)
+                    before = hashes(copy)
+                    out = self.collect("bad-" + name, "--replay", copy,
+                                       error="actual_http_requests")
+                    self.assertEqual(hashes(copy), before)
+                    self.assertFalse((out / "summary.json").exists())
+                    self.assertFalse((out / "responses.json").exists())
 
     def test_replay_rejects_changed_missing_extra_or_wrong_evidence(self):
         frozen = self.collect("frozen", "--example")
