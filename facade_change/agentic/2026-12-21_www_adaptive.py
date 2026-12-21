@@ -15,9 +15,16 @@ tools = importlib.import_module(".2026-12-21_www_tools", __package__)
 template = tools.template
 MODE = "adaptive"
 MODES = (template.E, MODE)
-VERSION = "2026-12-21-r1.4-v3"
+VERSION = "2026-12-21-r1.4-v4"
+V3 = "2026-12-21-r1.4-v3"
 V2 = "2026-12-21-r1.4-v2"
 V1 = "2026-12-21-r1.4-v1"
+_V3_SOURCES = {
+    "2026-12-21_www_adaptive.py":
+        "b39822fdac28c64b401a71e05884964f137eb9599f2a1bfb0ab105bb15c54bf7",
+    "2026-12-21_www_tools.py":
+        "3b3831b36fd22addb85e4d328b0898d00aca2836fd135d5d4e624e12d5edf64e",
+}
 _V2_SOURCES = {
     "2026-12-21_www_adaptive.py":
         "7d581d949cece37df3fd89c8ff3a24d1544669875b4e66d6a0d0a16e6f9085e9",
@@ -47,6 +54,7 @@ PROMPT = """Ответь по-русски на исходный вопрос о
 
 def specification():
     return {"version": VERSION, "tools": tools.VERSION, "prompt_sha256": digest(PROMPT),
+            "requirement_version": tools.policy.REQUIREMENT_VERSION,
             "retry_oom": False, "model_attempts": "qwen_and_jina",
             "automatic": ["get_timeline"], "region_actions": list(tools.REGION_ACTIONS),
             "archive_actions": ["search_archive", "open_source"],
@@ -81,9 +89,12 @@ def matches(contract, *, replay=False):
     if tuple(contract["conditions"]) != MODES or not isinstance(paired, dict):
         return False
     expected, sources = specification(), source_hashes()
-    reviewed = tools.policy.reviewed_v4(contract)
-    previous = tools.policy.first_permissions(contract)
-    if replay and legacy(contract) and reviewed and not previous:
+    revision = tools.policy.paired_revision(contract)
+    if revision is not None:
+        if not replay:
+            return False
+        expected.pop("requirement_version")
+    if revision == 1:
         expected.update(version=V1, tools="2026-12-21-www-tools-v1")
         sources.update(_V1_SOURCES)
     else:
@@ -93,12 +104,13 @@ def matches(contract, *, replay=False):
                 or set(permissions) != set(rule.get("decisions") or {})):
             return False
         expected.update(permissions=permissions, permission_version=tools.policy.PERMISSION_VERSION)
-        if replay and previous:
+        if revision == 2:
             expected.update(version=V2, tools="2026-12-21-www-tools-v2",
                             permission_version=tools.policy.FIRST_PERMISSION_VERSION)
             sources.update(_V2_SOURCES)
-        elif reviewed:
-            return False
+        elif revision == 3:
+            expected.update(version=V3, tools="2026-12-21-www-tools-v3")
+            sources.update(_V3_SOURCES)
     return (paired == expected and all(contract["implementation_sha256"].get(k) == v
                                        for k, v in sources.items()))
 

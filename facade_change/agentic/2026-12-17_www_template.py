@@ -69,6 +69,8 @@ def freeze(contract):
 
 
 def v4_hash(contract, replay):
+    if replay and policy.paired_revision(contract) == 3:
+        return "ddee4a199ac2c3d5205794cfc8c6dbe58917549b943605a9cafb0b55b8d30a09"
     if replay and (policy.prior_v4(contract) or policy.reviewed_v4(contract)):
         return "552a67de9217093a5e743ccba635dfbf0b6b95f827e3b8ac0d076d7ee3f306e6"
     return sha256(__file__)
@@ -115,6 +117,10 @@ def requirement(question, decision):
     if question["task"] == "temporal_change":
         return "temporal_pair"
     if question["task"] == "earliest_evidence":
+        if decision["inputs"].get("requirement_version") == policy.REQUIREMENT_VERSION:
+            required = policy.requires_archive(text, ARCHIVE)
+            return "dated_archive_photo" if required else "dated_photo"
+        # Preserve the local-only shortcut for standalone D/E and old paired traces.
         if decision["inputs"].get("permission_version") == policy.PERMISSION_VERSION:
             text = policy.PHOTO_EXCLUSION.sub(" ", text)
         if not decision["inputs"]["local_only"] and ARCHIVE.search(text):

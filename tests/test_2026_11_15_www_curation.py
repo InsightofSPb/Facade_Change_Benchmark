@@ -1676,9 +1676,9 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             self.assertTrue(all(r["required_steps"] == r["completed_steps"]
                                 for r in cases.values()))
 
-    def public_pair(self, root, wording, *, attach=None):
+    def public_pair(self, root, wording, *, attach=None, records=3, images=2):
         """Freeze the public rewrite, but never score it against the original answers."""
-        self.inputs(root, records=3, images=2, wording=wording, attach=attach)
+        self.inputs(root, records=records, images=images, wording=wording, attach=attach)
         self.config = read_json(root / "config.json")
         self.options = dict(archive_index=root / "index/index.json", synthetic=True,
                             protocol=read_json(root / "protocol.json"))
@@ -1895,6 +1895,92 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                 self.assertEqual((check["usable_ids"], check["action"]), ([], "abstain_only"))
                 self.assertEqual(traces["earlier", mode]["answer_decision"], "insufficient_data")
 
+    def test_paired_archive_provenance(self):
+        r = demo.runner
+        archive = "When is the damage first visible in archival photographs?"
+        local = "When is the damage first visible in the supplied photos?"
+        bans = ("Don't use the archive.", "Do not search the archive.")
+        ids = ["earliest-2009", "earliest-2015"]
+        trials = [(0, 0, "")] + [(n, k, ban) for n, k in ((0, 0), (3, 2)) for ban in bans]
+        for i, (records, images, ban) in enumerate(trials):
+            root = self.root / str(i)
+            wording = {"earlier": f"{archive} {ban}".strip(),
+                       "restricted": f"{local} {ban}".strip()}
+            out = self.public_pair(root, wording, records=records, images=images)
+            plan = read_json(root / "plan/plan.private.json")
+            self.assertEqual(read_json(out / "contract.json"), plan["execution_contract"])
+            paired = plan["execution_contract"][self.flag]
+            self.assertEqual(paired["requirement_version"], r.policy.REQUIREMENT_VERSION)
+            cases = self.trace_only(root)
+            for mode in r.actions.MODES:
+                fixed = mode == r.template.E
+                for qid, text in wording.items():
+                    required = qid == "earlier"
+                    need = "dated_archive_photo" if required else "dated_photo"
+                    self.assertEqual(paired["permissions"][qid],
+                                     {"archive": not ban, "photos": not ban})
+                    folder = out / "questions" / qid / mode
+                    messages, = self.local_requests(folder, text, 0, 0, 1)
+                    exposure = read_json(folder / "exposure.json")
+                    self.assertEqual(exposure["tools"], [])
+                    self.assertEqual(list(exposure["evidence"]), ids)
+                    self.assertTrue(all(e["origin"] == "local_photo"
+                                        for e in exposure["evidence"].values()))
+                    check = exposure["evidence_check"]
+                    self.assertEqual((check["requirement"], check["local_ids"]), (need, ids))
+                    self.assertEqual(check["usable_ids"], [] if required else ids)
+                    action = "abstain_only" if required else "allow_answer"
+                    self.assertEqual(check["action"], action)
+                    control = json.loads(messages[-1]["content"][0]["text"])
+                    self.assertEqual(control["archive_state"]["exposed_archive_evidence_ids"], [])
+                    self.assertNotIn("search_archive", control.get("action_contract", {}))
+                    if fixed:
+                        self.assertEqual(control.get("required_decisions"),
+                                         r.template.ABSTAIN if required else None)
+                    else:
+                        schema = control["response_contract"]["field_scaffold_not_an_answer"]
+                        allowed = [] if required else ["earliest_presence"]
+                        self.assertEqual(schema["decision"], allowed + r.template.ABSTAIN)
+                        self.assertEqual(control["evidence_requirement"], need)
+                        self.assertEqual(control["usable_ids"], check["usable_ids"])
+                    call, = folder.glob("calls/*-qwen.json")
+                    raw = read_json(folder / "final_raw.json")
+                    self.assertEqual(json.loads(read_json(call)["response"]["text"]), raw)
+                    case = cases[qid, mode]
+                    self.assertEqual(case["search_dispatched"], "no")
+                    self.assertEqual(case["answer_decision"], raw["decision"])
+                    self.assertEqual(raw["citations"], [] if required and not fixed else ids)
+                    if required:
+                        self.assertEqual(raw["decision"], "insufficient_data")
+                        self.assertEqual(raw["observation_ids"], [])
+                        self.assertIsNone(raw["date_interval"])
+                        self.assertTrue(raw["limitations"])
+                        path = out / "questions/restricted" / mode / "result.json"
+                        forced = read_json(path)["answer"]
+                        with self.assertRaisesRegex(ValueError, "justified abstention"):
+                            if fixed:
+                                r.template.validate(forced, check)
+                            else:
+                                r.actions.validate_final(forced, check, exposure["evidence"])
+                    else:
+                        self.assertEqual(raw["decision"], "earliest_presence")
+                        self.assertEqual(raw["observation_ids"], ids[:1])
+                        self.assertEqual(raw["date_interval"]["start"], "2009")
+                        self.assertEqual(raw["date_interval"]["precision"], "year")
+
+        russian = "Когда впервые видно повреждение на архивных фотографиях?"
+        for source, prohibition, required in (
+                (archive, "DON’T  use\tTHE ARCHIVE.", True),
+                (archive, "Do not search in the archive.", True),
+                (russian, "Не ищи в архиве.", True),
+                ("Когда видно повреждение на предоставленных фото?", "Без архива.", False),
+                (local, "Without using the archive.", False)):
+            for text in (source + " " + prohibition, prohibition + " " + source):
+                q = {"task": "earliest_evidence", "question": text}
+                self.assertFalse(r.policy.permission(q)["archive"])
+                actual = r.policy.requires_archive(text, r.template.ARCHIVE)
+                self.assertEqual(actual, required, text)
+
     def test_excluded_image_replay(self):
         class Zoom(AdaptivePool):
             zoom = True
@@ -1910,7 +1996,8 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
         self.assertEqual(contract[self.flag]["permission_version"],
                          runner.policy.PERMISSION_VERSION)
         self.assertTrue(runner.valid_conditions(contract))
-        for field, stale in (("version", runner.actions.V2),
+        for field, stale in (("version", runner.actions.V2), ("version", runner.actions.V3),
+                             ("requirement_version", "unknown"),
                              ("permission_version", runner.policy.FIRST_PERMISSION_VERSION)):
             with patch.dict(contract[self.flag], {field: stale}):
                 self.assertFalse(runner.valid_conditions(contract, replay=True))
@@ -2148,11 +2235,12 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                                 for r in saved))
             cases, _, _, _ = self.inspect_pair(root, out)
             self.assertEqual(cases["local", self.flag]["answer_decision"], "no_change")
-            with patch.object(demo.runner.policy, "PERMISSION_VERSION", "changed-scope"):
-                with self.assertRaises(ValueError):
-                    demo.runner.run(inputs, config, root / "scope", **opts)
-                with self.assertRaises(ValueError):
-                    self.score(root, root / "inference", "stale-scope")
+            for rule in ("PERMISSION_VERSION", "REQUIREMENT_VERSION"):
+                with patch.object(demo.runner.policy, rule, "changed"):
+                    with self.assertRaises(ValueError):
+                        demo.runner.run(inputs, config, root / rule, **opts)
+                    with self.assertRaises(ValueError):
+                        self.score(root, root / "inference", "stale-" + rule)
             for module in (demo.runner.actions, demo.runner.actions.tools):
                 with patch.object(module, "VERSION", "different"):
                     with self.assertRaises(ValueError):

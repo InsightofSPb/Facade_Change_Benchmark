@@ -12,6 +12,7 @@ controls = importlib.import_module(".2026-12-16_www_controls", __package__)
 VERSION = "2026-12-18-v4"
 PERMISSION_VERSION = "2026-12-21-www-archive-permission-v2"
 FIRST_PERMISSION_VERSION = "2026-12-21-www-archive-permission-v1"
+REQUIREMENT_VERSION = "2026-12-21-www-archive-requirement-v1"
 V3 = "2026-12-18-v3"
 V2 = "2026-12-17-v2"
 LEGACY_VERSION = "2026-12-17-v1"
@@ -64,15 +65,28 @@ _REQUEST = re.compile(
 )
 
 
+def _negated(match):
+    prefixes = ("не ", "not ", "не только ", "not only ")
+    return match.string.endswith(prefixes, 0, match.start())
+
+
+def requires_archive(text, archive_term):
+    """A prohibition masks its own archive mention, never a separate source request."""
+    text = PHOTO_EXCLUSION.sub(" ", " ".join(text.casefold().split()))
+    bans = [m.span() for pattern in (_ARCHIVAL_QA_BAN, _PROHIBITION, _LOCAL)
+            for m in pattern.finditer(text) if not _negated(m)]
+    return any(not any(start <= word.start() < end for start, end in bans)
+               for word in archive_term.finditer(text))
+
+
 def local_scope(text, version, *, task="archival_qa"):
     """Decide whether the public wording rules out searching the archive."""
     text = " ".join(text.casefold().split())
     if task == "archival_qa" and version in (V3, VERSION):
         text = PHOTO_EXCLUSION.sub(" ", text)
-    negations = ("не ", "not ", "не только ", "not only ")
 
     def prohibited(pattern):
-        return any(not text[:m.start()].endswith(negations) for m in pattern.finditer(text))
+        return any(not _negated(m) for m in pattern.finditer(text))
 
     if task == "archival_qa" and version == VERSION and prohibited(_ARCHIVAL_QA_BAN):
         return True
@@ -81,7 +95,7 @@ def local_scope(text, version, *, task="archival_qa"):
         return True
     requested = explicit_scope and _REQUEST.search(text)
     for match in _LOCAL.finditer(text):
-        if text[:match.start()].endswith(negations):
+        if _negated(match):
             continue
         if requested and match.group().startswith(("среди ", "among ")):
             continue
@@ -102,7 +116,7 @@ def checked_permission(contract, question):
     if "permissions" not in paired:
         return None
     expected = permission(question)
-    version = FIRST_PERMISSION_VERSION if first_permissions(contract) else PERMISSION_VERSION
+    version = FIRST_PERMISSION_VERSION if paired_revision(contract) == 2 else PERMISSION_VERSION
     if (paired.get("permission_version") != version
             or paired["permissions"].get(question["question_id"]) != expected):
         raise ValueError("Archive permission differs from the frozen public question")
@@ -172,7 +186,7 @@ def decide(task, local_only, compared, common_pixels, record_limit):
 
 
 def choice(mode, question, prepared, protocol, *, version=None, access=None,
-           permission_version=None):
+           permission_version=None, requirement_version=REQUIREMENT_VERSION):
     limit = protocol["max_archive_records"]
     if mode == controls.PLUS:
         return {"initiator": "code", "intent": "search", "action": "search",
@@ -188,6 +202,8 @@ def choice(mode, question, prepared, protocol, *, version=None, access=None,
         inputs["archive_permission"] = access
         if permission_version != FIRST_PERMISSION_VERSION:
             inputs["permission_version"] = permission_version or PERMISSION_VERSION
+            if question["task"] == "earliest_evidence" and requirement_version is not None:
+                inputs["requirement_version"] = requirement_version
     return {"version": version, "initiator": "code", "inputs": inputs, "action": action,
             "intent": "search" if action == "skip" else action, "reason": reason,
             "budget_blocked": action == "skip"}
@@ -211,10 +227,12 @@ def freeze(contract, questions, preparations):
     for source in (__file__, controls.__file__):
         contract["implementation_sha256"][Path(source).name] = sha256(source)
     queries = queries_for(contract, questions)
+    requirement_version = contract.get("adaptive", {}).get("requirement_version")
     decisions = {}
     for question, prepared in zip(questions, preparations):
         access = checked_permission(contract, question)
-        decision = choice(D, question, prepared, protocol, access=access)
+        decision = choice(D, question, prepared, protocol, access=access,
+                          requirement_version=requirement_version)
         decisions[question["question_id"]] = digest(decision)
     contract[D] = {"version": VERSION, "public_terms": public_terms(),
                    "policy_sha256": digest(queries), "decisions": decisions}
@@ -232,24 +250,28 @@ def prior_v4(contract):
                 "ddad4538604f574cc6ee3ed4d4350347851f75f82124580e33f3e6939b78fb98"))
 
 
-def first_permissions(contract):
-    """The 97295eb router and runner predate enforcement on document assets."""
+_PAIRED_REVISIONS = {
+    # Exact (router, runner) hashes for 7b33aca, 97295eb and 1841792.
+    ("4980dcdbfa6eb29c1fea7acd8875ca67a38291bf6da690617abb0f841455b162",
+     "9a439f8f5fc4c4bf7629c0b3ec986398665af456166175ea376a89021c049883"): 1,
+    ("ea3f5313ec780979729e16f578ea368bcff990338abd057a47289ff17e883897",
+     "8421376faa821840e974dd530fe8b184688577ad49d7ca94562fcd9f7356046c"): 2,
+    ("307c11e10d950b0a48b10ec2d32d50590bef4e1e479b2353df68fd50431e03af",
+     "42814ad049562d43ba3068f524ec5a65cf221fd55ec2bb93dd172e3b5090d512"): 3,
+}
+
+
+def paired_revision(contract):
     hashes = contract.get("implementation_sha256", {})
-    return (hashes.get(Path(__file__).name)
-            == "ea3f5313ec780979729e16f578ea368bcff990338abd057a47289ff17e883897"
-            and hashes.get("2026-11-15_www_runner.py")
-            == "8421376faa821840e974dd530fe8b184688577ad49d7ca94562fcd9f7356046c")
+    pair = hashes.get(Path(__file__).name), hashes.get("2026-11-15_www_runner.py")
+    if all(isinstance(value, str) for value in pair):
+        return _PAIRED_REVISIONS.get(pair)
+    return None
 
 
 def reviewed_v4(contract):
-    """Exact router and runner pairs at 7b33aca and 97295eb, for offline readers only."""
-    if first_permissions(contract):
-        return True
-    hashes = contract.get("implementation_sha256", {})
-    return (hashes.get(Path(__file__).name)
-            == "4980dcdbfa6eb29c1fea7acd8875ca67a38291bf6da690617abb0f841455b162"
-            and hashes.get("2026-11-15_www_runner.py")
-            == "9a439f8f5fc4c4bf7629c0b3ec986398665af456166175ea376a89021c049883")
+    """Allow these D v4 implementations only for historical diagnosis."""
+    return paired_revision(contract) is not None
 
 
 def matches(contract, *, replay=False):
@@ -287,9 +309,11 @@ def verify_policy(contract, questions, *, replay=False):
 
 def checked_choice(contract, mode, question, prepared):
     access = checked_permission(contract, question)
+    paired = contract.get("adaptive", {})
     decision = choice(mode, question, prepared, contract["protocol"],
                       version=contract[D]["version"], access=access,
-                      permission_version=contract.get("adaptive", {}).get("permission_version"))
+                      permission_version=paired.get("permission_version"),
+                      requirement_version=paired.get("requirement_version"))
     if mode == D and digest(decision) != contract[D]["decisions"][question["question_id"]]:
         raise ValueError("Decision differs from the frozen D policy")
     return decision
