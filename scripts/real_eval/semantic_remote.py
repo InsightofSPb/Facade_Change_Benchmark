@@ -120,20 +120,31 @@ class SemanticPool(RemotePool):
             raise ValueError("detect_boxes requires a YOLOE worker")
         return self._infer(config, vocabulary, rgb, "detect_boxes")
 
+    def encode_visual(self, config, vocabulary, rgb, mask):
+        if config.get("kind") != "yoloe" or not config.get("s1_visual"):
+            raise ValueError("Support masks require a visual YOLOE worker")
+        return self._infer(config, vocabulary, rgb, "encode_visual", extra={"mask": mask})
+
+    def detect_visual(self, config, vocabulary, rgb, embeddings, channels):
+        if config.get("kind") != "yoloe" or not config.get("s1_visual"):
+            raise ValueError("Embeddings require a visual YOLOE worker")
+        return self._infer(config, vocabulary, rgb, "detect_visual",
+                           extra={"embeddings": embeddings}, channels=channels)
+
     def refine_boxes(self, config, vocabulary, rgb, proposals):
         if config.get("kind") != "sam3":
             raise ValueError("Only SAM3 accepts predicted boxes")
         validate_proposals(proposals, rgb, vocabulary)
         return self._infer(config, vocabulary, rgb, "refine_boxes", proposals=proposals)
 
-    def _infer(self, config, vocabulary, rgb, operation, **payload):
+    def _infer(self, config, vocabulary, rgb, operation, extra=None, **payload):
         rgb = validate_rgb(rgb)
         self.activate(config, vocabulary)
         started = time.perf_counter()
         try:
             with tempfile.TemporaryDirectory(prefix="facade-semantic-rgb-") as folder:
                 source, target = Path(folder) / "input.npz", Path(folder) / "output.npz"
-                np.savez(source, rgb=rgb)
+                np.savez(source, rgb=rgb, **(extra or {}))
                 response = self._request(operation, input_path=str(source),
                                          output_path=str(target), **payload)
                 if operation == "refine_boxes" and "blocked" in response:
@@ -151,9 +162,15 @@ class SemanticPool(RemotePool):
             if not isinstance(response.get("metadata"), dict):
                 raise ValueError("Worker returned invalid semantic metadata")
             metadata = {**self.metadata, **response["metadata"]}
-            if operation == "detect_boxes":
+            if operation in ("detect_boxes", "detect_visual", "encode_visual"):
                 from scripts.real_eval.semantic_adapters import yoloe
-                yoloe.validate(arrays, metadata, rgb, vocabulary)
+                if operation == "encode_visual":
+                    if (set(arrays) != {"vector"} or arrays["vector"].ndim != 1
+                            or arrays["vector"].dtype != np.float32):
+                        raise ValueError("Invalid YOLOE support embedding")
+                    yoloe.reduce_visual([arrays["vector"]])
+                else:
+                    yoloe.validate(arrays, metadata, rgb, vocabulary, payload.get("channels"))
                 return arrays, dict(method_metadata=metadata, elapsed_seconds=float(elapsed),
                                     init_seconds=metadata["init_seconds"],
                                     request_elapsed_seconds=time.perf_counter() - started)

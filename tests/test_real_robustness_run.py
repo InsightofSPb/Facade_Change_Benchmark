@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -876,6 +877,476 @@ class LayerRunTests(unittest.TestCase):
                 ap = np.mean([y[x >= value].mean() for value in x[y == 1]])
                 self.assertAlmostEqual(row["average_precision"], ap)
         self._check_hidden_labels(frozen, layer_weights=self.weights, layer_head="diagnostic")
+
+    def _mock_condition_pair(self):
+        import torch
+
+        source, snapshot, adapter, *_ = prepare_fixture(self.root)
+        args = self._local_baseline("reviewed", source, snapshot, adapter)
+        model = runner._layer_fixture_backbone()
+        model.register_buffer("fixture", torch.ones(1))
+        args["source_root"].mkdir()
+        (args["source_root"] / "hubconf.py").write_text("# offline mock")
+        torch.save(model.state_dict(), args["checkpoint_path"])
+        args.update(include_mean=True, layer_weights=self.weights, layer_head="diagnostic")
+        return args, model
+
+    def test_all_conditions_mocked_local_no_cutoffs(self):
+        args, model = self._mock_condition_pair()
+        before = tree_hashes(args["pair_run"])
+        clean = self.root / "clean"
+        with patch("torch.hub.load", return_value=model):
+            single = runner.compare_layers(clean, **args)
+            with patch.object(model, "forward_features", wraps=model.forward_features) as calls, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                real_robustness.main([
+                    "compare-layers", "--pair-run", str(args["pair_run"]),
+                    "--pair-id", args["pair_id"], "--source-root", str(args["source_root"]),
+                    "--checkpoint-path", str(args["checkpoint_path"]), "--all-conditions",
+                    "--include-mean", "--layer-weights", *map(str, self.weights),
+                    "--layer-head", "diagnostic", "--out", str(self.out)])
+                summary = read_json(self.out / "summary.json")
+        self.assertEqual(calls.call_count, 20)
+        self.assertEqual(summary["status"], "completed")
+        self.assertIs(summary["substitute"], False)
+        self.assertEqual(summary["mode"], "local")
+        self.assertEqual(summary["work"]["reused_baselines"], 2)
+        self.assertEqual(len(summary["per_pair"]), 90)
+        self.assertEqual(summary["calibration"], [])
+        self.assertFalse((self.out / "thresholds.json").exists())
+        contract = read_json(self.out / "experiment_contract.json")
+        self.assertEqual(contract["model"]["checkpoint"]["sha256"],
+                         sha256(args["checkpoint_path"]))
+        self.assertEqual(contract["model"]["checkpoint_loading"], "weights_only")
+        paths = {r["variant"]: clean / r["artifact_path"] for r in single["per_pair"]}
+        paths.update({r["method"]: args["pair_run"] / r["artifact_path"]
+                      for r in single["baselines"]})
+        with np.load(paths["rgb_diff"]) as saved:
+            joint, labels, source = saved["support"], saved["labels"], saved["source"]
+        for row in summary["per_pair"]:
+            self.assertIsNone(row["threshold"])
+            self.assertEqual(row["threshold_reason"], "no_authorised_frozen_threshold")
+            self.assertEqual(row["support_policy"], "joint_intersection_shifted_joint")
+            self.assertFalse({"hypothesis", "small_pixels", "recall_small", "operator",
+                              "fp", "tp", "tn", "fn", "fpr"} & row.keys())
+            self.assertIsNone(row["visible_pixels"])
+            with np.load(row["score_path"]) as data:
+                self.assertFalse({"small_change", "true_visibility", "reference_opaque",
+                                  "source_opaque", "prediction"} & set(data))
+                g = joint
+                if row["condition"].startswith("shift_"):
+                    dx = row["nuisance_parameters"]["dx"]
+                    shifted = np.zeros_like(joint)
+                    shifted[:, dx:] = joint[:, :joint.shape[1] - dx]
+                    g = joint & shifted
+                    np.testing.assert_array_equal(data["source"][:, dx:],
+                                                  source[:, :joint.shape[1] - dx])
+                np.testing.assert_array_equal(data["support"], g)
+                if row["condition"] == "shift_0":
+                    with np.load(paths[row["variant"]]) as original:
+                        for key in ("scores", "labels", "method_support", "evaluable"):
+                            np.testing.assert_array_equal(data[key], original[key])
+                # Verified score-pair archives predate the introduced occlusion mask.
+                occluded = (np.zeros_like(joint) if row.get("reused")
+                            else data["synthetic_occlusion"])
+                self.assertEqual(occluded.any(), row["condition"] == "occlusion")
+                valid = g & (labels != 255) & ~occluded
+                np.testing.assert_array_equal(data["evaluable"], valid)
+                np.testing.assert_array_equal(data["labels"], np.where(valid, labels, 255))
+                x = data["scores"][valid & (labels == 0)]
+                self.assertEqual(row["stable_scores"]["p95"], np.quantile(x, .95))
+                self.assertEqual(row["average_precision"] is None,
+                                 not (valid & (labels == 1)).any())
+        self.assertEqual(tree_hashes(args["pair_run"]), before)
+        with patch("torch.hub.load", return_value=model), \
+                patch("facade_change.methods.dinov2._checkpoint",
+                      return_value=(model.state_dict(), "unverified")), \
+                patch.object(model, "forward_features", side_effect=AssertionError), \
+                self.assertRaisesRegex(ValueError, "Unverified local DINOv2 loader"):
+            runner.compare_layers(self.root / "unsafe", all_conditions=True, **args)
+
+    def _matrix_cli(self, out, controls=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            real_robustness.main([
+                "compare-layers", "--controls-run", str(controls or self.controls),
+                "--all-conditions", "--include-mean", "--layer-weights", *map(str, self.weights),
+                "--layer-head", "diagnostic", "--out", str(out)])
+
+    def test_all_conditions_matrix_and_unchanged_subset(self):
+        import csv
+
+        runner.controls(self.controls, synthetic=True)
+        original = tree_hashes(self.controls)
+        subset = self.root / "subset"
+        old = runner.compare_layers(subset, controls_run=self.controls, layer_weights=self.weights,
+                                    layer_head="diagnostic")
+        self.assertEqual({r["condition"] for r in old["per_pair"]},
+                         {"shift_0", "shift_1", "shadow"})
+        self.assertEqual(len(old["per_pair"]), 42)
+        model = runner._layer_fixture_backbone()
+        score, save = runner._score_layers, runner._save_layer
+
+        def blind(store, scorer, meta, inputs, *args, **kwargs):
+            # Withhold all annotations from extraction and fusion. Reattach only for evaluation.
+            def evaluate(owner, method, row, spec, arrays, *rest):
+                return save(owner, method, row, spec, dict(inputs, **arrays), *rest)
+
+            with patch.object(runner, "_save_layer", evaluate):
+                rgb = {k: inputs[k] for k in ("reference", "source", "support")}
+                score(store, scorer, meta, rgb, *args, **kwargs)
+
+        with patch.object(runner, "_layer_fixture_backbone", return_value=model), \
+                patch.object(model, "forward_features", wraps=model.forward_features) as forward, \
+                patch.object(runner, "_score_layers", blind), \
+                patch.object(runner, "_clean_calibration",
+                             wraps=runner._clean_calibration) as calibrate:
+            self._matrix_cli(self.out)
+        self.assertEqual((forward.call_count, calibrate.call_count), (42, 7))
+        result = read_json(self.out / "summary.json")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["visibility"], "known_per_condition")
+        self.assertEqual(result["matched"]["building_count"], 1)
+        self.assertEqual(result["matched"]["case_count"], 20)
+        self.assertEqual(result["work"]["reused_baselines"], 40)
+        self.assertEqual(len(result["extractions"]), 21)
+        self.assertEqual(len(result["calibration"]), 9)
+        for unit in result["calibration"]:
+            self.assertEqual((unit["split"], unit["hypothesis"], unit["condition"]),
+                             ("val", "H0", "shift_0"))
+            self.assertEqual(sha256(unit["score_path"]), unit["artifact_sha256"])
+        frozen = read_json(self.out / "thresholds.json")
+        self.assertEqual(frozen[2:], read_json(subset / "thresholds.json"))
+        self.assertEqual([r["choices"] for r in frozen[:2]],
+                         [r["choices"] for r in read_json(self.controls / "thresholds.json")])
+        points = {r["variant"]: r for r in frozen}
+        rows = result["per_pair"]
+        with (self.out / "per_pair.csv").open() as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), 180)
+        expected = {(h, s["id"], v) for h in ("H0", "H1") for s in prep.CONTROL_SPECS
+                    for v in result["variants"]}
+        self.assertEqual(len(rows), 180)
+        self.assertEqual({(r["hypothesis"], r["condition"], r["variant"]) for r in rows}, expected)
+        shared = {r["unit_id"]: r for r in old["per_pair"]}
+        counts = {"shift_0": (1500, 1500, 1499, 1392, 107, 4),
+                  "shift_1": (1468, 1468, 1467, 1360, 107, 4),
+                  "occlusion": (1500, 1338, 1337, 1234, 103, 0)}
+        for row in rows:
+            self.assertEqual(row["cohort"], "matrix")
+            point = points[row["variant"]]
+            self.assertEqual(row["calibration_unit_id"], point["source_unit_ids"][0])
+            self.assertEqual(row["operator"], ">")
+            self.assertEqual(row["threshold"], point["choices"][0]["threshold"])
+            self.assertEqual(row["fpr"], row["fp"] / row["stable_pixels"])
+            self.assertEqual(sha256(row["score_path"]), row["artifact_sha256"])
+            if row["hypothesis"] == "H0":
+                self.assertEqual(row["positive_pixels"], 0)
+                self.assertIsNone(row["average_precision"])
+                self.assertEqual(row["average_precision_reason"], "no_changed_pixels")
+                self.assertIsNone(row["recall_small"])
+            elif row["condition"] in counts:
+                fields = ("geometric_pixels", "visible_pixels", "valid_pixels",
+                          "stable_pixels", "positive_pixels", "small_pixels")
+                self.assertEqual(tuple(row[k] for k in fields), counts[row["condition"]])
+                if row["condition"] == "occlusion":
+                    self.assertIsNone(row["recall_small"])
+                    self.assertTrue(row["recall_small_reason"])
+            if row["unit_id"] in shared:
+                previous = shared.pop(row["unit_id"])
+                self.assertEqual(row["threshold"], previous["threshold"])
+                with np.load(subset / previous["artifact_path"]) as a, \
+                        np.load(row["score_path"]) as b:
+                    for key in a.files:
+                        np.testing.assert_array_equal(a[key], b[key])
+        self.assertFalse(shared)
+        self.assertEqual(tree_hashes(self.controls), original)
+
+    def test_all_conditions_reject_invalid_sources_before_scoring(self):
+        baseline = runner.controls(self.controls, synthetic=True)
+        target = next(r for r in baseline["per_pair"] if r["condition"] == "jpeg")
+        path = self.controls / target["artifact_path"]
+        options = dict(controls_run=self.controls, all_conditions=True,
+                       include_mean=True, layer_weights=self.weights, layer_head="diagnostic")
+        with patch.object(runner, "_layer_fixture_backbone", side_effect=AssertionError):
+            for i, change in enumerate((dict(include_mean=False), dict(layer_head=None),
+                                        dict(layer_weights=[.25] * 4))):
+                out = self.root / f"wrong-{i}"
+                with self.assertRaisesRegex(ValueError, "CD-008 requires"):
+                    runner.compare_layers(out, **dict(options, **change))
+                self.assertEqual(read_json(out / "run.json")["status"], "failed")
+            invalid = self.root / "invalid"
+            with self.assertRaises(runner.LayerWeightError):
+                runner.compare_layers(invalid, **dict(options, layer_weights=[.1] * 4))
+            self.assertEqual(read_json(invalid / "run.json")["status"], "failed")
+            original = path.read_bytes()
+            path.rename(path.with_suffix(".saved"))
+            with self.assertRaises(FileNotFoundError):
+                self._matrix_cli(self.out)
+            failed = read_json(self.out / "run.json")
+            self.assertEqual(failed["status"], "failed")
+            self.assertIn(path.name, failed["error"])
+            path.write_bytes(original + b"stale")
+            changed = self.root / "changed"
+            with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+                self._matrix_cli(changed)
+            self.assertIn(path.name, read_json(changed / "run.json")["error"])
+            path.write_bytes(original)
+            with (self.controls / "thresholds.json").open("ab") as stream:
+                stream.write(b" ")
+            with self.assertRaisesRegex(ValueError, "Hash mismatch.*thresholds.json"):
+                self._matrix_cli(self.root / "stale-thresholds")
+
+    def test_all_conditions_reject_unbound_controls(self):
+        baseline = runner.controls(self.controls, synthetic=True)
+        row = baseline["per_pair"][-1]
+        marker = f"units/{row['unit_id']}.json"
+        fields = ("config_sha256", row["artifact_path"], marker, "thresholds.json",
+                  "summary.json", "request.json", "reference_image_id", "source_image_id",
+                  "view_id", "history.tracks")
+        for i, field in enumerate(fields):
+            with self.subTest(field=field):
+                folder = self.root / str(i)
+                src = shutil.copytree(self.controls, folder / "controls")
+                run = read_json(src / "run.json")
+                hashes = run["artifact_sha256"]
+                if field == "config_sha256":
+                    run[field] = "0" * 64
+                elif field == "summary.json":
+                    del hashes[field]
+                elif field == "request.json":
+                    hashes[field] = "z" * 64
+                elif field in hashes:
+                    hashes[field] = None
+                else:
+                    path = src / "experiment_contract.json"
+                    contract = read_json(path)
+                    if field == "history.tracks":
+                        contract["history"]["tracks"][0]["last_pair"].reverse()
+                        summary = read_json(src / "summary.json")
+                        summary["history"] = contract["history"]
+                        atomic_json(src / "summary.json", summary)
+                        hashes["summary.json"] = sha256(src / "summary.json")
+                    else:
+                        pair, = [p for p in contract["pairs"] if p["pair_id"] == "fixture-train-H1"]
+                        pair[field] = (pair["reference_image_id"] if field == "source_image_id"
+                                       else "fixture-val-t2")
+                    atomic_json(path, contract)
+                    hashes[path.name] = sha256(path)
+                atomic_json(src / "run.json", run)
+                with patch.object(runner, "_layer_fixture_backbone", side_effect=AssertionError), \
+                        self.assertRaises(ValueError):
+                    self._matrix_cli(folder / "matrix", src)
+                failure = read_json(folder / "matrix/run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(field, failure["error"])
+
+    def test_all_conditions_reject_unbound_local_before_loading(self):
+        args, model = self._mock_condition_pair()
+        original = args.pop("pair_run")
+        marker = next((original / "units").glob("*.json")).relative_to(original).as_posix()
+        for i, field in enumerate(("config_sha256", marker)):
+            with self.subTest(field=field):
+                folder = self.root / str(i)
+                src = shutil.copytree(original, folder / original.name)
+                run = read_json(src / "run.json")
+                if field == "config_sha256":
+                    run[field] = "0" * 64
+                else:
+                    run["artifact_sha256"][marker] = None
+                atomic_json(src / "run.json", run)
+                with patch("torch.hub.load", return_value=model) as load, \
+                        patch.object(model, "forward_features") as forward, \
+                        self.assertRaises(ValueError):
+                    runner.compare_layers(folder / "matrix", pair_run=src, all_conditions=True,
+                                          **args)
+                load.assert_not_called()
+                forward.assert_not_called()
+                failure = read_json(folder / "matrix/run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(field, failure["error"])
+
+    def test_all_conditions_require_complete_pair_inputs(self):
+        args, model = self._mock_condition_pair()
+        base = args.pop("pair_run")
+        before = tree_hashes(base)
+        original = read_json(base / "experiment_contract.json")
+        selection = original["config"]["selection"]
+        faults = [(path, "omit") for path in original["inputs"]]
+        faults.extend((selection, value) for value in (None, "z" * 64, "0" * 64))
+        faults.append((str(base / "request.json"), sha256(base / "request.json")))
+        for i, (path, value) in enumerate(faults):
+            with self.subTest(path=path, value=value):
+                folder = self.root / str(i)
+                src = shutil.copytree(base, folder / base.name)
+                contract = copy.deepcopy(original)
+                if value == "omit":
+                    del contract["inputs"][path]
+                else:
+                    contract["inputs"][path] = value
+                doc = src / "experiment_contract.json"
+                atomic_json(doc, contract)
+                run = read_json(src / "run.json")
+                run["artifact_sha256"][doc.name] = sha256(doc)
+                atomic_json(src / "run.json", run)
+                out = folder / "matrix"
+                with patch("torch.hub.load", return_value=model) as load, \
+                        patch.object(model, "forward_features") as forward, \
+                        patch.object(runner, "control_output") as score, \
+                        self.assertRaises(ValueError):
+                    runner.compare_layers(out, pair_run=src, all_conditions=True, **args)
+                load.assert_not_called()
+                forward.assert_not_called()
+                score.assert_not_called()
+                failure = read_json(out / "run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(path, failure["error"])
+        self.assertEqual(tree_hashes(base), before)
+
+    def test_all_conditions_accept_explicit_manifest(self):
+        args, model = self._mock_condition_pair()
+        config = read_json(args["pair_run"] / "request.json")
+        args["pair_run"] = self.root / "explicit"
+        runner.score_pair(args["pair_run"], prepared=Path(config["prepared"]) / "manifest.json",
+                          selection=config["selection"], pair_id=args["pair_id"])
+        with patch("torch.hub.load", return_value=model):
+            summary = runner.compare_layers(self.out, all_conditions=True, **args)
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(len(summary["per_pair"]), 90)
+        inputs = read_json(self.out / "experiment_contract.json")["inputs"]
+        source = read_json(args["pair_run"] / "experiment_contract.json")["inputs"]
+        self.assertEqual(len(source), 3)
+        self.assertLessEqual(source.items(), inputs.items())
+        for name in ("request.json", "experiment_contract.json"):
+            self.assertNotIn(str(self.out / name), inputs)
+
+    def test_all_conditions_recheck_issued_documents(self):
+        runner.controls(self.controls, synthetic=True)
+        before = tree_hashes(self.controls)
+        join = runner._join_conditions
+
+        def change(store, summary, frozen):
+            path = store.out / name
+            if fault == "after_join":
+                join(store, summary, frozen)
+                with path.open("ab") as stream:
+                    stream.write(b" ")
+                return
+            if fault == "missing":
+                path.rename(store.out / "removed.json")
+            else:
+                doc = read_json(path)
+                if name == "request.json":
+                    doc["conditions"].remove("jpeg")
+                else:
+                    case = doc["cases"][-1]
+                    case["source_image_id"] = case["reference_image_id"]
+                atomic_json(path, doc)
+            join(store, summary, frozen)
+
+        for fault in ("request", "contract", "missing", "after_join"):
+            name = "request.json" if fault == "request" else "experiment_contract.json"
+            out = self.root / fault
+            with self.subTest(fault=fault), patch.object(runner, "_join_conditions", change):
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self._matrix_cli(out)
+                failure = read_json(out / "run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(name, failure["error"])
+                self.assertFalse((out / "summary.json").exists())
+                self.assertEqual(len(list((out / "units").glob("*.json"))), 147)
+        self.assertEqual(tree_hashes(self.controls), before)
+
+    def test_all_conditions_recheck_local_baselines_after_join(self):
+        args, model = self._mock_condition_pair()
+        before = tree_hashes(args["pair_run"])
+        join = runner._join_conditions
+
+        def lose_map(store, summary, frozen):
+            join(store, summary, frozen)
+            row = next(r for r in summary["baselines"] if not r["reused"])
+            Path(row["score_path"]).rename(store.out / "removed.npz")
+
+        with patch("torch.hub.load", return_value=model), \
+                patch.object(runner, "_join_conditions", lose_map), \
+                self.assertRaisesRegex(ValueError, "Missing.*maps/"):
+            runner.compare_layers(self.out, all_conditions=True, **args)
+        self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
+        self.assertFalse((self.out / "summary.json").exists())
+        self.assertEqual(tree_hashes(args["pair_run"]), before)
+
+    def test_all_conditions_reject_late_unit_changes(self):
+        runner.controls(self.controls, synthetic=True)
+        join = runner._join_conditions
+
+        def corrupt(store, summary, frozen):
+            cohort = "calibration" if fault == "threshold" else "matrix"
+            unit, = [u for u in map(read_json, (store.out / "units").glob("*.json"))
+                     if (u["cohort"], u["variant"], u["hypothesis"], u["condition"])
+                     == (cohort, "block_2", "H0", "shift_0")]
+            marker = store.out / "units" / (unit["unit_id"] + ".json")
+            path = store.out / unit["artifact_path"]
+            if fault == "after_join":
+                join(store, summary, frozen)
+                marker.rename(store.out / "removed.json")
+                return
+            if fault == "both":
+                with np.load(path, allow_pickle=False) as saved:
+                    arrays = dict(saved)
+                arrays["scores"][1, 2] = .75
+                unit["artifact_sha256"] = atomic_npz(path, arrays)
+            else:
+                unit[fault] = .875 if fault == "threshold" else "fixture-train-H1"
+            atomic_json(marker, unit)
+            join(store, summary, frozen)
+
+        for fault in ("threshold", "pair_id", "both", "after_join"):
+            out = self.root / fault
+            with self.subTest(fault=fault), patch.object(runner, "_join_conditions", corrupt):
+                with self.assertRaises(ValueError):
+                    self._matrix_cli(out)
+                failure = read_json(out / "run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn("units/", failure["error"])
+                self.assertFalse((out / "summary.json").exists())
+                self.assertEqual(len(list((out / "maps").glob("*.npz"))), 147)
+
+    def test_all_conditions_reject_parity_and_report_missing_support(self):
+        from facade_change.methods.dinov2 import DINOv2Scorer
+
+        runner.controls(self.controls, synthetic=True)
+        original = DINOv2Scorer.compare_layers
+
+        def corrupt(scorer, *args, **kwargs):
+            maps, reference = original(scorer, *args, **kwargs)
+            corrupt.calls += 1
+            if corrupt.calls == 2:  # First evaluation case after the separate clean calibration.
+                if corrupt.parity:
+                    maps[11][0, 0] += .01
+                else:
+                    maps[5][1, 1] = np.nan  # Ignored, still part of G.
+            return maps, reference
+
+        with patch.object(DINOv2Scorer, "compare_layers", corrupt):
+            corrupt.calls, corrupt.parity = 0, True
+            with self.assertRaisesRegex(ValueError, "final layer parity failed"):
+                self._matrix_cli(self.out)
+            self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
+            self.assertEqual(len(list((self.out / "maps").glob("*.npz"))), 7)
+            corrupt.calls, corrupt.parity = 0, False
+            out = self.root / "gap"
+            with self.assertRaises(SystemExit) as caught:
+                self._matrix_cli(out)
+            self.assertEqual(caught.exception.code, 1)
+        summary = read_json(out / "summary.json")
+        self.assertEqual(summary["status"], "completed_with_failures")
+        self.assertEqual(summary["matched"]["case_count"], 19)
+        missing = [r for r in summary["per_pair"] if r["status"] == "unavailable"]
+        self.assertEqual(len(missing), 4)
+        block, *aggregates = missing
+        self.assertEqual((block["lost_geometric_pixels"], block["lost_valid_pixels"]), (1, 0))
+        for row in aggregates:
+            self.assertNotIn("artifact_path", row)
+            self.assertIn("block_5", row["reason"])
+            self.assertIsNone(row["fpr"])
 
     def test_invalid_head_calibration_keeps_completed_controls(self):
         import torch

@@ -14,11 +14,14 @@ import math
 from numbers import Real
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 import numpy as np
+
+from facade_change.history_features import Fingerprints
 
 from .robustness_common import atomic_json, atomic_npz, digest, load_pair, read_json, safe_path, sha256
 from .geoscd_real_retry import RECOVERABLE_SCORE_ERROR, WorkerProgress, make_geoscd_pool, stable_metadata
@@ -670,19 +673,56 @@ def _peak_rss_bytes():
     return peak if sys.platform == "darwin" else peak * 1024
 
 
+class _ConditionInputs(Fingerprints):
+    """CD-008 distinguishes a fresh input from an explicitly missing recorded hash."""
+
+    _fresh = object()
+
+    def add(self, path, expected=_fresh):
+        if expected is self._fresh:
+            return super().add(path)
+        if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+            raise ValueError(f"Missing or invalid recorded SHA-256 for {path}")
+        return super().add(path, expected)
+
+
+def _bind_condition_json(store, name, issued):
+    """Pin the digest of the issued document separately from input fingerprints."""
+    payload = (store.out / name).read_bytes()
+    checksum = hashlib.sha256(payload).hexdigest()
+    if name == "experiment_contract.json":
+        with (store.out / "events.jsonl").open(encoding="utf-8") as events:
+            logged = [e.get("contract_sha256") for e in map(json.loads, events)
+                      if e["event_type"] == "preflight_verified"]
+        if logged != [checksum]:
+            raise ValueError(f"Preflight digest mismatch for {name}")
+    try:
+        actual = digest(json.loads(payload))
+    except ValueError as exc:
+        raise ValueError(f"Invalid committed {name}") from exc
+    if actual != digest(issued):
+        raise ValueError(f"Committed {name} differs from the issued document")
+    store.condition_hashes[name] = checksum
+
+
 def _cpu_run(out_path, config, kind, operation):
     """Use one append-only RunStore lifecycle for local CPU diagnostics."""
-    from facade_change.history_features import Fingerprints
-
     x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
     temporal = importlib.import_module("facade_change.2026-10-14_temporal_experiment")
     started = time.perf_counter()
     mode = config["mode"]
     store = temporal.RunStore(out_path, config)
     out = store.out
-    fp = Fingerprints()
+    full = config.get("all_conditions")
+    fp = _ConditionInputs() if full else Fingerprints()
+    if full:
+        # Separate from the input contract. Only this run can commit these units.
+        store.condition_units = {}
+        store.condition_hashes = {}
     try:
         store.record.update(kind=kind)
+        if full:
+            _bind_condition_json(store, "request.json", config)
         if mode != "local":
             store.record["real_run_ready"] = False
         scripts = ("real_robustness.py", "robustness_common.py", "robustness_report.py",
@@ -693,21 +733,26 @@ def _cpu_run(out_path, config, kind, operation):
         atomic_json(out / "run.json", store.record)
         contract = dict(config=config, code_sha256=sources, inputs=fp.files)
         summary = operation(store, fp, contract, x1)
-        store.records()  # Authenticate saved NPZs before declaring success.
+        if not full:
+            store.records()  # Authenticate saved NPZs before declaring success.
         fp.verify()
         # A batch owns no top-level units. Publish only the children whose
         # accepted hashes still match, never a new recursive snapshot of them.
         artifacts = _finish_pairs(store, summary) if kind == _BATCH_KIND else {}
+        if full:
+            artifacts = _condition_files(store)
+            _check_condition_rows(store, summary)
         incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=_peak_rss_bytes())
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
         atomic_json(out / "summary.json", summary)
-        files = out.iterdir() if kind == _BATCH_KIND else out.rglob("*")
+        files = out.iterdir() if full or kind == _BATCH_KIND else out.rglob("*")
         excluded = ("run.json", "events.jsonl", ".run.lock")
         artifacts.update({str(p.relative_to(out)): sha256(p) for p in sorted(files)
-                          if p.is_file() and p.name not in excluded})
+                          if p.is_file() and p.name not in excluded
+                          and (not full or p.name not in artifacts)})
         store.finish(status, cost=cost, artifact_sha256=artifacts, reason=summary.get("reason"))
         return summary
     except BaseException as exc:
@@ -739,7 +784,11 @@ def _fixture_thresholds(request, fp, environment):
         path = Path(request["prepared"])
         fp.add(path / "manifest.json" if path.is_dir() else path,
                run["artifact_sha256"]["fixture/local/manifest.json"])
+    return _control_thresholds(root, run, methods, fp)
 
+
+def _control_thresholds(root, run, methods, fp):
+    """Authenticate the CD-001 points, including the clean VAL markers and score files."""
     def checked(relative, expected=None):
         path = safe_path(root, relative)
         checksum = fp.add(path, run["artifact_sha256"][relative])
@@ -963,7 +1012,7 @@ def _mean_spec():
 
 def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
                    source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None,
-                   layer_head=None):
+                   layer_head=None, all_conditions=False):
     """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
@@ -985,9 +1034,20 @@ def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
     if include_mean or layer_weights is not None or layer_head is not None:
         config.update(task="CD-004", include_mean=True, mean=_mean_spec())
     if layer_weights is not None:
-        config.update(task="CD-005", weighted=_weighted_spec(layer_weights))
+        try:
+            config.update(task="CD-005", weighted=_weighted_spec(layer_weights))
+        except LayerWeightError as exc:
+            if not all_conditions:
+                raise
+            # Capture invalid vectors, even non-finite values, in a valid JSON request.
+            config.update(weight_error=str(exc), requested_weights=repr(layer_weights))
     if layer_head is not None:
         config.update(task="CD-006", head=_head_spec())
+    if all_conditions:
+        from .robustness_prepare import CONTROL_SPECS
+
+        config.update(task="CD-008", all_conditions=True, include_mean=include_mean,
+                      conditions=[s["id"] for s in CONTROL_SPECS], condition_specs=CONTROL_SPECS)
     if synthetic:
         config.update(seed=42, fpr_target=.05, substitute_version="rgb_patch_mean_tanh_v1")
     else:
@@ -996,7 +1056,7 @@ def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
     return _cpu_run(out, config, "real_robustness_layers", _run_layers)
 
 
-def _layer_baselines(config, fp, cases, rows, hashes):
+def _layer_baselines(config, fp, cases, rows, hashes, *, points=None):
     """Bind the raw results to exactly the same RGB, geometry and evaluation grid."""
     from .robustness_report import pair_metrics
 
@@ -1004,11 +1064,16 @@ def _layer_baselines(config, fp, cases, rows, hashes):
     baselines = []
     for meta, inputs in cases:
         inputs["evaluable"] = inputs["support"] & (inputs["labels"] != 255)
+        condition = meta["condition"]
+        if config.get("all_conditions") and not config["substitute"]:
+            if condition != "shift_0":
+                continue
+            condition = "original"
         for method in ("rgb_diff", "ssim"):
             matches = [r for r in rows if r["pair_id"] == meta["pair_id"]
                        and r["method"] == method and r["split"] == meta["split"]
                        and r["domain"] == meta["domain"] and r["status"] == "completed"
-                       and r.get("condition", "original") == meta["condition"]]
+                       and r.get("condition", "original") == condition]
             if len(matches) != 1:
                 raise ValueError(f"Missing or ambiguous {method} baseline")
             row = matches[0]
@@ -1020,13 +1085,84 @@ def _layer_baselines(config, fp, cases, rows, hashes):
                            for key in ("labels", "small_change", "true_visibility")
                            if key in inputs)):
                 raise ValueError("Baseline differs from the selected pair")
-            if config["substitute"]:
+            if config.get("all_conditions"):
+                row = _condition_baseline(root, row, meta, inputs, saved, hashes, fp, points)
+            elif config["substitute"]:
                 # CD-001 already supplies the counts. Add AP from the saved raw map only.
                 diagnostics, _ = pair_metrics(dict(saved, evaluable=inputs["evaluable"]), None)
                 row = dict(row, **{k: v for k, v in diagnostics.items()
                                    if k.startswith("average_precision")})
             baselines.append(row)
     return baselines
+
+
+def _condition_baseline(root, row, meta, inputs, saved, hashes, fp, points):
+    """Bind a saved RGB unit to its clean operating point and exact native grid."""
+    from .robustness_report import condition_metrics
+
+    method, pair = row["method"], meta["pair_id"]
+    synthetic = meta["domain"] == "synthetic"
+    identity = [pair, method, meta["condition"]] if synthetic else ["local", pair, method]
+    uid = digest(identity)[:32]
+    marker = f"units/{uid}.json"
+    marker_hash = fp.add(safe_path(root, marker), hashes[marker])
+    unit = read_json(root / marker)
+    if (row["unit_id"] != uid or row["artifact_path"] != f"maps/{uid}.npz"
+            or row["output_kind"] != "score" or list(saved["support"].shape) != meta["shape_hw"]
+            or row["source_artifact_sha256"] != meta["source_artifact_sha256"]
+            or any(k not in unit or unit[k] != v for k, v in row.items())
+            or unit["method_metadata"]["method"] != method
+            or not np.array_equal(saved["method_support"], inputs["support"])):
+        raise ValueError(f"Invalid baseline marker or source for {uid}")
+    if synthetic:
+        point = points[method]
+        if (row["variant"] != "frozen" or row["mode"] != "previous"
+                or any(row[k] != meta[k] for k in ("cohort", "hypothesis", "group_id"))
+                or unit["nuisance_parameters"] != meta["nuisance_parameters"]
+                or any(row[k] != point[k] for k in ("threshold", "operator", "threshold_source"))
+                or (meta["cohort"] == "calibration" and uid != point["calibration_unit_id"])
+                or any(not np.array_equal(saved[k], v) for k, v in inputs.items()
+                       if k != "evaluable")):
+            raise ValueError(f"Changed control or frozen threshold for {uid}")
+    else:
+        point = dict(threshold=None)
+        if (row["route"] != "local" or row["threshold"] is not None
+                or row.get("threshold_reason") != "no_authorised_frozen_threshold"
+                or {"fp", "tn", "tp", "fn", "fpr", "operator"}.intersection(row)
+                or {"prediction", "native_prediction"}.intersection(saved)
+                or any(not np.array_equal(saved[k], inputs[k])
+                       for k in ("evaluable", "reference_bits", "source_bits"))):
+            raise ValueError("Unexpected local cutoff or changed annotation")
+    arrays = dict(inputs, scores=saved["scores"], method_support=saved["method_support"])
+    diagnostics, _ = condition_metrics(arrays, point["threshold"])
+    if any(row[k] != v for k, v in diagnostics.items() if k in row):
+        raise ValueError(f"Changed baseline diagnostics for {uid}")
+    return dict(meta, method=method, variant=method, unit_id=uid, run_id=root.name,
+                unit_sha256=marker_hash,
+                input_sha256=row["input_sha256"], artifact_root=str(root),
+                artifact_path=row["artifact_path"], artifact_sha256=row["artifact_sha256"],
+                elapsed_seconds=unit["elapsed_seconds"], reused=True, **point, **diagnostics)
+
+
+def _local_condition_baselines(store, meta, inputs, clean):
+    """Only the clean pair has saved local RGB scores. Score each new observation once."""
+    from facade_change.methods.registry import make_method
+    from .robustness_report import condition_metrics
+
+    for original in clean:
+        method = original["method"]
+        scorer = make_method(method)
+        start = time.perf_counter()
+        arrays = dict(inputs, **control_output(scorer, inputs))
+        elapsed = time.perf_counter() - start
+        diagnostics, _ = condition_metrics(arrays, None)
+        uid = digest([meta["pair_id"], method, meta["condition"]])[:32]
+        row = dict(meta, method=method, variant=method, unit_id=uid, run_id=store.out.name,
+                   input_sha256=payload_sha256(inputs), elapsed_seconds=elapsed, reused=False,
+                   clean_unit_id=original["unit_id"], threshold=None, **diagnostics)
+        saved = _save_layer_unit(store, dict(row, method_metadata=scorer.metadata), arrays)
+        yield dict(row, artifact_path=saved["artifact_path"],
+                   artifact_sha256=saved["artifact_sha256"])
 
 
 def _torch_cpu_environment():
@@ -1037,6 +1173,168 @@ def _torch_cpu_environment():
                 torch_cpu_capability=capability() if capability else None)
 
 
+def _condition_sources(config, fp, cases):
+    """Verify the source once, before loading the backbone or scoring any new RGB."""
+    root = Path(config["baseline_run"])
+    run = read_json(root / "run.json")
+    if config["substitute"]:
+        return _control_thresholds(root, run, ["rgb_diff", "ssim"], fp)
+
+    previous = run["config"]
+    prepared = Path(previous["prepared"])
+    if prepared.is_file():
+        prepared = prepared.parent
+    request, = _batch_inputs(dict(previous, prepared=str(prepared),
+                                  pair_ids=[config["pair_id"]]), fp)
+    if request["input_sha256"] != read_json(root / "summary.json")["input_sha256"]:
+        raise ValueError("Wrong original local RGB/support hash")
+    for meta, _ in cases:
+        meta.update({k: request[k] for k in ("view_id", "reference_image_id", "source_image_id",
+                                             "reference_year", "source_year", "crop_xywh",
+                                             "source_sha256")})
+    return {}
+
+
+def _save_layer_unit(store, record, arrays):
+    """Pin the bytes and the result returned by RunStore before another case runs."""
+    from .robustness_prepare import array_sha256
+
+    saved = store.save_unit(record, arrays)
+    if store.record["config"].get("all_conditions"):
+        uid = record["unit_id"]
+        marker = store.out / "units" / f"{uid}.json"
+        payload = marker.read_bytes()
+        unit = json.loads(payload)
+        if (digest(unit) != digest(saved) or unit["unit_id"] != uid
+                or unit["artifact_path"] != f"maps/{uid}.npz" or uid in store.condition_units):
+            raise ValueError(f"Invalid committed unit: {marker}")
+        path = store.out / unit["artifact_path"]
+        with np.load(path, allow_pickle=False) as archive:
+            if array_sha256(archive["scores"]) != record["scores_sha256"]:
+                raise ValueError(f"Wrong committed scores_sha256: {path}")
+        # Retain only row data, independent of subsequent changes to scorer metadata.
+        del unit["method_metadata"], unit["source_event_id"]
+        unit["unit_sha256"] = hashlib.sha256(payload).hexdigest()
+        store.condition_units[uid] = unit
+        store.condition_hashes[f"units/{uid}.json"] = unit["unit_sha256"]
+        store.condition_hashes[unit["artifact_path"]] = unit["artifact_sha256"]
+    return saved
+
+
+def _condition_files(store):
+    """Only files accepted at save time may be joined or published in the index."""
+    expected = store.condition_hashes
+    present = {str(p.relative_to(store.out)) for folder in ("units", "maps")
+               for p in (store.out / folder).rglob("*") if p.is_file()}
+    changed = present.symmetric_difference(k for k in expected if k.startswith(("units/", "maps/")))
+    if changed:
+        raise ValueError(f"Missing or unexpected CD-008 artifact: {sorted(changed)[0]}")
+    for name, checksum in expected.items():
+        if sha256(safe_path(store.out, name)) != checksum:
+            raise ValueError(f"Changed committed CD-008 artifact: {name}")
+    return expected.copy()
+
+
+def _check_condition_rows(store, summary):
+    """Bind the joined table and frozen choices to the accepted unit snapshots."""
+    pending = store.condition_units.copy()
+    points = {r["variant"]: r for r in summary["calibration"]}
+    for row in summary["calibration"] + summary["per_pair"]:
+        uid = row["unit_id"]
+        point = points.get(row["variant"])
+        calibration = row["cohort"] == "calibration"
+        if store.record["config"]["substitute"]:
+            if (not point or point["source_unit_ids"] != [point["unit_id"]]
+                    or row["threshold"] != point["choices"][0]["threshold"]):
+                raise ValueError(f"Frozen threshold mismatch for {uid}")
+            if not calibration and (row["operator"] != ">"
+                                    or row["calibration_unit_id"] != point["unit_id"]
+                                    or row["calibration_run_id"] != point["run_id"]):
+                raise ValueError(f"Wrong calibration source for {uid}")
+        elif row["threshold"] is not None:
+            raise ValueError(f"Unexpected local threshold for {uid}")
+        if row.get("reused") or (calibration and row["method"] in ("rgb_diff", "ssim")):
+            continue  # Verified source artifacts remain in the input contract.
+        if row["status"] == "unavailable" and "artifact_path" not in row:
+            continue
+        unit = pending.pop(uid, None)
+        if unit is None or row["score_path"] != str(store.out / unit["artifact_path"]):
+            raise ValueError(f"Joined row disagrees with committed unit {uid}")
+        fields = (("pair_id", "split", "cohort", "hypothesis", "condition", "variant",
+                   "method", "run_id", "threshold", "artifact_sha256") if calibration else unit)
+        for field in fields:
+            if field not in row or row[field] != unit[field]:
+                raise ValueError(f"Joined {field} disagrees with committed unit {uid}")
+    if pending:
+        raise ValueError(f"Missing joined unit {next(iter(pending))}")
+
+
+def _join_conditions(store, summary, frozen):
+    """Link the two owners' artifacts without copying or recharging the controls."""
+    from .robustness_report import condition_comparisons
+
+    config = store.record["config"]
+    _condition_files(store)
+    variants = _batch_names(config)
+    baseline = Path(config["baseline_run"])
+    reused = {r["unit_id"]: r for r in summary["baselines"] if r["reused"]}
+    summary["calibration"] = []
+    calibration_costs = []
+    for name, point in frozen.items():
+        root = baseline if name in ("rgb_diff", "ssim") else store.out
+        uid, = point["source_unit_ids"]
+        unit = reused[uid] if root == baseline else store.condition_units[uid]
+        if root == store.out:
+            calibration_costs.append(unit)
+        summary["calibration"].append(dict(point, variant=name, unit_id=uid, run_id=root.name,
+                                           pair_id=unit["pair_id"], split=unit["split"],
+                                           condition=unit["condition"], cohort=unit["cohort"],
+                                           hypothesis=unit["hypothesis"],
+                                           threshold=unit["threshold"],
+                                           score_path=str(root / unit["artifact_path"]),
+                                           artifact_sha256=unit["artifact_sha256"]))
+    if config["substitute"] and list(frozen) != variants:
+        raise ValueError("Expected one frozen VAL H0 operating point per variant")
+    baselines = [r for r in summary["baselines"] if r["cohort"] != "calibration"]
+    rows = baselines + summary["per_pair"]
+    sources = {}
+    for row in baselines:
+        sources.setdefault((row["pair_id"], row["condition"]), []).append(row["unit_id"])
+    expected = len(config["conditions"]) * (2 if config["substitute"] else 1)
+    if len(sources) != expected or len(summary["extractions"]) != expected + bool(frozen):
+        raise ValueError("Missing or duplicate condition case or extraction")
+    order = {key: i for i, key in enumerate(sources)}
+    rows.sort(key=lambda r: (order[r["pair_id"], r["condition"]], variants.index(r["variant"])))
+    for row in rows:
+        row.update(baseline_unit_ids=sources[row["pair_id"], row["condition"]],
+                   source_run_id=baseline.name, output_kind="score")
+        root = Path(row.setdefault("artifact_root", str(store.out)))
+        row["torch_cpu_capability"] = store.record["environment"]["torch_cpu_capability"]
+        if "artifact_path" in row:
+            row["score_path"] = str(root / row["artifact_path"])
+            marker = root / "units" / (row["unit_id"] + ".json")
+            row["unit_path"] = str(marker)
+            if root == store.out:
+                row["unit_sha256"] = store.condition_units[row["unit_id"]]["unit_sha256"]
+        if row["threshold"] is not None:
+            row.setdefault("calibration_run_id", store.out.name)
+        if row["status"] != "completed":
+            summary["reason"] = row["reason"]
+    extractions = summary["extractions"]
+    costs = rows + calibration_costs
+    work = dict(extractions=len(extractions),
+                backbone_passes=sum(x["backbone_passes"] for x in extractions),
+                extraction_seconds=sum(x["elapsed_seconds"] for x in extractions),
+                baseline_seconds=sum(r["elapsed_seconds"] for r in baselines if not r["reused"]),
+                aggregation_seconds=sum(r.get("aggregation_seconds", 0.) for r in costs),
+                head_seconds=sum(r.get("head_seconds", 0.) for r in costs),
+                reused_baselines=sum(row["reused"] for row in baselines))
+    summary.update(per_pair=rows, baselines=baselines, variants=variants, work=work,
+                   condition_specs=config["condition_specs"], scope="all_conditions")
+    _check_condition_rows(store, summary)
+    summary["matched"] = condition_comparisons(rows, variants)
+
+
 def _run_layers(store, fp, contract, _x1):
     from facade_change.methods.dinov2 import _source_provenance
     from facade_change.methods.registry import make_method
@@ -1044,8 +1342,22 @@ def _run_layers(store, fp, contract, _x1):
     from .robustness_report import write_csv
 
     config = store.record["config"]
-    cases, rows, hashes = layer_cases(config, fp)
-    baselines = _layer_baselines(config, fp, cases, rows, hashes)
+    full = config.get("all_conditions")
+    if "weight_error" in config:
+        raise LayerWeightError(config["weight_error"])
+    if full and (not config["include_mean"] or config.get("head") != _head_spec()
+                 or config.get("weighted") != _weighted_spec(_BATCH_WEIGHTS)
+                 or config["indices"] != list(_MEAN_BLOCKS)):
+        raise ValueError("CD-008 requires --include-mean, --layer-weights 0.125 0.125 0.25 0.5 "
+                         "and --layer-head diagnostic")
+    try:
+        cases, rows, hashes = layer_cases(config, fp, current_run=store.record)
+        points = _condition_sources(config, fp, cases) if full else None
+        baselines = _layer_baselines(config, fp, cases, rows, hashes, points=points)
+    except KeyError as exc:
+        if not full:
+            raise
+        raise ValueError(f"Missing baseline field or recorded hash for {exc}") from exc
     if config["substitute"]:
         scorer = make_method("dinov2", _fixture_backbone=_layer_fixture_backbone())
     else:
@@ -1057,11 +1369,27 @@ def _run_layers(store, fp, contract, _x1):
     try:
         store.record["environment"].update(_torch_cpu_environment())
         if not config["substitute"]:
+            if full:
+                from facade_change.methods.base import file_provenance
+
+                model = scorer.metadata
+                if (model.get("substitute") or model.get("checkpoint_loading") != "weights_only"
+                        or model.get("backbone") != "dinov2_vits14" or model["device"] != "cpu"
+                        or model.get("downloads") is not False or model["checkpoint_keys"] < 1
+                        or model["sources"] != _source_provenance(config["source_root"])
+                        or model["checkpoint"] != file_provenance(config["checkpoint_path"])):
+                    raise ValueError("Unverified local DINOv2 loader, source or checkpoint")
             fp.add(config["checkpoint_path"], scorer.metadata["checkpoint"]["sha256"])
         specs = scorer.layer_specs(config["indices"])
-        store.contract(dict(contract, layers=specs, model=scorer.metadata,
-                            cases=[meta for meta, _ in cases]))
+        preflight = dict(contract, layers=specs, model=scorer.metadata,
+                         cases=[meta for meta, _ in cases])
+        store.contract(preflight)
+        if full:
+            _bind_condition_json(store, "experiment_contract.json", preflight)
         visibility = "known_unoccluded_fixture" if config["substitute"] else "unknown"
+        if full:
+            visibility = ("known_per_condition" if config["substitute"] else
+                          "unknown_natural_exclude_synthetic_occlusion")
         summary = dict(mode=config["mode"], substitute=config["substitute"],
                        scope="project_pair_diagnostics", official_score=None,
                        visibility=visibility,
@@ -1069,7 +1397,12 @@ def _run_layers(store, fp, contract, _x1):
                        layers=specs, per_pair=[], extractions=[], parity=[])
         head = _diagnostic_head() if "head" in config else None
         frozen = {}
+        if full and config["substitute"]:
+            for point in read_json(Path(config["baseline_run"]) / "thresholds.json"):
+                frozen[point["method"]] = dict(point, variant=point["method"])
         for meta, inputs in cases:
+            if full and not config["substitute"] and meta["condition"] != "shift_0":
+                baselines.extend(_local_condition_baselines(store, meta, inputs, baselines[:2]))
             # A fatal error only affects aggregates without a recorded outcome for this case.
             pending = [name for name in ("mean", "weighted", "head") if name in config]
             try:
@@ -1083,9 +1416,19 @@ def _run_layers(store, fp, contract, _x1):
         if not config["substitute"]:
             if _source_provenance(config["source_root"]) != scorer.metadata["sources"]:
                 raise ValueError("DINOv2 source changed during inference")
-        else:
+        if full:
+            _join_conditions(store, summary, frozen)
+        if config["substitute"]:
             atomic_json(store.out / "thresholds.json", list(frozen.values()))
-        write_csv(store.out / "per_pair.csv", summary["per_pair"])
+            if full:
+                store.condition_hashes["thresholds.json"] = sha256(store.out / "thresholds.json")
+        table = summary["per_pair"]
+        if full:
+            table = [{k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+                      for k, v in row.items()} for row in table]
+        write_csv(store.out / "per_pair.csv", table)
+        if full:
+            store.condition_hashes["per_pair.csv"] = sha256(store.out / "per_pair.csv")
         return summary
     finally:
         scorer.close()
@@ -1157,7 +1500,14 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head
                 # As for each block, evaluation cannot proceed without its frozen VAL point.
                 raise
             row.update(status="unavailable", reason=str(exc), average_precision=None)
-            if config["substitute"]:
+            if config.get("all_conditions"):
+                from .robustness_report import condition_metrics
+
+                if config["substitute"]:
+                    _layer_operating_point(row, frozen[row["variant"]])
+                diagnostics, _ = condition_metrics(inputs, row["threshold"], unavailable=str(exc))
+                row.update(diagnostics)
+            elif config["substitute"]:
                 row.update(fp=None, fpr=None, recall_small=None)
             summary["reason"] = row["reason"]
             store.event(f"{name}_unavailable", pair_id=row["pair_id"],
@@ -1230,9 +1580,14 @@ def _mean_scores(sources, row, support):
     return total.astype(np.float32)
 
 
+def _layer_operating_point(row, point):
+    row.update(point["choices"][0], operator=">", threshold_source="clean_synthetic_VAL_H0",
+               calibration_unit_id=point["source_unit_ids"][0])
+
+
 def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
     """Calibrate once per variant, then use the existing pair diagnostics and RunStore."""
-    from .robustness_report import layer_metrics
+    from .robustness_report import condition_metrics, layer_metrics
 
     config = store.record["config"]
     variant = row["variant"]
@@ -1251,16 +1606,15 @@ def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
                      else dict(variant=variant))
             store.event("threshold_frozen", source_unit_id=row["unit_id"],
                         **label, **result["choices"][0])
-        point = frozen[variant]
-        row.update(point["choices"][0], operator=">", threshold_source="clean_synthetic_VAL_H0",
-                   calibration_unit_id=point["source_unit_ids"][0])
-    diagnostics, prediction = layer_metrics(arrays, row["threshold"])
+        _layer_operating_point(row, frozen[variant])
+    evaluate = condition_metrics if config.get("all_conditions") else layer_metrics
+    diagnostics, prediction = evaluate(arrays, row["threshold"])
     if prediction is not None:
         arrays["prediction"] = prediction
     row.update(diagnostics)
     if row["status"] != "completed":
         summary["reason"] = row["reason"]
-    saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
+    saved = _save_layer_unit(store, dict(row, method_metadata=scorer.metadata), arrays)
     if row["cohort"] != "calibration":
         summary["per_pair"].append(dict(row, artifact_path=saved["artifact_path"],
                                         artifact_sha256=saved["artifact_sha256"]))

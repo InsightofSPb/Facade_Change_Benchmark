@@ -450,6 +450,10 @@ def layer_metrics(arrays, threshold):
 def batch_map_metrics(arrays):
     """Describe the saved continuous map on its original evaluation grid."""
     row, _ = pair_metrics(arrays, None)
+    return _stable_distribution(row, arrays)
+
+
+def _stable_distribution(row, arrays):
     stable = arrays["evaluable"] & (arrays["labels"] == 0)
     row.update(positive_pixels=int((arrays["labels"] == 1).sum()),
                stable_pixels=int(stable.sum()), stable_scores=None)
@@ -458,6 +462,94 @@ def batch_map_metrics(arrays):
         median, p95, p99 = np.quantile(arrays["scores"][stable], [.5, .95, .99])
         row["stable_scores"] = dict(median=float(median), p95=float(p95), p99=float(p99))
     return row
+
+
+def condition_metrics(arrays, threshold, *, unavailable=None):
+    """Add condition diagnostics without letting a method choose the evaluation area."""
+    from .robustness_prepare import array_sha256
+
+    g, eligible = arrays["support"], arrays["evaluable"]
+    if unavailable is None:
+        row, prediction = layer_metrics(arrays, threshold)
+        row["scores_sha256"] = array_sha256(arrays["scores"])
+    else:
+        prediction = None
+        row = _coverage(dict(support=g, method_support=np.zeros_like(g)), eligible)
+        row.update(status="unavailable", reason=unavailable, average_precision=None)
+    _stable_distribution(row, arrays)
+    row.update(known_pixels=int(arrays["known"].sum()),
+               covered_valid_pixels=row["valid_pixels"] - row["lost_valid_pixels"],
+               support_sha256=array_sha256(g), evaluable_sha256=array_sha256(eligible),
+               labels_sha256=array_sha256(arrays["labels"]))
+    if row["average_precision"] is None:
+        row["average_precision_reason"] = row.get("reason", "no_changed_pixels")
+    if row["stable_scores"] is None:
+        row["stable_scores_reason"] = row.get("reason", "no_stable_pixels")
+    if threshold is None:
+        row.update(threshold_reason="no_authorised_frozen_threshold", visible_pixels=None,
+                   visible_pixels_reason="unknown_natural_visibility",
+                   synthetic_occluded_pixels=int(arrays["synthetic_occlusion"].sum()))
+    else:
+        small = arrays["small_change"] & (arrays["labels"] == 1)
+        visible = g & arrays["true_visibility"]
+        row.update(visible_pixels=int(visible.sum()), hidden_pixels=int((g & ~visible).sum()),
+                   hidden_small_pixels=int((g & ~visible & arrays["small_change"]).sum()),
+                   small_pixels=int(small.sum()),
+                   detected_small_pixels=(int((prediction & small).sum())
+                                          if prediction is not None else None))
+        if prediction is None:
+            row.update(fp=None, fpr=None, recall_small=None, recall_small_reason=row["reason"])
+        if row["fpr"] is None:
+            row["fpr_reason"] = row.get("reason", "no_stable_pixels")
+        reasons = {"recall": "no_changed_pixels", "precision": "no_predictions",
+                   "f1": "no_change_or_prediction", "iou": "no_change_or_prediction"}
+        for field, reason in reasons.items():
+            if field in row and row[field] is None:
+                row[field + "_reason"] = reason
+    return row, prediction
+
+
+def condition_comparisons(rows, variants):
+    """Match all nine methods within each transition before averaging by building."""
+    cases = {}
+    for row in rows:
+        key = row["pair_id"], row["condition"]
+        identity = tuple(row[k] for k in ("building_id", "input_sha256", "support_sha256",
+                                          "evaluable_sha256", "labels_sha256"))
+        case = cases.setdefault(key, dict(pair_id=key[0], building_id=row["building_id"],
+                                          identity=identity, maps={}, status="completed"))
+        if row["variant"] in case["maps"] or case["identity"] != identity:
+            raise ValueError(f"Duplicate variant or mismatched comparison inputs for {key}")
+        case["maps"][row["variant"]] = row
+        if row["status"] != "completed":
+            case["status"] = "unavailable"
+
+    groups = defaultdict(list)
+    for (_, condition), case in cases.items():
+        if set(case["maps"]) != set(variants):
+            raise ValueError("Incomplete condition table")
+        groups[condition, case["maps"]["rgb_diff"].get("hypothesis")].append(case)
+    matched = []
+    for (condition, hypothesis), group in groups.items():
+        result = batch_comparisons(group, variants)
+        result["condition"] = condition
+        if hypothesis is not None:
+            result["hypothesis"] = hypothesis
+            for field in ("fpr", "recall_small"):
+                for variant in variants:
+                    by_building = defaultdict(list)
+                    for case in group:
+                        value = case["maps"][variant][field]
+                        if case["status"] == "completed" and value is not None:
+                            by_building[case["building_id"]].append(value)
+                    means = [np.mean(values) for values in by_building.values()]
+                    result["maps"][variant]["building_mean_" + field] = (
+                        float(np.mean(means)) if means else None)
+                    result["maps"][variant][field + "_building_count"] = len(means)
+        matched.append(result)
+    complete = [c for c in cases.values() if c["status"] == "completed"]
+    return dict(case_count=len(complete), building_count=len({c["building_id"] for c in complete}),
+                by_condition=matched)
 
 
 def batch_comparisons(pairs, names):

@@ -1003,6 +1003,8 @@ def _s1_check(args):
     compare = batch or args.command == 's1-compare'
     mode = args.command.removeprefix('s1-') if compare else (
         'synthetic' if args.synthetic else 'preflight')
+    visual = batch and args.yoloe_visual_support
+    store = None
     parent = None
     started = time.monotonic()
     try:
@@ -1010,7 +1012,12 @@ def _s1_check(args):
             parent = Path(args.resume_from).expanduser().resolve(strict=True)
             if Path(args.out).expanduser().resolve().is_relative_to(parent):
                 raise ValueError('Choose a new --out outside the parent batch')
-        out = new_directory(args.out)
+        if visual:
+            temporal = importlib.import_module('facade_change.2026-10-14_temporal_experiment')
+            store = temporal.RunStore(args.out, vars(args))
+            out = store.out
+        else:
+            out = new_directory(args.out)
     except (OSError, ValueError) as error:
         print(f'{args.command} requires a new --out: {error}', file=sys.stderr)
         return 2
@@ -1019,7 +1026,10 @@ def _s1_check(args):
                reason=None, records=0)
 
     def event(kind, **fields):
-        _event(out, kind, run_id=out.name, **fields)
+        if store:
+            store.event(kind, **fields)
+        else:
+            _event(out, kind, run_id=out.name, **fields)
 
     try:
         event('request_started', mode=mode)
@@ -1046,6 +1056,9 @@ def _s1_check(args):
             config['selection'] = selection
             if batch:
                 selection.update(image_ids=args.image_ids, valid_masks=dict(args.valid_mask))
+                if visual:
+                    path = Path(visual[0]).expanduser().resolve(strict=True)
+                    selection['yoloe_visual_support'] = dict(path=str(path), sha256=sha256(path))
             else:
                 selection.update(image_id=args.image_id, valid_mask=args.valid_mask)
             if args.refine_lposs is not None:
@@ -1064,7 +1077,7 @@ def _s1_check(args):
         atomic_json(out / 'resolved_config.json', config)
         atomic_json(out / 'run.json', run)
         if batch:
-            status, code = s1.compare_batch(out, run, event, variants, vocabulary_key)
+            status, code = s1.compare_batch(out, run, event, variants, vocabulary_key, store=store)
         elif compare:
             status, code = s1.compare_frame(out, Cache(out / 'cache', event=event),
                                             run, event, variants, vocabulary_key)
@@ -1088,9 +1101,13 @@ def _s1_check(args):
             run.update(run_record('semantic_routes', dict(command=args.command, mode=mode)))
         run['reason'] = f'{type(error).__name__}: {error}'
         status, code = ('interrupted', 130) if isinstance(error, KeyboardInterrupt) else ('failed', 1)
-    event('request_' + status, reason=run['reason'])
-    run['elapsed_seconds'] = time.monotonic() - started
-    finish_record(out, run, status)
+    try:
+        event('request_' + status, reason=run['reason'])
+        run['elapsed_seconds'] = time.monotonic() - started
+        finish_record(out, run, status)
+    finally:
+        if store:
+            store.close()
     label = args.command if compare else f'{args.command} {mode}'
     print(f"{label} {status} — {out / 'run.json'}")
     if run['reason']:
@@ -1143,6 +1160,8 @@ def main(argv=None):
     batch.add_argument('--valid-mask', nargs=2, metavar=('IMAGE_ID', 'PATH'), action='append',
                        default=[], help='Маска bool[H,W] в .npy для указанного кадра')
     batch.add_argument('--resume-from', help='Проверить готовые кадры предыдущего пакета')
+    batch.add_argument('--yoloe-visual-support', metavar='PATH', action='append',
+                       help='Добавить сравнение YOLOE с 1 и 5 примерами TRAIN на кадрах VAL')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)
         child.add_argument('--config', required=True)
@@ -1167,6 +1186,9 @@ def main(argv=None):
             setattr(args, key, values[0])
         if args.refine_lposs != args.refine_yoloe:
             parser.error('Both refinements require the same per-class cap')
+        if args.yoloe_visual_support and (len(args.yoloe_visual_support) != 1
+                                          or args.split != 'val'):
+            parser.error('Use one --yoloe-visual-support with explicit VAL targets only')
         if len(set(args.image_ids)) != len(args.image_ids):
             parser.error('Duplicate image ID')
         if (len(dict(args.valid_mask)) != len(args.valid_mask)
