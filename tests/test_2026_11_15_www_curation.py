@@ -1308,7 +1308,7 @@ class PolicyFixture:
         self.root = Path(tmp.name)
 
     @classmethod
-    def inputs(cls, root, records=1, images=1, *, wording=None, extra_hit=False):
+    def inputs(cls, root, records=1, images=1, *, wording=None, extra_hit=False, attach=None):
         from PIL import Image
 
         _, package, config = demo.fixture(root / "fixture")
@@ -1341,6 +1341,19 @@ class PolicyFixture:
                                       "assets": photo["assets"]})
             if extra_hit:
                 source["records"].append({**source["records"][-1], "evidence_id": "a-second"})
+            if attach is not None:
+                parent = next(r for r in source["records"] if r["evidence_id"] == "doc-b5")
+                png = package.parent / "2026-12-21-attached.png"
+                Image.new("RGB", (10, 10), (61, 30, 70)).save(png)
+                asset = {**early["assets"][0], "path": png.name, "sha256": sha256(png),
+                         "page_index": 1}
+                if attach:
+                    parent.update(access_status="downloaded", assets=[asset])
+                source["records"].append({
+                    **early, "evidence_id": "img-b5", "record_type": "image_in_document",
+                    "parent_evidence_id": "doc-b5", "building_id": parent["building_id"],
+                    "view_id": parent["view_id"], "assets": [asset],
+                })
         archive_input = package.parent / "2026-12-17-policy.json"
         write_json(archive_input, source)
         archive = demo.archive.import_archive(archive_input, root / "archive")
@@ -1663,6 +1676,30 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             self.assertTrue(all(r["required_steps"] == r["completed_steps"]
                                 for r in cases.values()))
 
+    def public_pair(self, root, wording, *, attach=None):
+        """Freeze the public rewrite, but never score it against the original answers."""
+        self.inputs(root, records=3, images=2, wording=wording, attach=attach)
+        self.config = read_json(root / "config.json")
+        self.options = dict(archive_index=root / "index/index.json", synthetic=True,
+                            protocol=read_json(root / "protocol.json"))
+        metrics.plan(root / "public/questions.json", root / "public/answers.private.json",
+                     root / "inventory/inventory.json", self.config, root / "plan",
+                     adaptive=True, **self.options)
+        out = root / "inference"
+        self.execute(root, out)
+        return out
+
+    def trace_only(self, root):
+        dest = root.with_name(root.name + "-traces")
+        with patch.object(demo.archive.ArchiveSearch, "search", side_effect=AssertionError), \
+                patch.object(AdaptivePool, "call", side_effect=AssertionError):
+            summary = diagnostic.diagnose(root, dest)
+        data = read_json(dest / "diagnosis.private.json")
+        self.assertEqual(summary["trace_status"], "available", data["issues"])
+        self.assertEqual(summary["quality_status"], "insufficient_artifacts")
+        self.assertEqual(len(data["cases"]), 22)
+        return {(c["question_id"], c["condition"]): c for c in data["cases"]}
+
     def test_paired_archive_permissions(self):
         runner = demo.runner
         for i, ban in enumerate(("Do not use the archive.", "Don't use the archive.",
@@ -1672,16 +1709,8 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             wording = {"restricted": question,
                        "document": "Что сообщает документ? Не используй архивные фото.",
                        "photo": "What does the document say? Don't use archival photographs."}
-            self.inputs(root, records=3, images=2, wording=wording)
+            out = self.public_pair(root, wording)
             public = root / "public/questions.json"
-            self.config = read_json(root / "config.json")
-            self.options = dict(archive_index=root / "index/index.json", synthetic=True,
-                                protocol=read_json(root / "protocol.json"))
-            metrics.plan(public, root / "public/answers.private.json",
-                         root / "inventory/inventory.json", self.config, root / "plan",
-                         adaptive=True, **self.options)
-            out = root / "inference"
-            self.execute(root, out)
             frozen = read_json(out / "contract.json")
             plan = read_json(root / "plan/plan.private.json")
             self.assertEqual(frozen, plan["execution_contract"])
@@ -1728,6 +1757,203 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                     runner.policy.verify_policy(frozen, questions)
             with self.assertRaisesRegex(ValueError, "Archive activity"):
                 runner.policy.verify_access(frozen, source, exposed, {"retrieval_rounds": 1})
+
+    def local_requests(self, folder, text, rounds, jina, turns):
+        """Check original blocks and bytes on every turn, without coalescing IDs."""
+        prepared = read_json(folder.parent / "preparation.json")
+        question = prepared["question"]
+        self.assertEqual(question["question"], text)
+        selected = prepared["selected_observations"]
+        observations = {o["observation_id"]: o for o in question["observations"]}
+        paths = [observations[k]["rgb_path"] for k in selected]
+        self.assertEqual(len(paths), 2)
+        costs = read_json(folder / "costs.json")
+        self.assertEqual((costs["retrieval_rounds"], costs["qwen_requests"]), (rounds, turns))
+        self.assertEqual((costs["images"], costs["presented_images"]), (2 * turns, 2 * turns))
+        self.assertEqual((costs["unique_presented_images"], costs["repeated_images"]),
+                         (2, 2 * (turns - 1)))
+        calls = sorted(folder.glob("calls/*.json"))
+        self.assertEqual(len(calls), jina + turns)
+        self.assertEqual(len(costs["calls"]), len(calls))
+        requests = []
+        for path, entry in zip(calls, costs["calls"]):
+            self.assertEqual(sha256(path), entry["sha256"])
+            call = read_json(path)
+            self.assertEqual(call["response"]["status"], "ok")
+            if call["role"] == "jina":
+                self.assertIn(call["request"].get("image_paths", []), ([], paths[-1:]))
+                continue
+            messages = call["request"]["messages"]
+            self.assertEqual(json.loads(messages[1]["content"][0]["text"])["question"], text)
+            images = [b for m in messages for b in m["content"] if b["type"] == "image"]
+            self.assertEqual([b["evidence_id"] for b in images], selected)
+            self.assertEqual([b["path"] for b in images], paths)
+            self.assertEqual([sha256(b["path"]) for b in images],
+                             [observations[k]["rgb_sha256"] for k in selected])
+            requests.append(messages)
+        self.assertEqual(len(requests), turns)
+        return requests
+
+    def test_paired_document_attachment(self):
+        runner = demo.runner
+        text = "What does the document say? Don't use archival photographs."
+        for attach in (False, True):
+            root = self.root / str(attach)
+            out = self.public_pair(root, {"document": text}, attach=attach)
+            traces = self.trace_only(root)
+            frozen = read_json(out / "contract.json")
+            self.assertEqual(frozen[self.flag]["permissions"]["document"],
+                             {"archive": True, "photos": False})
+            records = diagnostic.by_evidence(read_json(root / "archive/corpus.json")["records"])
+            doc = records["doc-b5"]
+            child = records["img-b5"]
+            self.assertEqual(child["parent_evidence_id"], "doc-b5")
+            asset, = child["assets"]
+            png = root / "archive" / asset["path"]
+            self.assertEqual(sha256(png), asset["sha256"])
+            self.assertEqual(doc["assets"], [asset] if attach else [])
+            for mode in runner.actions.MODES:
+                folder = out / "questions/document" / mode
+                case = traces["document", mode]
+                self.assertEqual(case["archive_image_presentation"], "no")
+                self.assertEqual(case["delivered_passage_ids"], ["doc-b5"])
+                retrieval = read_json(folder / "retrieval-01.json")["result"]
+                self.assertEqual(retrieval["matches"], [{"evidence_id": "doc-b5", "score": 1.0}])
+                self.assertEqual(retrieval["policy_excluded"],
+                                 [{"evidence_id": "img-b5", "reason": "source_type"}])
+                fixed = mode == runner.template.E
+                requests = self.local_requests(folder, text, 1, 2 if fixed else 1,
+                                               1 if fixed else 3)
+                for messages in requests:
+                    self.assertNotIn(sha256(png), [sha256(b["path"]) for m in messages
+                                                  for b in m["content"] if b["type"] == "image"])
+                meta, _ = runner.template.request_blocks(requests[-1])
+                self.assertFalse(meta["doc-b5"]["image_exposed"])
+                self.assertTrue(runner.template.has_passage(doc, meta["doc-b5"]["source_excerpt"]))
+                self.assertIn("proof", meta["doc-b5"]["source_excerpt"])
+                saved = read_json(folder / "exposure.json")
+                row = saved["evidence"]["doc-b5"]
+                self.assertIsNone(row["image_path"])
+                self.assertIsNone(row["observation_id"])
+                self.assertEqual(row["omitted_image_assets"], [sha256(png)] if attach else [])
+                self.assertEqual(row.get("image_omission_reason"),
+                                 "archive_photos_excluded" if attach else None)
+                final = read_json(folder / "final_raw.json")
+                self.assertEqual((final["decision"], final["citations"]), ("supported", ["doc-b5"]))
+
+        # The same asset remains displayable by fixed E without the restriction.
+        root = self.root / "unrestricted"
+        out = self.public_pair(root, {"document": "What does the document say?"}, attach=True)
+        records = diagnostic.by_evidence(read_json(root / "archive/corpus.json")["records"])
+        png = root / "archive" / records["doc-b5"]["assets"][0]["path"]
+        for mode in runner.actions.MODES:
+            folder = out / "questions/document" / mode
+            call = read_json(sorted(folder.glob("calls/*-qwen.json"))[-1])
+            meta, images = runner.template.request_blocks(call["request"]["messages"])
+            self.assertIn("proof", meta["doc-b5"]["source_excerpt"])
+            if mode == runner.template.E:
+                self.assertEqual(sha256(images["doc-b5"]), sha256(png))
+            else:
+                self.assertNotIn("doc-b5", images)
+
+    def test_paired_earliest_photo_exclusion(self):
+        question = "When is the damage first visible in the supplied photos? "
+        positive = "When is the damage first visible in archival photographs? "
+        exclusion = "Don't use archival photographs."
+        for ban in (False, True):
+            root = self.root / str(ban)
+            text = question + ("Don't use the archive." if ban else exclusion)
+            out = self.public_pair(root, {"restricted": text, "earlier": positive + exclusion},
+                                   attach=True)
+            permissions = read_json(out / "contract.json")[self.flag]["permissions"]
+            self.assertEqual(permissions["restricted"], {"archive": not ban, "photos": False})
+            traces = self.trace_only(root)
+            for mode in demo.runner.actions.MODES:
+                fixed = mode == demo.runner.template.E
+                folder = out / "questions/restricted" / mode
+                rounds = int(fixed and not ban)
+                self.local_requests(folder, text, rounds, rounds * 2, 1)
+                case = traces["restricted", mode]
+                self.assertEqual(case["new_searches"], rounds)
+                self.assertEqual(case["answer_decision"], "earliest_presence")
+                check = read_json(folder / "exposure.json")["evidence_check"]
+                self.assertEqual((check["requirement"], check["action"]),
+                                 ("dated_photo", "allow_answer"))
+                self.assertEqual(check["usable_ids"], ["earliest-2009", "earliest-2015"])
+                final = read_json(folder / "final_raw.json")
+                self.assertEqual(final["observation_ids"], ["earliest-2009"])
+                self.assertTrue(set(final["citations"]) <= set(check["usable_ids"]))
+                date = final["date_interval"]
+                self.assertEqual((date["start"], date["end"], date["precision"]),
+                                 ("2009", "2009", "year"))
+                # A separate positive mention still needs an archive image. Never lift the ban.
+                folder = out / "questions/earlier" / mode
+                self.local_requests(folder, positive + exclusion, 1 if fixed else 2,
+                                    2, 1 if fixed else 3)
+                check = read_json(folder / "exposure.json")["evidence_check"]
+                self.assertEqual(check["requirement"], "dated_archive_photo")
+                self.assertEqual((check["usable_ids"], check["action"]), ([], "abstain_only"))
+                self.assertEqual(traces["earlier", mode]["answer_decision"], "insufficient_data")
+
+    def test_excluded_image_replay(self):
+        class Zoom(AdaptivePool):
+            zoom = True
+
+        runner = demo.runner
+        self.pool_factory = Zoom
+        root = self.root / "original"
+        out = self.public_pair(root, {
+            "document": "What does the document say? Don't use archival photographs.",
+            "local": "What changed? Don't use archival photographs.",
+        }, attach=True)
+        contract = read_json(out / "contract.json")
+        self.assertEqual(contract[self.flag]["permission_version"],
+                         runner.policy.PERMISSION_VERSION)
+        self.assertTrue(runner.valid_conditions(contract))
+        for field, stale in (("version", runner.actions.V2),
+                             ("permission_version", runner.policy.FIRST_PERMISSION_VERSION)):
+            with patch.dict(contract[self.flag], {field: stale}):
+                self.assertFalse(runner.valid_conditions(contract, replay=True))
+        with patch.object(Zoom, "call", side_effect=AssertionError("new call")):
+            reused = self.root / "reused"
+            self.execute(root, reused, out)
+            rows = read_json(reused / "results.json")["results"]
+            self.assertEqual(len(rows), 22)
+            self.assertTrue(all(r["resumed_from"] and not r["costs"]["model_calls"] for r in rows))
+            # A re-hashed copy with the PNG only in a real call must fail even if
+            # the exposure, final answer, message history and empty photo_ids agree.
+            bad = self.root / "fabricated"
+            shutil.copytree(reused, bad)
+            folder = bad / "questions/document/policy_e"
+            question = read_json(folder.parent / "preparation.json")["question"]
+            exposure = read_json(folder / "exposure.json")
+            doc = exposure["evidence"]["doc-b5"]
+            asset, = doc["assets"]
+            path = str(root / "archive" / asset["path"])
+            with patch.dict(doc, image_path=path, image_sha256=asset["sha256"]):
+                with self.assertRaisesRegex(ValueError, "Archive image"):
+                    runner.policy.verify_access(contract, question, exposure, {})
+            call_path, = folder.glob("calls/*-qwen.json")
+            call = read_json(call_path)
+            blocks = call["request"]["messages"][-2]["content"]
+            blocks.append({"type": "image", "evidence_id": "doc-b5", "path": path})
+            write_json(call_path, call)
+            saved = read_json(folder / "result.json")
+            saved["source_costs"]["calls"][-1]["sha256"] = sha256(call_path)
+            write_json(folder / "result.json", saved)
+            record = read_json(bad / "run.json")
+            for changed in (call_path, folder / "result.json"):
+                record["artifact_sha256"][changed.relative_to(bad).as_posix()] = sha256(changed)
+            write_json(bad / "run.json", record)
+            with self.assertRaisesRegex(ValueError, "Unexpected archive image block"):
+                self.execute(root, self.root / "denied", bad)
+            fp = Fingerprints()
+            protocol = contract["protocol"]
+            prepared, _, common, support = runner._prepare(question, None, fp, protocol)
+            result, _ = metrics.validated_result(saved, folder, question, prepared, common,
+                                                 support, protocol, fp, contract=contract)
+            self.assertEqual(result["status"], "error")
+            self.assertIn("Unexpected archive image block", result["error"])
 
     def test_rejected_search_trace_and_retry_limit(self):
         class MissingQuery(AdaptivePool):

@@ -68,6 +68,12 @@ def freeze(contract):
     contract["implementation_sha256"][Path(__file__).name] = sha256(__file__)
 
 
+def v4_hash(contract, replay):
+    if replay and (policy.prior_v4(contract) or policy.reviewed_v4(contract)):
+        return "552a67de9217093a5e743ccba635dfbf0b6b95f827e3b8ac0d076d7ee3f306e6"
+    return sha256(__file__)
+
+
 def matches(contract, implementation, *, replay=False):
     hashes = contract.get("implementation_sha256", {})
     rule = contract.get(policy.D)
@@ -75,7 +81,7 @@ def matches(contract, implementation, *, replay=False):
         return False
     route = rule.get("version")
     if route == policy.VERSION:
-        template_hash = sha256(__file__)
+        template_hash = v4_hash(contract, replay)
     elif replay and isinstance(route, str) and route in _REPLAY_HASHES:
         template_hash, runner_hash = _REPLAY_HASHES[route]
         implementation = {**implementation, "2026-11-15_www_runner.py": runner_hash}
@@ -109,6 +115,8 @@ def requirement(question, decision):
     if question["task"] == "temporal_change":
         return "temporal_pair"
     if question["task"] == "earliest_evidence":
+        if decision["inputs"].get("permission_version") == policy.PERMISSION_VERSION:
+            text = policy.PHOTO_EXCLUSION.sub(" ", text)
         if not decision["inputs"]["local_only"] and ARCHIVE.search(text):
             return "dated_archive_photo"
         return "dated_photo"
@@ -171,8 +179,38 @@ def limitation(check):
     return LIMITATIONS[check["requirement"]] if check["action"] == "abstain_only" else None
 
 
+def verify_local_images(question, preparation, messages, *, region_actions=()):
+    """Check every image block, including duplicate IDs which request_blocks coalesces."""
+    local = {o["observation_id"]: o["rgb_path"] for o in question["observations"]}
+    selected = preparation.get("selected_observations")
+    for index, message in enumerate(messages):
+        blocks = message["content"]
+        images = [b for b in blocks if b["type"] == "image"]
+        if index == 1:
+            ids = [b.get("evidence_id") for b in images]
+            if ((selected is not None and ids != selected)
+                    or any(k not in local or b["path"] != local[k] for k, b in zip(ids, images))):
+                raise ValueError("Different local image blocks")
+        elif images:
+            # Adaptive replay and diagnosis separately verify each derived file and mask.
+            if (not region_actions or message["role"] != "user" or blocks[0]["type"] != "text"
+                    or json.loads(blocks[0]["text"]).get("tool") not in region_actions
+                    or any("evidence_id" in b for b in images)):
+                raise ValueError("Unexpected archive image block")
+        if message["role"] != "user":
+            continue
+        for block in blocks:
+            if block["type"] == "text" and block["text"].lstrip().startswith("{"):
+                meta = json.loads(block["text"])
+                if meta.get("origin") == "archive" and (
+                        meta.get("image_exposed") or meta.get("observation_id")):
+                    raise ValueError("Unexpected archive image metadata")
+
+
 def verify_request(question, preparation, exposure, messages):
     """Recompute the public branch from a saved generation request, including retries."""
+    if not policy.photos_allowed(exposure["search_decision"]):
+        verify_local_images(question, preparation, messages)
     expected = check(question, preparation, exposure["search_decision"], exposure["evidence"], messages)
     if expected != exposure.get("evidence_check"):
         raise ValueError("Saved E check differs from the request evidence")

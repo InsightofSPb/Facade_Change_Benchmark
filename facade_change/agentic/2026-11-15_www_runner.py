@@ -143,7 +143,7 @@ def valid_conditions(contract, *, replay=False):
         expected = implementation_hashes()
         if reviewed:
             expected[Path(__file__).name] = hashes[Path(__file__).name]
-        expected[Path(template.__file__).name] = sha256(template.__file__)
+        expected[Path(template.__file__).name] = template.v4_hash(contract, replay)
         if any(hashes.get(name) != value for name, value in expected.items()):
             return False
     elif template.E in contract:
@@ -300,6 +300,21 @@ def verify_template_answer(question, prepared, exposure, folder, result, raw, an
     ledger = result.get("source_costs", result["costs"])
     if not ledger.get("calls"):
         raise ValueError("Missing E request ledger")
+    if not policy.photos_allowed(exposure["search_decision"]):
+        history = qa.read_bound(folder / "messages.json", fingerprints)
+        template.verify_local_images(question, prepared, history)
+        # A later valid answer cannot erase a prohibited display on a retry.
+        local = {o["observation_id"]: o["rgb_path"] for o in question["observations"]}
+        query_image = local[prepared["selected_observations"][-1]]
+        for earlier in ledger["calls"][:-1]:
+            path = folder / "calls" / Path(earlier["artifact"]).name
+            prior = qa.read_bound(path, fingerprints, earlier["sha256"])
+            if prior["role"] not in ("qwen", "jina") or prior["role"] != earlier["role"]:
+                raise ValueError("Different saved worker role")
+            if prior["role"] == "qwen":
+                template.verify_request(question, prepared, exposure, prior["request"]["messages"])
+            elif prior["request"].get("image_paths", []) not in ([], [query_image]):
+                raise ValueError("Unexpected archive image in search request")
     entry = ledger["calls"][-1]
     path = folder / "calls" / Path(entry["artifact"]).name
     call = qa.read_bound(path, fingerprints, entry["sha256"])
@@ -641,13 +656,13 @@ def validate_answer(value, question, evidence, preparation, common, support_reco
     return {**value, "boxes": boxes, "status": "abstained" if abstained else "completed"}
 
 
-def _expose_archive(search, match, remaining_images, *, shown_hashes=None):
+def _expose_archive(search, match, remaining_images, *, shown_hashes=None, photos_allowed=True):
     row = copy.deepcopy(search.records[match["evidence_id"]])
     excerpt, truncation = archive.source_excerpt(row, search.index["text_chars"])
     images = archive.image_assets(row)
     photo = controls.photo_hash(row) if shown_hashes is not None else None
     duplicate = photo is not None and photo in shown_hashes
-    shown = images[:1] if remaining_images > 0 and not duplicate else []
+    shown = images[:1] if photos_allowed and remaining_images > 0 and not duplicate else []
     record = {**row, "origin": "archive", "observation_id": row["evidence_id"] if shown else None,
               "record_sha256": digest(row), "image_path": None, "text_selection": truncation,
               "omitted_image_assets": [a["sha256"] for a in images if a not in shown]}
@@ -657,7 +672,9 @@ def _expose_archive(search, match, remaining_images, *, shown_hashes=None):
     metadata.update(origin="archive", source_excerpt=excerpt, observation_id=record["observation_id"],
                     image_exposed=bool(shown), coordinate_system="observation_native" if shown else None)
     blocks = [{"type": "text", "text": json.dumps(metadata, ensure_ascii=False)}]
-    if duplicate:
+    if images and not photos_allowed:
+        record["image_omission_reason"] = "archive_photos_excluded"
+    elif duplicate:
         record.update(image_omission_reason="duplicate_display_file",
                       duplicate_of=shown_hashes[photo])
     if shown:
@@ -676,7 +693,7 @@ def _expose_archive(search, match, remaining_images, *, shown_hashes=None):
 
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
                protocol, budgets, out, contract_sha, journal, *, oracle=None, search_decision=None,
-               paired_e=False, distinct_photos=False):
+               paired_e=False, distinct_photos=False, adaptive_scope=None):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -702,7 +719,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
     choices = None
     if condition == actions.MODE:
         choices = actions.Choices(question, prepared, local, search, protocol, budgets,
-                                  config["models"])
+                                  config["models"], scope=adaptive_scope)
         initial["timeline"] = choices.timeline
     messages = [{"role": "system", "content": [{"type": "text", "text": SYSTEM}]},
                 {"role": "user", "content": [{"type": "text", "text": json.dumps(initial, ensure_ascii=False)}, *_photo_blocks(local)]}]
@@ -856,7 +873,9 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         blocks = []
         for match in matches:
             remaining = protocol["max_archive_images"] - archive_images
-            record, content = _expose_archive(search, match, remaining, shown_hashes=shown_hashes)
+            record, content = _expose_archive(
+                search, match, remaining, shown_hashes=shown_hashes,
+                photos_allowed=policy.photos_allowed(search_decision))
             if condition == controls.ORACLE:
                 reason = controls.missing_content(record, content, oracle)
                 if reason:
@@ -996,6 +1015,10 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             if choices:
                 actions.verify_media(evidence, steps, out)
             messages.append(_text(json.dumps(allowance, ensure_ascii=False)))
+            if not policy.photos_allowed(choices.scope if choices else search_decision):
+                template.verify_local_images(
+                    question, prepared, messages,
+                    region_actions=actions.tools.REGION_ACTIONS if choices else ())
             request = {"op": "generate", "messages": copy.deepcopy(messages), "max_images": budgets["max_images"],
                 "max_input_tokens": min(budgets["max_input_tokens"], remaining_input),
                 "max_new_tokens": min(budgets["max_output_tokens"], remaining_output),
@@ -1271,8 +1294,12 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                     journal.event("mode_started", case_id=question["question_id"], mode=condition)
                     prior = Path(resume_from) / "questions" / question["question_id"] / condition if resume_from else None
                     cached = read_json(prior / "result.json") if prior and (prior / "result.json").is_file() else None
-                    decision = (search_choice(contract, condition, question, prepared)
-                                if manifest is not None else None)
+                    if condition == actions.MODE:
+                        scope = policy.checked_choice(contract, policy.D, question, prepared)
+                        decision = None
+                    else:
+                        decision = (search_choice(contract, condition, question, prepared)
+                                    if manifest is not None else None)
                     if cached and cached["status"] in {"completed", "abstained"}:
                         source_costs = cached.get("source_costs", cached["costs"])
                         if not all(_resources_valid(c.get("provenance", {}).get("resources", [])) for c in source_costs["calls"]):
@@ -1303,6 +1330,8 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                                   if condition == controls.ORACLE else {})
                         if decision:
                             kwargs["search_decision"] = decision
+                        if condition == actions.MODE:
+                            kwargs["adaptive_scope"] = scope
                         if distinct_photos and condition == controls.PLUS:
                             kwargs["distinct_photos"] = True
                         if policy_e is not None or adaptive is not None:

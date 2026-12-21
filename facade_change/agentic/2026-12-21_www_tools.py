@@ -22,7 +22,7 @@ template = importlib.import_module(".2026-12-17_www_template", __package__)
 policy = template.policy
 controls = policy.controls
 archive = controls.archive
-VERSION = "2026-12-21-www-tools-v2"
+VERSION = "2026-12-21-www-tools-v3"
 REGION_ACTIONS = ("crop_image", "compare_regions", "check_visibility")
 
 
@@ -207,7 +207,8 @@ def openable(search, question, key, returned, *, legacy=False):
     return row
 
 
-def open_source(search, question, key, returned, evidence, free_images, expose, *, legacy=False):
+def open_source(search, question, key, returned, evidence, free_images, expose, *,
+                legacy=False, photos_allowed=None):
     """Open exactly the requested ID. Never replace an omitted image with another source."""
     row = openable(search, question, key, returned, legacy=legacy)
     if key in evidence or sha256(search.index["corpus_path"]) != search.index["corpus_sha256"]:
@@ -223,7 +224,10 @@ def open_source(search, question, key, returned, evidence, free_images, expose, 
         reason = "duplicate_display_file" if photo in used else "archive_image_limit"
         result.update(status="omitted", reason=reason, duplicate_of=used.get(photo))
         return result, []
-    record, blocks = expose(search, {"evidence_id": key}, int(bool(photo)))
+    if photos_allowed is None:
+        photos_allowed = legacy or policy.permission(question)["photos"]
+    record, blocks = expose(search, {"evidence_id": key}, int(bool(photo)),
+                            photos_allowed=photos_allowed)
     metadata = json.loads(blocks[0]["text"])
     for field in ("source_page_url", "media_url", "rights", "source_warnings"):
         metadata.pop(field)

@@ -15,8 +15,15 @@ tools = importlib.import_module(".2026-12-21_www_tools", __package__)
 template = tools.template
 MODE = "adaptive"
 MODES = (template.E, MODE)
-VERSION = "2026-12-21-r1.4-v2"
+VERSION = "2026-12-21-r1.4-v3"
+V2 = "2026-12-21-r1.4-v2"
 V1 = "2026-12-21-r1.4-v1"
+_V2_SOURCES = {
+    "2026-12-21_www_adaptive.py":
+        "7d581d949cece37df3fd89c8ff3a24d1544669875b4e66d6a0d0a16e6f9085e9",
+    "2026-12-21_www_tools.py":
+        "0ccdae4aeeb6a045beb9b4591bd85e8b44442d399298c36e3461ee079c2ef14a",
+}
 _V1_SOURCES = {
     "2026-12-21_www_adaptive.py":
         "b74e86ed9a28bcf97bfc6cd134e5bb473847424efdc0074cb5053c0628e28684",
@@ -74,18 +81,24 @@ def matches(contract, *, replay=False):
     if tuple(contract["conditions"]) != MODES or not isinstance(paired, dict):
         return False
     expected, sources = specification(), source_hashes()
-    if replay and legacy(contract) and tools.policy.reviewed_v4(contract):
+    reviewed = tools.policy.reviewed_v4(contract)
+    previous = tools.policy.first_permissions(contract)
+    if replay and legacy(contract) and reviewed and not previous:
         expected.update(version=V1, tools="2026-12-21-www-tools-v1")
         sources.update(_V1_SOURCES)
     else:
         permissions = paired.get("permissions")
         rule = contract.get(tools.policy.D)
         if (not isinstance(rule, dict) or not isinstance(permissions, dict)
-                or set(permissions) != set(rule.get("decisions") or {})
-                or tools.policy.reviewed_v4(contract)):
+                or set(permissions) != set(rule.get("decisions") or {})):
             return False
-        expected.update(permissions=permissions,
-                        permission_version=tools.policy.PERMISSION_VERSION)
+        expected.update(permissions=permissions, permission_version=tools.policy.PERMISSION_VERSION)
+        if replay and previous:
+            expected.update(version=V2, tools="2026-12-21-www-tools-v2",
+                            permission_version=tools.policy.FIRST_PERMISSION_VERSION)
+            sources.update(_V2_SOURCES)
+        elif reviewed:
+            return False
     return (paired == expected and all(contract["implementation_sha256"].get(k) == v
                                        for k, v in sources.items()))
 
@@ -119,15 +132,15 @@ def validate_final(answer, check, evidence):
 class Choices:
     """Question-local capabilities. The WWW runner owns dispatch, calls, costs and persistence."""
 
-    def __init__(self, question, prepared, local, search, protocol, budgets, models,
-                 *, legacy=False):
+    def __init__(self, question, prepared, local, search, protocol, budgets, models, *, scope=None):
         self.question, self.prepared, self.local = question, prepared, local
         self.search, self.protocol, self.budgets = search, protocol, budgets
         self.query_tokens = models["jina"]["max_text_tokens"]
-        self.legacy = legacy
-        access = None if legacy else tools.policy.permission(question)
-        self.scope = tools.policy.choice(tools.policy.D, question, prepared, protocol,
-                                         access=access)
+        if scope is None:
+            scope = tools.policy.choice(tools.policy.D, question, prepared, protocol,
+                                        access=tools.policy.permission(question))
+        self.scope = scope
+        self.legacy = "archive_permission" not in scope["inputs"]
         self.timeline = tools.get_timeline(question, prepared, protocol)
         self.returned, self.opened = {}, set()
         self.repetitions, self.queries = Counter(), set()
@@ -244,7 +257,8 @@ class Choices:
         if action["type"] == "open_source":
             return tools.open_source(self.search, self.question, action["evidence_id"],
                                      self.returned, evidence, self.archive_room(evidence), expose,
-                                     legacy=self.legacy)
+                                     legacy=self.legacy,
+                                     photos_allowed=tools.policy.photos_allowed(self.scope))
         return tools.region_result(self.question, self.local, action, folder, replay=replay)
 
 
@@ -311,10 +325,12 @@ def verify(contract, question, prepared, search, folder, exposure, result, raw, 
           and answer["status"] == result["status"])
     protocol, limits = contract["protocol"], contract["budgets"]
     _, local, _, _ = runner._prepare(question, None, fp, protocol)
+    scope = tools.policy.checked_choice(contract, tools.policy.D, question, prepared)
     choices = Choices(question, prepared, local, search, protocol, limits,
-                      contract["config"]["models"], legacy=replay and legacy(contract))
-    check(choices.scope == tools.policy.checked_choice(contract, tools.policy.D,
-                                                      question, prepared))
+                      contract["config"]["models"], scope=scope)
+    if not tools.policy.photos_allowed(scope):
+        template.verify_local_images(question, prepared, history,
+                                     region_actions=tools.REGION_ACTIONS)
     initial = json.loads(history[1]["content"][0]["text"])
     check(initial["timeline"] == choices.timeline
           and all(initial[k] == question[k] for k in ("question_id", "question", "task",

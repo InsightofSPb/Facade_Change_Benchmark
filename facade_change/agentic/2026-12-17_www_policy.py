@@ -10,7 +10,8 @@ from ..io import read_json, sha256
 
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
 VERSION = "2026-12-18-v4"
-PERMISSION_VERSION = "2026-12-21-www-archive-permission-v1"
+PERMISSION_VERSION = "2026-12-21-www-archive-permission-v2"
+FIRST_PERMISSION_VERSION = "2026-12-21-www-archive-permission-v1"
 V3 = "2026-12-18-v3"
 V2 = "2026-12-17-v2"
 LEGACY_VERSION = "2026-12-17-v1"
@@ -101,7 +102,8 @@ def checked_permission(contract, question):
     if "permissions" not in paired:
         return None
     expected = permission(question)
-    if (paired.get("permission_version") != PERMISSION_VERSION
+    version = FIRST_PERMISSION_VERSION if first_permissions(contract) else PERMISSION_VERSION
+    if (paired.get("permission_version") != version
             or paired["permissions"].get(question["question_id"]) != expected):
         raise ValueError("Archive permission differs from the frozen public question")
     return expected
@@ -112,6 +114,13 @@ def archive_query(question, maximum, access):
     if access is not None and not access["photos"]:
         rule["record_types"] = ["document"] if access["archive"] else []
     return rule
+
+
+def photos_allowed(decision):
+    """Earlier contracts had no display restriction on document attachments."""
+    inputs = (decision or {}).get("inputs", {})
+    return (inputs.get("permission_version") != PERMISSION_VERSION
+            or inputs["archive_permission"]["photos"])
 
 
 def verify_access(contract, question, exposure, ledger):
@@ -126,6 +135,25 @@ def verify_access(contract, question, exposure, ledger):
         raise ValueError("Archive activity despite a public restriction")
     if not access["photos"] and any(r["record_type"] in controls.PHOTOS for r in records):
         raise ValueError("Archive photograph despite a public restriction")
+    if access["photos"] or contract["adaptive"]["permission_version"] != PERMISSION_VERSION:
+        return
+    if "search_decision" in exposure and photos_allowed(exposure["search_decision"]):
+        raise ValueError("Different archive image permission")
+    local = {o["observation_id"]: o for o in question["observations"]}
+    for key, row in exposure.get("evidence", {}).items():
+        if key in local:
+            if (row["origin"] != "local_photo" or row["image_path"] != local[key]["rgb_path"]
+                    or row["image_sha256"] != local[key]["rgb_sha256"]):
+                raise ValueError("Different local photograph")
+            continue
+        if (row["origin"] != "archive" or row["record_type"] != "document"
+                or row.get("image_path") or row.get("image_sha256") or row.get("observation_id")
+                or row.get("image_exposed")):
+            raise ValueError("Archive image despite a public restriction")
+        omitted = [a["sha256"] for a in controls.archive.image_assets(row)]
+        reason = "archive_photos_excluded" if omitted else None
+        if row.get("omitted_image_assets") != omitted or row.get("image_omission_reason") != reason:
+            raise ValueError("Different archive image omissions")
 
 
 def decide(task, local_only, compared, common_pixels, record_limit):
@@ -143,7 +171,8 @@ def decide(task, local_only, compared, common_pixels, record_limit):
     return "search", "open_archive_task"
 
 
-def choice(mode, question, prepared, protocol, *, version=None, access=None):
+def choice(mode, question, prepared, protocol, *, version=None, access=None,
+           permission_version=None):
     limit = protocol["max_archive_records"]
     if mode == controls.PLUS:
         return {"initiator": "code", "intent": "search", "action": "search",
@@ -157,6 +186,8 @@ def choice(mode, question, prepared, protocol, *, version=None, access=None):
     action, reason = decide(**inputs)
     if access is not None:
         inputs["archive_permission"] = access
+        if permission_version != FIRST_PERMISSION_VERSION:
+            inputs["permission_version"] = permission_version or PERMISSION_VERSION
     return {"version": version, "initiator": "code", "inputs": inputs, "action": action,
             "intent": "search" if action == "skip" else action, "reason": reason,
             "budget_blocked": action == "skip"}
@@ -201,8 +232,19 @@ def prior_v4(contract):
                 "ddad4538604f574cc6ee3ed4d4350347851f75f82124580e33f3e6939b78fb98"))
 
 
+def first_permissions(contract):
+    """The 97295eb router and runner predate enforcement on document assets."""
+    hashes = contract.get("implementation_sha256", {})
+    return (hashes.get(Path(__file__).name)
+            == "ea3f5313ec780979729e16f578ea368bcff990338abd057a47289ff17e883897"
+            and hashes.get("2026-11-15_www_runner.py")
+            == "8421376faa821840e974dd530fe8b184688577ad49d7ca94562fcd9f7356046c")
+
+
 def reviewed_v4(contract):
-    """Exact router and runner shipped at 7b33aca, for offline readers only."""
+    """Exact router and runner pairs at 7b33aca and 97295eb, for offline readers only."""
+    if first_permissions(contract):
+        return True
     hashes = contract.get("implementation_sha256", {})
     return (hashes.get(Path(__file__).name)
             == "4980dcdbfa6eb29c1fea7acd8875ca67a38291bf6da690617abb0f841455b162"
@@ -246,7 +288,8 @@ def verify_policy(contract, questions, *, replay=False):
 def checked_choice(contract, mode, question, prepared):
     access = checked_permission(contract, question)
     decision = choice(mode, question, prepared, contract["protocol"],
-                      version=contract[D]["version"], access=access)
+                      version=contract[D]["version"], access=access,
+                      permission_version=contract.get("adaptive", {}).get("permission_version"))
     if mode == D and digest(decision) != contract[D]["decisions"][question["question_id"]]:
         raise ValueError("Decision differs from the frozen D policy")
     return decision

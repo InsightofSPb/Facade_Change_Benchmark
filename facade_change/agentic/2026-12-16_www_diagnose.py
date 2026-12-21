@@ -728,6 +728,12 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
         control = json.loads(blocks[-1]["content"][0]["text"])
         if mode == ADAPTIVE:
             expected = run.contract[ADAPTIVE]["prompt_sha256"]
+            paired = run.contract[ADAPTIVE]
+            if (paired.get("permission_version") == runner.policy.PERMISSION_VERSION
+                    and not paired["permissions"][q["question_id"]]["photos"]):
+                runner.template.verify_local_images(
+                    q, run.prepared[q["question_id"]], blocks,
+                    region_actions=runner.actions.tools.REGION_ACTIONS)
             require(initial.get("timeline") == runner.actions.tools.get_timeline(
                 q, run.prepared[q["question_id"]], run.contract["protocol"]), "different_timeline")
         elif mode == C and "agentic_stage_prompts" in run.contract:
