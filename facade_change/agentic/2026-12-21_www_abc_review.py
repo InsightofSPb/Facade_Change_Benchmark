@@ -21,6 +21,23 @@ CHECKS = ("view_and_detail", "separate_archive_id_same_bytes_date_and_availabili
           "question_after_removal", "derived_corpus_and_detached_review")
 
 
+def verified_index(run):
+    """Check the parent index journal even when diagnosis only bound the index itself."""
+    expected = run.contract["archive_index_sha256"]
+    if not expected:
+        return False
+    missing = []
+    try:
+        index = diag.linked_path(run.links, expected, "archive_index")
+        record = diag.run_record(index.parent, "www_archive_index", run.fingerprints, missing)
+    except FileNotFoundError:
+        return False
+    # run_record checks every declared digest but cannot detect omitted bindings.
+    artifacts = record.get("artifact_sha256", {})
+    return (not missing and record["status"] == "completed" and index.name == "index.json"
+            and artifacts.get("index.json") == expected and "calls.json" in artifacts)
+
+
 def bound_audit(root, path, fp):
     """Use the recorded diagnosis and its exact inputs. Never reconstruct lost traces."""
     plan.recorded(path, fp, "www_offline_diagnosis")
@@ -57,10 +74,7 @@ def bound_audit(root, path, fp):
         bindings = ("answers_sha256", "inventory_sha256", "archive_corpus_sha256")
         require(diag.fields(source, *bindings) == diag.fields(frozen.plan, *bindings),
                 "different_reviewed_inputs")
-        if run.archive:
-            index = diag.linked_path(links, contract["archive_index_sha256"], "index")
-            if (index.parent / "run.json").exists():
-                diag.run_record(index.parent, "www_archive_index", fp, run.issues)
+    run.index_verified = verified_index(run)
     return audit, run, frozen
 
 
@@ -123,6 +137,7 @@ def project(audit, run, frozen):
             (summary["trace_status"] != "available", "incomplete_trace"),
             (not frozen or summary["quality_status"] != "available", "quality_unavailable"),
             (not physical, "unresolved_identity"),
+            (not run.index_verified, "incomplete_index_provenance"),
             (run.record["status"] != "completed" or run.issues, "incomplete_source"),
         ]
         reason = next((reason for flag, reason in checks if flag), None)

@@ -2425,6 +2425,14 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual(out.stat().st_mode & 0o077, 0)
         return read_json(out / "review.private.json")
 
+    def block_scripted_workers(self):
+        for pool, method in ((demo.SyntheticPool, "__init__"), (demo.SyntheticPool, "call"),
+                             (self.fixture.ScriptedPool, "call")):
+            guard = patch.object(pool, method, side_effect=AssertionError("unexpected worker"))
+            blocked = guard.start()
+            self.addCleanup(guard.stop)
+            self.addCleanup(blocked.assert_not_called)
+
     def test_saved_abc_review_and_preparation(self):
         root, audit = self.root / "source", self.root / "audit"
         modes = demo.runner.CONDITIONS
@@ -2434,12 +2442,7 @@ class InterventionTests(unittest.TestCase):
             self.assertEqual(len(read_json(source / "index/calls.json")), 10)
             calls = list((source / "inference/questions").glob("*/*/calls/*.json"))
             self.assertEqual(len(calls), 10)
-            for pool, method in ((demo.SyntheticPool, "__init__"), (demo.SyntheticPool, "call"),
-                                 (self.fixture.ScriptedPool, "call")):
-                guard = patch.object(pool, method, side_effect=AssertionError("unexpected worker"))
-                blocked = guard.start()
-                self.addCleanup(guard.stop)
-                self.addCleanup(blocked.assert_not_called)
+            self.block_scripted_workers()
             before = self.inventory(source)
             summary = self.cli(out, "--run", source, action="diagnose")
             self.assertEqual(self.inventory(source), before)
@@ -2516,6 +2519,69 @@ class InterventionTests(unittest.TestCase):
         forbidden = {"result.json", "results.json", "execution"}
         self.assertFalse(any(p.name in forbidden for p in out.rglob("*")))
         self.assertEqual(self.inventory(root, audit), before)
+
+    def test_abc_requires_bound_index_provenance(self):
+        root, audit = self.root / "source", self.root / "audit"
+        spec = self.fixture.fixture(root, conditions=demo.runner.CONDITIONS)
+        self.block_scripted_workers()
+        index = root / "index"
+        before = self.inventory(root, audit)
+        for name, absent in (("intact", ()), ("no-calls", ("calls.json",)),
+                             ("neither", ("calls.json", "run.json")),
+                             ("no-manifest", ("run.json",))):
+            with self.subTest(name=name), contextlib.ExitStack() as restore:
+                for filename in absent:
+                    saved = (index / filename).rename(self.root / filename)
+                    restore.callback(saved.rename, index / filename)
+                current = self.inventory(root, audit)
+                fresh = self.root / ("audit-" + name)
+                self.cli(fresh, "--run", root, action="diagnose")
+                for tag, folder in (("saved", audit), ("fresh", fresh)):
+                    source = folder / "diagnosis.private.json"
+                    summary = read_json(source)["summary"]
+                    self.assertEqual((summary["quality_status"], summary["trace_status"]),
+                                     ("available", "available"))
+                    out = self.root / (tag + "-" + name)
+                    table = self.screen(root, source, out)
+                    rows = table["rows"]
+                    self.assertEqual(len(rows), 2)
+                    self.assertEqual(len({r["question_id"] for r in rows}), 2)
+                    state = "blocked" if absent else "ready_for_review"
+                    reason = "incomplete_index_provenance" if absent else "manual_review_required"
+                    self.assertEqual([r["disposition"] for r in rows], [state, state])
+                    self.assertEqual(table["groups"][0]["by_reason"], {reason: 2})
+                    pairs = read_json(out / "pairs.private.json")["pairs"]
+                    self.assertEqual([p["matched_pairs"] for p in pairs], [2, 2, 2])
+                plan = self.root / ("plan-" + name)
+                self.cli(plan, "--spec", spec, "--plan-only", status=2 if absent else 0)
+                run = read_json(plan / "run.json")
+                self.assertEqual(run["status"], "failed" if absent else "completed")
+                self.assertEqual((plan / "plan.private.json").exists(), not absent)
+                self.assertTrue(self.inventory(root, audit) == current)
+            self.assertTrue(self.inventory(root, audit) == before)
+
+        # File presence alone is insufficient. A conflicting digest is a hard error.
+        manifest = index / "run.json"
+        original = manifest.read_bytes()
+        try:
+            for variant in ("index.json", "calls.json", "failed"):
+                record = json.loads(original)
+                if variant == "failed":
+                    record["status"] = "failed"
+                else:
+                    del record["artifact_sha256"][variant]
+                write_json(manifest, record)
+                out = self.root / ("unverified-" + variant)
+                table = self.screen(root, audit / "diagnosis.private.json", out)
+                self.assertEqual(table["groups"][0]["by_reason"],
+                                 {"incomplete_index_provenance": 2})
+            record = json.loads(original)
+            record["artifact_sha256"]["calls.json"] = "0" * 64
+            write_json(manifest, record)
+            self.screen(root, audit / "diagnosis.private.json", self.root / "conflict", status=2)
+        finally:
+            manifest.write_bytes(original)
+        self.assertTrue(self.inventory(root, audit) == before)
 
     def test_abc_incomplete_sources_and_wrong_binding(self):
         solo, partial = self.root / "solo/source", self.root / "partial/source"
