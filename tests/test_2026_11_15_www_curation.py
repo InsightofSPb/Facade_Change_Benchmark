@@ -1156,6 +1156,114 @@ class DiagnosticControlsTest(unittest.TestCase):
             control.query_policy(q, 10)
 
 
+class WWWToolTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.tools = importlib.import_module("facade_change.agentic.2026-12-21_www_tools")
+        questions, self.package, self.config = demo.fixture(self.root / "source")
+        self.q = demo.runner.public_questions(questions)["questions"][1]
+
+    def test_registered_pixels_support_and_coordinates(self):
+        import numpy as np
+        from PIL import Image
+
+        row = self.q["observations"][0]
+        shape = tuple(self.q["frame"]["shape"])
+        image, mask = self.root / "black.png", self.root / "support.png"
+        Image.new("RGB", shape[::-1], 0).save(image)
+        support = np.ones(shape, dtype=np.uint8)
+        support[1, 2] = 0
+        Image.fromarray(support).save(mask)
+        row.update(rgb_path=str(image), rgb_sha256=sha256(image), support_path=str(mask),
+                   support_sha256=sha256(mask))
+        protocol = demo.runner.PROTOCOL
+        prepared, local, common, _ = demo.runner._prepare(self.q, None, Fingerprints(), protocol)
+        timeline = self.tools.get_timeline(self.q, prepared, protocol)
+        self.assertEqual(timeline["required_dates"], self.q["task_dates"])
+        self.assertEqual([r["precision"] for r in timeline["observations"]], ["year", "year"])
+        key = row["observation_id"]
+        action = {"type": "crop_image", "region_id": self.q["region_id"],
+                  "coordinate_system": "region_crop_pixels", "observation_id": key,
+                  "bbox_xyxy": [2, 1, 7, 4]}
+        result, blocks = self.tools.region_result(self.q, local, action, self.root)
+        self.assertEqual(result["crop_to_region"], [[1, 0, 2], [0, 1, 1], [0, 0, 1]])
+        for block, expected, record in zip(blocks, (image, mask), result["files"]):
+            self.assertEqual(sha256(block["path"]), record["sha256"])
+            with Image.open(block["path"]) as got, Image.open(expected) as source:
+                np.testing.assert_array_equal(np.asarray(got) != 0,
+                                              np.asarray(source)[1:4, 2:7] != 0)
+        self.assertEqual(result["common_pixels"], 14)
+        for wrong in ({"bbox_xyxy": [0, 0, 11, 1]}, {"bbox_xyxy": [0, 1, 0, 2]},
+                      {"bbox_xyxy": [False, 1, 2, 3]}, {"region_id": "other"},
+                      {"coordinate_system": "observation_native"}, {"observation_id": "other"},
+                      {"path": "/untrusted"}):
+            with self.assertRaises(ValueError):
+                self.tools.region_inputs(self.q, local, {**action, **wrong})
+        del action["observation_id"]
+        for kind in ("compare_regions", "check_visibility"):
+            action.update(type=kind, observation_ids=prepared["compared_observations"])
+            result, blocks = self.tools.region_result(self.q, local, action, self.root)
+            self.assertEqual(result["occlusion"], "unknown")
+            self.assertEqual(result["common_pixels"], int(common[1:4, 2:7].sum()))
+            with Image.open(blocks[1]["path"]) as got, Image.open(
+                    local[action["observation_ids"][1]]["image_path"]) as source:
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(source)[1:4, 2:7])
+            with Image.open(blocks[-1]["path"]) as got:
+                np.testing.assert_array_equal(np.asarray(got) > 0, common[1:4, 2:7])
+
+    def test_open_only_returned_authorized_content(self):
+        package = read_json(self.package)
+        original, = package["records"]
+        package["records"].append({**original, "evidence_id": "copy"})
+        write_json(self.package, package)
+        demo.archive.import_archive(self.package, self.root / "archive")
+        demo.archive.index_archive(self.root / "archive/corpus.json", self.config,
+                                   self.root / "index", synthetic=True,
+                                   pool_factory=demo.SyntheticPool)
+        search = demo.archive.ArchiveSearch(self.root / "index/index.json", self.config,
+                                            Fingerprints(), synthetic=True)
+        evidence = {}
+        q = self.q
+        worker = demo.SyntheticPool({})
+        result = search.search(q, q["question"], None, worker, 2)
+        filtered, metadata = self.tools.search_archive(search, q, result, 2)
+        self.assertEqual(len(metadata["candidates"]), 2)
+        self.assertNotIn("source_text", json.dumps(metadata))
+        ids = [r["evidence_id"] for r in filtered["matches"]]
+        returned = {k: (q["question_id"], digest(search.records[k])) for k in ids}
+
+        def source(key, question=q):
+            return self.tools.open_source(search, question, key, returned, evidence, 1,
+                                          demo.runner._expose_archive)
+
+        with self.assertRaises(ValueError):
+            source("foreign")
+        for change in ({"question_id": "other"}, {"view_id": "other"},
+                       {"question": "Не ищи в архиве."}, {"question": "Без архивных фото."}):
+            with self.assertRaises(ValueError):
+                source(ids[0], {**q, **change})
+        record = search.records[ids[0]]
+        for change in ({"available_at": "2099"}, {"access_status": "blocked"},
+                       {"rights": {"statement": "restricted"}},
+                       {"rights": {"statement": "Display not permitted"}},
+                       {"rights": {"statement": None}}):
+            with patch.dict(record, change):
+                with patch.dict(returned, {ids[0]: (q["question_id"], digest(record))}):
+                    with self.assertRaises(ValueError):
+                        source(ids[0])
+        selected, blocks = source(ids[0])
+        self.assertEqual(selected["image_sha256"], sha256(blocks[-1]["path"]))
+        omitted, blocks = source(ids[1])
+        self.assertEqual((omitted["reason"], blocks), ("duplicate_display_file", []))
+        self.assertEqual(list(evidence), ids[:1])
+        path = search.root / record["assets"][0]["path"]
+        path.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "asset changed"):
+            source(ids[1])
+
+
 class PolicyPool(demo.SyntheticPool):
     """Two explicit failures, one wrong cited answer and identical search embeddings."""
 
