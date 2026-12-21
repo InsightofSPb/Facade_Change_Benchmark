@@ -414,6 +414,11 @@ class ModelPool:
                               "peak_allocated_bytes": None, "peak_reserved_bytes": None, "min_free_bytes": None}}
         if not isinstance(payload, dict):
             raise ValueError("Model request must be an object")
+        # A caller with a hard attempt budget can decline automatic OOM recovery.
+        # This is a pool option, never part of the adapter request or its cache key.
+        retry_oom = payload.pop("retry_oom", True)
+        if type(retry_oom) is not bool:
+            raise ValueError("retry_oom must be boolean")
         deadline = started + min(self.timeout, positive_number(payload.get("timeout_seconds", self.timeout), "timeout_seconds"))
         totals = {"input_tokens": 0, "output_tokens": 0, "images": 0, "model_loads": 0,
                   "worker_starts": 0, "retries": 0, "cache_hits": 0, "model_calls": 0,
@@ -462,7 +467,7 @@ class ModelPool:
                 # Drop only application-owned processes. A second failure is terminal.
                 for current in list(self.workers):
                     self._release(current, "oom_recovery")
-                if attempt == 1:
+                if attempt == 1 or not retry_oom:
                     break
                 totals["retries"] += 1
             result = {**reply, "cache_key": key, "cache_hit": False,

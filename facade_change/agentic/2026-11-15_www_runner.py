@@ -33,6 +33,7 @@ archive = importlib.import_module(".2026-11-15_www_archive", __package__)
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
 policy = importlib.import_module(".2026-12-17_www_policy", __package__)
 template = importlib.import_module(".2026-12-17_www_template", __package__)
+actions = importlib.import_module(".2026-12-21_www_adaptive", __package__)
 CONDITIONS = ("photos_only", "fixed_retrieval", "bounded_agentic_retrieval")
 DISTINCT_PHOTOS = "b-plus-distinct-display-sha256-v1"
 TASKS = {"earliest_evidence", "temporal_change", "archival_qa"}
@@ -121,16 +122,40 @@ def comparison(contract):
     return "diagnostic" in contract or policy.D in contract
 
 
+def policy_modes(policy_e, adaptive_pair):
+    if adaptive_pair:
+        return actions.MODES
+    return template.MODES if policy_e else policy.MODES
+
+
 def valid_conditions(contract, *, replay=False):
     modes = contract["conditions"]
     if "diagnostic_display" in contract and (
             "diagnostic" not in contract or contract["diagnostic_display"] != DISTINCT_PHOTOS):
         return False
-    if template.E in contract and not template.matches(contract, implementation_hashes(), replay=replay):
-        return False
+    if actions.MODE in contract:
+        if (not actions.matches(contract) or contract.get(template.E) != template.specification()
+                or policy.D not in contract):
+            return False
+        hashes = contract["implementation_sha256"]
+        expected = implementation_hashes()
+        expected[Path(template.__file__).name] = sha256(template.__file__)
+        if any(hashes.get(name) != value for name, value in expected.items()):
+            return False
+    elif template.E in contract:
+        files = implementation_hashes()
+        historical = replay and policy.prior_v4(contract)
+        if historical:
+            files[Path(__file__).name] = contract["implementation_sha256"][Path(__file__).name]
+        rule = contract.get(policy.D)
+        if historical or (replay and isinstance(rule, dict)
+                          and rule.get("version") in (policy.V2, policy.V3)):
+            files["models.py"] = "74c415681ea614a0407b1ef09a6a59c266f2e5d072c8e40d5c962cca7c130f6c"
+        if not template.matches(contract, files, replay=replay):
+            return False
     if policy.D in contract:
         rule = contract[policy.D]
-        expected = template.MODES if template.E in contract else policy.MODES
+        expected = policy_modes(template.E in contract, actions.MODE in contract)
         return ("diagnostic" not in contract and tuple(modes) == expected
                 and bool(contract["archive_index_sha256"]) and isinstance(rule, dict)
                 and policy.matches(contract, replay=replay)
@@ -253,10 +278,14 @@ def freeze_policy(contract, questions, fingerprints):
     policy.freeze(contract, questions, preparations)
     if template.E in contract["conditions"]:
         template.freeze(contract)
+    if actions.MODE in contract["conditions"]:
+        actions.freeze(contract)
 
 
 def search_choice(contract, mode, question, prepared):
     """Both D/E arms must match the very same frozen D decision digest."""
+    if mode == actions.MODE:
+        return None
     route = policy.D if mode == template.E else mode
     return policy.checked_choice(contract, route, question, prepared)
 
@@ -665,22 +694,33 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                           "Локальные фото не заменяют его. Поиск без нужных результатов не доказывает отсутствие "
                           "свидетельств во всём архиве. Обоснованный отказ допустим."}[question["task"]]}
     initial["task_scope"] = task_scope
+    choices = None
+    if condition == actions.MODE:
+        choices = actions.Choices(question, prepared, local, search, protocol, budgets,
+                                  config["models"])
+        initial["timeline"] = choices.timeline
     messages = [{"role": "system", "content": [{"type": "text", "text": SYSTEM}]},
                 {"role": "user", "content": [{"type": "text", "text": json.dumps(initial, ensure_ascii=False)}, *_photo_blocks(local)]}]
     costs = {key: 0 for key in ("model_calls", "input_tokens", "output_tokens", "images", "cache_hits", "model_loads",
                                "worker_starts", "retries", "qwen_requests", "retrieval_rounds", "presented_images",
                                "budget_input_tokens", "budget_output_tokens", "budget_images")}
     costs.update(elapsed_seconds=0., calls=[], incomplete=False)
+    steps = []
+    if choices:
+        costs.update(budget_requests=0, actions=0, invalid_replies=0)
     if search_decision and search_decision["budget_blocked"]:
         costs["retrieval_blocked"] = "archive_record_limit"
     seen_images, tools = set(), []
     shown_hashes = {} if distinct_photos and condition == controls.PLUS else None
     invalid = rounds = archive_images = 0
-    stage = "choose_action" if condition == "bounded_agentic_retrieval" else "answer"
+    stage = "choose_action" if choices or condition == "bounded_agentic_retrieval" else "answer"
     abstention_reason = None
     evidence_check = None
 
     def control():
+        if choices:
+            schema = response_contract(question, evidence, prepared)
+            return choices.options(evidence, messages, costs, schema)
         archive_ids = [key for key, row in evidence.items() if row["origin"] == "archive"]
         remaining_records = protocol["max_archive_records"] - len(archive_ids)
         available_rounds = (max(0, protocol["max_retrieval_rounds"] - rounds)
@@ -747,6 +787,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         if not costs_only:
             write_json(out / "messages.json", messages)
             exposure = {"evidence": evidence, "tools": tools}
+            if choices:
+                exposure["adaptive_steps"] = steps
             if search_decision:
                 exposure["search_decision"] = search_decision
             if evidence_check is not None:
@@ -760,6 +802,12 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         return out / "calls" / f"{len(costs['calls']):03d}-{role}.json"
 
     def request_worker(role, request):
+        if choices:
+            request["retry_oom"] = False
+            remaining = budgets["max_seconds"] - (time.monotonic() - started)
+            if remaining <= 0 or costs["budget_requests"] >= budgets["max_model_calls"]:
+                raise RuntimeError("Adaptive dispatch budget exhausted")
+            request["timeout_seconds"] = min(request["timeout_seconds"], remaining)
         # A dispatched request can lack both a reply and usage. The normal account
         # callback replaces this pending entry at the same index on return.
         costs["calls"].append({"artifact": str(call_path(role)), "role": role,
@@ -783,10 +831,14 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                 raise ValueError("Invalid measured worker usage")
             costs[key] += number
         costs["incomplete"] |= bool(usage.get("incomplete") or usage.get("unobserved_worker_cost"))
+        if choices:
+            actions.charge(costs, request, response)
         if role == "qwen":
-            charged = response.get("source_usage", usage) if response.get("cache_hit") else usage
-            for key in ("input_tokens", "output_tokens", "images"):
-                costs["budget_" + key] += charged.get(key, 0)
+            if not choices:
+                charged = (response.get("source_usage", usage)
+                           if response.get("cache_hit") else usage)
+                for key in ("input_tokens", "output_tokens", "images"):
+                    costs["budget_" + key] += charged.get(key, 0)
             images = [b["path"] for m in request["messages"] for b in m["content"] if b["type"] == "image"]
             costs["presented_images"] += len(images)
             seen_images.update(images)
@@ -822,9 +874,12 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         if (not isinstance(query, str) or not query.strip() or len(query) > protocol["max_query_chars"]
                 or observation_id is not None and observation_id not in local):
             raise ValueError("Retrieval needs a bounded question-specific query and an optional shown local observation ID")
-        if not fixed and (condition != "bounded_agentic_retrieval" or rounds >= protocol["max_retrieval_rounds"]):
+        if not fixed and ((not choices and condition != "bounded_agentic_retrieval")
+                          or rounds >= protocol["max_retrieval_rounds"]):
             raise ValueError("Adaptive retrieval round budget exhausted")
-        remaining = protocol["max_archive_records"] - sum(r["origin"] == "archive" for r in evidence.values())
+        seen = choices.returned if choices else evidence
+        used = len(seen) if choices else sum(r["origin"] == "archive" for r in seen.values())
+        remaining = protocol["max_archive_records"] - used
         if remaining <= 0:
             raise ValueError("Additional evidence cap exhausted")
         if search_decision and time.monotonic() - started >= budgets["max_seconds"]:
@@ -834,7 +889,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         costs["retrieval_rounds"] += 1
         arguments = {"query": query, "observation_id": observation_id, "limit": remaining if fixed else min(2, remaining)}
         worker = pool
-        if search_decision:
+        if search_decision or choices:
             # One atomic checkpoint at dispatch, even if there are no eligible
             # records or the first embedding never returns.
             costs["pending_retrieval"] = arguments
@@ -850,8 +905,11 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             else:
                 image = local[observation_id]["image_path"] if observation_id else None
                 result = search.search(question, query, image, worker, arguments["limit"],
-                                       exposed=evidence, on_call=account,
+                                       exposed=seen, on_call=account,
                                        deadline=started + budgets["max_seconds"])
+            if choices:
+                actions.check_limits(costs, budgets, time.monotonic() - started, final=False)
+                result, observation = choices.rank(result, arguments["limit"])
             if policy is not None:
                 result = controls.select(result, search.records, policy, arguments["limit"])
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
@@ -862,13 +920,16 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition,
                           name="archive_search", status="error", error=str(exc))
             raise RuntimeError("Archive retrieval failed: " + str(exc)) from exc
-        present(result["matches"], result["status"])
+        if not choices:
+            present(result["matches"], result["status"])
         tool = {"arguments": arguments, "result": result}
         tools.append(tool)
         write_json(out / f"retrieval-{rounds:02d}.json", tool)
         costs.pop("pending_retrieval", None)
         journal.event("agent_tool_returned", case_id=question["question_id"], mode=condition, name="archive_search", status=result["status"])
         persist()
+        if choices:
+            return observation
 
     result = None
     try:
@@ -903,7 +964,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             abstention_reason = template.limitation(evidence_check)
             persist()
         while result is None:
-            if stage == "choose_action" and (
+            if not choices and stage == "choose_action" and (
                 rounds >= protocol["max_retrieval_rounds"] or
                 sum(r["origin"] == "archive" for r in evidence.values()) >= protocol["max_archive_records"]
             ):
@@ -911,7 +972,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                 journal.event("agent_final_required", case_id=question["question_id"], mode=condition,
                               reason="retrieval_budget_exhausted; final answer or abstention remains model-selected")
             elapsed = time.monotonic() - started
-            if elapsed >= budgets["max_seconds"] or costs["qwen_requests"] >= budgets["max_model_calls"]:
+            requests = costs.get("budget_requests", costs["qwen_requests"])
+            if elapsed >= budgets["max_seconds"] or requests >= budgets["max_model_calls"]:
                 raise RuntimeError("QA time/model request budget exhausted before a valid answer")
             remaining_input = budgets["max_total_input_tokens"] - costs["budget_input_tokens"]
             remaining_output = budgets["max_total_output_tokens"] - costs["budget_output_tokens"]
@@ -920,19 +982,33 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                     or costs["budget_images"] + images > budgets["max_total_images"]):
                 raise RuntimeError("QA token/image budget exhausted; context was not silently truncated")
             allowance = control()
-            messages[0]["content"][0]["text"] = stage_system(condition, stage)
+            messages[0]["content"][0]["text"] = (
+                actions.PROMPT if choices else stage_system(condition, stage))
+            if choices:
+                actions.verify_media(evidence, steps, out)
             messages.append(_text(json.dumps(allowance, ensure_ascii=False)))
             request = {"op": "generate", "messages": copy.deepcopy(messages), "max_images": budgets["max_images"],
                 "max_input_tokens": min(budgets["max_input_tokens"], remaining_input),
                 "max_new_tokens": min(budgets["max_output_tokens"], remaining_output),
                 "timeout_seconds": budgets["max_seconds"] - elapsed,
                 "geometry": {"www_contract_sha256": contract_sha, "question_id": question["question_id"], "frame": question["frame"]}}
+            if choices:
+                step = {"step": len(steps) + 1, "parent_step": len(steps),
+                        "call_index": len(costs["calls"]),
+                        "allowed": list(allowance["action_contract"]),
+                        "dispatched": False, "validation": "pending"}
+                steps.append(step)
             costs["qwen_requests"] += 1
             journal.event("agent_model_requested", case_id=question["question_id"], mode=condition, role="qwen", op="generate", stage=stage)
             response = request_worker("qwen", request) if paired_e else pool.call("qwen", request)
             account("qwen", request, response)
             journal.event("agent_model_returned", case_id=question["question_id"], mode=condition, role="qwen", op="generate",
                           status=response.get("status"), error=response.get("error"), usage=response.get("usage", {}))
+            if choices:
+                step.update(request_status=response.get("status"),
+                            call_sha256=costs["calls"][-1]["sha256"])
+                actions.check_limits(costs, budgets, time.monotonic() - started)
+                actions.check_request(request, response)
             if response.get("status") != "ok":
                 raise RuntimeError("Qwen request failed: " + str(response.get("error")))
             if any(costs["budget_" + key] > budgets["max_total_" + key] for key in ("input_tokens", "output_tokens", "images")):
@@ -949,16 +1025,54 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             try:
                 value = parse_reply(raw, parsing["normalizations"])
                 parsing["parsed"] = value
-                value, reply_kind = normalize_stage_reply(value, stage, parsing["normalizations"])
+                if choices:
+                    reply_kind = "final" if value.get("type") == "final" else "action"
+                    step.update(action=value.get("type"), arguments={
+                        k: v for k, v in value.items() if k != "type"} if reply_kind == "action"
+                        else {})
+                else:
+                    value, reply_kind = normalize_stage_reply(
+                        value, stage, parsing["normalizations"])
                 parsing["normalized_" + reply_kind] = value
                 if isinstance(value, dict) and value.get("type") == "final":
                     if abstention_reason is not None and value.get("decision") not in {"insufficient_data", "incomparable"}:
                         raise ValueError("The selected abstention requires insufficient_data or incomparable")
                     answer = validate_answer(value, question, evidence, prepared, common, support_record, protocol)
-                    if evidence_check is not None:
+                    if choices:
+                        evidence_check = template.check(question, prepared, choices.scope,
+                                                        evidence, request["messages"])
+                        actions.validate_final(answer, evidence_check, evidence)
+                        step.update(action="abstain" if answer["status"] == "abstained"
+                                    else "answer", validation="accepted",
+                                    result={"decision": answer["decision"],
+                                            "citations": answer["citations"]})
+                    elif evidence_check is not None:
                         template.validate(answer, evidence_check)
                     write_json(out / "final_raw.json", parsing["parsed"])
                     result = {"status": answer["status"], "decision": answer["decision"], "answer": answer}
+                elif choices:
+                    choices.accept(value, allowance)
+                    actions.check_limits(costs, budgets, time.monotonic() - started, final=False)
+                    costs["actions"] += 1
+                    name = value["type"]
+                    step.update(dispatched=True, validation="accepted")
+                    journal.event("agent_action_selected", case_id=question["question_id"],
+                                  mode=condition, action=name, arguments=step["arguments"])
+                    persist()
+                    try:
+                        if name == "search_archive":
+                            observation = retrieve(value["query"], None)
+                            content = []
+                        else:
+                            observation, content = choices.observe(
+                                value, evidence, out, _expose_archive)
+                        step["result"] = observation
+                        messages.append({"role": "user", "content": [
+                            actions.block(observation), *content]})
+                    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                        step.update(validation="failed", result={"status": "error"})
+                        raise RuntimeError("WWW tool failed: " + str(exc)) from exc
+                    persist()
                 elif value.get("type") == "retrieve":
                     if stage != "choose_action" or allowance["allowed_action"] != "retrieve_or_decide":
                         raise ValueError("Adaptive retrieval round budget exhausted or retrieval not permitted in this stage")
@@ -981,16 +1095,24 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             except (ValueError, TypeError, KeyError) as exc:
                 parsing["validation_error"] = str(exc)
                 invalid += 1
+                if choices:
+                    step.update(validation="rejected", error=str(exc))
+                    costs["invalid_replies"] = invalid
                 journal.event("agent_validation_error", case_id=question["question_id"], mode=condition,
                               error=str(exc), generation=response.get("generation"), normalizations=parsing["normalizations"])
                 if invalid > budgets["max_invalid_replies"]:
                     raise RuntimeError("invalid_reply_limit: " + str(exc)) from exc
+                if choices:
+                    messages.append(_text("Проверь поля ответа и доступные действия."))
+                    continue
                 messages.append(_text("Ответ не прошёл проверку: " + str(exc) +
                     ". Заново сформулируй ответ по показанным свидетельствам и этому публичному контракту. "
                     "Не дополняй оборванный JSON догадками. " + json.dumps(control(), ensure_ascii=False)))
             finally:
                 write_json(out / f"reply-{costs['qwen_requests']:03d}.json", parsing)
     except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+        if choices and steps and steps[-1]["validation"] == "pending":
+            steps[-1].update(validation="failed", error=str(exc))
         if "pending_retrieval" in costs:
             costs["incomplete"] = True
         result = {"status": "error", "decision": None, "answer": None, "error": f"{type(exc).__name__}: {exc}"}
@@ -1044,7 +1166,7 @@ def execution_contract(path, config, archive_sha, conditions, protocol, budgets,
 def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=False, conditions=CONDITIONS,
         protocol=None, resume_from=None, pool_factory=None, synthetic=False, progress=None, identity_map=None,
         condition_major=False, diagnostic=None, policy_d=None, policy_e=None,
-        distinct_photos=False):
+        distinct_photos=False, adaptive=None):
     path = Path(questions_path).expanduser().resolve()
     public = public_questions(path)
     if not public["questions"] or not valid_conditions({"conditions": conditions}):
@@ -1053,12 +1175,12 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         if tuple(conditions) != CONDITIONS or not archive_index:
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = controls.MODES
-    manifest = policy_e if policy_e is not None else policy_d
+    plans = [p for p in (policy_d, policy_e, adaptive) if p is not None]
+    manifest = plans[0] if plans else None
     if manifest is not None:
-        if ((policy_d is not None and policy_e is not None)
-                or tuple(conditions) != CONDITIONS or not archive_index):
+        if len(plans) != 1 or tuple(conditions) != CONDITIONS or not archive_index:
             raise ValueError("Use one policy comparison with a frozen index and no other mode flags")
-        conditions = template.MODES if policy_e is not None else policy.MODES
+        conditions = policy_modes(policy_e is not None, adaptive is not None)
     protocol, budgets = protocol_config(config, protocol)
     if "qwen" not in config["models"]:
         raise ValueError("The pinned Qwen answer model is required")
@@ -1155,6 +1277,9 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                         if condition == template.E:
                             verify_template_answer(question, prepared, exposure, prior, cached,
                                                    raw, answer, fingerprints)
+                        if condition == actions.MODE:
+                            actions.verify(contract, question, prepared, search, prior,
+                                           exposure, cached, raw, answer, fingerprints)
                         shutil.copytree(prior, destination)
                         result = {**cached, "source_costs": source_costs, "costs": {"model_calls": 0, "input_tokens": 0,
                             "output_tokens": 0, "images": 0, "elapsed_seconds": 0., "cache_hits": 1},
@@ -1169,7 +1294,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                             kwargs["search_decision"] = decision
                         if distinct_photos and condition == controls.PLUS:
                             kwargs["distinct_photos"] = True
-                        if policy_e is not None:
+                        if policy_e is not None or adaptive is not None:
                             kwargs["paired_e"] = True
                         result = _condition(
                             question, condition, prepared, local, common, support_record, search, pool,
@@ -1222,8 +1347,11 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         if manifest is not None:
             summary["comparison_scope"] = "fixed_plus_vs_policy_d" if policy_e is None else "policy_d_vs_policy_e"
             summary["policy_version"] = policy.VERSION
-            if policy_e is not None:
+            if policy_e is not None or adaptive is not None:
                 summary["template_version"] = template.VERSION
+            if adaptive is not None:
+                summary.update(comparison_scope="fixed_e_vs_adaptive",
+                               adaptive_version=contract[actions.MODE]["version"])
         write_json(journal.out / "summary.json", summary)
         complete_run(journal, summary["status"], summary=summary)
         return summary

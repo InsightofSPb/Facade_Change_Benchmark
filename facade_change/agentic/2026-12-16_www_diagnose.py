@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 import importlib
 import json
 from pathlib import Path
+import re
 import time
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ controls = runner.controls
 PLUS, ORACLE = controls.PLUS, controls.ORACLE
 D = runner.policy.D
 E = runner.template.E
+ADAPTIVE = runner.actions.MODE
 YES, NO, UNKNOWN, NA = "yes", "no", "unknown", "not_applicable"
 STEPS = ("allowed", "proposed", "accepted", "started", "delivered")
 CELLS = ("both_correct", "first_only", "second_only", "both_wrong")
@@ -295,7 +297,8 @@ def frozen_archive(run, links):
     for entry in index["entries"]:
         require(digest(records[entry["evidence_id"]]) == entry["record_sha256"],
                 "indexed_record_mismatch")
-    return SimpleNamespace(index=index, corpus=corpus, records=records, identities=run.identities)
+    return SimpleNamespace(index=index, corpus=corpus, records=records, identities=run.identities,
+                           root=Path(index["corpus_path"]).parent)
 
 
 def preparation(run, q):
@@ -361,7 +364,8 @@ def matched_case(run, qid, mode, label, member, row):
                                 "anchor_sha256": q["frame"]["anchor_sha256"],
                                 "bbox_xyxy": q["frame"]["anchor_bbox_xyxy"]}}
     result, exposed = evaluation.validated_result(
-        saved, folder, q, prepared, common, support, run.contract["protocol"], run.fingerprints)
+        saved, folder, q, prepared, common, support, run.contract["protocol"], run.fingerprints,
+        contract=run.contract, search=run.archive)
     local = prepared.get("selected_observations", [r["observation_id"] for r in q["observations"]])
     expected = evaluation.structured_case(
         q, mode, label, result, member, run.identities.physical(q["building_id"]), local, exposed,
@@ -483,6 +487,7 @@ def checked_quality(run, frozen, report_path):
     require(report.get("diagnostic") == contract.get("diagnostic"), "different_diagnostic_policy")
     require(report.get(D) == contract.get(D), "different_search_policy")
     require(report.get(E) == contract.get(E), "different_evidence_template")
+    require(report.get(ADAPTIVE) == contract.get(ADAPTIVE), "different_adaptive_policy")
     scored = unique(report["cases"], lambda r: (r["question_id"], r["condition"]), "score_case")
     expected = {(q, c) for q in run.questions for c in contract["conditions"]}
     require(not set(scored) - expected, "different_score_cohort_or_conditions")
@@ -561,7 +566,8 @@ def contrasts(rows, contract, protocol, *, comparisons=None):
 
 def qwen_action(response, reply, control, condition):
     """A present-day transport parse can locate a proposal, never a historical dispatch."""
-    choice = condition == C and control.get("stage") == "choose_action"
+    choice = condition in (C, ADAPTIVE) and control.get("stage") == "choose_action"
+    search = "search_archive" if condition == ADAPTIVE else "retrieve"
     allowed = control.get("allowed_action")
     saved = (reply or {}).get("normalized_action")
     error = (reply or {}).get("validation_error")
@@ -570,7 +576,9 @@ def qwen_action(response, reply, control, condition):
     if isinstance(raw, str):
         try:
             parsed = runner.parse_reply(raw)
-            if choice:
+            if condition == ADAPTIVE:
+                current = parsed.get("type")
+            elif choice:
                 normalized, kind = runner.normalize_stage_reply(parsed, "choose_action")
                 current = normalized["type"] if kind == "action" else kind
         except (ValueError, KeyError, TypeError):
@@ -581,24 +589,56 @@ def qwen_action(response, reply, control, condition):
         if reply.get("parsed") is not None and parsed is not None:
             require(reply["parsed"] == parsed, "reply_content_mismatch")
     discriminators = [parsed.get(k) for k in ("type", "action")] if parsed else []
-    proposed = "retrieve" in discriminators if parsed else None
-    if saved and saved.get("type") == "retrieve" and reply.get("parsed"):
+    proposed = search in discriminators if parsed else None
+    if saved and saved.get("type") == search and reply.get("parsed"):
         require(proposed is not False and reply["parsed"].get("query") == saved["query"],
                 "reply_action_mismatch")
     accepted = None
     if reply and ("normalized_action" in reply or error):
-        accepted = bool(saved and saved.get("type") == "retrieve" and not error)
+        accepted = bool(saved and saved.get("type") == search and not error)
     inactive = UNKNOWN if condition == C and not control.get("stage") else NA
     description = control.get("action_contract")
+    permitted = allowed == "retrieve_or_decide" if allowed else None
+    if condition == ADAPTIVE:
+        permitted = search in description
     return {"stage": control.get("stage"), "allowed_action": allowed,
-            "allowed": state(allowed == "retrieve_or_decide" if allowed else None) if choice else inactive,
-            "description_in_request": state("retrieve" in description if description else None)
+            "allowed": state(permitted) if choice else inactive,
+            "description_in_request": state(search in description if description else None)
             if choice else inactive,
             "proposed": state(proposed) if choice else inactive,
             "accepted": state(accepted) if choice else inactive,
             "saved_action": (saved or {}).get("type"), "saved_rejection": error,
             "current_transport_parse": current if choice else NA,
             "source_call_sha256": (reply or {}).get("source_call_sha256")}
+
+
+def tool_observations(run, folder, recorded, blocks, metadata):
+    """Bind receipts to tool messages and crop bytes inside the recorded request."""
+    for message in blocks[2:]:
+        if message["role"] != "user":
+            continue
+        head, *content = message["content"]
+        try:
+            data = json.loads(head["text"])
+        except ValueError:
+            continue
+        if not isinstance(data, dict) or "tool" not in data:
+            continue
+        if data["tool"] == "search_archive":
+            require(not content, "unexpected_search_content")
+            for item in data["candidates"]:
+                metadata.setdefault(item["evidence_id"], {**item, "origin": "archive"})
+        elif data["tool"] in runner.actions.tools.REGION_ACTIONS:
+            crop = data["crop_id"]
+            require(re.fullmatch(r"crop-[a-f0-9]{24}", crop)
+                    and len(content) == len(data["files"]) == len(data["parents"]) + 1,
+                    "different_crop_blocks")
+            for n, (block, item) in enumerate(zip(content, data["files"])):
+                name = f"{crop}-{n}.png"
+                require(block == {"type": "image", "path": str(recorded / name)},
+                        "different_crop_path")
+                check_file(folder / name, item["sha256"], run.fingerprints, "different_crop")
+        yield digest(data)
 
 
 def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure):
@@ -682,7 +722,11 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
                   "region_id", "knowledge_cutoff", "task_mode"):
             require(initial[k] == q[k], "request_question_mismatch")
         control = json.loads(blocks[-1]["content"][0]["text"])
-        if mode == C and "agentic_stage_prompts" in run.contract:
+        if mode == ADAPTIVE:
+            expected = run.contract[ADAPTIVE]["prompt_sha256"]
+            require(initial.get("timeline") == runner.actions.tools.get_timeline(
+                q, run.prepared[q["question_id"]], run.contract["protocol"]), "different_timeline")
+        elif mode == C and "agentic_stage_prompts" in run.contract:
             expected = run.contract["agentic_stage_prompts"][control["stage"] + "_sha256"]
         else:
             expected = run.contract.get("prompt_sha256")
@@ -718,6 +762,9 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
             continue
         rows.append(row)
         metadata, images = runner.template.request_blocks(blocks)
+        if mode == ADAPTIVE:
+            recorded = Path(entry.get("artifact", path)).parent.parent
+            row["observations"] = list(tool_observations(run, folder, recorded, blocks, metadata))
         if selected:
             local = {o["observation_id"] for o in q["observations"]}
             require(set(images) & local == set(selected), "unplanned_local_photo")
@@ -750,10 +797,11 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
             logged.clear()
         pending = ledger.get("pending_retrieval")
         if pending:
-            if 1 in logged:
-                require(logged[1]["arguments"] == pending, "different_pending_search")
+            number = count if mode == ADAPTIVE else 1
+            if number in logged:
+                require(logged[number]["arguments"] == pending, "different_pending_search")
             else:
-                logged[1] = {"arguments": pending, "status": UNKNOWN}
+                logged[number] = {"arguments": pending, "status": UNKNOWN}
                 run.issues.append({**key, "reason": "missing_retrieval_log"})
     if count is not None:
         require(count >= max(logged, default=0), "retrieval_count_mismatch")
@@ -788,7 +836,22 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
         require(not set(excluded) & (set(ranked) | set(matches)), "excluded_search_hit")
         limit = args.get("limit")
         base_rank, base, policy_excluded = {}, {}, {}
-        if runner.comparison(run.contract) and (result or D in run.contract):
+        if mode == ADAPTIVE:
+            protocol = run.contract["protocol"]
+            remaining = protocol["max_archive_records"] - sum(
+                len(r["returned_ids"] or []) for r in rounds)
+            require(number <= protocol["max_retrieval_rounds"] and args["observation_id"] is None
+                    and limit == min(2, remaining), "different_adaptive_search_budget")
+            if result and run.archive:
+                raw = {**result, "ranking": result["base_ranking"]}
+                expected, _ = runner.actions.tools.search_archive(
+                    run.archive, run.questions[key["question_id"]], raw, limit)
+                require(result == expected, "different_adaptive_candidate_list")
+                if result.get("calls"):
+                    call, = result["calls"]
+                    require(call["request"]["texts"] == [args["query"]],
+                            "different_adaptive_query")
+        elif runner.comparison(run.contract) and (result or D in run.contract):
             prepared = run.prepared[key["question_id"]]
             if prepared:
                 require(args["observation_id"] == prepared["selected_observations"][-1],
@@ -985,7 +1048,15 @@ def support_path(run, case, label, available, rounds, hits, evidence, requests, 
         case["returned_ids"] = rounds[0]["returned_ids"] if rounds and rounds[0]["status"] in (
             "ok", "no_matches") else None
     # Check the public presentation even if this question has no relevance labels.
-    if D in run.contract and run.archive is not None:
+    if mode == ADAPTIVE:
+        if rounds and all(r["returned_ids"] is not None for r in rounds):
+            case["returned_ids"] = [k for r in rounds for k in r["returned_ids"]]
+        if run.archive:
+            for metadata, images, ok in requests.values():
+                if ok:
+                    sent = (set(metadata) | set(images)) & run.archive.records.keys()
+                    require(sent <= set(case["returned_ids"] or []), "unreturned_source")
+    elif D in run.contract and run.archive is not None:
         expected = [] if case["started"] == NO else case["returned_ids"]
         check_presentation(requests, run.archive.records, expected)
     if not label or run.archive is None or not available:
@@ -1101,7 +1172,10 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
     """Keep code intent, physical dispatch, retrieval and successful presentation distinct."""
     mode, qid = case["condition"], q["question_id"]
     decision = exposure.get("search_decision")
-    if decision is not None:
+    if mode == ADAPTIVE:
+        decision = {"initiator": "model", "action": "search" if rounds else "local",
+                    "reason": "model_choice", "budget_blocked": False}
+    elif decision is not None:
         expected = runner.search_choice(run.contract, mode, q, run.prepared[qid])
         require(decision == expected, "different_search_decision")
         if expected["action"] != "search" or expected["budget_blocked"]:
@@ -1221,6 +1295,54 @@ def template_trace(case, exposure, calls, requests, evidence, prepared, rounds, 
              case["citations"], case["error"] or case["status"], confirmed, complete=valid)
 
 
+def adaptive_trace(case, exposure, calls, requests, evidence, rounds):
+    """A tool result counts only when a subsequent successful request contains it."""
+    steps = exposure.get("adaptive_steps", [])
+    by_call = {c["call_index"]: c for c in calls if c["role"] == "qwen"}
+    ok = {index for index, (_, _, success) in requests.items() if success}
+    archive = [row for row in evidence if row["origin"] == "archive"]
+    photos = {r["evidence_id"] for r in archive if r["image"] == YES}
+    passages = {r["evidence_id"] for r in archive if r["document_text"] == YES}
+    case.update(steps=[], final_action=UNKNOWN, delivered_image_ids=sorted(photos),
+                delivered_passage_ids=sorted(passages), cited_ids=case["citations"],
+                matched=case["delivered"], evidence_check=exposure.get("evidence_check"))
+    for search in rounds:
+        ids = set(search["returned_ids"] or [])
+        search.update(matched=search["delivered"], delivered_ids=sorted(ids & (photos | passages)))
+        search["delivered"] = any_stage(
+            [state(bool(search["delivered_ids"]))], case["calls_complete"] and ok == set(requests))
+    case["delivered"] = any_stage([r["delivered"] for r in rounds], case["calls_complete"])
+    key = fields(case, "question_id", "condition", "reused")
+
+    def add(name, complete, **details):
+        case["steps"].append({**key, "node": name, "complete": bool(complete), **details})
+
+    add("get_timeline", ok, call_indices=sorted(ok))
+    finished = False
+    for step in steps:
+        source = step["call_index"]
+        call = by_call.get(source, {})
+        if call.get("call_sha256"):
+            require(step.get("call_sha256") == call["call_sha256"], "different_adaptive_step")
+        if step["validation"] == "rejected":
+            continue
+        action = step.get("action")
+        if step["dispatched"]:
+            result = step.get("result", {})
+            confirmed = [n for n in sorted(ok) if n > source
+                         and digest(result) in by_call[n]["observations"]]
+            selected = result.get("source_id")
+            delivered = (step["validation"] == "accepted" and source in ok and confirmed
+                         and (not selected or result.get("status") == "omitted"
+                              or selected in photos | passages))
+            add(action, delivered, **step, delivery_calls=confirmed)
+        elif action in ("answer", "abstain"):
+            finished = (source in ok and step["validation"] == "accepted"
+                        and case["status"] in ("completed", "abstained"))
+            case["final_action"] = action
+    add("validate", finished, evidence_ids=case["citations"])
+
+
 def branch_counts(rows):
     counts = {}
     for action in sorted({r["final_action"] for r in rows}):
@@ -1337,7 +1459,7 @@ def trace_case(run, q, mode, label, available):
     if not complete:
         run.issues.append({**key, "reason": "incomplete_qwen_trace"})
     stages = dict.fromkeys(STEPS, NA)
-    if mode == C:
+    if mode in (C, ADAPTIVE):
         for step in STEPS[:3]:
             stages[step] = any_stage([c[step] for c in qwen], complete)
     if mode not in (A, ORACLE):
@@ -1356,7 +1478,8 @@ def trace_case(run, q, mode, label, available):
             "calls_complete": complete, "search_configured": NA if mode in (A, ORACLE) else state(
                 bool(run.contract.get("archive_index_sha256"))),
             "search_policy": {A: NA, B: "before_generation", C: "model_choice",
-                              PLUS: "fixed_public_policy", ORACLE: "provided_source", D: "code", E: "code"}[mode],
+                              PLUS: "fixed_public_policy", ORACLE: "provided_source",
+                              D: "code", E: "code", ADAPTIVE: "model_choice"}[mode],
             **stages, "new_searches": 0 if reused else count if count is not None else len(rounds) or None,
             "original_searches": count if reused else None, "retrieval_logs": len(rounds),
             "resumed_from": saved.get("resumed_from") or costs.get("resumed_from"),
@@ -1374,9 +1497,16 @@ def trace_case(run, q, mode, label, available):
         case["archive_title_presentation"] = archive_stage("photo_title")
         policy_trace(run, case, q, exposure, rounds, calls, saved)
     if E in run.contract:
-        template_trace(case, exposure, calls, requests, evidence, run.prepared[qid], rounds, run.contract[E]["nodes"])
+        if mode == ADAPTIVE:
+            adaptive_trace(case, exposure, calls, requests, evidence, rounds)
+        else:
+            template_trace(case, exposure, calls, requests, evidence, run.prepared[qid], rounds,
+                           run.contract[E]["nodes"])
         case["required_steps"] = [s["node"] for s in case["steps"]]
         case["completed_steps"] = [s["node"] for s in case["steps"] if s["complete"]]
+        if ADAPTIVE in run.contract:
+            case["completion"] = {"completed": len(case["completed_steps"]),
+                                  "applicable": len(case["required_steps"])}
     return case, calls, rounds, hits, evidence
 
 
@@ -1537,6 +1667,8 @@ def analyze(run, plan_path, report_path, launch, tables):
                         for task in sorted({r["task"] for r in subset})}
                 first, second = (group_summary["trace"][m] for m in modes)
                 delta = "new_calls_e_minus_d" if E in contract else "new_calls_d_minus_plus"
+                if ADAPTIVE in contract:
+                    delta = "new_calls_adaptive_minus_e"
                 group_summary[delta] = {
                     role: second["roles"][role]["requests"] - first["roles"][role]["requests"]
                     for role in ("jina", "qwen")}
@@ -1588,6 +1720,8 @@ def analyze(run, plan_path, report_path, launch, tables):
         tables["source"].update(models=contract["config"]["models"], policy_d=contract[D])
     if E in contract:
         tables["source"][E] = contract[E]
+    if ADAPTIVE in contract:
+        tables["source"][ADAPTIVE] = contract[ADAPTIVE]
     return {"status": status, "quality_status": quality, "trace_status": trace,
             "planned_questions": len(run.questions), "groups": groups,
             "synthetic_fixture": contract.get("synthetic_fixture")}

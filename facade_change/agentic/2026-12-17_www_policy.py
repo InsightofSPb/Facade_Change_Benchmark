@@ -137,6 +137,18 @@ def freeze(contract, questions, preparations):
                    "policy_sha256": digest(queries), "decisions": decisions}
 
 
+def prior_v4(contract):
+    """Only offline readers may accept the last fixed D/E sources from before R1.4."""
+    hashes = contract.get("implementation_sha256", {})
+    return (isinstance(contract.get(D), dict) and contract[D].get("version") == VERSION
+            and "adaptive" not in contract
+            and hashes.get(Path(__file__).name)
+            == "ffbf7f472279da6c50bf33052988b67f530270acf14c0334cbcbd05b32d44c30"
+            and hashes.get("2026-11-15_www_runner.py") in (
+                V3_RUNNER_SHA256,
+                "ddad4538604f574cc6ee3ed4d4350347851f75f82124580e33f3e6939b78fb98"))
+
+
 def matches(contract, *, replay=False):
     """Allow pinned historical implementations only when reading saved results."""
     rule = contract[D]
@@ -146,6 +158,8 @@ def matches(contract, *, replay=False):
         return False
     runner = Path(__file__).with_name("2026-11-15_www_runner.py")
     version = rule.get("version")
+    if replay and prior_v4(contract):
+        return set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms()
     if version == VERSION or (replay and version == V3):
         return (set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms(version=version)
                 and hashes.get(Path(__file__).name) == (_V3_POLICY_SHA256 if version == V3 else sha256(__file__))
