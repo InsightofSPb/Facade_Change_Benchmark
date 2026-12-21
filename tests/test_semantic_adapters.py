@@ -2586,6 +2586,114 @@ class BatchComparisonTests(unittest.TestCase):
                  and r['left'] == s1.GLA and r['right'] == 'sam3']
         return pair
 
+    def test_cache_bindings_match_original_records_and_owners(self):
+        committed = {}
+        put = Cache.put
+
+        def capture(cache, *args, **kwargs):
+            record = put(cache, *args, **kwargs)
+            committed[record['cache_key']] = copy.deepcopy(record)
+            return record
+
+        with patch.object(Cache, 'put', capture):
+            clean = self.invoke('bound', ['2'])
+        frame, = clean['frames']
+        folder = Path(frame['run_path']).parent
+        bindings = read_json(frame['run_path'])['evidence_bindings']
+        methods = frame['methods']
+        owners = {methods[name]['cache_key']: name for name in s1.BATCH_METHODS}
+        owners[frame['input_cache_key']] = None
+        owners[methods[s1.YOLOE_REFINED]['yoloe_cache_key']] = s1.YOLOE_REFINED
+        self.assertEqual(len(owners), 8)
+        self.assertEqual(set(committed), set(owners))
+        for key, owner in owners.items():
+            record = committed[key]
+            marker = f'cache/records/{key}.json'
+            archive = f'cache/objects/{key}.npz'
+            self.assertEqual(read_json(folder / marker), record)
+            self.assertEqual(bindings[marker], dict(owner=owner, digest=digest(record)))
+            self.assertEqual(sha256(folder / archive), record['artifact_sha256'])
+            self.assertEqual(bindings[archive],
+                             dict(owner=owner, digest=record['artifact_sha256']))
+
+    @staticmethod
+    def file_hashes(root):
+        return {p: sha256(p) for p in root.rglob('*') if p.is_file()}
+
+    def test_native_marker_changed_or_missing_before_inventory(self):
+        self.fixture.bind_training_image(building_id='separate', view_id='new', sha256='e' * 64)
+        control = self.invoke('control', ['2'], single=True, mask=['--valid-mask', self.mask[-1]])
+        self.assertNotIn('evidence_bindings', control)
+
+        def damage(kind, rgb):
+            if kind != 'sam3' or rgb[1, 4, 0] != 255:
+                return
+            key = self.units(folder)[s1.DINO]['cache_key']
+            path = folder / 'cache/records' / (key + '.json')
+            if case == 'removed':
+                path.unlink()
+            else:
+                data = path.read_bytes()
+                self.assertEqual(data.count(b'"confidence": 0.5'), 1)
+                path.write_bytes(data.replace(b'"confidence": 0.5', b'"confidence": 0.9'))
+
+        for case, ids in [('edited', ['2']), ('removed', ['2', '7'])]:
+            with self.subTest(case=case):
+                source = self.root / case
+                folder = source / 'frames/000001'
+                bad = self.invoke(case, ids, fault=damage, code=1)
+                reason = self.assert_rejected_method(bad, 2, s1.DINO)
+                unit = self.units(folder)[s1.DINO]
+                marker = 'cache/records/' + unit['cache_key'] + '.json'
+                self.assertIn(str(folder / marker), reason)
+                inventory = read_json(folder / 'run.json')['artifact_sha256']
+                self.assertEqual(unit['confidence'], .5)
+                if case == 'edited':
+                    self.assertEqual(read_json(folder / marker)['spec']['confidence'], .9)
+                    self.assertEqual(inventory[marker], sha256(folder / marker))
+                else:
+                    self.assertNotIn(marker, inventory)
+                    self.assertFalse((folder / marker).exists())
+                self.assertEqual(bad['records'], 6 * len(ids) - 1)
+                self.assertFalse(any(p['building_id'] == 'a' and p['left'] == s1.DINO
+                                     for p in bad['paired_by_building']))
+                pairs = [p['frame_count'] for p in bad['paired_differences']
+                         if p['left'] == s1.DINO and p['class_id'] == 42]
+                self.assertEqual(pairs, [len(ids) - 1] * 5)
+
+                before = self.file_hashes(source)
+                self.fixture.calls.clear()
+                retry = self.invoke(case + '-retry', ids, resume=case)
+                self.assertEqual(len(self.fixture.calls), 4)
+                self.assertEqual(retry['records'], 6 * len(ids))
+                self.assertEqual([f['reused'] for f in retry['frames']],
+                                 [key != '2' for key in ids])
+                restored = Path(retry['frames'][0]['run_path']).parent
+                self.assertEqual(read_json(restored / marker)['spec']['confidence'], .5)
+                self.assert_parity(retry['frames'][0], control)
+                self.fixture.calls.clear()
+                clean = self.invoke(case + '-clean', ids, resume=case + '-retry')
+                self.assertEqual(clean['counts']['reused'], len(ids))
+                self.assertFalse(self.fixture.calls)
+                self.assertEqual(clean['classes'], retry['classes'])
+                self.assertEqual(self.file_hashes(source), before)
+
+    def test_missing_native_marker_discovered_on_resume(self):
+        original = self.invoke('initial', ['2'])
+        frame, = original['frames']
+        key = frame['methods'][s1.DINO]['cache_key']
+        path = Path(frame['run_path']).parent / 'cache/records' / (key + '.json')
+        path.unlink()
+        before = self.file_hashes(self.root / 'initial')
+        self.fixture.calls.clear()
+        result = self.invoke('discovery', ['2'], resume='initial', code=1)
+        self.assertIn(str(path), result['frames'][0]['reason']['integrity'])
+        self.assertEqual((result['status'], result['records']), ('incomplete', 6))
+        self.assertFalse(result['comparison_complete'])
+        self.assertEqual((result['counts']['reused'], len(self.fixture.calls)), (0, 4))
+        self.assertEqual(result['classes'], original['classes'])
+        self.assertEqual(self.file_hashes(self.root / 'initial'), before)
+
     def test_published_counts_are_bound_before_next_worker(self):
         self.fixture.bind_training_image(building_id='separate', view_id='new', sha256='e' * 64)
         folder = self.root / 'first/frames/000001'

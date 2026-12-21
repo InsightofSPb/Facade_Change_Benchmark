@@ -1278,6 +1278,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks):
         if hash_array(frame['rgb']) != run['rgb_sha256']:
             raise ValueError('Source RGB changed during inference')
         native = _save_native(check, arrays, meta, cache, run, evidence)
+        _bind_cache_evidence(run, native, name)
         if policy and name == 'lposs_stock':
             parent = native
         rows = report.segmentation_metrics(
