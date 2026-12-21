@@ -170,8 +170,11 @@ def serve(requests, responses):
                     payload = {"metadata": {**segmenter.metadata,
                                             "worker_environment": worker_environment,
                                             "init_seconds": init_seconds}}
-                elif operation in ("predict", "refine_boxes", "detect_boxes"):
+                elif operation in ("predict", "refine_boxes", "detect_boxes", "encode_visual",
+                                   "detect_visual"):
                     fields = {"id", "operation", "input_path", "output_path"}
+                    if operation == "detect_visual":
+                        fields.add("channels")
                     if operation == "refine_boxes":
                         if set(request) != fields | {"proposals"}:
                             raise ValueError("Unexpected refine_boxes fields")
@@ -179,12 +182,17 @@ def serve(requests, responses):
                         raise ValueError("Predict accepts only RGB archive paths")
                     if segmenter is None:
                         raise ValueError("Worker is not initialized")
-                    if (operation == "detect_boxes") != (config.get("kind") == "yoloe"):
-                        raise ValueError("Only a YOLOE worker can serve detect_boxes")
+                    detector = operation in ("detect_boxes", "encode_visual", "detect_visual")
+                    if detector != (config.get("kind") == "yoloe"):
+                        raise ValueError("Only a YOLOE worker can serve detector requests")
+                    extra = {"encode_visual": "mask", "detect_visual": "embeddings"}.get(operation)
+                    if detector and bool(extra) != bool(config.get("s1_visual")):
+                        raise ValueError("YOLOE worker condition differs from request")
                     with np.load(request["input_path"], allow_pickle=False) as archive:
-                        if archive.files != ["rgb"]:
+                        if archive.files != (["rgb", extra] if extra else ["rgb"]):
                             raise ValueError("Semantic input archive must contain only rgb")
                         rgb = validate_rgb(archive["rgb"].copy())
+                        auxiliary = archive[extra] if extra else None
                     if operation == "refine_boxes":
                         if config.get("kind") != "sam3":
                             raise ValueError("Only SAM3 accepts predicted boxes")
@@ -193,8 +201,19 @@ def serve(requests, responses):
                         if not callable(getattr(segmenter, "refine_boxes", None)):
                             raise NotImplementedError("SAM3 worker lacks geometric prompt support")
                     _synchronize()
+                    memory = None
+                    if config.get("s1_measure") and config["device"].startswith("cuda"):
+                        torch = sys.modules.get("torch")
+                        if torch is not None and torch.cuda.is_initialized():
+                            memory = torch.cuda
+                            memory.reset_peak_memory_stats(config["device"])
                     started = time.perf_counter()
-                    if operation == "detect_boxes":
+                    if operation == "encode_visual":
+                        arrays, details = segmenter.encode_visual(rgb, auxiliary)
+                    elif operation == "detect_visual":
+                        arrays, details = segmenter.detect_visual(
+                            rgb, auxiliary, request["channels"])
+                    elif operation == "detect_boxes":
                         arrays, details = segmenter.detect_boxes(rgb)
                     else:
                         result = (segmenter.predict(rgb) if operation == "predict"
@@ -205,11 +224,14 @@ def serve(requests, responses):
                     metadata = {**segmenter.metadata, **details,
                                 "worker_environment": worker_environment,
                                 "init_seconds": init_seconds}
+                    if memory is not None:
+                        peak = memory.max_memory_allocated(config["device"])
+                        metadata["peak_memory_bytes"] = peak
                     payload = {"metadata": metadata, "elapsed_seconds": elapsed}
-                    if operation == "detect_boxes":
+                    if operation in ("detect_boxes", "detect_visual"):
                         from scripts.real_eval.semantic_adapters import yoloe
-                        yoloe.validate(arrays, metadata, rgb, vocabulary)
-                    else:
+                        yoloe.validate(arrays, metadata, rgb, vocabulary, request.get("channels"))
+                    elif operation != "encode_visual":
                         validate_prediction(result, rgb.shape[:2])
                         arrays = {"scores": result["scores"],
                                   **{EXTRA_PREFIX + name: value
@@ -223,7 +245,7 @@ def serve(requests, responses):
                         del result
                     atomic_npz(Path(request["output_path"]), arrays)
                     # Free potentially large text-instance arrays before the next box batch.
-                    del arrays, rgb
+                    del arrays, rgb, auxiliary
                 elif operation == "close":
                     if set(request) != {"id", "operation"}:
                         raise ValueError("Unexpected close fields")
