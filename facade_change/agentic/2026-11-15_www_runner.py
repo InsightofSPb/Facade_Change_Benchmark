@@ -133,19 +133,23 @@ def valid_conditions(contract, *, replay=False):
     if "diagnostic_display" in contract and (
             "diagnostic" not in contract or contract["diagnostic_display"] != DISTINCT_PHOTOS):
         return False
+    reviewed = replay and policy.reviewed_v4(contract)
     if actions.MODE in contract:
-        if (not actions.matches(contract) or contract.get(template.E) != template.specification()
+        if (not actions.matches(contract, replay=replay)
+                or contract.get(template.E) != template.specification()
                 or policy.D not in contract):
             return False
         hashes = contract["implementation_sha256"]
         expected = implementation_hashes()
+        if reviewed:
+            expected[Path(__file__).name] = hashes[Path(__file__).name]
         expected[Path(template.__file__).name] = sha256(template.__file__)
         if any(hashes.get(name) != value for name, value in expected.items()):
             return False
     elif template.E in contract:
         files = implementation_hashes()
         historical = replay and policy.prior_v4(contract)
-        if historical:
+        if historical or reviewed:
             files[Path(__file__).name] = contract["implementation_sha256"][Path(__file__).name]
         rule = contract.get(policy.D)
         if historical or (replay and isinstance(rule, dict)
@@ -274,17 +278,18 @@ def _prepare(question, out, fingerprints, protocol):
 
 def freeze_policy(contract, questions, fingerprints):
     """Verify the public input files and pin D's choices before any worker exists."""
+    if actions.MODE in contract["conditions"]:
+        actions.freeze(contract, questions)
     preparations = (_prepare(q, None, fingerprints, contract["protocol"])[0] for q in questions)
     policy.freeze(contract, questions, preparations)
     if template.E in contract["conditions"]:
         template.freeze(contract)
-    if actions.MODE in contract["conditions"]:
-        actions.freeze(contract)
 
 
 def search_choice(contract, mode, question, prepared):
     """Both D/E arms must match the very same frozen D decision digest."""
     if mode == actions.MODE:
+        policy.checked_choice(contract, policy.D, question, prepared)
         return None
     route = policy.D if mode == template.E else mode
     return policy.checked_choice(contract, route, question, prepared)
@@ -871,6 +876,9 @@ def _condition(question, condition, prepared, local, common, support_record, sea
 
     def retrieve(query, observation_id, fixed=False, policy=None):
         nonlocal rounds
+        if ((choices and choices.scope["inputs"]["local_only"])
+                or (search_decision and search_decision.get("inputs", {}).get("local_only"))):
+            raise ValueError("Archive prohibited for this question")
         if (not isinstance(query, str) or not query.strip() or len(query) > protocol["max_query_chars"]
                 or observation_id is not None and observation_id not in local):
             raise ValueError("Retrieval needs a bounded question-specific query and an optional shown local observation ID")
@@ -944,7 +952,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                                                          "policy": "bounded question prefix + preserved building and required dates"})
             retrieve(query, prepared["selected_observations"][-1], fixed=True)
         elif condition == controls.PLUS or (condition in template.MODES and search_decision["action"] == "search"):
-            query_policy = controls.query_policy(question, protocol["max_query_chars"])
+            access = (search_decision or {}).get("inputs", {}).get("archive_permission")
+            query_policy = policy.archive_query(question, protocol["max_query_chars"], access)
             write_json(out / "fixed_query_policy.json", query_policy)
             retrieve(query_policy["query"], prepared["selected_observations"][-1],
                      fixed=True, policy=query_policy)
@@ -1269,6 +1278,8 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                         if not all(_resources_valid(c.get("provenance", {}).get("resources", [])) for c in source_costs["calls"]):
                             raise ValueError("Resume model resources changed")
                         exposure = read_json(prior / "exposure.json")
+                        if adaptive is not None:
+                            policy.verify_access(contract, question, exposure, source_costs)
                         if decision and exposure.get("search_decision") != decision:
                             raise ValueError("Resume search decision differs from the frozen plan")
                         exposed = exposure["evidence"]

@@ -291,13 +291,16 @@ def annotation_diagnostics(answers_path, labels, fingerprints):
 
 
 def validated_result(saved, folder, question, prepared, common, support, protocol, fingerprints,
-                     *, contract=None, search=None):
+                     *, contract=None, search=None, replay=False):
     result = (saved or {"status": "missing", "answer": None, "costs": {"incomplete": True}}).copy()
     exposed = {}
     try:
         if (folder / "exposure.json").is_file():
             exposure = qa.read_bound(folder / "exposure.json", fingerprints)
             reject_forbidden(exposure)
+            if contract and runner.actions.MODE in contract:
+                ledger = result.get("source_costs", result["costs"])
+                runner.policy.verify_access(contract, question, exposure, ledger)
             exposed = exposure["evidence"]
         if result["status"] in {"completed", "abstained"}:
             raw = qa.read_bound(folder / "final_raw.json", fingerprints)
@@ -307,7 +310,7 @@ def validated_result(saved, folder, question, prepared, common, support, protoco
                                               raw, answer, fingerprints)
             if result.get("condition") == runner.actions.MODE:
                 runner.actions.verify(contract, question, prepared, search, folder, exposure,
-                                       result, raw, answer, fingerprints)
+                                      result, raw, answer, fingerprints, replay=replay)
             if answer != result["answer"] or answer["status"] != result["status"]:
                 raise ValueError("Saved answer differs from its validated raw final JSON")
     except PrivateEvidenceError:

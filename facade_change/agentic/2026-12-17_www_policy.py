@@ -10,6 +10,7 @@ from ..io import read_json, sha256
 
 controls = importlib.import_module(".2026-12-16_www_controls", __package__)
 VERSION = "2026-12-18-v4"
+PERMISSION_VERSION = "2026-12-21-www-archive-permission-v1"
 V3 = "2026-12-18-v3"
 V2 = "2026-12-17-v2"
 LEGACY_VERSION = "2026-12-17-v1"
@@ -87,6 +88,46 @@ def local_scope(text, version, *, task="archival_qa"):
     return False
 
 
+def permission(question):
+    """The new E/adaptive pair applies the bounded archival QA bans to every task."""
+    text = question["question"]
+    archive = not local_scope(text, VERSION, task="archival_qa")
+    return {"archive": archive, "photos": archive and not PHOTO_EXCLUSION.search(text.casefold())}
+
+
+def checked_permission(contract, question):
+    """Older contracts have only their original versioned D decision."""
+    paired = contract.get("adaptive", {})
+    if "permissions" not in paired:
+        return None
+    expected = permission(question)
+    if (paired.get("permission_version") != PERMISSION_VERSION
+            or paired["permissions"].get(question["question_id"]) != expected):
+        raise ValueError("Archive permission differs from the frozen public question")
+    return expected
+
+
+def archive_query(question, maximum, access):
+    rule = controls.query_policy(question, maximum)
+    if access is not None and not access["photos"]:
+        rule["record_types"] = ["document"] if access["archive"] else []
+    return rule
+
+
+def verify_access(contract, question, exposure, ledger):
+    """Reject disallowed dispatch or selection even when the final has no citation."""
+    access = checked_permission(contract, question)
+    if access is None:
+        return
+    records = [r for r in exposure.get("evidence", {}).values() if r["origin"] == "archive"]
+    if not access["archive"] and (
+            records or exposure.get("tools") or ledger.get("retrieval_rounds")
+            or any(c["role"] == "jina" for c in ledger.get("calls", []))):
+        raise ValueError("Archive activity despite a public restriction")
+    if not access["photos"] and any(r["record_type"] in controls.PHOTOS for r in records):
+        raise ValueError("Archive photograph despite a public restriction")
+
+
 def decide(task, local_only, compared, common_pixels, record_limit):
     """One rule after verified local preparation. Geometry does not imply visibility."""
     if task == "temporal_change":
@@ -102,17 +143,20 @@ def decide(task, local_only, compared, common_pixels, record_limit):
     return "search", "open_archive_task"
 
 
-def choice(mode, question, prepared, protocol, *, version=None):
+def choice(mode, question, prepared, protocol, *, version=None, access=None):
     limit = protocol["max_archive_records"]
     if mode == controls.PLUS:
         return {"initiator": "code", "intent": "search", "action": "search",
                 "reason": "fixed_plus", "budget_blocked": not limit}
     version = version or VERSION
-    inputs = {"task": question["task"],
-              "local_only": local_scope(question["question"], version, task=question["task"]),
+    local = (local_scope(question["question"], version, task=question["task"])
+             if access is None else not access["archive"])
+    inputs = {"task": question["task"], "local_only": local,
               "compared": prepared["compared_observations"],
               "common_pixels": prepared["common_pixels"], "record_limit": limit}
     action, reason = decide(**inputs)
+    if access is not None:
+        inputs["archive_permission"] = access
     return {"version": version, "initiator": "code", "inputs": inputs, "action": action,
             "intent": "search" if action == "skip" else action, "reason": reason,
             "budget_blocked": action == "skip"}
@@ -126,13 +170,21 @@ def public_terms(*, version=None):
     return terms
 
 
+def queries_for(contract, questions):
+    maximum = contract["protocol"]["max_query_chars"]
+    return [archive_query(q, maximum, checked_permission(contract, q)) for q in questions]
+
+
 def freeze(contract, questions, preparations):
     protocol = contract["protocol"]
     for source in (__file__, controls.__file__):
         contract["implementation_sha256"][Path(source).name] = sha256(source)
-    queries = [controls.query_policy(q, protocol["max_query_chars"]) for q in questions]
-    decisions = {q["question_id"]: digest(choice(D, q, prep, protocol))
-                 for q, prep in zip(questions, preparations)}
+    queries = queries_for(contract, questions)
+    decisions = {}
+    for question, prepared in zip(questions, preparations):
+        access = checked_permission(contract, question)
+        decision = choice(D, question, prepared, protocol, access=access)
+        decisions[question["question_id"]] = digest(decision)
     contract[D] = {"version": VERSION, "public_terms": public_terms(),
                    "policy_sha256": digest(queries), "decisions": decisions}
 
@@ -149,6 +201,15 @@ def prior_v4(contract):
                 "ddad4538604f574cc6ee3ed4d4350347851f75f82124580e33f3e6939b78fb98"))
 
 
+def reviewed_v4(contract):
+    """Exact router and runner shipped at 7b33aca, for offline readers only."""
+    hashes = contract.get("implementation_sha256", {})
+    return (hashes.get(Path(__file__).name)
+            == "4980dcdbfa6eb29c1fea7acd8875ca67a38291bf6da690617abb0f841455b162"
+            and hashes.get("2026-11-15_www_runner.py")
+            == "9a439f8f5fc4c4bf7629c0b3ec986398665af456166175ea376a89021c049883")
+
+
 def matches(contract, *, replay=False):
     """Allow pinned historical implementations only when reading saved results."""
     rule = contract[D]
@@ -158,7 +219,7 @@ def matches(contract, *, replay=False):
         return False
     runner = Path(__file__).with_name("2026-11-15_www_runner.py")
     version = rule.get("version")
-    if replay and prior_v4(contract):
+    if replay and version == VERSION and (prior_v4(contract) or reviewed_v4(contract)):
         return set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms()
     if version == VERSION or (replay and version == V3):
         return (set(rule) == keys | {"public_terms"} and rule["public_terms"] == public_terms(version=version)
@@ -176,15 +237,16 @@ def verify_policy(contract, questions, *, replay=False):
     policy = contract[D]
     if not matches(contract, replay=replay):
         raise ValueError("Different B+/D implementation")
-    queries = [controls.query_policy(q, contract["protocol"]["max_query_chars"]) for q in questions]
+    queries = queries_for(contract, questions)
     if (digest(queries) != policy["policy_sha256"]
             or set(policy["decisions"]) != {q["question_id"] for q in questions}):
         raise ValueError("Different B+/D policy or cohort")
 
 
 def checked_choice(contract, mode, question, prepared):
+    access = checked_permission(contract, question)
     decision = choice(mode, question, prepared, contract["protocol"],
-                      version=contract[D]["version"])
+                      version=contract[D]["version"], access=access)
     if mode == D and digest(decision) != contract[D]["decisions"][question["question_id"]]:
         raise ValueError("Decision differs from the frozen D policy")
     return decision

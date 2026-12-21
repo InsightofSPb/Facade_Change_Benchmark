@@ -22,7 +22,7 @@ template = importlib.import_module(".2026-12-17_www_template", __package__)
 policy = template.policy
 controls = policy.controls
 archive = controls.archive
-VERSION = "2026-12-21-www-tools-v1"
+VERSION = "2026-12-21-www-tools-v2"
 REGION_ACTIONS = ("crop_image", "compare_regions", "check_visibility")
 
 
@@ -124,32 +124,35 @@ def region_result(question, local, action, folder, *, replay=False):
             "limitation": "White = geometric support only. RGB black can be valid."}, images
 
 
-def archive_allowed(question):
-    return not policy.local_scope(question["question"], policy.VERSION, task=question["task"])
+def archive_allowed(question, *, legacy=False):
+    if legacy:
+        return not policy.local_scope(question["question"], policy.VERSION, task=question["task"])
+    return policy.permission(question)["archive"]
 
 
-def source_type(question, record):
+def source_type(question, record, *, legacy=False):
     """Apply public scope before cutting the ranked list, and again before opening."""
-    if not archive_allowed(question):
+    if not archive_allowed(question, legacy=legacy):
         return "archive_prohibited"
     # Only reuse the time and record-type filters. The model query has its own bound.
-    rule = controls.query_policy(question, sys.maxsize)
-    if (policy.PHOTO_EXCLUSION.search(question["question"].casefold())
+    access = None if legacy else policy.permission(question)
+    rule = policy.archive_query(question, sys.maxsize, access)
+    if ((legacy and policy.PHOTO_EXCLUSION.search(question["question"].casefold()))
             or (question["task"] == "archival_qa"
                 and template.requirement(question, {}) == "document_passage")):
         rule["record_types"] = ["document"]
     return controls.policy_exclusion(record, rule)
 
 
-def search_archive(search, question, result, limit):
+def search_archive(search, question, result, limit, *, legacy=False):
     """Project the runner's frozen search into public metadata. No source body or pixels."""
-    if not archive_allowed(question):
+    if not archive_allowed(question, legacy=legacy):
         raise ValueError("Archive prohibited for this question")
     ranking, excluded = [], []
     for hit in result.get("ranking", []):
         key = hit["evidence_id"]
         row = search.records[key]
-        reason = source_type(question, row)
+        reason = source_type(question, row, legacy=legacy)
         if reason or row["access_status"] == "blocked":
             excluded.append({"evidence_id": key, "reason": reason or "access_blocked"})
         else:
@@ -171,14 +174,14 @@ def search_archive(search, question, result, limit):
                       "candidates": candidates}
 
 
-def openable(search, question, key, returned):
+def openable(search, question, key, returned, *, legacy=False):
     """A capability belongs to this question and to the exact record returned to it."""
     if not isinstance(key, str) or key not in returned:
         raise ValueError("Choose a source returned for this question")
     row = search.records[key]
     if (returned[key] != (question["question_id"], digest(row))
             or key not in archive.ArchiveSearch.eligible(search, question)[0]
-            or source_type(question, row)
+            or source_type(question, row, legacy=legacy)
             or search.identities.pending(row["building_id"])
             or not row["view_id"] or row["view_id"] != question["view_id"]
             or row["access_status"] == "blocked"):
@@ -204,9 +207,9 @@ def openable(search, question, key, returned):
     return row
 
 
-def open_source(search, question, key, returned, evidence, free_images, expose):
+def open_source(search, question, key, returned, evidence, free_images, expose, *, legacy=False):
     """Open exactly the requested ID. Never replace an omitted image with another source."""
-    row = openable(search, question, key, returned)
+    row = openable(search, question, key, returned, legacy=legacy)
     if key in evidence or sha256(search.index["corpus_path"]) != search.index["corpus_sha256"]:
         raise ValueError("Repeated source or changed corpus")
     for asset in row["assets"]:

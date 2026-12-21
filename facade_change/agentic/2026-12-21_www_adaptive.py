@@ -15,7 +15,14 @@ tools = importlib.import_module(".2026-12-21_www_tools", __package__)
 template = tools.template
 MODE = "adaptive"
 MODES = (template.E, MODE)
-VERSION = "2026-12-21-r1.4-v1"
+VERSION = "2026-12-21-r1.4-v2"
+V1 = "2026-12-21-r1.4-v1"
+_V1_SOURCES = {
+    "2026-12-21_www_adaptive.py":
+        "b74e86ed9a28bcf97bfc6cd134e5bb473847424efdc0074cb5053c0628e28684",
+    "2026-12-21_www_tools.py":
+        "aaf47be2b7a76a98b202f08ca5d1796b806ce4f616e2f1f1d1b23233f5885bc2",
+}
 PROMPT = """Ответь по-русски на исходный вопрос об указанном участке фасада.
 На каждом шаге верни один JSON из текущего action_contract или полный final по response_contract.
 Выбирай только разрешённые действия и публичные ID. Не выводи рассуждения.
@@ -46,20 +53,41 @@ def source_hashes():
         Path(__file__).name, Path(tools.__file__).name, "evaluation.py", "../history_features.py")}
 
 
-def freeze(contract):
+def freeze(contract, questions):
     qwen = contract["config"]["models"]["qwen"]
     for key, option in (("max_input_tokens", "max_input_tokens"),
                         ("max_output_tokens", "max_new_tokens"), ("max_images", "max_images")):
         if contract["budgets"][key] > qwen[option]:
             raise ValueError("Shared Qwen budget exceeds the configured worker ceiling")
-    contract[MODE] = specification()
+    contract[MODE] = {**specification(), "permission_version": tools.policy.PERMISSION_VERSION,
+                      "permissions": {q["question_id"]: tools.policy.permission(q)
+                                      for q in questions}}
     contract["implementation_sha256"].update(source_hashes())
 
 
-def matches(contract):
-    return (tuple(contract["conditions"]) == MODES and contract.get(MODE) == specification()
-            and all(contract["implementation_sha256"].get(k) == v
-                    for k, v in source_hashes().items()))
+def legacy(contract):
+    return contract.get(MODE, {}).get("version") == V1
+
+
+def matches(contract, *, replay=False):
+    paired = contract.get(MODE)
+    if tuple(contract["conditions"]) != MODES or not isinstance(paired, dict):
+        return False
+    expected, sources = specification(), source_hashes()
+    if replay and legacy(contract) and tools.policy.reviewed_v4(contract):
+        expected.update(version=V1, tools="2026-12-21-www-tools-v1")
+        sources.update(_V1_SOURCES)
+    else:
+        permissions = paired.get("permissions")
+        rule = contract.get(tools.policy.D)
+        if (not isinstance(rule, dict) or not isinstance(permissions, dict)
+                or set(permissions) != set(rule.get("decisions") or {})
+                or tools.policy.reviewed_v4(contract)):
+            return False
+        expected.update(permissions=permissions,
+                        permission_version=tools.policy.PERMISSION_VERSION)
+    return (paired == expected and all(contract["implementation_sha256"].get(k) == v
+                                       for k, v in sources.items()))
 
 
 def image_count(messages):
@@ -91,11 +119,15 @@ def validate_final(answer, check, evidence):
 class Choices:
     """Question-local capabilities. The WWW runner owns dispatch, calls, costs and persistence."""
 
-    def __init__(self, question, prepared, local, search, protocol, budgets, models):
+    def __init__(self, question, prepared, local, search, protocol, budgets, models,
+                 *, legacy=False):
         self.question, self.prepared, self.local = question, prepared, local
         self.search, self.protocol, self.budgets = search, protocol, budgets
         self.query_tokens = models["jina"]["max_text_tokens"]
-        self.scope = tools.policy.choice(tools.policy.D, question, prepared, protocol)
+        self.legacy = legacy
+        access = None if legacy else tools.policy.permission(question)
+        self.scope = tools.policy.choice(tools.policy.D, question, prepared, protocol,
+                                         access=access)
         self.timeline = tools.get_timeline(question, prepared, protocol)
         self.returned, self.opened = {}, set()
         self.repetitions, self.queries = Counter(), set()
@@ -132,7 +164,7 @@ class Choices:
                 if room >= 3 and len({row["date"] for row in self.local.values()}) > 1:
                     for name in tools.REGION_ACTIONS[1:]:
                         choices[name] = {**frame, "observation_ids": "two shown IDs, two dates"}
-            if (tools.archive_allowed(self.question) and remaining["rounds"] > 0
+            if (not self.scope["inputs"]["local_only"] and remaining["rounds"] > 0
                     and remaining["records"] > 0 and remaining["requests"] >= 3
                     and spare >= self.query_tokens):
                 choices["search_archive"] = {"query": "new text, max %d characters"
@@ -142,7 +174,8 @@ class Choices:
                 if key in self.opened:
                     continue
                 try:
-                    record = tools.openable(self.search, self.question, key, self.returned)
+                    record = tools.openable(self.search, self.question, key, self.returned,
+                                            legacy=self.legacy)
                 except ValueError:
                     continue
                 if (not tools.controls.photo_hash(record)
@@ -171,6 +204,8 @@ class Choices:
         if name not in allowed or set(action) != set(allowed[name]):
             raise ValueError("Choose only a listed action with its exact fields")
         if name == "search_archive":
+            if not tools.archive_allowed(self.question, legacy=self.legacy):
+                raise ValueError("Archive prohibited for this question")
             text = action["query"]
             if (not isinstance(text, str) or not text.strip()
                     or len(text) > self.protocol["max_query_chars"]
@@ -181,7 +216,7 @@ class Choices:
             key = action["evidence_id"]
             if key not in allowed[name]["evidence_id"]:
                 raise ValueError("Choose one currently available source ID")
-            tools.openable(self.search, self.question, key, self.returned)
+            tools.openable(self.search, self.question, key, self.returned, legacy=self.legacy)
         else:
             tools.region_inputs(self.question, self.local, action)
         key = digest(action)
@@ -196,7 +231,8 @@ class Choices:
             self.maps += 1
 
     def rank(self, result, limit):
-        filtered, public = tools.search_archive(self.search, self.question, result, limit)
+        filtered, public = tools.search_archive(self.search, self.question, result, limit,
+                                                legacy=self.legacy)
         for row in public["candidates"]:
             key = row["evidence_id"]
             if key in self.returned or key in self.local:
@@ -207,7 +243,8 @@ class Choices:
     def observe(self, action, evidence, folder, expose, *, replay=False):
         if action["type"] == "open_source":
             return tools.open_source(self.search, self.question, action["evidence_id"],
-                                     self.returned, evidence, self.archive_room(evidence), expose)
+                                     self.returned, evidence, self.archive_room(evidence), expose,
+                                     legacy=self.legacy)
         return tools.region_result(self.question, self.local, action, folder, replay=replay)
 
 
@@ -261,10 +298,11 @@ def check(valid):
         raise ValueError("Adaptive trace differs from its frozen requests or observations")
 
 
-def verify(contract, question, prepared, search, folder, exposure, result, raw, answer, fp):
+def verify(contract, question, prepared, search, folder, exposure, result, raw, answer, fp,
+           *, replay=False):
     """Read bound calls and replay public checks only. Never search, generate or write."""
     runner = importlib.import_module(".2026-11-15_www_runner", __package__)
-    check(search is not None and runner.valid_conditions(contract))
+    check(search is not None and runner.valid_conditions(contract, replay=replay))
     ledger = result.get("source_costs", result["costs"])
     history = runner.qa.read_bound(folder / "messages.json", fp)
     steps = exposure["adaptive_steps"]
@@ -274,7 +312,9 @@ def verify(contract, question, prepared, search, folder, exposure, result, raw, 
     protocol, limits = contract["protocol"], contract["budgets"]
     _, local, _, _ = runner._prepare(question, None, fp, protocol)
     choices = Choices(question, prepared, local, search, protocol, limits,
-                      contract["config"]["models"])
+                      contract["config"]["models"], legacy=replay and legacy(contract))
+    check(choices.scope == tools.policy.checked_choice(contract, tools.policy.D,
+                                                      question, prepared))
     initial = json.loads(history[1]["content"][0]["text"])
     check(initial["timeline"] == choices.timeline
           and all(initial[k] == question[k] for k in ("question_id", "question", "task",
