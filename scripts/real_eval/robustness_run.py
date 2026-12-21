@@ -14,11 +14,14 @@ import math
 from numbers import Real
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
 
 import numpy as np
+
+from facade_change.history_features import Fingerprints
 
 from .robustness_common import atomic_json, atomic_npz, digest, load_pair, read_json, safe_path, sha256
 from .geoscd_real_retry import RECOVERABLE_SCORE_ERROR, WorkerProgress, make_geoscd_pool, stable_metadata
@@ -670,17 +673,33 @@ def _peak_rss_bytes():
     return peak if sys.platform == "darwin" else peak * 1024
 
 
+class _ConditionInputs(Fingerprints):
+    """CD-008 distinguishes a fresh input from an explicitly missing recorded hash."""
+
+    _fresh = object()
+
+    def add(self, path, expected=_fresh):
+        if expected is self._fresh:
+            return super().add(path)
+        if not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected):
+            raise ValueError(f"Missing or invalid recorded SHA-256 for {path}")
+        return super().add(path, expected)
+
+
 def _cpu_run(out_path, config, kind, operation):
     """Use one append-only RunStore lifecycle for local CPU diagnostics."""
-    from facade_change.history_features import Fingerprints
-
     x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
     temporal = importlib.import_module("facade_change.2026-10-14_temporal_experiment")
     started = time.perf_counter()
     mode = config["mode"]
     store = temporal.RunStore(out_path, config)
     out = store.out
-    fp = Fingerprints()
+    full = config.get("all_conditions")
+    fp = _ConditionInputs() if full else Fingerprints()
+    if full:
+        # Separate from the input contract. Only this run can commit these units.
+        store.condition_units = {}
+        store.condition_hashes = {}
     try:
         store.record.update(kind=kind)
         if mode != "local":
@@ -693,21 +712,26 @@ def _cpu_run(out_path, config, kind, operation):
         atomic_json(out / "run.json", store.record)
         contract = dict(config=config, code_sha256=sources, inputs=fp.files)
         summary = operation(store, fp, contract, x1)
-        store.records()  # Authenticate saved NPZs before declaring success.
+        if not full:
+            store.records()  # Authenticate saved NPZs before declaring success.
         fp.verify()
         # A batch owns no top-level units. Publish only the children whose
         # accepted hashes still match, never a new recursive snapshot of them.
         artifacts = _finish_pairs(store, summary) if kind == _BATCH_KIND else {}
+        if full:
+            artifacts = _condition_files(store)
+            _check_condition_rows(store, summary)
         incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=_peak_rss_bytes())
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
         atomic_json(out / "summary.json", summary)
-        files = out.iterdir() if kind == _BATCH_KIND else out.rglob("*")
+        files = out.iterdir() if full or kind == _BATCH_KIND else out.rglob("*")
         excluded = ("run.json", "events.jsonl", ".run.lock")
         artifacts.update({str(p.relative_to(out)): sha256(p) for p in sorted(files)
-                          if p.is_file() and p.name not in excluded})
+                          if p.is_file() and p.name not in excluded
+                          and (not full or p.name not in artifacts)})
         store.finish(status, cost=cost, artifact_sha256=artifacts, reason=summary.get("reason"))
         return summary
     except BaseException as exc:
@@ -1060,7 +1084,7 @@ def _condition_baseline(root, row, meta, inputs, saved, hashes, fp, points):
     identity = [pair, method, meta["condition"]] if synthetic else ["local", pair, method]
     uid = digest(identity)[:32]
     marker = f"units/{uid}.json"
-    fp.add(safe_path(root, marker), hashes[marker])
+    marker_hash = fp.add(safe_path(root, marker), hashes[marker])
     unit = read_json(root / marker)
     if (row["unit_id"] != uid or row["artifact_path"] != f"maps/{uid}.npz"
             or row["output_kind"] != "score" or list(saved["support"].shape) != meta["shape_hw"]
@@ -1093,6 +1117,7 @@ def _condition_baseline(root, row, meta, inputs, saved, hashes, fp, points):
     if any(row[k] != v for k, v in diagnostics.items() if k in row):
         raise ValueError(f"Changed baseline diagnostics for {uid}")
     return dict(meta, method=method, variant=method, unit_id=uid, run_id=root.name,
+                unit_sha256=marker_hash,
                 input_sha256=row["input_sha256"], artifact_root=str(root),
                 artifact_path=row["artifact_path"], artifact_sha256=row["artifact_sha256"],
                 elapsed_seconds=unit["elapsed_seconds"], reused=True, **point, **diagnostics)
@@ -1114,7 +1139,7 @@ def _local_condition_baselines(store, meta, inputs, clean):
         row = dict(meta, method=method, variant=method, unit_id=uid, run_id=store.out.name,
                    input_sha256=payload_sha256(inputs), elapsed_seconds=elapsed, reused=False,
                    clean_unit_id=original["unit_id"], threshold=None, **diagnostics)
-        saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
+        saved = _save_layer_unit(store, dict(row, method_metadata=scorer.metadata), arrays)
         yield dict(row, artifact_path=saved["artifact_path"],
                    artifact_sha256=saved["artifact_sha256"])
 
@@ -1149,19 +1174,95 @@ def _condition_sources(config, fp, cases):
     return {}
 
 
+def _save_layer_unit(store, record, arrays):
+    """Pin the bytes and the result returned by RunStore before another case runs."""
+    from .robustness_prepare import array_sha256
+
+    saved = store.save_unit(record, arrays)
+    if store.record["config"].get("all_conditions"):
+        uid = record["unit_id"]
+        marker = store.out / "units" / f"{uid}.json"
+        payload = marker.read_bytes()
+        unit = json.loads(payload)
+        if (digest(unit) != digest(saved) or unit["unit_id"] != uid
+                or unit["artifact_path"] != f"maps/{uid}.npz" or uid in store.condition_units):
+            raise ValueError(f"Invalid committed unit: {marker}")
+        path = store.out / unit["artifact_path"]
+        with np.load(path, allow_pickle=False) as archive:
+            if array_sha256(archive["scores"]) != record["scores_sha256"]:
+                raise ValueError(f"Wrong committed scores_sha256: {path}")
+        # Retain only row data, independent of subsequent changes to scorer metadata.
+        del unit["method_metadata"], unit["source_event_id"]
+        unit["unit_sha256"] = hashlib.sha256(payload).hexdigest()
+        store.condition_units[uid] = unit
+        store.condition_hashes[f"units/{uid}.json"] = unit["unit_sha256"]
+        store.condition_hashes[unit["artifact_path"]] = unit["artifact_sha256"]
+    return saved
+
+
+def _condition_files(store):
+    """Only files accepted at save time may be joined or published in the index."""
+    expected = store.condition_hashes
+    present = {str(p.relative_to(store.out)) for folder in ("units", "maps")
+               for p in (store.out / folder).rglob("*") if p.is_file()}
+    changed = present.symmetric_difference(k for k in expected if k.startswith(("units/", "maps/")))
+    if changed:
+        raise ValueError(f"Missing or unexpected CD-008 artifact: {sorted(changed)[0]}")
+    for name, checksum in expected.items():
+        if sha256(safe_path(store.out, name)) != checksum:
+            raise ValueError(f"Changed committed CD-008 artifact: {name}")
+    return expected.copy()
+
+
+def _check_condition_rows(store, summary):
+    """Bind the joined table and frozen choices to the accepted unit snapshots."""
+    pending = store.condition_units.copy()
+    points = {r["variant"]: r for r in summary["calibration"]}
+    for row in summary["calibration"] + summary["per_pair"]:
+        uid = row["unit_id"]
+        point = points.get(row["variant"])
+        calibration = row["cohort"] == "calibration"
+        if store.record["config"]["substitute"]:
+            if (not point or point["source_unit_ids"] != [point["unit_id"]]
+                    or row["threshold"] != point["choices"][0]["threshold"]):
+                raise ValueError(f"Frozen threshold mismatch for {uid}")
+            if not calibration and (row["operator"] != ">"
+                                    or row["calibration_unit_id"] != point["unit_id"]
+                                    or row["calibration_run_id"] != point["run_id"]):
+                raise ValueError(f"Wrong calibration source for {uid}")
+        elif row["threshold"] is not None:
+            raise ValueError(f"Unexpected local threshold for {uid}")
+        if row.get("reused") or (calibration and row["method"] in ("rgb_diff", "ssim")):
+            continue  # Verified source artifacts remain in the input contract.
+        if row["status"] == "unavailable" and "artifact_path" not in row:
+            continue
+        unit = pending.pop(uid, None)
+        if unit is None or row["score_path"] != str(store.out / unit["artifact_path"]):
+            raise ValueError(f"Joined row disagrees with committed unit {uid}")
+        fields = (("pair_id", "split", "cohort", "hypothesis", "condition", "variant",
+                   "method", "run_id", "threshold", "artifact_sha256") if calibration else unit)
+        for field in fields:
+            if field not in row or row[field] != unit[field]:
+                raise ValueError(f"Joined {field} disagrees with committed unit {uid}")
+    if pending:
+        raise ValueError(f"Missing joined unit {next(iter(pending))}")
+
+
 def _join_conditions(store, summary, frozen):
     """Link the two owners' artifacts without copying or recharging the controls."""
     from .robustness_report import condition_comparisons
 
     config = store.record["config"]
+    _condition_files(store)
     variants = _batch_names(config)
     baseline = Path(config["baseline_run"])
+    reused = {r["unit_id"]: r for r in summary["baselines"] if r["reused"]}
     summary["calibration"] = []
     calibration_costs = []
     for name, point in frozen.items():
         root = baseline if name in ("rgb_diff", "ssim") else store.out
         uid, = point["source_unit_ids"]
-        unit = read_json(root / "units" / f"{uid}.json")
+        unit = reused[uid] if root == baseline else store.condition_units[uid]
         if root == store.out:
             calibration_costs.append(unit)
         summary["calibration"].append(dict(point, variant=name, unit_id=uid, run_id=root.name,
@@ -1191,7 +1292,9 @@ def _join_conditions(store, summary, frozen):
         if "artifact_path" in row:
             row["score_path"] = str(root / row["artifact_path"])
             marker = root / "units" / (row["unit_id"] + ".json")
-            row.update(unit_path=str(marker), unit_sha256=sha256(marker))
+            row["unit_path"] = str(marker)
+            if root == store.out:
+                row["unit_sha256"] = store.condition_units[row["unit_id"]]["unit_sha256"]
         if row["threshold"] is not None:
             row.setdefault("calibration_run_id", store.out.name)
         if row["status"] != "completed":
@@ -1206,8 +1309,9 @@ def _join_conditions(store, summary, frozen):
                 head_seconds=sum(r.get("head_seconds", 0.) for r in costs),
                 reused_baselines=sum(row["reused"] for row in baselines))
     summary.update(per_pair=rows, baselines=baselines, variants=variants, work=work,
-                   condition_specs=config["condition_specs"], scope="all_conditions",
-                   matched=condition_comparisons(rows, variants))
+                   condition_specs=config["condition_specs"], scope="all_conditions")
+    _check_condition_rows(store, summary)
+    summary["matched"] = condition_comparisons(rows, variants)
 
 
 def _run_layers(store, fp, contract, _x1):
@@ -1225,9 +1329,14 @@ def _run_layers(store, fp, contract, _x1):
                  or config["indices"] != list(_MEAN_BLOCKS)):
         raise ValueError("CD-008 requires --include-mean, --layer-weights 0.125 0.125 0.25 0.5 "
                          "and --layer-head diagnostic")
-    cases, rows, hashes = layer_cases(config, fp, current_run=store.record)
-    points = _condition_sources(config, fp, cases) if full else None
-    baselines = _layer_baselines(config, fp, cases, rows, hashes, points=points)
+    try:
+        cases, rows, hashes = layer_cases(config, fp, current_run=store.record)
+        points = _condition_sources(config, fp, cases) if full else None
+        baselines = _layer_baselines(config, fp, cases, rows, hashes, points=points)
+    except KeyError as exc:
+        if not full:
+            raise
+        raise ValueError(f"Missing baseline field or recorded hash for {exc}") from exc
     if config["substitute"]:
         scorer = make_method("dinov2", _fixture_backbone=_layer_fixture_backbone())
     else:
@@ -1287,11 +1396,15 @@ def _run_layers(store, fp, contract, _x1):
             _join_conditions(store, summary, frozen)
         if config["substitute"]:
             atomic_json(store.out / "thresholds.json", list(frozen.values()))
+            if full:
+                store.condition_hashes["thresholds.json"] = sha256(store.out / "thresholds.json")
         table = summary["per_pair"]
         if full:
             table = [{k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
                       for k, v in row.items()} for row in table]
         write_csv(store.out / "per_pair.csv", table)
+        if full:
+            store.condition_hashes["per_pair.csv"] = sha256(store.out / "per_pair.csv")
         return summary
     finally:
         scorer.close()
@@ -1477,7 +1590,7 @@ def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
     row.update(diagnostics)
     if row["status"] != "completed":
         summary["reason"] = row["reason"]
-    saved = store.save_unit(dict(row, method_metadata=scorer.metadata), arrays)
+    saved = _save_layer_unit(store, dict(row, method_metadata=scorer.metadata), arrays)
     if row["cohort"] != "calibration":
         summary["per_pair"].append(dict(row, artifact_path=saved["artifact_path"],
                                         artifact_sha256=saved["artifact_sha256"]))

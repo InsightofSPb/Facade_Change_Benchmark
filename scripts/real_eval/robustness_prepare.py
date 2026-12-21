@@ -623,6 +623,22 @@ def history_control(meta, pair, clean):
                         for name, ids in variants.items()])
 
 
+def _control_identity(meta, pair):
+    """Use the same observation identities when writing and replaying CD-001."""
+    group = meta["group_id"]
+    return dict(artifact_path=f"pairs/{meta['pair_id']}.npz", group_unit="synthetic_base",
+                view_id=group + "-view", reference_image_id=group + "-t2",
+                source_image_id=meta["pair_id"] + "-t3", shape_hw=list(pair["target"].shape),
+                observed_at=[2, 3], available_at=[2, 3],
+                source_image_sha256={k: array_sha256(pair[k]) for k in ("reference", "source")})
+
+
+def _control_history(tracks):
+    common = [t["pair_id"] for t in tracks if t["status"] == "comparable"]
+    return dict(tracks=tracks, total=len(tracks), comparable=len(common),
+                short=len(tracks) - len(common), common_pair_ids=common)
+
+
 def prepare_controls(out, seed, passport, doc, external):
     """Freeze original inputs once, including overlap-free single-grid targets."""
     write_local_fixture(out / "fixture/local", external["reference"], external["source"])
@@ -633,14 +649,8 @@ def prepare_controls(out, seed, passport, doc, external):
             specs = CONTROL_SPECS
         elif meta["cohort"] == "diagnostic":
             specs = [*specs, dict(id="fully_hidden", kind="occlusion", rectangle=[0, 0, 1, 1])]
-        group = meta["group_id"]
-        source_id = meta["pair_id"] + "-t3"
-        path = f"pairs/{meta['pair_id']}.npz"
-        meta.update(artifact_path=path, artifact_sha256=atomic_npz(out / path, pair),
-                    group_unit="synthetic_base", view_id=group + "-view",
-                    reference_image_id=group + "-t2", source_image_id=source_id,
-                    shape_hw=list(pair["target"].shape), observed_at=[2, 3], available_at=[2, 3],
-                    source_image_sha256={k: array_sha256(pair[k]) for k in ("reference", "source")})
+        meta.update(_control_identity(meta, pair))
+        meta["artifact_sha256"] = atomic_npz(out / meta["artifact_path"], pair)
         pairs.append(meta)
         for spec in specs:
             inputs, parameters = control_arrays(pair, spec)
@@ -657,10 +667,7 @@ def prepare_controls(out, seed, passport, doc, external):
     cases.append((meta, dict(external, small_change=external["target"] == 1,
                              true_visibility=np.ones_like(external["support"])),
                   dict(id="original", kind="identity")))
-    common = [t["pair_id"] for t in tracks if t["status"] == "comparable"]
-    history = dict(tracks=tracks, total=len(tracks), comparable=len(common),
-                   short=len(tracks) - len(common), common_pair_ids=common)
-    return pairs, cases, history
+    return pairs, cases, _control_history(tracks)
 
 
 def _condition_case(meta, pair, spec):
@@ -678,6 +685,14 @@ def layer_cases(config, fingerprints, *, current_run=None):
     synthetic = config["substitute"]
     kind = "real_robustness_controls" if synthetic else "real_robustness_pair"
     previous = run["config"]
+    full = config.get("all_conditions")
+    if full:
+        from facade_change.research.common import digest as config_digest
+
+        if run.get("config_sha256") != config_digest(previous):
+            raise ValueError(f"Invalid config_sha256 in {root / 'run.json'}")
+        if not isinstance(run.get("artifact_sha256"), dict):
+            raise ValueError(f"Missing artifact_sha256 index in {root / 'run.json'}")
     if (run["kind"] != kind or run["status"] != "completed"
             or previous["mode"] != config["mode"] or previous.get("fixture_run") is not None):
         raise ValueError("Need completed synthetic controls or a local VAL score-pair, no X1")
@@ -688,7 +703,6 @@ def layer_cases(config, fingerprints, *, current_run=None):
         return read_json(path)
 
     summary = verified("summary.json")
-    full = config.get("all_conditions")
     if full:
         original = verified("experiment_contract.json")
         if (root.name != run["run_id"] or summary["run_id"] != run["run_id"]
@@ -709,32 +723,46 @@ def layer_cases(config, fingerprints, *, current_run=None):
                      or verified("thresholds.json") != summary["calibration"]):
             raise ValueError("Changed controls or frozen baseline thresholds")
         cases = []
+        tracks = []
         for meta, pair in synthetic_pairs(previous["seed"]):
             if meta["cohort"] not in ("calibration", "matrix"):
                 continue
             if full:
-                source, = [p for p in original["pairs"] if p["pair_id"] == meta["pair_id"]]
-                path = source["artifact_path"]
-                if (any(source[k] != v for k, v in meta.items())
-                        or source["artifact_sha256"] != run["artifact_sha256"][path]):
-                    raise ValueError("Changed synthetic pair identity")
-                fingerprints.add(safe_path(root, path), source["artifact_sha256"])
+                pair_id = meta["pair_id"]
+                matches = [p for p in original["pairs"] if p.get("pair_id") == pair_id]
+                if len(matches) != 1:
+                    raise ValueError(f"Missing or duplicate pair_id in contract: {pair_id}")
+                source = matches[0]
+                identity = _control_identity(meta, pair)
+                path = identity["artifact_path"]
+                checksum = fingerprints.add(safe_path(root, path), run["artifact_sha256"][path])
+                expected = dict(meta, **identity, artifact_sha256=checksum)
+                for field, value in expected.items():
+                    if source.get(field) != value:
+                        raise ValueError(f"Wrong {field} for {pair_id} in experiment_contract.json")
                 with np.load(root / path, allow_pickle=False) as saved:
                     if any(not np.array_equal(saved[k], v) for k, v in pair.items()):
-                        raise ValueError("Synthetic pair differs from its seed")
+                        raise ValueError(f"Synthetic pair differs from its seed: {path}")
                 meta.update(building_id=meta["group_id"], seed=previous["seed"],
-                            source_artifact_sha256=source["artifact_sha256"],
+                            source_artifact_sha256=checksum,
                             support_policy="per_frame_opaque",
-                            **{k: source[k] for k in ("reference_image_id", "source_image_id",
-                                                     "view_id")})
+                            **{k: identity[k] for k in ("reference_image_id", "source_image_id",
+                                                       "view_id")})
             conditions = ["shift_0"] if meta["cohort"] == "calibration" else config["conditions"]
             for condition in conditions:
                 if full:
                     cases.append(_condition_case(dict(meta, domain="synthetic"), pair,
                                                  specs[condition]))
+                    if meta["cohort"] == "matrix" and condition == "shift_0":
+                        tracks.append(history_control(expected, pair, cases[-1][1]))
                 else:
                     arrays, _ = control_arrays(pair, specs[condition])
                     cases.append((dict(meta, domain="synthetic", condition=condition), arrays))
+        if full:
+            history = _control_history(tracks)
+            for name, doc in (("experiment_contract.json", original), ("summary.json", summary)):
+                if doc.get("history") != history:
+                    raise ValueError(f"Synthetic history.tracks mismatch in {name}")
         rows = summary["per_pair"] + summary["diagnostics"]
     else:
         if (previous["pair_id"] != config["pair_id"] or summary["pair"]["split"] != "val"
