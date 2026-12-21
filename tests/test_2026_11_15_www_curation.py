@@ -516,7 +516,7 @@ class ControlPool(demo.SyntheticPool):
         return reply
 
 
-def comparison_cli(root, flag, binding, pool):
+def comparison_cli(root, flag, binding, pool, *, options=(), run_status=1):
     """Use the actual WWW parser and handlers. Only the workers/index are synthetic."""
     from contextlib import redirect_stdout
     from functools import partial
@@ -526,7 +526,7 @@ def comparison_cli(root, flag, binding, pool):
     public = ["--questions", root / "public/questions.json"]
     approved = [*public, "--answers", root / "public/answers.private.json"]
     shared = ["--archive-index", root / "index/index.json", "--config", root / "config.json",
-              "--protocol", root / "protocol.json"]
+              "--protocol", root / "protocol.json", *options]
     inference = root / "inference"
     commands = [
         ("plan", [*approved, "--inventory", root / "inventory/inventory.json", *shared, flag]),
@@ -544,7 +544,7 @@ def comparison_cli(root, flag, binding, pool):
                 out = root.with_name(root.name + "-diagnosis")
             with redirect_stdout(StringIO()) as log:
                 code = www.main([action, *map(str, args), "--out", str(out), "--quiet"])
-            if code != int(action == "run"):  # Explicit injected worker failure.
+            if code != (run_status if action == "run" else 0):
                 raise AssertionError((action, code, log.getvalue()[:500]))
     return read_json(out / "diagnosis.private.json")
 
@@ -556,7 +556,7 @@ class DiagnosticControlsTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
     @staticmethod
-    def inputs(root, *, alternative=False):
+    def inputs(root, *, alternative=False, twins=False):
         from PIL import Image
 
         _, package, config = demo.fixture(root / "fixture")
@@ -619,6 +619,14 @@ class DiagnosticControlsTest(unittest.TestCase):
             {**photo, "evidence_id": "failed-request", "building_id": "b6", "view_id": "b6-view",
              "assets": [asset(4)]},
         ]
+        if twins:
+            path = package.parent / "twins.png"
+            Image.new("RGB", (10, 10), (76, 21, 13)).save(path)
+            twin = {**photo["assets"][0], "path": path.name, "sha256": sha256(path)}
+            data["records"].extend({**inside, "evidence_id": key, "assets": [twin]}
+                                   for key in ("aa1", "aa2"))
+            if twins == "different":
+                data["records"][-1]["assets"] = [asset(9)]
         write_json(package.parent / "diagnostic.json", data)
         imported = demo.archive.import_archive(package.parent / "diagnostic.json", root / "archive")
         for decision in decisions:
@@ -630,11 +638,71 @@ class DiagnosticControlsTest(unittest.TestCase):
                                    text_chars=40, synthetic=True, pool_factory=ControlPool)
 
     @staticmethod
-    def example(root, k=1, images=1):
+    def example(root, k=1, images=1, *, twins=False, distinct=False):
         root = Path(root).resolve()
-        DiagnosticControlsTest.inputs(root)
+        DiagnosticControlsTest.inputs(root, twins=twins)
         write_json(root / "protocol.json", {"max_archive_records": k, "max_archive_images": images})
-        return comparison_cli(root, "--diagnostic", root / "plan" / demo.runner.controls.BINDING, ControlPool)
+        options = ["--distinct-photos"] if distinct else []
+        # Hold the answer fixed in the display experiment. The earlier control
+        # deliberately changes its verdict when a particular image is present.
+        pool = demo.SyntheticPool if twins else ControlPool
+        return comparison_cli(root, "--diagnostic", root / "plan" / demo.runner.controls.BINDING,
+                              pool, options=options, run_status=0 if twins else 1)
+
+    def test_distinct_photos_within_returned_k(self):
+        plus = demo.runner.controls.PLUS
+        results = []
+        for name, k, cap, twins, pixels in (
+                ("original", 3, 2, True, ["aa1", "aa2"]),
+                ("distinct", 3, 2, True, ["aa1", "b-in"]),
+                ("two", 2, 2, True, ["aa1"]),
+                ("zero", 3, 0, True, []),
+                ("different", 3, 2, "different", ["aa1", "aa2"])):
+            root = self.root / name
+            report = self.example(root, k, cap, twins=twins, distinct=name != "original")
+            case, = [r for r in report["cases"]
+                     if r["condition"] == plus and r["question_id"] == "window"]
+            folder = root / "inference/questions/window" / plus
+            ids = ["aa1", "aa2", "b-in"][:k]
+            self.assertEqual(case["returned_ids"], ids)
+            self.assertEqual(case["verified_delivery"], "yes" if "b-in" in pixels else "no")
+            self.assertEqual(case["hit_at_k"], "yes" if "b-in" in ids else "no")
+            self.assertEqual(case["first_known_rank"], 3)
+            call, = (folder / "calls").glob("*-qwen.json")
+            saved = read_json(call)
+            self.assertEqual(saved["response"]["status"], "ok")
+            blocks = saved["request"]["messages"][2]["content"][1:]
+            metadata = [json.loads(b["text"]) for b in blocks if b["type"] == "text"]
+            self.assertEqual([m["evidence_id"] for m in metadata], ids)
+            images = [b for b in blocks if b["type"] == "image"]
+            self.assertEqual([b["evidence_id"] for b in images], pixels)
+            self.assertEqual(len({sha256(b["path"]) for b in images}),
+                             1 if name == "original" else len(images))
+            if name != "different":
+                row, = [r for r in report["evidence"] if r["condition"] == plus
+                        and r["question_id"] == "window" and r["evidence_id"] == "aa2"]
+                reason = {"original": None, "zero": "archive_image_limit"}.get(
+                    name, "duplicate_display_file")
+                self.assertEqual(row["image_omission_reason"], reason)
+                self.assertEqual(row["image"], "yes" if name == "original" else "no")
+                answer = json.loads(saved["response"]["text"])
+                self.assertEqual(row["cited"], diagnostic.state("aa2" in answer["citations"]))
+                self.assertEqual(row["cited"], "no")
+            tool = read_json(folder / "retrieval-01.json")
+            contract = read_json(root / "inference/contract.json")
+            self.assertEqual("diagnostic_display" in contract, name != "original")
+            scores = read_json(root / "score/metrics.private.json")["cases"]
+            results.append((tool["result"]["matches"], tool["arguments"], contract["protocol"],
+                            contract["budgets"], len(list(folder.glob("calls/*-jina.json"))),
+                            saved["response"]["text"], [r["correct"] for r in scores]))
+        self.assertEqual(results[0], results[1])
+        old = self.root / "original"
+        with self.assertRaisesRegex(ValueError, "differ from the frozen plan"):
+            demo.runner.run(
+                old / "public/questions.json", read_json(old / "config.json"), self.root / "stale",
+                archive_index=old / "index/index.json", protocol=read_json(old / "protocol.json"),
+                diagnostic=old / "plan" / demo.runner.controls.BINDING, distinct_photos=True,
+                synthetic=True, pool_factory=ControlPool, resume_from=old / "inference")
 
     def test_scored_controls(self):
         root = self.root / "example"

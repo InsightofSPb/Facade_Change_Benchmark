@@ -34,6 +34,7 @@ controls = importlib.import_module(".2026-12-16_www_controls", __package__)
 policy = importlib.import_module(".2026-12-17_www_policy", __package__)
 template = importlib.import_module(".2026-12-17_www_template", __package__)
 CONDITIONS = ("photos_only", "fixed_retrieval", "bounded_agentic_retrieval")
+DISTINCT_PHOTOS = "b-plus-distinct-display-sha256-v1"
 TASKS = {"earliest_evidence", "temporal_change", "archival_qa"}
 PROTOCOL = {"max_local_images": 6, "max_archive_records": 4, "max_archive_images": 2,
             "max_retrieval_rounds": 2, "max_event_boxes": 4, "max_query_chars": 500}
@@ -122,6 +123,9 @@ def comparison(contract):
 
 def valid_conditions(contract, *, replay=False):
     modes = contract["conditions"]
+    if "diagnostic_display" in contract and (
+            "diagnostic" not in contract or contract["diagnostic_display"] != DISTINCT_PHOTOS):
+        return False
     if template.E in contract and not template.matches(contract, implementation_hashes(), replay=replay):
         return False
     if policy.D in contract:
@@ -603,11 +607,13 @@ def validate_answer(value, question, evidence, preparation, common, support_reco
     return {**value, "boxes": boxes, "status": "abstained" if abstained else "completed"}
 
 
-def _expose_archive(search, match, remaining_images):
+def _expose_archive(search, match, remaining_images, *, shown_hashes=None):
     row = copy.deepcopy(search.records[match["evidence_id"]])
     excerpt, truncation = archive.source_excerpt(row, search.index["text_chars"])
     images = archive.image_assets(row)
-    shown = images[:1] if remaining_images > 0 else []
+    photo = controls.photo_hash(row) if shown_hashes is not None else None
+    duplicate = photo is not None and photo in shown_hashes
+    shown = images[:1] if remaining_images > 0 and not duplicate else []
     record = {**row, "origin": "archive", "observation_id": row["evidence_id"] if shown else None,
               "record_sha256": digest(row), "image_path": None, "text_selection": truncation,
               "omitted_image_assets": [a["sha256"] for a in images if a not in shown]}
@@ -617,11 +623,18 @@ def _expose_archive(search, match, remaining_images):
     metadata.update(origin="archive", source_excerpt=excerpt, observation_id=record["observation_id"],
                     image_exposed=bool(shown), coordinate_system="observation_native" if shown else None)
     blocks = [{"type": "text", "text": json.dumps(metadata, ensure_ascii=False)}]
+    if duplicate:
+        record.update(image_omission_reason="duplicate_display_file",
+                      duplicate_of=shown_hashes[photo])
     if shown:
         asset = shown[0]
         metadata["shape"] = [asset["height"], asset["width"]]
         blocks[0]["text"] = json.dumps(metadata, ensure_ascii=False)
         path = str(archive._inside(search.root, asset["path"]))
+        if photo is not None:
+            if sha256(path) != photo:
+                raise ValueError("Display photo changed")
+            shown_hashes[photo] = row["evidence_id"]
         record.update(image_path=path, image_sha256=asset["sha256"], shape=[asset["height"], asset["width"]])
         blocks.append({"type": "image", "path": path, "evidence_id": row["evidence_id"]})
     return record, blocks
@@ -629,7 +642,7 @@ def _expose_archive(search, match, remaining_images):
 
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
                protocol, budgets, out, contract_sha, journal, *, oracle=None, search_decision=None,
-               paired_e=False):
+               paired_e=False, distinct_photos=False):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -661,6 +674,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
     if search_decision and search_decision["budget_blocked"]:
         costs["retrieval_blocked"] = "archive_record_limit"
     seen_images, tools = set(), []
+    shown_hashes = {} if distinct_photos and condition == controls.PLUS else None
     invalid = rounds = archive_images = 0
     stage = "choose_action" if condition == "bounded_agentic_retrieval" else "answer"
     abstention_reason = None
@@ -784,7 +798,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         nonlocal archive_images
         blocks = []
         for match in matches:
-            record, content = _expose_archive(search, match, protocol["max_archive_images"] - archive_images)
+            remaining = protocol["max_archive_images"] - archive_images
+            record, content = _expose_archive(search, match, remaining, shown_hashes=shown_hashes)
             if condition == controls.ORACLE:
                 reason = controls.missing_content(record, content, oracle)
                 if reason:
@@ -1009,7 +1024,9 @@ def implementation_hashes():
 
 
 def execution_contract(path, config, archive_sha, conditions, protocol, budgets, synthetic=False, identity_source=None,
-                       condition_major=False):
+                       condition_major=False, *, distinct_photos=False):
+    if distinct_photos and tuple(conditions) != controls.MODES:
+        raise ValueError("--distinct-photos requires --diagnostic")
     return {"schema_version": 1, "questions_sha256": sha256(path), "archive_index_sha256": archive_sha,
         "conditions": list(conditions), "protocol": protocol, "budgets": budgets, "config": config,
         "execution_order": "conditions_first" if condition_major else "questions_first",
@@ -1019,13 +1036,15 @@ def execution_contract(path, config, archive_sha, conditions, protocol, budgets,
         "agentic_action_protocol": "model-selected retrieve/answer/abstain or complete final; final-only after retrieval cap; all calls charged to unchanged budgets",
         "action_transport_revision": "2026-11-17-null-unused-query-v6",
         "implementation_sha256": implementation_hashes(),
+        **({"diagnostic_display": DISTINCT_PHOTOS} if distinct_photos else {}),
         "synthetic_fixture": synthetic, "answer_schema": sorted(ANSWER_KEYS), "optional_answer_fields": {"boxes": []},
         **({"identity_source": identity_source} if identity_source else {})}
 
 
 def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=False, conditions=CONDITIONS,
         protocol=None, resume_from=None, pool_factory=None, synthetic=False, progress=None, identity_map=None,
-        condition_major=False, diagnostic=None, policy_d=None, policy_e=None):
+        condition_major=False, diagnostic=None, policy_d=None, policy_e=None,
+        distinct_photos=False):
     path = Path(questions_path).expanduser().resolve()
     public = public_questions(path)
     if not public["questions"] or not valid_conditions({"conditions": conditions}):
@@ -1055,7 +1074,8 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
             if set(search.records) & {r["observation_id"] for r in question["observations"]}:
                 raise ValueError("Archive/local evidence ID collision; fix the public source IDs before inference")
     contract = execution_contract(path, config, search.sha256 if search else None, conditions, protocol, budgets,
-                                  synthetic, identities.source, condition_major)
+                                  synthetic, identities.source, condition_major,
+                                  distinct_photos=distinct_photos)
     if diagnostic is not None:
         selected = controls.read_binding(diagnostic, contract, public["questions"], fingerprints)
     if manifest is not None:
@@ -1147,6 +1167,8 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                                   if condition == controls.ORACLE else {})
                         if decision:
                             kwargs["search_decision"] = decision
+                        if distinct_photos and condition == controls.PLUS:
+                            kwargs["distinct_photos"] = True
                         if policy_e is not None:
                             kwargs["paired_e"] = True
                         result = _condition(

@@ -50,7 +50,7 @@ def _reference_corpus(labels, corpus_sha256, identity_source=None):
 def plan(questions_path, answers_path, inventory_path, config, out, *, archive_index=None,
          allow_empty_archive=False, protocol=None, synthetic=False, identity_map=None, include_reviewed=False,
          conditions=runner.CONDITIONS, condition_major=False, diagnostic=False, policy_d=False,
-         policy_e=False):
+         policy_e=False, distinct_photos=False):
     """Freeze reviewed stratum/cohort membership before any model outcomes exist."""
     fingerprints = Fingerprints()
     identities = runner.archive.identity.Identities(identity_map, fingerprints)
@@ -103,7 +103,9 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
         conditions = runner.template.MODES if policy_e else runner.policy.MODES
         runner.policy.check_review(labels, corpus_sha, archive.records)
     contract = runner.execution_contract(questions_path, config, archive.sha256 if archive else None,
-                                         conditions, protocol, budgets, synthetic, identities.source, condition_major)
+                                         conditions, protocol, budgets, synthetic,
+                                         identities.source, condition_major,
+                                         distinct_photos=distinct_photos)
     if diagnostic:
         runner.controls.freeze(contract, public["questions"], selected)
     if policy_d or policy_e:

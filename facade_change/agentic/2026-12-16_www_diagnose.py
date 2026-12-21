@@ -915,7 +915,9 @@ def evidence_rows(run, key, requests, exposed, names, citations, label, availabl
                 assets = runner.archive.image_assets(original)
                 require(assets and image_hash == assets[0]["sha256"], "different_display_asset")
         omitted = record.get("omitted_image_assets")
-        omission = "archive_image_limit" if omitted and not path and limit == shown else None
+        omission = record.get("image_omission_reason")
+        if not omission and omitted and not path and limit == shown:
+            omission = "archive_image_limit"
         support = YES if name in known else UNKNOWN
         if not is_local and (label or {}).get("known_support_exhaustive"):
             support = state(name in known)
@@ -1580,6 +1582,8 @@ def analyze(run, plan_path, report_path, launch, tables):
                                  "prompt_sha256", "agentic_stage_prompts", "action_transport_revision")}
     if "diagnostic" in contract:
         tables["source"].update(models=contract["config"]["models"], diagnostic=contract["diagnostic"])
+    if "diagnostic_display" in contract:
+        tables["source"]["diagnostic_display"] = contract["diagnostic_display"]
     if D in contract:
         tables["source"].update(models=contract["config"]["models"], policy_d=contract[D])
     if E in contract:

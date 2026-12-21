@@ -41,6 +41,8 @@ def parser():
                        help="Compare B+ with D using plan/run.json from plan --policy-d")
     modes.add_argument("--policy-e", metavar="PLAN_MANIFEST",
                        help="Compare D with E using plan/run.json from plan --policy-e")
+    run.add_argument("--distinct-photos", action="store_true",
+                     help="Use each archive display photo once in diagnostic B+")
     run.add_argument("--protocol", help="Optional frozen JSON evidence limits, not model settings")
     run.add_argument("--resume-from")
     run.add_argument("--identity-map")
@@ -108,6 +110,8 @@ def parser():
     plan.add_argument("--config", required=True)
     plan.add_argument("--archive-index")
     plan.add_argument("--allow-empty-archive", action="store_true")
+    plan.add_argument("--distinct-photos", action="store_true",
+                      help="Freeze distinct display files within diagnostic B+ top K")
     plan.add_argument("--protocol")
     plan.add_argument("--identity-map")
     plan.add_argument("--include-reviewed", action="store_true", help="Freeze all eligible approved RGB QA cases, preserving unknown exposure")
@@ -177,6 +181,7 @@ def main(argv=None):
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive, conditions=args.conditions,
                     protocol=read_json(args.protocol) if args.protocol else None, resume_from=args.resume_from, progress=progress,
                     identity_map=args.identity_map, condition_major=args.condition_major,
+                    distinct_photos=args.distinct_photos,
                     diagnostic=args.diagnostic, policy_d=args.policy_d, policy_e=args.policy_e)
             elif args.action == "inventory":
                 result = module("curation").inventory(args.histories, args.out, candidates_path=args.candidates,
@@ -219,6 +224,7 @@ def main(argv=None):
             elif args.action == "plan":
                 result = module("evaluation").plan(args.questions, args.answers, args.inventory, load_config(args.config), args.out,
                     include_reviewed=args.include_reviewed, conditions=args.conditions, condition_major=args.condition_major,
+                    distinct_photos=args.distinct_photos,
                     diagnostic=args.diagnostic, policy_d=args.policy_d, policy_e=args.policy_e,
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive,
                     protocol=read_json(args.protocol) if args.protocol else None, identity_map=args.identity_map)
