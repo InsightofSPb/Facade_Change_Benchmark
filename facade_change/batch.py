@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import html
+import importlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -124,7 +125,10 @@ def comparison_page(out, pairs, methods, rows, derivatives):
              + '</p>',
              '<table><tr><th>Pair</th>' + ''.join(f'<th>{html.escape(method)}</th>' for method in methods) + '</tr>']
     for pair in pairs:
-        label = f"{pair['view_id']}: {pair['reference_year']} → {pair['source_year']} ({pair['pair_id']})"
+        if pair["split"] == "diagnostic":
+            label = f"{pair['pair_id']} · {pair['building_id']} · {pair['wall_candidate_id']}"
+        else:
+            label = f"{pair['view_id']}: {pair['reference_year']} → {pair['source_year']} ({pair['pair_id']})"
         parts.append('<tr><th>' + html.escape(label) + '<br>' + html.escape(pair['split']))
         derivative = derivatives.get(pair['pair_id'])
         if derivative:
@@ -160,7 +164,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               allow_inferred_metadata=False, trust_checkpoint=False, download_weights=False,
               min_inliers=30, min_inlier_ratio=.2, min_hull_fraction=.1, min_overlap_fraction=.2,
               crops=False, tile_size=256, stride=128, min_valid_fraction=.8,
-              controls=0, crop_method=None, *, lightglue_config=None):
+              controls=0, crop_method=None, *, lightglue_config=None,
+              geo_pairs=None, media_root=None):
     methods = list(methods or ["sift", "loftr", "cascade"])
     if len(set(methods)) != len(methods) or not set(methods) <= set(ALIGNMENT_METHODS):
         raise ValueError(f"Expected unique methods from {ALIGNMENT_METHODS}")
@@ -173,11 +178,23 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         raise ValueError("crop_method must be a selected sift, loftr or cascade")
     if crops and not crop_methods:
         raise ValueError("LightGlue is comparison-only")
-    if crop_methods:
-        crop_method = crop_method or ("cascade" if "cascade" in methods else crop_methods[0])
-    manifest_path = Path(manifest_path).expanduser().resolve()
-    manifest = read_json(manifest_path)
-    selected = batch_pairs(manifest, pairs, limit, split, allow_inferred_metadata)
+    if geo_pairs is not None:
+        if (manifest_path is not None or pairs or split != "all" or allow_inferred_metadata
+                or crops or crop_method or controls or limit < 0):
+            raise ValueError("Diagnostic pairs cannot use temporal selection or crop export")
+        exchange = importlib.import_module(".2026-12-21_registration", __package__)
+        selected, inputs = exchange.read_candidates(geo_pairs, media_root)
+        if limit:
+            selected = selected[:limit]
+    else:
+        if manifest_path is None or media_root is not None:
+            raise ValueError("Expected --manifest or --geo-pairs with --media-root")
+        if crop_methods:
+            crop_method = crop_method or ("cascade" if "cascade" in methods else crop_methods[0])
+        manifest_path = Path(manifest_path).expanduser().resolve()
+        manifest = read_json(manifest_path)
+        selected = batch_pairs(manifest, pairs, limit, split, allow_inferred_metadata)
+        inputs = {"manifest_path": str(manifest_path), "manifest_sha256": sha256(manifest_path)}
     options = {"checkpoint": checkpoint, "device": device, "max_side": max_side,
                "ransac_threshold": ransac_threshold, "confidence": confidence, "seed": seed,
                "max_canvas_pixels": max_canvas_pixels, "max_canvas_side": max_canvas_side,
@@ -187,12 +204,13 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                "min_hull_fraction": min_hull_fraction, "min_overlap_fraction": min_overlap_fraction}
     if LIGHTGLUE in methods and lightglue_config:
         options["lightglue_config"] = str(Path(lightglue_config).expanduser().resolve())
-    config = {"manifest_path": str(manifest_path), "manifest_sha256": sha256(manifest_path),
+    config = {**inputs,
               "methods": methods, "pairs": selected, "alignment": options, "crops": crops,
               "tile_size": tile_size, "stride": stride, "min_valid_fraction": min_valid_fraction,
               "controls_per_pair": controls, "crop_method": crop_method}
     out = new_directory(out)
-    record = run_record("alignment_and_data_batch", config)
+    kind = "alignment_and_data_batch" if geo_pairs is None else "diagnostic_registration_batch"
+    record = run_record(kind, config)
     write_json(out / "run.json", record)
     rows, derivatives, matchers = [], {}, {}
     try:
@@ -205,14 +223,18 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
             write_json(out / "run.json", record)
         write_json(out / "selected_pairs.json", selected)
         for index, pair in enumerate(selected, 1):
-            print(f"Pair {index}/{len(selected)}: {pair['view_id']} {pair['pair_id']}", flush=True)
+            label = pair.get("view_id", "diagnostic")
+            print(f"Pair {index}/{len(selected)}: {label} {pair['pair_id']}", flush=True)
+            # Arbitrary external IDs never enter a filesystem path.
+            suffix = pair["pair_id"] if geo_pairs is None else f"{index:06d}"
+            selection = {} if geo_pairs is None else {"_candidate": pair}
             pair_results = {}
             for method in methods:
-                relative = f"{method}/pair-{pair['pair_id']}"
+                relative = f"{method}/pair-{suffix}"
                 row = {"pair_id": pair["pair_id"], "method": method, "path": relative}
                 try:
                     metrics = run_pair(manifest_path, pair["reference_id"], pair["source_id"], out / relative,
-                                       method=method, matchers=matchers, **options)
+                                       method=method, matchers=matchers, **options, **selection)
                     row.update(status="passed" if metrics["quality_gate"]["passed"] else "rejected", diagnostics=metrics)
                     pair_results[method] = row
                     print(f"  {method}: {row['status']}; {metrics['inliers']} inliers", flush=True)
@@ -225,6 +247,9 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                     print(f"  {method}: {row['error']}", flush=True)
                 rows.append(row)
                 write_json(out / "results.json", rows)
+                if geo_pairs is not None:
+                    document = exchange.registration(rows, config, selected, methods)
+                    write_json(out / "registration.json", document)
                 write_batch_summary(out, selected, methods, rows, derivatives)
                 comparison_page(out, selected, methods, rows, derivatives)
             if crops:
@@ -264,12 +289,14 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         record['summary'] = summary
         issues = (summary['failed_runs'] + summary['unavailable_runs']
                   + summary['rejected_runs'] + summary['derivative_failures'])
-        finish_record(out, record, 'completed_with_issues' if issues else 'completed_needs_review')
+        status = 'completed_with_issues' if issues else 'completed_needs_review'
+        finish_record(out, record, status if geo_pairs is None else 'diagnostic_' + status)
         return summary
     except KeyboardInterrupt:
         write_batch_summary(out, selected, methods, rows, derivatives)
         comparison_page(out, selected, methods, rows, derivatives)
-        finish_record(out, record, 'interrupted', 'Interrupted by user; completed child runs preserved')
+        status = 'interrupted' if geo_pairs is None else 'diagnostic_interrupted'
+        finish_record(out, record, status, 'Interrupted by user; completed child runs preserved')
         raise
     except Exception as exc:
         finish_record(out, record, 'failed', f'{type(exc).__name__}: {exc}')

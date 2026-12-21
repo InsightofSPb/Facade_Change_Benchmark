@@ -1,4 +1,5 @@
 """Procedural CPU controls. All learned components here are test doubles."""
+import copy
 import importlib
 import tempfile
 import unittest
@@ -8,13 +9,17 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+from PIL import Image
 
 from facade_change.alignment import align, make_proxy
+from facade_change.batch import run_batch
+from facade_change.cli import main, parser
 from facade_change.geometry import transform_points
-from facade_change.io import sha256, write_json
+from facade_change.io import read_json, sha256, write_json
 
 
 lg = importlib.import_module("facade_change.2026-12-21_lightglue")
+exchange = importlib.import_module("facade_change.2026-12-21_registration")
 METHOD = "superpoint_lightglue"
 
 
@@ -130,3 +135,116 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lg.SuperPointLightGlue(path)
             url.assert_not_called()
+
+
+GRID = np.mgrid[16:175:24, 15:213:29].reshape(2, -1).T[:, ::-1]
+PROBES = np.array([[22., 25.], [207., 41.], [126., 155.], [41., 134.]])
+
+
+def make_p1(root):
+    """Shared synthetic GEO control. Return paths for a real CLI round-trip."""
+    media = root / "media"
+    media.mkdir()
+    rng = np.random.default_rng(20261221)
+    early = rng.integers(0, 256, size=(192, 256, 3), dtype=np.uint8)
+    late = np.zeros_like(early)
+    late[2:, 3:] = early[:-2, :-3]
+    registry = root / "registry.json"
+    write_json(registry, {"synthetic": "osm/way/11"})
+    pair = {"pair_id": "p1", "registry_id": "osm/way/11", "wall_candidate_id": "wall-a"}
+    for role, name, year, rgb in (("reference", "early", 2019, early),
+                                  ("source", "late", 2023, late)):
+        path = media / (name + ".png")
+        Image.fromarray(rgb).save(path)
+        stamp = f"{year}-01-01T00:00:00Z"
+        pair[role] = {"image_id": "local:" + name, "captured_at": stamp,
+                      "available_at": stamp, "path": path.name, "sha256": sha256(path)}
+    path = root / "pairs.json"
+    write_json(path, {"schema": "geo-cd-pairs-v1", "registry_sha256": sha256(registry),
+                      "as_of": "2026-12-21T00:00:00Z", "pairs": [pair]})
+    return path, media
+
+
+class RegistrationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path, self.media = make_p1(self.root)
+
+    def test_candidate_contract_before_matching(self):
+        data = read_json(self.path)
+        row = data["pairs"][0]
+        row["reference"].update(
+            captured_at={"start": "2019-01-01T00:00:00Z", "end": "2019-12-31T23:59:59Z"},
+            available_at="2020-01-01T00:00:00Z")
+        coarse = self.root / "coarse.json"
+        write_json(coarse, data)
+        pairs, _ = exchange.read_candidates(coarse, self.media)
+        self.assertEqual(pairs[0]["reference"]["captured_at"], row["reference"]["captured_at"])
+        conflict = copy.deepcopy(row)
+        conflict.update(pair_id="p2")
+        conflict["source"]["available_at"] = "2025-01-01T00:00:00Z"
+        (self.media / "escape").symlink_to(self.path)
+        cases = [[row, row], [row, conflict], [dict(row, pair_id="p2"), row],
+                 [dict(row, answer=True)], [dict(row, wall_candidate_id=" ")]]
+        for replacement in (
+                {"sha256": "0" * 64}, {"image_id": "late"}, {"image_id": "local:early"},
+                {"path": "escape", "sha256": sha256(self.path)},
+                {"path": "../pairs.json", "sha256": sha256(self.path)},
+                {"captured_at": "2020-01-01"}, {"available_at": "2023-01-01T00:00:00"},
+                {"captured_at": "2019-12-31T23:59:59Z"},
+                {"captured_at": {"start": "2022-12-31T00:00:00Z",
+                                 "end": "2023-01-01T00:00:01Z"}},
+                {"available_at": {"start": "2023-01-01T00:00:00Z",
+                                  "end": "2026-12-21T00:00:00.001Z"}}):
+            cases.append([dict(row, source={**row["source"], **replacement})])
+        with patch("facade_change.batch.run_pair") as run:
+            for i, rows in enumerate(cases):
+                path = self.root / f"invalid-{i}.json"
+                write_json(path, dict(data, pairs=rows))
+                with self.subTest(i=i), self.assertRaises(ValueError):
+                    run_batch(None, self.root / f"bad-{i}", geo_pairs=path,
+                              media_root=self.media, methods=["sift"])
+            run.assert_not_called()
+
+    def test_p1_sift_scripted_and_unavailable(self):
+        out = self.root / "batch"
+        args = ["batch", "--geo-pairs", str(self.path), "--media-root", str(self.media),
+                "--limit", "0", "--out", str(out), "--methods", "sift", "loftr",
+                "cascade", METHOD]
+        double = scripted(GRID + (3, 2), GRID)
+        with patch.object(lg, "SuperPointLightGlue", return_value=double), patch.dict(
+                "sys.modules", {"kornia": None}):
+            self.assertEqual(main(args), 2)
+        reg = read_json(out / "registration.json")
+        run = read_json(out / "run.json")
+        self.assertEqual(run["artifact_sha256"]["registration.json"],
+                         sha256(out / "registration.json"))
+        pairs = read_json(out / "selected_pairs.json")
+        methods = run["config"]["methods"]
+        self.assertFalse(exchange.validate_registration(reg, sha256(self.path), pairs, methods))
+        self.assertEqual(run["summary"]["eligible_pairs"], 1)
+        self.assertEqual(run["summary"]["attempted_runs"], 4)
+        sift, missing, cascade, exact = reg["results"]
+        self.assertTrue(sift["quality_passed"])
+        self.assertEqual(missing["status"], "unavailable")
+        self.assertIsNone(missing["source_to_reference"])
+        self.assertEqual(cascade["method"], "cascade")
+        self.assertTrue(exact["quality_passed"])
+        self.assertEqual(exact["overlap_pixels"], (256 - 3) * (192 - 2))
+        self.assertEqual(exact["reference_pixels"], 256 * 192)
+        error = transform_points(PROBES + (3, 2), exact["source_to_reference"]) - PROBES
+        self.assertLessEqual(np.linalg.norm(error, axis=1).max(), .01)
+        self.assertEqual(read_json(out / "results.json")[2]["diagnostics"]["selected_method"],
+                         "sift")
+        for mutation in [dict(reg, pairs_sha256="f" * 64), dict(reg, results=[exact, exact])] + [
+                dict(reg, results=[{**exact, key: value}]) for key, value in (
+                    ("pair_id", "unknown"), ("method", "unknown"), ("overlap_pixels", 999999),
+                    ("quality_passed", 1), ("source_inlier_hull_fraction", -1),
+                    ("source_to_reference", [[0] * 3] * 3))]:
+            with self.assertRaises(ValueError):
+                exchange.validate_registration(mutation, sha256(self.path), pairs, methods)
+        self.assertEqual(exchange.validate_registration(
+            dict(reg, results=[exact]), sha256(self.path), pairs, methods),
+            {("p1", method) for method in methods if method != METHOD})

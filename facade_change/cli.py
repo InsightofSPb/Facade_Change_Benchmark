@@ -62,7 +62,10 @@ def parser():
     prep.add_argument("--test-fraction", type=float, default=.20)
     prep.add_argument("--assets-config", help="Optional bounded code/config/log/weight inventory")
     batch = sub.add_parser("batch", help="Compare methods and optionally create native crops/controlled cases")
-    batch.add_argument("--manifest", required=True, dest="manifest_path")
+    inputs = batch.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--manifest", dest="manifest_path")
+    inputs.add_argument("--geo-pairs", help="Private geo-cd-pairs-v1 diagnostic input")
+    batch.add_argument("--media-root", help="Explicit local root for --geo-pairs")
     batch.add_argument("--out", required=True)
     batch.add_argument("--methods", nargs="+", choices=ALIGNMENT_METHODS,
                        default=["sift", "loftr", "cascade"])
