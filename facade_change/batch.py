@@ -120,7 +120,8 @@ def comparison_page(out, pairs, methods, rows, derivatives):
              'physical visibility and dense registration need visual review.</p>',
              '<p>' + '; '.join(f"{html.escape(method)}: {counts['passed']}/{len(pairs)} passed, "
                               f"{counts['rejected']} rejected, {counts['failed']} failed, "
-                              f"{counts['unavailable']} unavailable, {counts['not_attempted']} not attempted"
+                              f"{counts['unavailable']} unavailable, "
+                              f"{counts['not_attempted']} not attempted"
                               for method, counts in comparison_counts(pairs, methods, rows)['method_counts'].items())
              + '</p>',
              '<table><tr><th>Pair</th>' + ''.join(f'<th>{html.escape(method)}</th>' for method in methods) + '</tr>']
@@ -128,7 +129,8 @@ def comparison_page(out, pairs, methods, rows, derivatives):
         if pair["split"] == "diagnostic":
             label = f"{pair['pair_id']} · {pair['building_id']} · {pair['wall_candidate_id']}"
         else:
-            label = f"{pair['view_id']}: {pair['reference_year']} → {pair['source_year']} ({pair['pair_id']})"
+            label = (f"{pair['view_id']}: {pair['reference_year']} → "
+                     f"{pair['source_year']} ({pair['pair_id']})")
         parts.append('<tr><th>' + html.escape(label) + '<br>' + html.escape(pair['split']))
         derivative = derivatives.get(pair['pair_id'])
         if derivative:
@@ -195,7 +197,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         manifest = read_json(manifest_path)
         selected = batch_pairs(manifest, pairs, limit, split, allow_inferred_metadata)
         inputs = {"manifest_path": str(manifest_path), "manifest_sha256": sha256(manifest_path)}
-    options = {"checkpoint": checkpoint, "device": device, "max_side": max_side,
+    options = {"checkpoint": str(checkpoint) if isinstance(checkpoint, Path) else checkpoint,
+               "device": device, "max_side": max_side,
                "ransac_threshold": ransac_threshold, "confidence": confidence, "seed": seed,
                "max_canvas_pixels": max_canvas_pixels, "max_canvas_side": max_canvas_side,
                "allow_inferred_metadata": allow_inferred_metadata,
@@ -284,6 +287,13 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                         print(f"  derivatives: {derivative['error']}", flush=True)
                 write_json(out / "derivatives.json", derivatives)
                 comparison_page(out, selected, methods, rows, derivatives)
+        if geo_pairs is not None:
+            saved, fingerprint = exchange.read_document(out / "registration.json")
+            if (saved != document or sha256(inputs["pairs_path"]) != inputs["pairs_sha256"]
+                    or exchange.validate_registration(
+                        saved, inputs["pairs_sha256"], selected, methods)):
+                raise ValueError("Changed or incomplete diagnostic exchange")
+            record["registration_sha256"] = fingerprint
         # Only now, with every H and routing decision frozen, open the review file.
         digest = inputs.get("pairs_sha256") or inputs["manifest_sha256"]
         report = evaluation.evaluate(selected, methods, rows, digest, judgments)
@@ -291,11 +301,17 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
         record["judgments_sha256"] = report["judgments_sha256"]
         summary = write_batch_summary(out, selected, methods, rows, derivatives)
         with (out / 'results.csv').open('w', newline='', encoding='utf-8') as handle:
-            fields = ['pair_id', 'method', 'path', 'status', 'selected_method', 'matches', 'inliers', 'overlap_pixels', 'error']
+            fields = ['pair_id', 'method', 'path', 'status', 'selected_method',
+                      'raw_matches', 'matches', 'inliers', 'source_inlier_hull_fraction',
+                      'reference_inlier_hull_fraction', 'overlap_pixels',
+                      'reference_pixels', 'error']
             writer = csv.DictWriter(handle, fieldnames=fields)
             writer.writeheader()
             for row in rows:
                 values = row.get('diagnostics', {})
+                if not values and row.get("attempts"):
+                    last = row["attempts"][-1]
+                    values = {**last.get("diagnostics", {}), **last}
                 writer.writerow({key: row.get(key, values.get(key, '')) for key in fields})
         record['summary'] = summary
         issues = (summary['failed_runs'] + summary['unavailable_runs']

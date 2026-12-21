@@ -1,14 +1,15 @@
 """Interchangeable proxy matchers and one native-coordinate estimator."""
 from __future__ import annotations
 
+import inspect
+import warnings
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-import inspect
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
-import warnings
+
 import numpy as np
 
 from .geometry import proxy_transform, transform_points
@@ -88,8 +89,10 @@ class SIFTMatcher:
         source = np.array([ks[m.queryIdx].pt for m in good], dtype=float).reshape(-1, 2)
         reference = np.array([kr[m.trainIdx].pt for m in good], dtype=float).reshape(-1, 2)
         keep = valid_locations(source, source_support) & valid_locations(reference, reference_support)
-        return Matches(source[keep], reference[keep], {"id": "sift-v1", "ratio": .75, "raw_matches": len(good),
-                       "nfeatures": 8000, "contrast_threshold": .01, "edge_threshold": 10})
+        return Matches(source[keep], reference[keep], {
+            "id": "sift-v1", "ratio": .75, "raw_matches": len(good),
+            "nfeatures": 8000, "contrast_threshold": .01, "edge_threshold": 10,
+        })
 
 
 LOFTR_OUTDOOR_URL = "https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt"
@@ -172,7 +175,8 @@ class LoFTRMatcher:
             import kornia
             from kornia.feature import LoFTR
         except ImportError as exc:
-            raise MatcherUnavailable("LoFTR requires torch and kornia in the selected environment") from exc
+            raise MatcherUnavailable(
+                "LoFTR requires torch and kornia in the selected environment") from exc
         if device != "cpu" and not device.startswith("cuda"):
             raise ValueError("Device must be cpu or cuda[:index]")
         if device.startswith("cuda") and not torch.cuda.is_available():
@@ -255,11 +259,13 @@ def align(reference_rgb, reference_opaque, source_rgb, source_opaque, matcher: M
     evidence["diagnostics"] = diagnostics
     with timed(evidence, "native_estimation"):
         if len(matches.source) != len(matches.reference) or len(matches.source) < 8:
-            raise ValueError(f"Insufficient correspondences: {len(matches.source)}; need at least 8")
+            raise ValueError(
+                f"Insufficient correspondences: {len(matches.source)}; need at least 8")
         matches.source = transform_points(matches.source, np.linalg.inv(ps))
         matches.reference = transform_points(matches.reference, np.linalg.inv(pr))
-        h, mask = cv2.findHomography(matches.source, matches.reference, cv2.USAC_MAGSAC,
-                                     ransacReprojThreshold=ransac_threshold, confidence=.999, maxIters=10000)
+        h, mask = cv2.findHomography(
+            matches.source, matches.reference, cv2.USAC_MAGSAC,
+            ransacReprojThreshold=ransac_threshold, confidence=.999, maxIters=10000)
     if h is None or mask is None or not np.isfinite(h).all() or int(mask.sum()) < 4:
         raise ValueError("Homography estimation failed or has fewer than 4 inliers")
     inliers = mask.ravel().astype(bool)

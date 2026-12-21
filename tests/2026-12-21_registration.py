@@ -16,6 +16,7 @@ from facade_change.batch import run_batch
 from facade_change.cli import main, parser
 from facade_change.geometry import transform_points
 from facade_change.io import read_json, sha256, write_json
+from facade_change.pipeline import run_pair
 
 try:
     import torch
@@ -45,7 +46,7 @@ def scripted(source, reference, scores=None, indices=None):
         return {"matches": [pairs if indices is None else indices],
                 "scores": [torch.full((n,), .9) if scores is None else scores]}
 
-    parts = DetectorDouble(), matcher_double, {"id": "TEST DOUBLE scripted"}
+    parts = DetectorDouble(), matcher_double, {"id": "TEST DOUBLE scripted", "device": "cpu"}
     with patch.object(lg, "_load_components", return_value=parts):
         return lg.SuperPointLightGlue(None)
 
@@ -382,6 +383,30 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(summary["attempted_runs"], 3)
         self.assertEqual(summary["eligible_pairs"], 1)
         self.assertIsNone(read_json(out / "registration.json")["results"][0]["quality_passed"])
+
+    def test_explicit_temporal_method_still_requires_reviewed_same_view_and_building(self):
+        images = []
+        for i, name in enumerate(("early", "late")):
+            image = self.media / f"{name}.png"
+            images.append({"image_id": i, "image_path": str(image), "sha256": sha256(image),
+                           "width": 256, "height": 192, "year": 2019 + 4 * i,
+                           "image_status": "ready", "metadata_status": "reviewed",
+                           "building_id": "house", "view_id": "wall"})
+        path = self.root / "manifest.json"
+        write_json(path, {"images": images})
+        double = scripted(GRID + (3, 2), GRID)
+        with patch.object(lg, "SuperPointLightGlue", return_value=double) as factory:
+            run_pair(path, 0, 1, self.root / "default")
+            factory.assert_not_called()
+            result = run_pair(path, 0, 1, self.root / "opt-in",
+                              method=METHOD, lightglue_config="test-double.json")
+            self.assertEqual(result["selected_method"], METHOD)
+            for field in ("view_id", "building_id", "metadata_status"):
+                changed = self.root / f"{field}.json"
+                write_json(changed, {"images": [images[0], {**images[1], field: "other"}]})
+                with self.assertRaises(ValueError):
+                    run_pair(changed, 0, 1, self.root / field, method=METHOD)
+            factory.assert_called_once_with("test-double.json", "cpu")
 
     def test_common_pixels_with_different_canvases_and_partial_review(self):
         # Two different canvas origins. Reusing either raw canvas grid would

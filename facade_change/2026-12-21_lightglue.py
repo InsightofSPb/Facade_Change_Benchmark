@@ -18,6 +18,11 @@ REVISION = "5a650c444718caffc2669dc0094cde908f42dd73"
 # version 0.0 across revisions, which alone cannot identify the adapter API.
 SOURCES = {
     "__init__.py": "cf4322abb908f69282198931fb23c09a1ef1101b066d57842402e6436a92eaa3",
+    # The package initializer imports these four additional modules eagerly.
+    "aliked.py": "bf579653b2d1b5b4d0c88cefd87113b4ea8ce1ad094fa07e2db41c9bc47b178e",
+    "disk.py": "90940a3f8b22d9b63c48a559fb664b0e211f0f1d0d290e67e7b340096a9d0826",
+    "dog_hardnet.py": "912694f65277380b7ba9cc633af00a0a0114aa9dfb4a18b98dcbc0ebca4c4b7b",
+    "sift.py": "df01ab3252fa6296afaf6a773381f14951600c180ce2ef2c6318668515ce3c0b",
     "superpoint.py": "9842cbe5db75c6398950723df410d0223448cecc0d56baa13cf4de327498f733",
     "lightglue.py": "dcb75b9cad1985c5e7a537c512d4318d47fbcc99df75b39a513de60e027c039f",
     "utils.py": "82c7336f56853e26bd0a7cf69e1706f32910d9ac53a059e19820e0a8a7ccaa8a",
@@ -51,13 +56,14 @@ def _local_files(config_path):
 
 def _classes():
     spec = importlib.util.find_spec("lightglue")
-    if spec is None or not spec.origin:
+    if spec is None or not spec.origin or Path(spec.origin).name != "__init__.py":
         raise ImportError("Install the reviewed optional LightGlue package")
     package = Path(spec.origin).parent
     for name, digest in SOURCES.items():
         if sha256(package / name) != digest:
             raise ValueError(f"Unsupported LightGlue source {name}, require {REVISION}")
-    from lightglue import LightGlue, SuperPoint
+    from lightglue.lightglue import LightGlue
+    from lightglue.superpoint import SuperPoint
     return SuperPoint, LightGlue
 
 
@@ -132,7 +138,7 @@ class SuperPointLightGlue:
         self.torch = torch
         self.detector, self.matcher, self.metadata = _load_components(
             torch, config_path, device)
-        self.device = self.metadata.get("device", device)
+        self.device = self.metadata["device"]
 
     def match(self, source_gray, reference_gray, source_support, reference_support):
         torch = self.torch

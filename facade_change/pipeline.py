@@ -223,7 +223,8 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
             raise ValueError("Quality gates require min_inliers >=4 and fractions in [0,1]")
         if _candidate is None:
             manifest = read_json(manifest_path)
-            reference, source = select_pair(manifest, reference_id, source_id, allow_inferred_metadata)
+            reference, source = select_pair(
+                manifest, reference_id, source_id, allow_inferred_metadata)
         else:
             reference, source = _candidate["reference"], _candidate["source"]
             if (reference_id, source_id) != (reference["image_id"], source["image_id"]):
@@ -263,15 +264,18 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
                     attempt["matcher"] = getattr(matcher, "metadata", None)
                 result = align(*arrays, matcher, max_side, ransac_threshold, seed,
                                evidence=attempt)
+                attempt["source_to_reference"] = result.source_to_reference.tolist()
                 with timed(attempt, "canvas_and_warp"):
                     canvas = expanded_canvas(arrays[0].shape, arrays[2].shape,
                                              result.source_to_reference,
                                              max_canvas_pixels, max_canvas_side)
                     warped = warp_pair(*arrays, canvas)
-                attempt.update(source_to_reference=result.source_to_reference.tolist(),
-                               overlap_pixels=int(warped["overlap"].sum()),
+                attempt.update(overlap_pixels=int(warped["overlap"].sum()),
                                reference_pixels=int(warped["reference_support"].sum()))
-                if not warped["overlap"].any():
+                if (attempt["reference_pixels"] != int(arrays[1].sum())
+                        or attempt["overlap_pixels"] > attempt["reference_pixels"]):
+                    raise ValueError("Inconsistent native reference support or overlap")
+                if not attempt["overlap_pixels"]:
                     raise ValueError("No fully supported geometric overlap")
                 with timed(attempt, "routing"):
                     quality = alignment_quality(result, warped, min_inliers, min_inlier_ratio,
@@ -280,6 +284,9 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
                 chosen = (candidate, result, canvas, warped, quality)
                 if quality["passed"] or method != "cascade":
                     break
+            except KeyboardInterrupt:
+                attempt["status"] = "interrupted"
+                raise
             except Exception as exc:
                 status = "unavailable" if isinstance(exc, MatcherUnavailable) else "failed"
                 attempt.update(status=status, error=f"{type(exc).__name__}: {exc}")
