@@ -4,6 +4,7 @@ import csv
 import importlib.util
 import io
 import json
+import os
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
@@ -4046,6 +4047,500 @@ worker.main()
         self.assertEqual(plan['padding_ltrb'], [224, 224, 0, 0])
         self.assertEqual(plan['windows_xywh'][-1], [913, 531, 512, 512])
         self.assertEqual((owners >= 0).sum(), 1043 * 1425)
+
+
+def _rns_pinned(bridge, root, torch):
+    """Load the actual pinned Python call chain. No optimizer updates or pretrained model."""
+    from types import ModuleType
+    import yaml
+
+    def stub(name, **values):
+        module = ModuleType(name)
+        vars(module).update(values)
+        sys.modules[name] = module
+        return module
+
+    class Config(dict):
+        __getattr__ = dict.__getitem__
+
+        @staticmethod
+        def load(path):
+            return json.loads(json.dumps(yaml.safe_load(Path(path).read_text())),
+                              object_hook=Config)
+
+        @staticmethod
+        def to_container(cfg, resolve):
+            return json.loads(json.dumps(cfg))
+
+    # Only import-time dependencies for the dataset/config path unused by façade inputs.
+    stub('hydra', compose=None, initialize=None)
+    stub('omegaconf', OmegaConf=Config)
+    stub('addict', Dict=dict)
+    stub('prettytable', PrettyTable=None)
+    stub('yapf.yapflib.yapf_api', FormatCode=None)
+    transforms = stub('torchvision.transforms', Normalize=lambda *args: torch.nn.Identity())
+    stub('torchvision', transforms=transforms)
+
+    class OpenClip(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = SimpleNamespace(
+                proj=torch.ones(768, 512), positional_embedding=torch.ones(197, 768),
+                transformer=SimpleNamespace(resblocks=[torch.nn.Identity()] * 2))
+
+        def encode_text(self, tokens):
+            return torch.ones(len(tokens), 512)
+
+    def weights(name, pretrained):
+        assert name == 'ViT-B-16' and Path(pretrained).read_bytes() == b'fixture only'
+        return OpenClip(), None
+
+    stub('open_clip', get_tokenizer=lambda name: lambda text: torch.ones(1, 1),
+         create_model_from_pretrained=weights)
+
+    class Index:
+        def __init__(self, resources, dim):
+            assert dim == 512
+
+        def add(self, values):
+            assert values.shape == (6, 512)
+
+        def search(self, query, k):
+            assert k == 4
+            return torch.ones(len(query), 4), torch.tensor([[4, 2, 5, 0]]).repeat(len(query), 1)
+
+    stub('faiss', StandardGpuResources=object, GpuIndexFlatIP=Index,
+         contrib=stub('faiss.contrib', torch_utils=stub('faiss.contrib.torch_utils')))
+    api, _ = bridge._imports(root, bridge._checkout(root))
+    api.cfg = Config.load('configs/clip.yaml')
+    api.torch = torch
+    original_to = torch.Tensor.to
+
+    def to(tensor, *args, **kwargs):
+        if args and str(args[0]) == 'cuda':
+            args = ('cpu', *args[1:])
+        return original_to(tensor, *args, **kwargs)
+
+    torch.Tensor.to = to
+    torch.Tensor.cuda = lambda tensor, *args, **kwargs: tensor
+    torch.Tensor.backward = lambda tensor: None
+    torch.optim.AdamW = lambda *a, **kw: SimpleNamespace(zero_grad=lambda: None,
+                                                        step=lambda: None)
+
+    def features(model, rgb):
+        h, w = rgb.shape[-2:]
+        return torch.ones(1, 768, h // 16, w // 16), None
+
+    api.mask.MaskClip.extract_feat = features
+    calls = set()
+    required = {api.main.create_support_set, api.main.set_class_embeddings,
+                api.main.gt_mask_pooling, api.test.slide_inference, api.test.inference,
+                api.clip.CLIP_OVSS.forward, api.mask.MaskClip.forward,
+                api.core.RNS_Inference, api.core.retrieve_similar_feats,
+                api.linear.linear_layer.forward}
+    watch = {f.__code__ for f in required}
+
+    def profile(frame, event, arg):
+        if event == 'call' and frame.f_code in watch:
+            calls.add(frame.f_code)
+
+    inference = api.test.inference
+
+    def observe(*args, **kwargs):
+        try:
+            result = inference(*args, **kwargs)
+        finally:
+            sys.setprofile(None)
+        assert calls == watch, [code.co_name for code in watch - calls]
+        return result
+
+    api.test.inference = observe
+    sys.setprofile(profile)
+    return api
+
+
+def _rns_fixture():
+    """External API spies for the worker process. No weights, optimizer or GPU."""
+    from scripts.real_eval import semantic_worker
+
+    bridge = importlib.import_module('scripts.real_eval.2026-12-21_rns_worker')
+
+    def runtime(config, checked):
+        assert set(config) <= s1.rns.RUNTIME | {'s1_measure', 's1_assets_sha256', 'support'}
+        path = Path(config['source_root']) / 'fixture.txt'
+        mode = path.read_text()
+        checked['sources']['rns'] = dict(root=str(path.parent), files=[
+            dict(path=path.name, sha256=sha256(path))])
+        if mode == 'changed-pin':
+            raise bridge.IntegrityError('wrong RNS revision')
+        if '--preflight' in sys.argv:
+            return None
+        import torch
+        torch.Tensor.cuda = lambda tensor: tensor
+        torch.cuda.synchronize = lambda: None
+        assert len(config['support']) == 3
+        assert all(set(s) == {'rgb_sha256', 'map_sha256'} for s in config['support'])
+        if mode == 'pinned':
+            return _rns_pinned(bridge, Path(os.environ['RNS_CONTRACT_ROOT']).resolve(), torch)
+        api = SimpleNamespace(torch=torch)
+        api.cfg = SimpleNamespace(support=SimpleNamespace(scales=[[2048, 448]]),
+                                  test=SimpleNamespace(scales=[[2048, 448]]), model='clip')
+        calls = []
+
+        def resize(sample):
+            assert sample['scale'] == (2048, 448)
+            for key in ['img', *sample['seg_fields']]:
+                sample[key] = sample[key].repeat(4, axis=0).repeat(4, axis=1)
+            if mode == 'vanish' and 'gt_semantic_seg' in sample:
+                sample['gt_semantic_seg'].fill(255)
+            return dict(sample, img_shape=sample['img'].shape)
+
+        def tensor(sample):
+            return dict(sample, img=torch.from_numpy(sample['img']).permute(2, 0, 1) / 255.)
+
+        api.pipeline = SimpleNamespace(Resize=lambda keep_ratio: resize)
+        api.transforms = SimpleNamespace(ImageToTensorV2=lambda keys: tensor)
+
+        class MaskClip:
+            pass
+
+        class CLIP_OVSS(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.clip_backbone = MaskClip()
+                self.encoder = torch.nn.Parameter(torch.ones(1))
+
+            def cuda(self):
+                return self
+
+        def load(name, pretrained):
+            assert name == 'ViT-B-16' and pretrained == config['clip_checkpoint']
+            calls.append('local')
+
+        def build_model(spec, class_names, dataset_key):
+            assert spec == 'clip' and dataset_key == 'facade'
+            assert class_names == ['other surface', 'wall defect', 'element']
+            for _ in range(2):
+                api.mask.create_model_from_pretrained('ViT-B-16', pretrained='laion2b_s34b_b88k')
+            calls.append('CLIP_OVSS')
+            return CLIP_OVSS()
+
+        def create_support_set(cfg, dataset_key, model):
+            assert not model.training and not model.encoder.requires_grad
+            dataset = api.main.build_seg_dataset(None, scales=cfg.support.scales, split='support')
+            assert dataset_key == 'facade' and dataset.reduce_zero_label is False
+            assert dataset.img_infos == [0, 1, 2]
+            assert len(dataset.CLASSES) == 3
+            # Unapproved labels, overlaps and unknown pixels are not background.
+            mask = dataset[0]['gt_semantic_seg'][0][::4, ::4]
+            assert mask[1, 3] == mask[3, 6] == 255 and mask[0, 6] == 0
+            assert mask[0, 1] == 2
+            assert dataset[1]['gt_semantic_seg'][0][0, -1] == 1
+            dataset.img_infos = [0, 1]
+            model.labels_per_support_image = torch.tensor([[1, 0, 1], [0, 1, 1]]).bool()
+            model.drop_classes = torch.empty(0)
+            bank = torch.eye(6)
+            bank[[1, 3]] = float('inf')
+            model.support_vlm_feats = bank
+            calls.append('create_support_set')
+
+        api.clip = SimpleNamespace(CLIP_OVSS=CLIP_OVSS)
+        api.mask = SimpleNamespace(create_model_from_pretrained=load, MaskClip=MaskClip)
+        api.main = SimpleNamespace(build_seg_dataset=None, build_model=build_model,
+                                   create_support_set=create_support_set)
+
+        class Index:
+            def __init__(self, resources, dim):
+                assert dim == 6
+
+            def add(self, bank):
+                assert bank.size(0) == 6 and bank[1].isinf().all()
+
+            def search(self, features, k):
+                assert k == 4
+                rows = torch.tensor([[4, 2, 5, 0]]).repeat(len(features), 1)
+                if mode == 'empty':
+                    rows = rows[:0]
+                if mode in ('outside', 'absent', 'negative'):
+                    rows[0, 0] = dict(outside=6, absent=1, negative=-1)[mode]
+                calls.append('search')
+                return torch.ones_like(rows).float(), rows
+
+        class Classifier(torch.nn.Module):
+            def forward(self, value):
+                return value
+
+        def classifier(**kwargs):
+            calls.append('linear_layer')
+            return Classifier()
+
+        def inference(model, image, meta, *, rescale):
+            assert rescale and not torch.is_inference_mode_enabled()
+            record = meta.data[0][0]
+            h, w, _ = record['ori_shape']
+            assert record['img_shape'] == (4 * h, 4 * w, 3)
+            assert tuple(image.shape) == (1, 3, 4 * h, 4 * w)
+            calls.append('inference')
+            if mode == 'one-fails' and int((image[0, 0, 4, 16] * 255).item()) == 160:
+                raise RuntimeError('fixture query failure')
+            faiss = api.core.faiss
+            index = faiss.GpuIndexFlatIP(faiss.StandardGpuResources(), 6)
+            index.add(model.support_vlm_feats)
+            patches = ((h + 3) // 4) * ((w + 3) // 4)
+            query = torch.ones(patches, 6)
+            index.search(query, 4)
+            layer = api.core.linear_layer()
+            rows = [0, 2, 4, 5] if mode != 'fit' else [2, 0, 4, 5]
+            values = torch.cat([model.support_vlm_feats[rows], torch.ones(18, 6)])
+            for _ in range(700):
+                layer(values)
+            layer.eval()(query)
+            assert calls == ['local', 'local', 'CLIP_OVSS', 'create_support_set',
+                             'inference', 'search', 'linear_layer']
+            output = torch.tensor([.1, .2, .7])[None, :, None, None].repeat(1, 1, h, w)
+            output[0, :, -1, -1] = torch.tensor([.1, .8, .1])
+            if mode == 'nonfinite':
+                output[0, 0, 0, 0] = float('nan')
+            return output
+
+        api.core = SimpleNamespace(faiss=SimpleNamespace(GpuIndexFlatIP=Index,
+                                                         StandardGpuResources=object),
+                                   linear_layer=classifier)
+        api.linear = SimpleNamespace(linear_layer=classifier)
+        api.test = SimpleNamespace(inference=inference)
+        return api
+
+    bridge._runtime = runtime
+    semantic_worker.main()
+
+
+class RNSTests(unittest.TestCase):
+    """Use the real S1 CLI, RNS bridge, worker streams, numeric archive and evaluator."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.visual = VisualSupportTests()
+        self.visual.prepare(self.root)
+        self.case = self.visual.case
+        self.options = [*self.case.options, '--rns-support', str(self.visual.manifest)]
+        self.mode = self.root / 'fixture.txt'
+        self.mode.write_text('normal')
+        self.spec = dict(kind='rns', worker_python=sys.executable, source_root=str(self.root),
+                         clip_checkpoint=str(self.root / 'clip.bin'),
+                         labels={'17': 'element', '42': 'wall defect', '57': 'other surface'})
+        self.case.fixture.config['segmenters']['rns'] = self.spec
+        self.coco = self.visual.coco
+        self.candidates = {57: [88], 42: [89, 92], 17: [88, 89]}
+        for key in (88, 89, 92):
+            self.coco['annotations'].append(dict(
+                id=key * 10 + 4, image_id=key, category_id=57 if key == 88 else 42,
+                segmentation=[[6, 0, 7, 0, 7, 2, 6, 2]]))
+        self.freeze()
+        self.launches = []
+        original = s1.remote._worker_launch
+
+        def launch(config):
+            exe, root, env, command = original(config)
+            if config['kind'] == 'rns':
+                self.launches.append('init' if 'support' in config else 'preflight')
+                # The prepared CPU dependencies and network guard are on PYTHONPATH.
+                env['PYTHONPATH'] = original(dict(config, kind='fixture'))[2]['PYTHONPATH']
+                script = 'from tests.test_semantic_adapters import _rns_fixture; _rns_fixture()'
+                command = [str(exe), '-s', '-B', '-u', '-c', script]
+            return exe, root, env, command
+
+        worker = patch.object(s1.remote, '_worker_launch', launch)
+        worker.start()
+        self.addCleanup(worker.stop)
+
+    def freeze(self):
+        atomic_json(self.root / 'coco.json', self.coco)
+        data = PreparedData(self.root / 'dataset.json', splits=('train',))
+        self.head = s1._project_head(self.visual.domain, data.categories)
+        frozen = s1.visual.freeze(data, self.head, self.candidates)
+        atomic_json(self.visual.manifest, frozen)
+
+    def invoke(self, name, **kwargs):
+        return self.case.invoke(name, options=self.options, **kwargs)
+
+    def test_two_targets_parity_trace_and_replay(self):
+        baseline = self.case.invoke('controls')
+        self.assertEqual((baseline['records'], self.launches), (12, []))
+        batch = self.invoke('rns')
+        self.assertEqual((batch['records'], self.launches), (14, ['preflight', 'init', 'init']))
+        self.assertNotIn('visual_comparison', batch)
+        for before, after in zip(baseline['frames'], batch['frames']):
+            self.assertEqual(set(after['methods']), {*s1.BATCH_METHODS, 'rns'})
+            for name in s1.BATCH_METHODS:
+                for field in ('cache_key', 'artifact_sha256'):
+                    self.assertEqual(before['methods'][name][field], after['methods'][name][field])
+            unit = self.case.units(Path(after['run_path']).parent)['rns']
+            trace = unit['rns']
+            self.assertEqual(trace['class_ids'], [57, 42, 17])
+            self.assertEqual(trace['selected_counts'], [1, 1, 2])
+            self.assertEqual((trace['steps'], trace['fit_samples']), (700, 22))
+            self.assertEqual(trace['selected'], [dict(image_id=88, class_ids=[57, 17]),
+                                                 dict(image_id=89, class_ids=[42, 17])])
+            self.assertEqual(set(trace['seconds']), {'support', 'index', 'search', 'fit',
+                                                     'prediction'})
+            self.assertTrue(all(v >= 0 for v in trace['seconds'].values()))
+            with np.load(unit['cache_artifact'], allow_pickle=False) as arrays:
+                rows = arrays['extra__neighbors'][0]
+                self.assertEqual(rows.tolist(), [4, 2, 5, 0])
+                decoded = [(trace['selected'][i // 3]['image_id'], trace['class_ids'][i % 3])
+                           for i in rows]
+                self.assertEqual(decoded, [(89, 42), (88, 17), (89, 17), (88, 57)])
+                self.assertEqual(arrays['extra__fit_rows'].tolist(), [0, 2, 4, 5])
+                self.assertFalse(arrays['predictions'][0].any())  # Valid empty class.
+                self.assertTrue(arrays['covered'].all())
+        with patch.object(s1, '_attempt_frame', side_effect=AssertionError):
+            replay = self.invoke('again', resume='rns')
+        self.assertEqual(replay['counts']['reused'], 2)
+        self.assertEqual(self.launches.count('init'), 2)
+
+    def request(self, mode):
+        self.mode.write_text(mode)
+        data = PreparedData(self.root / 'dataset.json')
+        manifest = dict(path=str(self.visual.manifest), sha256=sha256(self.visual.manifest))
+        support = s1.rns.Support(data, self.head, self.case.images[:2], manifest)
+        check = s1.rns.check(self.case.fixture.config, self.head, support)
+        self.assertEqual(check['status'], 'resources_checked', check.get('reason'))
+        rgb = np.arange(5 * 9 * 3, dtype=np.uint8).reshape(5, 9, 3)
+        with s1.remote.SemanticPool(log_dir=self.root) as pool:
+            arrays, meta = s1._native_prediction(pool, check, rgb, {}, support=support)
+        trace = s1.rns.evidence(check, arrays, meta, hash_array(rgb))
+        return arrays, trace
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_pinned_upstream_calls(self):
+        arrays, trace = self.request('pinned')
+        self.assertEqual(arrays['scores'].shape, (3, 5, 9))
+        self.assertEqual(trace['patch_hw'], [28, 51])
+        self.assertEqual(trace['fit_rows'], [0, 2, 4, 5])
+        self.assertEqual(trace['selected_counts'], [1, 1, 2])
+        self.assertEqual(trace['steps'], 700)
+
+    def test_native_geometry_and_invalid_outputs(self):
+        arrays, trace = self.request('good')
+        self.assertEqual(trace['patch_hw'], [2, 3])
+        self.assertEqual(arrays['extra__neighbors'].shape, (6, 4))
+        scores = arrays['scores']
+        self.assertEqual((scores.dtype, scores.shape), (np.float32, (3, 5, 9)))
+        np.testing.assert_array_equal(scores[:, -1, -1], np.array([.1, .8, .1], np.float32))
+        np.testing.assert_array_equal(np.argwhere(arrays['predictions'][1]), [[4, 8]])
+        for mode, reason in (('empty', 'retrieval'), ('negative', 'retrieval'),
+                             ('outside', 'retrieval'), ('absent', 'retrieval'),
+                             ('fit', 'Classifier inputs'), ('nonfinite', 'finite native')):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, reason):
+                self.request(mode)
+        with self.assertRaisesRegex(NotImplementedError, 'after Resize'):
+            self.request('vanish')
+
+    def test_ancestor_in_unused_tail_rejected_before_preflight(self):
+        row = self.case.images[-1]  # Third candidate, absent from the selected bank.
+        parent = self.visual._ancestor(row, self.case.fixture.rgb)
+        self.assertNotEqual(sha256(parent), sha256(self.root / 'frame.png'))
+        self.freeze()
+        self.visual._link(row, parent_image_id=777)
+        with patch.object(s1.remote, '_worker_launch', side_effect=AssertionError) as worker, \
+                patch.object(s1, '_resume_frames', side_effect=AssertionError) as reuse:
+            run = self.invoke('leak', code=1)
+        worker.assert_not_called()
+        reuse.assert_not_called()
+        self.assertIn('overlaps VAL 2 on decoded RGB', run['reason'])
+        self.assertEqual(run['records'], 0)
+
+    def test_partial_worker_failure_keeps_matched_frames(self):
+        self.mode.write_text('one-fails')
+        batch = self.invoke('partial', code=1)
+        self.assertEqual(batch['records'], 13)
+        failed, done = batch['frames']
+        self.assertIn('fixture query failure', failed['methods']['rns']['reason'])
+        self.assertEqual(done['methods']['rns']['status'], 'completed')
+        self.assertEqual([r['completed'] for r in batch['methods']], [2] * 6 + [1])
+        pair = next(r for r in batch['paired_differences'] if r['class_id'] == 42
+                    and r['left'] == 'sam3' and r['right'] == 'rns')
+        self.assertEqual((pair['frame_count'], pair['building_count'], pair['left_only']),
+                         (1, 1, 1))
+        self.assertEqual({r['image_id'] for r in batch['classes'] if r['segmenter'] == 'rns'},
+                         {2})
+
+    def test_grid_and_visual_are_independent(self):
+        other = self.root / '2026-12-21-visual.json'
+        self.visual.manifest = other
+        self.visual.freeze()
+        grid = GridDiagnosticsTests()
+        grid.prepare(self.root)
+        self.options += ['--yoloe-visual-support', str(other), '--s2-grid', str(grid.path)]
+        with grid.workers(self.case.fixture):
+            batch = self.invoke('combined', ids=['2'])
+        self.assertEqual(batch['records'], 9)
+        self.assertEqual(batch['visual_comparison']['exact_frame_classes'], 1)
+        diag = batch['frames'][0]['s2']
+        self.assertEqual(diag['shift']['status'], 'completed')
+        self.assertEqual(diag['methods']['rns']['status'], 'not_applicable')
+        self.assertEqual({r['class_id'] for r in diag['classes'] if r['segmenter'] == 'rns'},
+                         {57, 42, 17})
+
+    def test_interrupted_rns_preserves_controls(self):
+        with patch.object(s1.remote.SemanticPool, 'predict_rns', side_effect=KeyboardInterrupt):
+            batch = self.invoke('stopped', code=130)
+        self.assertEqual((batch['status'], batch['records']), ('interrupted', 6))
+        self.assertEqual(batch['counts']['attempted'], 1)
+        self.assertEqual(batch['frames'][0]['methods']['rns']['status'], 'interrupted')
+
+    def test_unavailable_and_integrity(self):
+        def blocked(name, reason, code=2):
+            batch = self.invoke(name, ids=['2'], code=code)
+            self.assertEqual(batch['records'], 6)
+            method = batch['frames'][0]['methods']['rns']
+            self.assertEqual(method['status'], 'blocked' if code == 2 else 'failed')
+            self.assertIn(reason, method['reason'])
+
+        self.spec['worker_python'] = str(self.root / 'absent-python')
+        blocked('runtime', 'worker_python')
+        self.spec['worker_python'] = sys.executable
+        self.mode.write_text('changed-pin')
+        blocked('wrong', 'wrong RNS revision', code=1)
+        self.candidates[57] = []
+        self.freeze()
+        blocked('missing', 'COCO IDs [57]')
+        self.assertEqual(self.launches, ['preflight'])
+        with self.assertRaisesRegex(ValueError, 'single text'):
+            s1.rns.vocabulary(self.head, dict(self.spec['labels'], **{'17': 'a;b'}))
+
+    def test_rescore_then_mask_and_source_invalidation(self):
+        def compare(name, parent=None):
+            batch = self.invoke(name, ids=['2'], resume=parent)
+            frame = batch['frames'][0]
+            row = next(r for r in batch['classes']
+                       if r['segmenter'] == 'rns' and r['class_id'] == 42)
+            method = frame['methods']['rns']
+            return method['cache_key'], method['artifact_sha256'], row['fn']
+
+        before = compare('before')
+        self.coco['annotations'].pop(2)
+        atomic_json(self.root / 'coco.json', self.coco)
+        with patch.object(s1.remote.SemanticPool, '_infer', side_effect=AssertionError), \
+                patch.object(s1, '_native_prediction', side_effect=AssertionError):
+            after = compare('labels', 'before')
+        self.assertEqual(before[:2], after[:2])
+        self.assertEqual((before[2], after[2]), (2, 1))
+        self.assertFalse(read_json(self.root / 'labels/run.json')['inference_performed'])
+        self.coco['annotations'][-1]['segmentation'] = [[6, 0, 7, 0, 7, 3, 6, 3]]
+        atomic_json(self.root / 'coco.json', self.coco)
+        with patch.object(s1, '_frame_checks', side_effect=AssertionError):
+            stale = self.invoke('stale', ids=['2'], resume='labels', code=1)
+        self.assertIn('Frozen TRAIN', stale['reason'])
+        self.freeze()
+        mask = compare('refrozen', 'labels')
+        self.assertNotEqual(after[0], mask[0])
+        self.mode.write_text('other upstream digest')
+        changed = compare('source', 'refrozen')
+        self.assertNotEqual(mask[0], changed[0])
+        self.assertEqual(self.launches.count('init'), 3)
 
 
 if __name__ == "__main__":
