@@ -21,7 +21,7 @@ def _native(folder, record, box, filename):
         return np.asarray(image.crop(box))
 
 
-def common_rgb(out, pair_id, index, results):
+def common_rgb(out, pair_id, index, results, *, _issued=None):
     """Intersect supports back on the earlier native grid, without a second warp."""
     passed = {k: r for k, r in results.items() if r["status"] == "passed"}
     report = {"pair_id": pair_id, "method": "rgb_diff", "mean": dict.fromkeys(passed),
@@ -62,6 +62,8 @@ def common_rgb(out, pair_id, index, results):
         return {**report, "reason": "empty common support"}
     name = f"common-{index:06d}.png"
     Image.fromarray(common).save(out / name)
+    if _issued is not None:
+        _issued[name] = sha256(out / name)
     report["support"] = name
     scorer = RGBScorer("rgb_diff")
     for method, view in views.items():

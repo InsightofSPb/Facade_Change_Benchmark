@@ -222,6 +222,21 @@ def _bind_child(out, row, issued, pair, inputs, images):
         raise PairIntegrityError(f"{label}: inconsistent child status")
 
 
+def _write_batch_json(out, name, value, expected_files):
+    """Check the previous version before advancing a partial batch result."""
+    path = out / name
+    if name in expected_files:
+        require_digest(path, expected_files[name], "Previous batch evidence")
+    write_json(path, value)
+    try:
+        saved, digest = read_json_snapshot(path)
+    except (OSError, ValueError) as exc:
+        raise PairIntegrityError(f"Cannot read {path}: {exc}") from exc
+    if saved != value:
+        raise PairIntegrityError(f"Unexpected batch evidence in {path}")
+    expected_files[name] = digest
+
+
 def _publish_registration(out, record, exchange, rows, pairs, methods):
     """Do not overwrite a missing or substituted partial exchange."""
     path = out / "registration.json"
@@ -345,7 +360,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
             else:
                 record["gpu_state_before_models"] = "nvidia-smi unavailable; matcher will check CUDA"
             write_json(out / "run.json", record)
-        write_json(out / "selected_pairs.json", selected)
+        _write_batch_json(out, "selected_pairs.json", selected, expected_files)
         for index, pair in enumerate(selected, 1):
             label = pair.get("view_id", "diagnostic")
             print(f"Pair {index}/{len(selected)}: {label} {pair['pair_id']}", flush=True)
@@ -374,7 +389,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                 _bind_child(out, row, issued, pair, inputs, images)
                 expected_files.update({f"{relative}/{k}": v for k, v in issued.items()})
                 rows.append(row)
-                write_json(out / "results.json", rows)
+                _write_batch_json(out, "results.json", rows, expected_files)
                 if geo_pairs is not None:
                     document = _publish_registration(
                         out, record, exchange, rows, selected, methods)
@@ -382,8 +397,12 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                 comparison_page(out, selected, methods, rows, derivatives)
             if geo_pairs is None:
                 require_digest(manifest_path, inputs["manifest_sha256"], f"Pair {pair['pair_id']}")
-            rgb_comparisons.append(evaluation.common_rgb(out, pair["pair_id"], index, pair_results))
-            write_json(out / "rgb_diff.json", rgb_comparisons)
+            comparison = evaluation.common_rgb(
+                out, pair["pair_id"], index, pair_results,
+                _issued=expected_files)
+            rgb_comparisons.append(comparison)
+            _write_batch_json(out, "rgb_diff.json", rgb_comparisons,
+                              expected_files)
             if crops:
                 result = pair_results.get(crop_method)
                 derivative = {"alignment_method": crop_method}

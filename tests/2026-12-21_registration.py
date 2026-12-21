@@ -524,6 +524,9 @@ class RegistrationTests(unittest.TestCase):
         for name, change in (("registration.json", "shift"),
                              ("registration.json", "whitespace"),
                              ("registration.json", "remove"),
+                             ("selected_pairs.json", "whitespace"),
+                             ("results.json", "whitespace"),
+                             ("rgb_diff.json", "remove"),
                              ("sift/pair-000001/geometry.json", "shift"),
                              ("sift/pair-000001/overlap.png", "remove"),
                              ("sift/pair-000001/run.json", "whitespace"),
@@ -594,3 +597,95 @@ class RegistrationTests(unittest.TestCase):
                 "--geo-pairs", str(self.path), "--media-root", str(self.media),
                 "--methods", "sift"], filename)
         self.assertTrue((out / "registration.json").is_file())
+
+    def test_common_mask_is_bound_before_rgb_scoring(self):
+        out = self.root / "changed-mask"
+        name = "common-000001.png"
+        scorer = evaluation.RGBScorer
+
+        def replace_mask(method):
+            Image.new("1", (256, 192), 0).save(out / name)
+            return scorer(method)
+
+        with patch.object(evaluation, "RGBScorer", replace_mask):
+            self._assert_integrity_failure(out, [
+                "--geo-pairs", str(self.path), "--media-root", str(self.media),
+                "--methods", "sift", "cascade"], name)
+        score = read_json(out / "rgb_diff.json")[0]
+        self.assertEqual(score["common_pixels"], 253 * 190)
+
+    def test_later_pair_cannot_hide_missing_batch_evidence(self):
+        data = read_json(self.path)
+        data["pairs"].append(dict(data["pairs"][0], pair_id="p2",
+                                  wall_candidate_id="b"))
+        path = self.root / "two.json"
+        write_json(path, data)
+        for name in ("results.json", "rgb_diff.json", "common-000001.png"):
+            out = self.root / ("missing-" + name)
+
+            def remove_first(*args, **kwargs):
+                result = run_pair(*args, **kwargs)
+                if (kwargs["_candidate"]["pair_id"] == "p2"
+                        and kwargs["method"] == "sift"):
+                    (out / name).unlink()
+                return result
+
+            with self.subTest(name=name), patch.object(
+                    batch, "run_pair", remove_first):
+                self._assert_integrity_failure(out, [
+                    "--geo-pairs", str(path), "--media-root", str(self.media),
+                    "--methods", "sift", "cascade"], name)
+                self.assertFalse((out / name).exists())
+                child = out / "sift/pair-000001"
+                self.assertTrue((child / "geometry.json").is_file())
+
+    def test_unavailable_method_needs_no_common_mask(self):
+        out = self.root / "no-mask"
+        with redirect_stdout(io.StringIO()):
+            rc = main(["batch", "--out", str(out),
+                       "--geo-pairs", str(self.path),
+                       "--media-root", str(self.media),
+                       "--methods", "sift", METHOD])
+        run = read_json(out / "run.json")
+        self.assertEqual(rc, 2)
+        self.assertEqual(run["status"], "diagnostic_completed_with_issues")
+        self.assertNotIn("support", read_json(out / "rgb_diff.json")[0])
+        self.assertNotIn("common-000001.png", run["artifact_sha256"])
+        for name in ("selected_pairs.json", "results.json", "rgb_diff.json",
+                     "evaluation.json"):
+            self.assertEqual(run["artifact_sha256"][name], sha256(out / name))
+
+    def test_changed_val_result_fails_before_crop_export(self):
+        from facade_change.crop_dataset import prepare_crop_dataset
+        from tests import test_crop_dataset
+
+        fixture = test_crop_dataset.CropDatasetTests()
+        with patch.object(test_crop_dataset, "run_batch"):
+            fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        args = ["--manifest", str(fixture.manifest), "--split", "val",
+                "--methods", "sift"]
+        intact = self.root / "intact"
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["batch", "--out", str(intact), *args]), 0)
+        summary = prepare_crop_dataset(
+            intact, self.root / "crops", methods=["sift"],
+            tile_size=128, stride=128, min_valid_fraction=1.)
+        self.assertEqual(summary["exported_pair_count"], 1)
+        self.assertEqual(summary["crop_count"], 9)
+
+        out = self.root / "changed-result"
+        path = out / "results.json"
+        evaluate = evaluation.evaluate
+
+        def reject(*args, **kwargs):
+            report = evaluate(*args, **kwargs)
+            rows = read_json(path)
+            self.assertEqual(rows[0]["status"], "passed")
+            rows[0]["status"] = "rejected"
+            write_json(path, rows)
+            return report
+
+        with patch.object(evaluation, "evaluate", reject):
+            self._assert_integrity_failure(out, args, path.name)
+        self.assertEqual(read_json(path)[0]["status"], "rejected")
