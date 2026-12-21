@@ -999,12 +999,19 @@ def _s1_check(args):
     from .semantic_report import _write_csv
 
     s1 = importlib.import_module('.2026-12-16_s1_check', __package__)
-    compare = args.command == 's1-compare'
-    mode = 'compare' if compare else ('synthetic' if args.synthetic else 'preflight')
+    batch = args.command == 's1-compare-batch'
+    compare = batch or args.command == 's1-compare'
+    mode = args.command.removeprefix('s1-') if compare else (
+        'synthetic' if args.synthetic else 'preflight')
+    parent = None
     started = time.monotonic()
     try:
+        if batch and args.resume_from:
+            parent = Path(args.resume_from).expanduser().resolve(strict=True)
+            if Path(args.out).expanduser().resolve().is_relative_to(parent):
+                raise ValueError('Choose a new --out outside the parent batch')
         out = new_directory(args.out)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         print(f'{args.command} requires a new --out: {error}', file=sys.stderr)
         return 2
     run = dict(run_id=out.name, schema=SCHEMA, task='S1-002' if compare else 'S1-001', mode=mode,
@@ -1035,8 +1042,12 @@ def _s1_check(args):
         if compare:
             run['source_sha256']['semantic_remote.py'] = sha256(
                 Path(__file__).with_name('semantic_remote.py'))
-            config['selection'] = dict(dataset=args.dataset, split=args.split,
-                                       image_id=args.image_id, valid_mask=args.valid_mask)
+            selection = dict(dataset=args.dataset, split=args.split)
+            config['selection'] = selection
+            if batch:
+                selection.update(image_ids=args.image_ids, valid_masks=dict(args.valid_mask))
+            else:
+                selection.update(image_id=args.image_id, valid_mask=args.valid_mask)
             if args.refine_lposs is not None:
                 run['task'] = 'S1-003'
                 config['selection']['refine_lposs'] = s1.refinement_policy(args.refine_lposs)
@@ -1047,10 +1058,14 @@ def _s1_check(args):
             if args.include_gla_clip:
                 run['task'] = 'S1-005'
                 config['selection']['include_gla_clip'] = True
+            if batch:
+                run.update(task='S1-006', resume_from=str(parent) if parent else None)
         run.update(run_record('semantic_routes', config), config_revision=digest(config))
         atomic_json(out / 'resolved_config.json', config)
         atomic_json(out / 'run.json', run)
-        if compare:
+        if batch:
+            status, code = s1.compare_batch(out, run, event, variants, vocabulary_key)
+        elif compare:
             status, code = s1.compare_frame(out, Cache(out / 'cache', event=event),
                                             run, event, variants, vocabulary_key)
         else:
@@ -1083,6 +1098,21 @@ def _s1_check(args):
     return code
 
 
+def _comparison_options(compare, *, batch=False):
+    action = 'append' if batch else 'store'
+    compare.add_argument('--config', required=True, action=action, help='JSON semantic routes')
+    compare.add_argument('--dataset', required=True, action=action,
+                         help='Индекс semantic_crop_index')
+    compare.add_argument('--split', required=True, action=action, choices=('train', 'val'))
+    compare.add_argument('--include-gla-clip', action='store_true', required=batch,
+                         help='Добавить S1.12, GLA-CLIP с фиксированным словарём domain')
+    for source in ('lposs', 'yoloe'):
+        compare.add_argument(f'--refine-{source}', type=int, metavar='MAX_PER_CLASS',
+                             required=batch, choices=range(1, MAX_BOXES_PER_CLASS + 1),
+                             help=f'От 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
+    compare.add_argument('--out', required=True, help='Новый каталог сравнения')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -1102,20 +1132,17 @@ def main(argv=None):
     check.add_argument('--out', required=True, help='Новый каталог проверки')
     compare = sub.add_parser('s1-compare',
                              help='Запустить S1.0, LPOSS и SAM3 на одном исходном RGB')
-    compare.add_argument('--config', required=True, help='JSON semantic routes')
-    compare.add_argument('--dataset', required=True, help='Индекс semantic_crop_index')
-    compare.add_argument('--split', required=True, choices=('train', 'val'))
+    _comparison_options(compare)
     compare.add_argument('--image-id', required=True, help='Точный ID снимка в выбранном split')
     compare.add_argument('--valid-mask', help='Дополнительная маска валидности bool[H,W] в .npy')
-    compare.add_argument('--include-gla-clip', action='store_true',
-                         help='Добавить S1.12, GLA-CLIP с фиксированным словарём domain')
-    compare.add_argument('--refine-lposs', type=int, metavar='MAX_PER_CLASS',
-                         choices=range(1, MAX_BOXES_PER_CLASS + 1),
-                         help=f'Добавить S1.11, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
-    compare.add_argument('--refine-yoloe', type=int, metavar='MAX_PER_CLASS',
-                         choices=range(1, MAX_BOXES_PER_CLASS + 1),
-                         help=f'Добавить S1.9, от 1 до {MAX_BOXES_PER_CLASS} боксов на класс')
-    compare.add_argument('--out', required=True, help='Новый каталог сравнения')
+    batch = sub.add_parser('s1-compare-batch', allow_abbrev=False,
+                           help='Сравнить шесть методов на выбранных кадрах одного split')
+    _comparison_options(batch, batch=True)
+    batch.add_argument('--image-ids', nargs='+', action='extend', required=True,
+                       help='Уникальные ID в порядке обработки')
+    batch.add_argument('--valid-mask', nargs=2, metavar=('IMAGE_ID', 'PATH'), action='append',
+                       default=[], help='Маска bool[H,W] в .npy для указанного кадра')
+    batch.add_argument('--resume-from', help='Проверить готовые кадры предыдущего пакета')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)
         child.add_argument('--config', required=True)
@@ -1132,7 +1159,20 @@ def main(argv=None):
             child.add_argument('--smoke-first', action='store_true',
                                help='Run all-route smoke under OUT/smoke; start the full queue only if it succeeds')
     args = parser.parse_args(argv)
-    if args.command in ('s1-check', 's1-compare'):
+    if args.command == 's1-compare-batch':
+        for key in ('config', 'dataset', 'split'):
+            values = getattr(args, key)
+            if len(values) != 1:
+                parser.error(f'Provide exactly one --{key}')
+            setattr(args, key, values[0])
+        if args.refine_lposs != args.refine_yoloe:
+            parser.error('Both refinements require the same per-class cap')
+        if len(set(args.image_ids)) != len(args.image_ids):
+            parser.error('Duplicate image ID')
+        if (len(dict(args.valid_mask)) != len(args.valid_mask)
+                or not set(dict(args.valid_mask)) <= set(args.image_ids)):
+            parser.error('Each --valid-mask needs a unique requested image ID')
+    if args.command in ('s1-check', 's1-compare', 's1-compare-batch'):
         if args.command == 's1-check' and args.preflight != (args.config is not None):
             parser.error('s1-check requires --config exactly with --preflight')
         return _s1_check(args)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reviewed robustness runs, CPU controls, X1 preflight and single-pair diagnostics."""
+"""Reviewed robustness runs, CPU controls, X1 preflight and pair diagnostics."""
 from __future__ import annotations
 
 import argparse
@@ -48,6 +48,16 @@ def main(argv=None):
     pair.add_argument('--pair-id', required=True, help='Точный ID выбранной пары')
     pair.add_argument('--fixture-run', help='Только для примеров из controls --synthetic')
     pair.add_argument('--out', required=True, help='Новый отдельный каталог')
+    batch = sub.add_parser('score-pairs', allow_abbrev=False,
+                           help='CPU: девять непрерывных карт на каждую проверенную пару VAL')
+    for flag in ('--prepared', '--selection', '--source-root', '--checkpoint-path', '--out'):
+        batch.add_argument(flag, required=True, action='append')
+    batch.add_argument('--pair-ids', nargs='+', required=True, action='append')
+    batch.add_argument('--layer-weights', nargs=4, type=float, required=True, action='append',
+                       help='Веса CD-007 в порядке блоков 2, 5, 8, 11')
+    batch.add_argument('--layer-head', choices=('diagnostic',), required=True, action='append')
+    batch.add_argument('--resume-from', action='append',
+                       help='Предыдущий запуск в другом каталоге')
     layers = sub.add_parser('compare-layers', help='CPU: сравнение четырёх блоков DINOv2')
     baseline = layers.add_mutually_exclusive_group(required=True)
     baseline.add_argument('--controls-run', help='Выход controls --synthetic, подставные признаки')
@@ -84,6 +94,19 @@ def main(argv=None):
                             fixture_run=args.fixture_run)
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'pair_id': result['pair']['pair_id'], 'route': result['mode']}))
+    elif args.command == 'score-pairs':
+        from scripts.real_eval.robustness_run import score_pairs
+        options = {}
+        for name, values in vars(args).items():
+            if name != 'command' and values is not None:
+                if len(values) != 1:
+                    batch.error(f'Повторный параметр --{name.replace("_", "-")}')
+                options[name] = values[0]
+        out = Path(options.pop('out')).expanduser().resolve()
+        result = score_pairs(out, **options)
+        print(json.dumps(dict(out=str(out), status=result['status'], work=result['work'])))
+        if result['status'] != 'completed':
+            raise SystemExit(1)
     elif args.command == 'compare-layers':
         local = (args.pair_id, args.source_root, args.checkpoint_path)
         if (args.pair_run and not all(local)) or (args.controls_run and any(local)):
