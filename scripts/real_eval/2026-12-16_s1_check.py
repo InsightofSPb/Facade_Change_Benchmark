@@ -55,7 +55,7 @@ PLAN = (
     (5, 'LPOSS', 'stock_lposs', 'text', 'Stock graph propagation requires local CLIP and DINO'),
     (6, 'Adapted LPOSS component', None, 'fixed', 'Legacy MaskCLIP alone cannot verify LPOSS adaptation'),
     (7, 'SAM3', 'sam3', 'text', 'Independent text queries, instance score times mask probability'),
-    (8, 'RNS + SAM 2.1', None, 'few_shot', 'No original Retrieve and Segment implementation'),
+    (8, 'RNS + SAM 2.1', None, 'few_shot', 'Only patch RNS via s1-compare-batch --rns-support'),
     (8, 'RNS + SAM3', None, 'few_shot', 'No SAM3 replacement in RNS'),
     (9, 'YOLOE → SAM3', 'yoloe', 'predicted_box', 's1-compare --refine-yoloe only'),
     (10, 'Multiple heads', None, 'fixed', 'Multiple channels of a linear head are not separate heads'),
@@ -619,6 +619,7 @@ REFINED = 'lposs_sam3'
 YOLOE_REFINED = 'yoloe_sam3'
 BATCH_METHODS = tuple(name for _, name, _ in COMPARISON) + (REFINED, YOLOE_REFINED)
 visual = importlib.import_module('.2026-12-21_yoloe_visual', __package__)
+rns = importlib.import_module('.2026-12-21_rns', __package__)
 YOLOE_METHODS = (YOLOE_REFINED, *visual.MODES)
 WORKER_OPTIONS = {
     GLA: set(adapters.gla_clip.PATHS) | {'dino_sha256'},
@@ -1013,15 +1014,18 @@ def _dino_audit(check, dataset):
     return audit
 
 
-def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False):
-    """Only the opt-in operation can receive verified predicted boxes."""
+def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False, support=None):
+    """Only the corresponding opt-in operations can receive boxes or TRAIN masks."""
     checked = check['preflight']
     bound = adapters.asset_fingerprint(checked)
     options = dict(checked['config'], s1_assets_sha256=bound)
     if check['kind'] == 'sam3' and 'yoloe_visual_support' in run['config']['selection']:
         options['s1_measure'] = True
     try:
-        if batch is None:
+        if check['kind'] == 'rns':
+            options.update(s1_measure=True, support=rns.bindings(check))
+            native = pool.predict_rns(options, check['vocabulary'], rgb, support)
+        elif batch is None:
             native = pool.predict(options, check['vocabulary'], rgb.copy())
         else:
             native = pool.refine_boxes(options, check['vocabulary'], rgb.copy(), batch)
@@ -1101,6 +1105,10 @@ def _native_spec(check, run):
 
 def _save_native(check, arrays, metadata, cache, run, refinement=None):
     spec = _native_spec(check, run)
+    if check['kind'] == 'rns':
+        spec.update(schema='S1-008', code_rns=check['code'], head=check['head'],
+                    processing=check['spatial_protocol'], support=check['candidates'],
+                    selected=metadata['method_metadata']['selected'])
     if check['kind'] == GLA:
         verified = metadata['method_metadata']
         spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],
@@ -1220,7 +1228,7 @@ def _frame_checks(config, categories, dataset, variants, vocabulary_key):
 
 
 def compare_frame(out, cache, run, event, variants, vocabulary_key, *, data=None, checks=None,
-                  bank=None):
+                  bank=None, support=None):
     config = run['config']
     frame = _selected_frame(config['selection'], cache, run, data)
     if checks is None:
@@ -1231,14 +1239,14 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key, *, data=None
                            invalid_known_pixels=int(((frame['packed'] != 0)
                                                      & ~frame['support']).sum()))
     with remote.SemanticPool(log_dir=out / 'logs') as pool:
-        return _compare_methods(out, cache, run, event, pool, frame, checks, bank)
+        return _compare_methods(out, cache, run, event, pool, frame, checks, bank, support)
 
 
 def _detector_name(name):
     return 'yoloe' if name == YOLOE_REFINED else name.removesuffix('_sam3')
 
 
-def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None):
+def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, support=None):
     policy = checks.get(REFINED, {}).get('policy')
     yoloe = checks.get(YOLOE_REFINED)
     blocked = {name: c['reason'] for name, c in checks.items()
@@ -1280,6 +1288,8 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None):
         result = dict(context, status='blocked', reason=blocked.get(name))
         coverage.append(result)
         if name in blocked:
+            if check['status'] == 'failed':
+                result.update(status='failed')
             continue
         if name in detector_errors:
             result.update(status='failed', reason=detector_errors[name])
@@ -1322,7 +1332,9 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None):
                 result['native_reused'] = True
             else:
                 arrays, meta = _native_prediction(pool, check, frame['rgb'], run,
-                                                  batch=batch, keep_worker=reuse)
+                                                  batch=batch, keep_worker=reuse, support=support)
+            if name == 'rns':
+                result['rns'] = rns.evidence(check, arrays, meta, run['rgb_sha256'])
             if evidence is not None:
                 prompts = _prompt_results(evidence, arrays, meta)
                 _publish_evidence(run, prompt_path, prompts, name)
@@ -1330,7 +1342,8 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None):
                 result.update(accepted_masks=sum(c['accepted_masks'] for c in classes),
                               rejected_prompts=sum(c['rejected_prompts'] for c in classes))
         except Exception as error:
-            unsupported = batch is not None and isinstance(error, NotImplementedError)
+            unsupported = (batch is not None or name == 'rns') and isinstance(
+                error, NotImplementedError)
             result.update(status='blocked' if unsupported else 'failed',
                           reason=f'{type(error).__name__}: {error}',
                           wall_seconds=time.monotonic() - started)
@@ -1542,9 +1555,13 @@ def _matched_results(header, first, second):
 
 
 def _batch_methods(run):
-    if 'yoloe_visual_support' in run['config']['selection']:
-        return (*BATCH_METHODS, *visual.MODES)
-    return BATCH_METHODS
+    selection = run['config']['selection']
+    methods = BATCH_METHODS
+    if 'yoloe_visual_support' in selection:
+        methods += tuple(visual.MODES)
+    if 'rns_support' in selection:
+        methods += ('rns',)
+    return methods
 
 
 def _batch_metrics(rows, categories, methods=BATCH_METHODS):
@@ -1574,7 +1591,8 @@ def _batch_metrics(rows, categories, methods=BATCH_METHODS):
 def _batch_selection(run):
     selection = run['config']['selection']
     split = selection['split']
-    splits = ('train', 'val') if 'yoloe_visual_support' in selection else (split,)
+    few_shot = 'yoloe_visual_support' in selection or 'rns_support' in selection
+    splits = ('train', 'val') if few_shot else (split,)
     data = PreparedData(selection['dataset'], splits=splits)
     ids = [_selected_id(data, split, value) for value in selection['image_ids']]
     masks = {}
@@ -1582,7 +1600,7 @@ def _batch_selection(run):
         filename = selection['valid_masks'].get(str(key))
         if filename is not None:
             path = Path(filename).expanduser().resolve()
-            if 'yoloe_visual_support' in selection:
+            if few_shot:
                 image = data.images[key]
                 _, masks[key] = _validity_mask(path, (image['height'], image['width']))
             else:
@@ -1605,7 +1623,7 @@ def _single_config(config, key):
 
 
 def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabulary_key,
-                   bank=None, replay=None):
+                   bank=None, replay=None, support=None):
     started = time.monotonic()
     out = new_directory(folder)
     run = dict(run_record('semantic_routes', config), run_id=out.name, batch_id=batch['run_id'],
@@ -1630,7 +1648,8 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
             run['native_reuse'] = visual.restore(cache, Path(entry['run_path']).parent, saved)
             event('native_reused', parent=run['native_parent'])
         status, code = compare_frame(out, cache, run, event,
-                                     variants, vocabulary_key, data=data, checks=checks, bank=bank)
+                                     variants, vocabulary_key, data=data, checks=checks,
+                                     bank=bank, support=support)
     except (Exception, KeyboardInterrupt) as error:
         run['reason'] = f'{type(error).__name__}: {error}'
         status, code = (('interrupted', 130) if isinstance(error, KeyboardInterrupt)
@@ -1937,16 +1956,23 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
     started = time.monotonic()
     data, masks = _batch_selection(run)
     grid = None
-    bank = None
+    bank = support = None
     manifest = run['config']['selection'].get('yoloe_visual_support')
-    if manifest:
+    frozen = run['config']['selection'].get('rns_support')
+    if manifest or frozen:
         domain = run['config']['vocabularies']['domain']
         adapters._vocabulary(domain)
         head = _project_head(domain, run['categories'])
+    if frozen and frozen['sha256']:
+        support = rns.Support(data, head, run['images'], frozen)
+        run['rns_support'] = support.plan
+    if manifest:
         bank = visual.SupportBank(data, head, run['images'], manifest)
         run['visual_support'] = bank.plan
         run['support_forwards'] = bank.encodings
-        run['images'] = [dict(row, building_id=bank.targets[row['image_id']]['building_group'])
+    if bank or support:
+        targets = (bank or support).targets
+        run['images'] = [dict(row, building_id=targets[row['image_id']]['building_group'])
                          for row in run['images']]
     checks = _frame_checks(run['config'], run['categories'], data.metadata,
                            variants, vocabulary_key)
@@ -1955,13 +1981,18 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
             checks[name] = dict(checks[YOLOE_REFINED], visual=condition)
             if not condition['active_channels']:
                 checks[name].update(status='unavailable', reason='No class has enough examples')
+    if frozen:
+        checks['rns'] = rns.check(run['config'], head, support)
     run['preflight_sha256'] = digest(checks)
     if 's2_grid' in run:
         s2 = importlib.import_module('.2026-12-21_s2_grid', __package__)
         grid = s2.Diagnostics(out, run, data, masks, checks, event)
-    if bank or grid:
+    if bank or grid or frozen:
         inputs = dict(bank.fingerprints.files) if bank else {}
         contract = dict(inputs=inputs, config_revision=run['config_revision'])
+        if support:
+            inputs.update(support.fingerprints.files)
+            contract.update(rns_support=support.plan, preflight_sha256=run['preflight_sha256'])
         if bank:
             contract['support'] = bank.plan
         if grid:
@@ -1972,7 +2003,7 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
     run['evaluation_sources'] = {name: sources[name] for name in (
         'io.py', 'segmentation/data.py', 'segmentation/metrics.py',
         'semantic_training.py', 'methods/2026-10-14_semantic_dino.py')}
-    if bank:
+    if bank or support:
         run['evaluation_sources'][Path(visual.__file__).name] = sha256(visual.__file__)
         for name in ('history_features.py', '2026-10-14_temporal_experiment.py'):
             run['evaluation_sources'][name] = sources[name]
@@ -2007,7 +2038,7 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
                           previous_reason=old['reason'], previous_run=old['run_path'])
                 folder = out / 'frames' / f'{index:06d}'
                 child = _attempt_frame(folder, run, config, data, checks, masks.get(key),
-                                       variants, vocabulary_key, bank, replay)
+                                       variants, vocabulary_key, bank, replay, support)
                 run['inference_performed'] |= child['inference_performed']
             committed = old['run_sha256'] if reused else sha256(folder / 'run.json')
             pending.append((folder, child, image, reused, committed, integrity_error))
@@ -2024,21 +2055,24 @@ def compare_batch(out, run, event, variants, vocabulary_key, *, store=None):
     # Read scores only after every attempted worker has released its resources.
     results = []
     try:
-        if bank:
+        affected = {}
+        for source, label, names in ((bank, 'visual', visual.MODES), (support, 'rns', ('rns',))):
+            if not source:
+                continue
             try:
-                bank.fingerprints.verify()
+                source.fingerprints.verify()
             except (OSError, ValueError) as error:
-                run['visual_integrity_error'] = str(error)
+                run[label + '_integrity_error'] = str(error)
+                affected.update(dict.fromkeys(names, str(error)))
         for folder, child, image, reused, committed, integrity_error in pending:
             entry, metrics = _frame_result(folder, child, image, reused, committed)
-            if 'visual_integrity_error' in run:
-                affected = set(visual.MODES)
+            if affected:
                 metrics = [r for r in metrics if r['segmenter'] not in affected]
-                for name in affected:
+                for name, reason in affected.items():
                     method = entry['methods'][name]
                     entry['records'] -= int(method['status'] == 'completed')
-                    method.update(status='failed', reason=run['visual_integrity_error'])
-                integrity_error = run['visual_integrity_error']
+                    method.update(status='failed', reason=reason)
+                integrity_error = ' | '.join(sorted(set(affected.values())))
             if integrity_error and child['exit_code'] != 130:
                 entry.update(status='failed', exit_code=1,
                              reason=dict(integrity=integrity_error, retry=entry['reason']))
