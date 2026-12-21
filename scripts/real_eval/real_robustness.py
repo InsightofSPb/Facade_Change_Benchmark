@@ -65,6 +65,8 @@ def main(argv=None):
     layers.add_argument('--pair-id', help='Проверенный ID для --pair-run')
     layers.add_argument('--source-root', help='Локальный каталог DINOv2 с hubconf.py')
     layers.add_argument('--checkpoint-path', help='Локальный checkpoint ViT-S/14')
+    layers.add_argument('--all-conditions', action='store_true',
+                        help='CD-008: сравнить девять карт по всем десяти условиям')
     layers.add_argument('--include-mean', action='store_true',
                         help='Добавить среднее карт 2, 5, 8, 11 после сверки блока 11')
     layers.add_argument('--layer-weights', nargs=4, type=float, action='append',
@@ -123,11 +125,14 @@ def main(argv=None):
                 pair_id=args.pair_id, source_root=args.source_root,
                 checkpoint_path=args.checkpoint_path, include_mean=args.include_mean,
                 layer_weights=args.layer_weights[0] if args.layer_weights else None,
-                layer_head=args.layer_head[0] if args.layer_head else None)
+                layer_head=args.layer_head[0] if args.layer_head else None,
+                all_conditions=args.all_conditions)
         except LayerWeightError as exc:
             parser.error(str(exc))
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'substitute': result['substitute'], 'parity': result['parity']}))
+        if args.all_conditions and result['status'] != 'completed':
+            raise SystemExit(1)
     elif args.command == 'prepare':
         from scripts.real_eval.robustness_prepare import prepare
         result = prepare(args.run, args.snapshot, args.out, repo_path=args.repo or repo,
