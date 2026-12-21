@@ -1,6 +1,9 @@
 """Focused CPU checks for inventory, review boundaries and fixed-cohort metrics."""
+from collections import Counter
+import contextlib
 import copy
 import importlib
+import io
 import json
 from pathlib import Path
 import shutil
@@ -2385,6 +2388,7 @@ class InterventionTests(unittest.TestCase):
         self.workflow = importlib.import_module("facade_change.agentic.2026-12-18_www_interventions")
         self.plan = self.workflow.plan
         self.fixture = importlib.import_module("facade_change.agentic.2026-12-18_www_intervention_fixture")
+        self.review = importlib.import_module("facade_change.agentic.2026-12-21_www_abc_review")
         for guard in (patch("socket.socket.connect"), patch("socket.create_connection"),
                       patch.object(demo.runner, "ModelPool"), patch.object(demo.archive, "ModelPool")):
             blocked = guard.start()
@@ -2392,19 +2396,217 @@ class InterventionTests(unittest.TestCase):
             self.addCleanup(guard.stop)
             self.addCleanup(blocked.assert_not_called)
 
-    def cli(self, out, *args, status=0):
-        import contextlib
-        import io
-
+    def cli(self, out, *args, status=0, action="interventions"):
         www = importlib.import_module("facade_change.agentic.2026-11-15_www")
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = www.main(["interventions", "--quiet", "--out", str(out), *map(str, args)])
+            code = www.main([action, "--quiet", "--out", str(out), *map(str, args)])
         self.assertEqual(code, status, stderr.getvalue() or stdout.getvalue())
         if not stdout.getvalue():
             self.assertTrue(stderr.getvalue().strip())
             return stderr.getvalue()
         return json.loads(stdout.getvalue())
+
+    @staticmethod
+    def inventory(*roots):
+        return {p: sha256(p) for root in roots for p in root.rglob("*") if p.is_file()}
+
+    def screen(self, root, audit, out, status=0):
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            code = self.review.main(["--run", str(root), "--diagnosis", str(audit),
+                                     "--out", str(out)])
+        self.assertEqual(code, status)
+        self.assertNotIn(str(self.root), log.getvalue())
+        self.assertNotIn("PRIVATE_", log.getvalue())
+        if status:
+            self.assertFalse((out / "review.private.json").exists())
+            return None
+        self.assertEqual(out.stat().st_mode & 0o077, 0)
+        return read_json(out / "review.private.json")
+
+    def test_saved_abc_review_and_preparation(self):
+        root, audit = self.root / "source", self.root / "audit"
+        modes = demo.runner.CONDITIONS
+
+        def diagnose(source, out):
+            # All setup calls must already be on disk. Guard the remaining phases.
+            self.assertEqual(len(read_json(source / "index/calls.json")), 10)
+            calls = list((source / "inference/questions").glob("*/*/calls/*.json"))
+            self.assertEqual(len(calls), 10)
+            for pool, method in ((demo.SyntheticPool, "__init__"), (demo.SyntheticPool, "call"),
+                                 (self.fixture.ScriptedPool, "call")):
+                guard = patch.object(pool, method, side_effect=AssertionError("unexpected worker"))
+                blocked = guard.start()
+                self.addCleanup(guard.stop)
+                self.addCleanup(blocked.assert_not_called)
+            before = self.inventory(source)
+            summary = self.cli(out, "--run", source, action="diagnose")
+            self.assertEqual(self.inventory(source), before)
+            self.assertFalse(summary["models_executed"])
+            self.assertEqual((summary["quality_status"], summary["trace_status"]),
+                             ("available", "available"))
+
+        path = self.fixture.fixture(root, conditions=modes, diagnose=diagnose)
+        before = self.inventory(root, audit)
+        private = audit / "diagnosis.private.json"
+        data = read_json(private)
+        parent = read_json(root / "plan/plan.private.json")["execution_contract"]
+        self.assertEqual(parent, read_json(root / "inference/contract.json"))
+        self.assertEqual(tuple(parent["conditions"]), modes)
+        self.assertEqual(data["source"]["execution_contract_sha256"], digest(parent))
+        self.assertEqual(Counter(c["role"] for c in data["calls"]), {"qwen": 6, "jina": 4})
+        hits = [c for c in data["candidates"] if c["returned"] == "yes"]
+        shown = [e for e in data["evidence"]
+                 if e["origin"] == "archive" and e["request_ok"] == "yes"]
+        self.assertEqual(len(hits), 4)
+        self.assertEqual([sum(e[k] == "yes" for e in shown)
+                          for k in ("source_excerpt", "image", "cited")], [4, 2, 0])
+
+        table = self.screen(root, private, self.root / "screen")
+        self.assertEqual(table["access"], qa.PRIVATE)
+        self.assertEqual(table["diagnosis_sha256"], sha256(private))
+        group, = table["groups"]
+        self.assertEqual((group["questions"], group["distinct_buildings"]), (2, 2))
+        self.assertEqual(group["by_reason"], {"manual_review_required": 2})
+        rows = table["rows"]
+        self.assertTrue(all(r["manual_checks"] and r["disposition"] == "ready_for_review"
+                            and not r["missing_conditions"] and not r["incomplete_calls"]
+                            and r["group"] == group["group"] for r in rows))
+        spec = read_json(path)
+        ids = [c["question_id"] for c in spec["cases"]]
+        self.assertCountEqual([r["question_id"] for r in rows], ids)
+        self.assertCountEqual([(c["question_id"], c["condition"]) for c in data["cases"]],
+                              [(q, m) for q in ids for m in modes])
+        pairs = read_json(self.root / "screen/pairs.private.json")["pairs"]
+        self.assertCountEqual([(p["first"], p["second"]) for p in pairs], metrics.PAIRED_CONTRASTS)
+        for pair in pairs:
+            self.assertEqual([pair["cells"][k] for k in diagnostic.CELLS], [2, 0, 0, 0])
+            self.assertEqual((pair["matched_pairs"], pair["missing_pairs"]), (2, 0))
+            self.assertFalse(pair["technical"])
+
+        out = self.root / "plan"
+        summary = self.cli(out, "--spec", path, "--plan-only")
+        self.assertEqual((summary["status"], summary["phase"], summary["cells"]),
+                         ("completed", "preparation", 12))
+        self.assertEqual((summary["worker_calls"], summary["model_calls"]), (0, 0))
+        self.assertFalse(summary["models_executed"])
+        self.assertFalse({"quality", "correct", "metrics"} & summary.keys())
+        link = self.plan.reference(out / "run.json")
+        _, manifest = self.workflow.load_plan(link, Fingerprints())
+        self.assertTrue(manifest["synthetic_fixture"])
+        self.assertEqual((manifest["version"], manifest["scoring_revision"], manifest["policy"]),
+                         ("2026-12-18-v1", "2026-12-18-v2", "2026-12-18-v4"))
+        cells = manifest["cells"]
+        variants = ("Original", "Relocated", "Removed", "Distractor", "Restored", "Oracle")
+        self.assertEqual(len({c["key"] for c in cells}), 12)
+        self.assertCountEqual([(c["question_id"], c["condition"]) for c in cells],
+                              [(q, name) for q in ids for name in variants])
+        for cell in cells:
+            oracle = cell["condition"] == "Oracle"
+            self.assertEqual(cell["mode"], diagnostic.ORACLE if oracle else diagnostic.D)
+            self.assertEqual(cell["contract"]["budgets"], parent["budgets"])
+            if cell["condition"] in ("Removed", "Distractor"):
+                if cell["question_id"] == ids[0]:
+                    self.assertEqual(cell["score_label"]["assessment"], "insufficient_evidence")
+                else:
+                    self.assertEqual(cell["score_label"]["present_by"], "2015")
+        self.assertFalse((self.root / "execution").exists())
+        self.assertFalse(list(out.rglob("predictions*.json")))
+        forbidden = {"result.json", "results.json", "execution"}
+        self.assertFalse(any(p.name in forbidden for p in out.rglob("*")))
+        self.assertEqual(self.inventory(root, audit), before)
+
+    def test_abc_incomplete_sources_and_wrong_binding(self):
+        solo, partial = self.root / "solo/source", self.root / "partial/source"
+        self.fixture.fixture(solo)
+        single = solo.parent / "audit/diagnosis.private.json"
+        before = self.inventory(solo.parent)
+
+        def lost_call(source, out):
+            calls = (source / "inference/questions").glob("*/photos_only/calls/*.json")
+            next(calls).rename(self.root / "withheld.json")
+            summary = self.cli(out, "--run", source, action="diagnose")
+            self.assertEqual((summary["quality_status"], summary["trace_status"]),
+                             ("available", "partial"))
+
+        self.fixture.fixture(partial, conditions=demo.runner.CONDITIONS, diagnose=lost_call)
+        audit = partial.parent / "audit/diagnosis.private.json"
+        table = self.screen(partial, audit, self.root / "partial-table")
+        self.assertEqual(table["groups"][0]["by_reason"],
+                         {"incomplete_calls": 1, "incomplete_trace": 1})
+        self.assertTrue(all(r["disposition"] == "blocked" for r in table["rows"]))
+        self.screen(partial, single, self.root / "wrong", status=2)
+        self.screen(solo, single, solo / "inside", status=2)
+        with (partial / "inference/results.json").open("ab") as stream:
+            stream.write(b"\n")
+        self.screen(partial, audit, self.root / "changed", status=2)
+        table = self.screen(solo, single, self.root / "solo-table")
+        self.assertEqual(table["groups"][0]["by_reason"], {"missing_conditions": 2})
+        for row in table["rows"]:
+            self.assertEqual(row["missing_conditions"], [diagnostic.B, diagnostic.C])
+            self.assertEqual(row["disposition"], "blocked")
+        self.assertEqual(self.inventory(solo.parent), before)
+
+    def test_abc_blind_projection_and_group_boundaries(self):
+        root = self.root / "source"
+        self.fixture.fixture(root, conditions=demo.runner.CONDITIONS)
+        path = self.root / "audit/diagnosis.private.json"
+        audit, run, frozen = self.review.bound_audit(root, path, Fingerprints())
+        expected = self.review.project(audit, run, frozen)
+        # Only change an in-memory projection, with no write to the audited run.
+        projected = copy.deepcopy(audit)
+        projected["cases"].reverse()
+        projected["pairs"] = projected["candidates"] = projected["evidence"] = []
+        for case in projected["cases"]:
+            case.update(correct=not case["correct"], status="abstained",
+                        legitimate_abstention=True, delivered="no", started="no")
+        self.assertEqual(self.review.project(projected, run, frozen), expected)
+        unavailable = dict(audit, summary=dict(audit["summary"], quality_status="unknown"))
+        counts, _ = self.review.project(unavailable, run, None)
+        self.assertEqual(counts[0]["by_reason"], {"quality_unavailable": 2})
+        first, second = sorted(run.questions)
+        for case in projected["cases"]:
+            if case["question_id"] == first and case["condition"] == diagnostic.C:
+                case["group"] = 2
+            if case["question_id"] == second:
+                case["identity_pending"] = True
+        counts, rows = self.review.project(projected, run, frozen)
+        self.assertEqual(counts[0]["by_reason"], {"mixed_group": 1, "unresolved_identity": 1})
+        self.assertEqual(counts[0]["distinct_buildings_by_reason"]["unresolved_identity"], 0)
+        self.assertEqual([r["disposition"] for r in rows], ["blocked", "blocked"])
+        # Two coherent groups must retain separate denominators, even with no candidates.
+        other = copy.deepcopy(audit)
+        other["groups"][0]["questions"] = 1
+        other["groups"].append(dict(other["groups"][0], group=2, cohort="other"))
+        frozen.members[second]["cohort"] = "other"
+        for case in other["cases"]:
+            if case["question_id"] == second:
+                case.update(group=2, technical_error=True)
+        frozen.labels[first]["question_scope"] = "supplied_observations"
+        counts, rows = self.review.project(other, run, frozen)
+        self.assertEqual([c["by_reason"] for c in counts],
+                         [{"task_or_archive_scope": 1}, {"technical_error": 1}])
+        self.assertEqual([r["disposition"] for r in rows], ["ineligible", "blocked"])
+
+        # A correct first-only response outside the intersection must not affect the delta.
+        subset = copy.deepcopy(audit)
+        pair = subset["pairs"][0]
+        subset["pairs"] = [pair]
+        for case in subset["cases"]:
+            if case["question_id"] == first and case["condition"] == pair["second"]:
+                case.update(status="missing", correct=False)
+            if case["question_id"] == second and case["condition"] == pair["first"]:
+                case.update(status="error", technical_error=True, correct=False)
+        pair.update(matched_pairs=1, missing_pairs=1, status="incomplete_intersection")
+        pair["cells"].update(both_correct=0, second_only=1)
+        result, = self.review.reconcile(subset)
+        self.assertEqual((result["first_correct"], result["second_correct"]), (0, 1))
+        self.assertEqual(result["missing"], {pair["second"]: 1})
+        self.assertEqual(result["technical"], {pair["first"]: 1})
+        pair["cells"].update(second_only=0, first_only=1)
+        with self.assertRaises(diagnostic.Conflict):
+            self.review.reconcile(subset)
 
     def prepare(self):
         path = self.fixture.fixture(self.root / "source")
@@ -2706,6 +2908,7 @@ class InterventionTests(unittest.TestCase):
         error = self.cli(self.root / "stale", "--spec", path, status=2)
         self.assertIn("stale", error)
         self.assertEqual(read_json(self.root / "stale/run.json")["status"], "failed")
+        self.assertFalse((self.root / "stale/plan.private.json").exists())
 
     def test_wrong_oracle_budget_and_index(self):
         path = self.fixture.fixture(self.root / "source")
