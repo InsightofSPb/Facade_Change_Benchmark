@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 
 from facade_change import batch, pipeline
-from facade_change.alignment import align, make_proxy
+from facade_change.alignment import align, make_proxy, opencv
 from facade_change.batch import run_batch
 from facade_change.cli import main, parser
 from facade_change.geometry import transform_points
@@ -226,9 +226,14 @@ class RegistrationTests(unittest.TestCase):
                 "--limit", "0", "--out", str(out), "--methods", "sift", "loftr",
                 "cascade", METHOD]
         double = scripted(GRID + (3, 2), GRID)
-        with patch.object(lg, "SuperPointLightGlue", return_value=double), patch.dict(
-                "sys.modules", {"kornia": None}):
+        reason = "LoFTR requires torch and kornia in the selected environment"
+        with patch.object(
+                lg, "SuperPointLightGlue", return_value=double), patch.object(
+                pipeline, "LoFTRMatcher",
+                side_effect=pipeline.MatcherUnavailable(reason)):
             self.assertEqual(main(args), 2)
+        # The batch may have imported OpenCV for the first time.
+        self.assertIsNotNone(opencv().SIFT_create())
         reg = read_json(out / "registration.json")
         run = read_json(out / "run.json")
         self.assertEqual(run["artifact_sha256"]["registration.json"],
@@ -252,6 +257,7 @@ class RegistrationTests(unittest.TestCase):
         sift, missing, cascade, exact = reg["results"]
         self.assertTrue(sift["quality_passed"])
         self.assertEqual(missing["status"], "unavailable")
+        self.assertEqual(missing["reason"], f"MatcherUnavailable: {reason}")
         self.assertIsNone(missing["source_to_reference"])
         self.assertEqual(cascade["method"], "cascade")
         self.assertTrue(exact["quality_passed"])
