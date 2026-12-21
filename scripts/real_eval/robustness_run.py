@@ -686,6 +686,25 @@ class _ConditionInputs(Fingerprints):
         return super().add(path, expected)
 
 
+def _bind_condition_json(store, name, issued):
+    """Pin the digest of the issued document separately from input fingerprints."""
+    payload = (store.out / name).read_bytes()
+    checksum = hashlib.sha256(payload).hexdigest()
+    if name == "experiment_contract.json":
+        with (store.out / "events.jsonl").open(encoding="utf-8") as events:
+            logged = [e.get("contract_sha256") for e in map(json.loads, events)
+                      if e["event_type"] == "preflight_verified"]
+        if logged != [checksum]:
+            raise ValueError(f"Preflight digest mismatch for {name}")
+    try:
+        actual = digest(json.loads(payload))
+    except ValueError as exc:
+        raise ValueError(f"Invalid committed {name}") from exc
+    if actual != digest(issued):
+        raise ValueError(f"Committed {name} differs from the issued document")
+    store.condition_hashes[name] = checksum
+
+
 def _cpu_run(out_path, config, kind, operation):
     """Use one append-only RunStore lifecycle for local CPU diagnostics."""
     x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
@@ -702,6 +721,8 @@ def _cpu_run(out_path, config, kind, operation):
         store.condition_hashes = {}
     try:
         store.record.update(kind=kind)
+        if full:
+            _bind_condition_json(store, "request.json", config)
         if mode != "local":
             store.record["real_run_ready"] = False
         scripts = ("real_robustness.py", "robustness_common.py", "robustness_report.py",
@@ -1360,8 +1381,11 @@ def _run_layers(store, fp, contract, _x1):
                     raise ValueError("Unverified local DINOv2 loader, source or checkpoint")
             fp.add(config["checkpoint_path"], scorer.metadata["checkpoint"]["sha256"])
         specs = scorer.layer_specs(config["indices"])
-        store.contract(dict(contract, layers=specs, model=scorer.metadata,
-                            cases=[meta for meta, _ in cases]))
+        preflight = dict(contract, layers=specs, model=scorer.metadata,
+                         cases=[meta for meta, _ in cases])
+        store.contract(preflight)
+        if full:
+            _bind_condition_json(store, "experiment_contract.json", preflight)
         visibility = "known_unoccluded_fixture" if config["substitute"] else "unknown"
         if full:
             visibility = ("known_per_condition" if config["substitute"] else

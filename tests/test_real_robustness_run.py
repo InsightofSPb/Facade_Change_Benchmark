@@ -1164,6 +1164,97 @@ class LayerRunTests(unittest.TestCase):
                 self.assertEqual(failure["status"], "failed")
                 self.assertIn(field, failure["error"])
 
+    def test_all_conditions_require_complete_pair_inputs(self):
+        args, model = self._mock_condition_pair()
+        base = args.pop("pair_run")
+        before = tree_hashes(base)
+        original = read_json(base / "experiment_contract.json")
+        selection = original["config"]["selection"]
+        faults = [(path, "omit") for path in original["inputs"]]
+        faults.extend((selection, value) for value in (None, "z" * 64, "0" * 64))
+        faults.append((str(base / "request.json"), sha256(base / "request.json")))
+        for i, (path, value) in enumerate(faults):
+            with self.subTest(path=path, value=value):
+                folder = self.root / str(i)
+                src = shutil.copytree(base, folder / base.name)
+                contract = copy.deepcopy(original)
+                if value == "omit":
+                    del contract["inputs"][path]
+                else:
+                    contract["inputs"][path] = value
+                doc = src / "experiment_contract.json"
+                atomic_json(doc, contract)
+                run = read_json(src / "run.json")
+                run["artifact_sha256"][doc.name] = sha256(doc)
+                atomic_json(src / "run.json", run)
+                out = folder / "matrix"
+                with patch("torch.hub.load", return_value=model) as load, \
+                        patch.object(model, "forward_features") as forward, \
+                        patch.object(runner, "control_output") as score, \
+                        self.assertRaises(ValueError):
+                    runner.compare_layers(out, pair_run=src, all_conditions=True, **args)
+                load.assert_not_called()
+                forward.assert_not_called()
+                score.assert_not_called()
+                failure = read_json(out / "run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(path, failure["error"])
+        self.assertEqual(tree_hashes(base), before)
+
+    def test_all_conditions_accept_explicit_manifest(self):
+        args, model = self._mock_condition_pair()
+        config = read_json(args["pair_run"] / "request.json")
+        args["pair_run"] = self.root / "explicit"
+        runner.score_pair(args["pair_run"], prepared=Path(config["prepared"]) / "manifest.json",
+                          selection=config["selection"], pair_id=args["pair_id"])
+        with patch("torch.hub.load", return_value=model):
+            summary = runner.compare_layers(self.out, all_conditions=True, **args)
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(len(summary["per_pair"]), 90)
+        inputs = read_json(self.out / "experiment_contract.json")["inputs"]
+        source = read_json(args["pair_run"] / "experiment_contract.json")["inputs"]
+        self.assertEqual(len(source), 3)
+        self.assertLessEqual(source.items(), inputs.items())
+        for name in ("request.json", "experiment_contract.json"):
+            self.assertNotIn(str(self.out / name), inputs)
+
+    def test_all_conditions_recheck_issued_documents(self):
+        runner.controls(self.controls, synthetic=True)
+        before = tree_hashes(self.controls)
+        join = runner._join_conditions
+
+        def change(store, summary, frozen):
+            path = store.out / name
+            if fault == "after_join":
+                join(store, summary, frozen)
+                with path.open("ab") as stream:
+                    stream.write(b" ")
+                return
+            if fault == "missing":
+                path.rename(store.out / "removed.json")
+            else:
+                doc = read_json(path)
+                if name == "request.json":
+                    doc["conditions"].remove("jpeg")
+                else:
+                    case = doc["cases"][-1]
+                    case["source_image_id"] = case["reference_image_id"]
+                atomic_json(path, doc)
+            join(store, summary, frozen)
+
+        for fault in ("request", "contract", "missing", "after_join"):
+            name = "request.json" if fault == "request" else "experiment_contract.json"
+            out = self.root / fault
+            with self.subTest(fault=fault), patch.object(runner, "_join_conditions", change):
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    self._matrix_cli(out)
+                failure = read_json(out / "run.json")
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(name, failure["error"])
+                self.assertFalse((out / "summary.json").exists())
+                self.assertEqual(len(list((out / "units").glob("*.json"))), 147)
+        self.assertEqual(tree_hashes(self.controls), before)
+
     def test_all_conditions_recheck_local_baselines_after_join(self):
         args, model = self._mock_condition_pair()
         before = tree_hashes(args["pair_run"])

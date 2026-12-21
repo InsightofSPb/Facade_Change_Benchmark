@@ -677,6 +677,19 @@ def _condition_case(meta, pair, spec):
     return case, arrays
 
 
+def _check_pair_inputs(recorded, observed, fingerprints):
+    """An unthresholded score-pair must account for exactly the reviewed inputs."""
+    if not isinstance(recorded, dict):
+        raise ValueError("Invalid score-pair experiment_contract.json inputs")
+    extra = recorded.keys() - observed.keys()
+    if extra:
+        raise ValueError(f"Unexpected score-pair input: {min(extra)}")
+    for path, checksum in observed.items():
+        if recorded.get(path) != checksum:
+            raise ValueError(f"Missing or mismatched score-pair input SHA-256: {path}")
+        fingerprints.add(path, checksum)
+
+
 def layer_cases(config, fingerprints, *, current_run=None):
     """Reconstruct controlled inputs or revalidate one reviewed VAL pair."""
     root = Path(config["baseline_run"])
@@ -770,8 +783,12 @@ def layer_cases(config, fingerprints, *, current_run=None):
             raise ValueError("Expected the same reviewed real VAL pair. TEST is closed")
         if not full:
             original = verified("experiment_contract.json")
+        # Replay only the inputs of score-pair, excluding the surrounding comparison.
+        pair_inputs = type(fingerprints)() if full else fingerprints
         meta, arrays = reviewed_pair(previous["prepared"], previous["selection"],
-                                     config["pair_id"], fingerprints)
+                                     config["pair_id"], pair_inputs)
+        if full:
+            _check_pair_inputs(original.get("inputs"), pair_inputs.files, fingerprints)
         if (meta != summary["pair"] or any(fingerprints.files.get(path) != value
                                            for path, value in original["inputs"].items())):
             raise ValueError("Prepared pair or selection changed since score-pair")
