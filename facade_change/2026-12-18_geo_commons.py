@@ -484,6 +484,12 @@ def _availability(revision, evidence, observed, cutoff, warnings):
             else "first_evidence_after_cutoff"}
 
 
+def _conflicting_metadata(infos):
+    # Timestamp and SHA-1 are already normalized in the revision identity.
+    return len({digest({k: v for k, v in info.items() if k not in ("timestamp", "sha1")})
+                for info in infos}) > 1
+
+
 def _candidate(candidate_id, versions, reasons, aliases, locations, evidence, cutoff):
     # Same file revision can be reported more than once. Pick deterministically
     # and retain every request reference, including conflicting metadata.
@@ -495,9 +501,7 @@ def _candidate(candidate_id, versions, reasons, aliases, locations, evidence, cu
     page, info, entry = min(versions, key=representative_key)
     observed = entry["received_at"]
     warnings = {r["outcome"] for _, _, r in versions if r["outcome"] != "ok"}
-    metadata = {digest({k: v for k, v in i.items() if k not in ("timestamp", "sha1")})
-                for _, i, _ in versions}
-    if len(metadata) > 1:
+    if _conflicting_metadata(info for _, info, _ in versions):
         warnings.add("conflicting_metadata")
     ext = info.get("extmetadata")
     ext = ext if isinstance(ext, dict) else {}
@@ -770,6 +774,13 @@ class _FrozenClient(Client):
                 self.owners[number].update(query["registry_ids"])
         return hits
 
+    def at_cutoff(self, candidate):
+        """Discovery links belong to the page, metadata conflicts to one revision."""
+        infos = self.info.get(candidate["candidate_id"], ())
+        if candidate["metadata_known_by_cutoff"] and not infos:
+            raise ValueError("Missing recorded imageinfo")
+        return sorted(self.owners[candidate["page_id"]]), _conflicting_metadata(infos)
+
 
 def _check_sequence(root, outputs, *, media=False, fetch=False):
     """Check the route-specific events in addition to RunStore IDs and hashes."""
@@ -787,14 +798,14 @@ def _check_sequence(root, outputs, *, media=False, fetch=False):
         raise ValueError("Inconsistent Commons event sequence or authorization")
 
 
-def _frozen_metadata(root, parent, rows, cutoff, fp, review):
+def _frozen_metadata(root, parent, rows, cutoff, fp, check_files):
     record, contract = _checked_run(root, KIND, OUTPUTS, fp)
     _check_sequence(root, OUTPUTS)
     replay = Replay(root, record)
     files = {*OUTPUTS, "request.json", "events.jsonl", "experiment_contract.json",
              "hints.json", ".run.lock"}
     files.update(r["path"] for r in replay.pending.values() if r["path"])
-    review.mp._check_files(root, record, files)
+    check_files(root, record, files)
     config = record["config"]
     geo._fields(config, {"registry_run", "as_of", "example", "capture", "replay",
                          "hints", "user_agent", *LIMITS}, "Commons request")
@@ -910,7 +921,7 @@ def _decision(item, candidate, candidates, client, registry, review):
                 c["reported_sha1"].lower() != candidate["reported_sha1"].lower()):
             continue
         key = c["candidate_id"]
-        owners = sorted(client.owners[c["page_id"]])
+        owners, conflict = client.at_cutoff(c)
         current = c["metadata_known_by_cutoff"] and c["availability"]["eligible_by_cutoff"]
         if current:
             current = not any(r.endswith("_after_cutoff") for r in _timing(c, client.limit, review))
@@ -920,15 +931,13 @@ def _decision(item, candidate, candidates, client, registry, review):
                        "owners_by_cutoff": owners, "current": current}
         if not current:
             continue
+        if c is candidate and view["registry_id"] is not None and view["registry_id"] not in owners:
+            raise ValueError("Substituted registry ID at the Commons cutoff")
         if view["registry_id"] is not None and owners != [view["registry_id"]]:
             reasons.add("ambiguous_building" if c is candidate else "conflicting_copy_building")
         if review._date(c["capture_date"]) != review._date(candidate["capture_date"]):
             reasons.add("conflicting_copy_date")
-        infos = client.info[key]
-        if not infos:
-            raise ValueError("Missing recorded imageinfo")
-        if len({digest({k: v for k, v in info.items() if k not in ("timestamp", "sha1")})
-                for info in infos}) > 1:
+        if conflict:
             reasons.add("conflicting_metadata")
     by_id = {c["candidate_id"]: c for c in candidates}
     for other in item.get("other_views", []):
@@ -1094,13 +1103,12 @@ def _previous(root, contract, fp, review):
     return record, path
 
 
-def _media_summary(review, args, folder, registry, hashes, rights, fp, requests):
+def _media_summary(review, observed, cutoff, folder, registry, hashes, rights, fp, requests):
     """Pass the staged exchange to the actual GEO-004 reader and pair selector."""
-    observed = list(review._commons_observations(args.media_from, hashes["commons"]))
     settings = argparse.Namespace(media_manifest=folder / "media.json",
-                                  media_root=folder / "media", as_of=args.as_of)
+                                  media_root=folder / "media", as_of=cutoff)
     review._attach_media(settings, registry, observed, dict(hashes), fp)
-    pairs = review._exchange(observed, hashes["registry"], args.as_of)["pairs"]
+    pairs = review._exchange(observed, hashes["registry"], cutoff)["pairs"]
     image_id = "commons:" + rights["review"]["candidate_id"]
     chosen, = [obs for obs in observed if obs["group_id"] == image_id]
     frame, = chosen["frames"]
@@ -1127,7 +1135,7 @@ def _media_run(args, journal):
     parent, rows = review._registry(args.registry_run, fp)
     registry = {row["registry_id"]: row for row in rows}
     candidates, client, source_id = _frozen_metadata(
-        args.media_from, parent, rows, args.as_of, fp, review)
+        args.media_from, parent, rows, args.as_of, fp, review.mp._check_files)
     if journal.out.name in (source_id, parent["run_id"]):
         raise ValueError("Choose a distinct media run ID")
     inputs = {"registry_run": parent["run_sha256"], "registry": parent["registry_sha256"],
@@ -1182,7 +1190,8 @@ def _media_run(args, journal):
                       "copies": copies, "original": original,
                       "not_reviewed": [c["candidate_id"] for c in candidates if c is not candidate]}
         write_json(folder / "media.json", manifest)
-        summary = _media_summary(review, args, folder, registry, inputs, rights, fp,
+        observed = list(review._commons_observations(candidates, inputs["commons"], client))
+        summary = _media_summary(review, observed, args.as_of, folder, registry, inputs, rights, fp,
                                  journal.record["actual_http_requests"])
         for name, value in (("provenance.json", provenance), ("rights.json", rights),
                             ("summary.json", summary)):

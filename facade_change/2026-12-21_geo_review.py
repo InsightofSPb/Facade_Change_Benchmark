@@ -83,7 +83,14 @@ def _sources(args, parent, rows, fp):
             if b["incomplete"] and b["links"]:
                 state = "partial"
             statuses[b["registry_id"]]["commons"] = state
-        observed.extend(_commons_observations(root, sources["commons"]["input_sha256"]))
+        # A plan has no candidate links. Metadata-only reports retain full discovery.
+        client = None
+        if args.media_manifest and sources["commons"]["raw_ids"]:
+            candidates, client, _ = commons._frozen_metadata(
+                root, parent, rows, args.as_of, fp, mp._check_files)
+        else:
+            candidates = _read(root / "candidates.json")
+        observed.extend(_commons_observations(candidates, hashes["commons"], client))
     else:
         # A saved comparison is not a substitute for a supplied Commons run.
         sources.pop("commons", None)
@@ -120,9 +127,9 @@ def _date(value):
     return None
 
 
-def _commons_observations(root, source):
+def _commons_observations(candidates, source, client=None):
     seen = set()
-    for c in _read(root / "candidates.json"):
+    for c in candidates:
         image = "commons:" + c["candidate_id"]
         _require(image not in seen and c["reasons"], "Duplicate or unlinked Commons revision")
         seen.add(image)
@@ -135,8 +142,14 @@ def _commons_observations(root, source):
                  "warnings": c["warnings"], "availability": c["availability"]}
         proof = {"run_sha256": source, "requests": c["metadata_requests"],
                  "queries": c["reasons"], "version_timestamp": c["version_timestamp"]}
-        obs = _observation("commons", image, c["reasons"], [frame], proof)
-        if "conflicting_metadata" in c["warnings"]:
+        # Keep all queries and warnings above for audit. Only timely evidence can
+        # identify a provider frame, assign a side or veto a pair in a media run.
+        if client is None:
+            owners, conflict = c["reasons"], "conflicting_metadata" in c["warnings"]
+        else:
+            owners, conflict = client.at_cutoff(c)
+        obs = _observation("commons", image, owners, [frame], proof)
+        if conflict:
             obs["reasons"].append("conflicting_metadata")
         if c["publication_date"]["raw"] is not None and not frame["published_at"]:
             obs["reasons"].append("uncertain_publication")

@@ -66,6 +66,33 @@ def continued_a(*pages):
     return respond
 
 
+def timed_page(kind, stamp):
+    """Time a second discovery hit or imageinfo page, then keep that receipt clock."""
+    def wrap(transport):
+        now = commons.EXAMPLE_TIME
+
+        def respond(params, key, attempt):
+            nonlocal now
+            body = transport(params, key, attempt).body
+            if kind == "owner" and params.get("srsearch") == "First St 3":
+                now = stamp
+                hit = {"pageid": 101, "ns": 6, "title": "File:Synthetic A.png"}
+                body = json.dumps({"query": {"search": [hit]}}).encode()
+            elif kind == "repeat" and params.get("srsearch") == "Second St 2":
+                if "sroffset" in params:
+                    now = stamp
+                else:
+                    page = json.loads(body)
+                    page["continue"] = {"sroffset": 1, "continue": "-||"}
+                    body = json.dumps(page).encode()
+            elif "iicontinue" in params:
+                now = stamp
+            return commons.Reply(body, now)
+
+        return respond
+    return wrap
+
+
 def hashes(root):
     return {p.relative_to(root): sha256(p) for p in root.rglob("*") if p.is_file()}
 
@@ -179,15 +206,60 @@ class CommonsTests(unittest.TestCase):
         for path, checksum in record["artifact_sha256"].items():
             self.assertEqual(sha256(root / path), checksum)
 
-    def into_geo004(self, media):
-        out = self.root / ("review-" + media.name)
+    def into_geo004(self, media, *flags, name=None, error=None):
+        out = self.root / (name or "review-" + media.name)
+        args = ["--registry-run", self.parent, "--as-of", self.cutoff,
+                "--commons-run", self.source, "--out", out,
+                "--media-manifest", media / "media.json", "--media-root", media / "media",
+                *flags]
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            review.main(["--registry-run", str(self.parent), "--as-of", self.cutoff,
-                         "--commons-run", str(self.source), "--out", str(out),
-                         "--media-manifest", str(media / "media.json"),
-                         "--media-root", str(media / "media")])
+            if error:
+                with self.assertRaises(SystemExit) as failure:
+                    review.main(list(map(str, args)))
+                self.assertEqual(failure.exception.code, 1)
+                record = read_json(out / "run.json")
+                self.assertIn(error, record["error"])
+                self.assertEqual(record["status"], "failed")
+                events = (out / "events.jsonl").read_bytes().splitlines()
+                self.assertEqual(json.loads(events[-1])["event_type"], "failed")
+                for filename in ("observations.json", "pairs.json", "review.json", "summary.json"):
+                    self.assertFalse((out / filename).exists())
+                return out
+            review.main(list(map(str, args)))
         self.assert_ledger(out)
         return out
+
+    def with_later_photo(self, media):
+        folder = self.root / ("two-" + media.name)
+        shutil.copytree(media / "media", folder / "media")
+        doc = read_json(media / "media.json")
+        path = folder / "media" / "2026-12-22-other.png"
+        Image.new("RGB", (8, 6), (17, 23, 43)).save(path)
+        doc["observations"].append(dict(
+            image_id="local:later", group_id="local-pass", source_ref="fixture/later",
+            registry_id=CORNER, side="courtyard", segment=[0, 1, 0],
+            wall_candidate_id="wall-a", rights="approved", path=path.name,
+            sha256=sha256(path), captured_at="2023-04-01T00:00:00Z",
+            available_at="2023-04-02T00:00:00Z"))
+        write_json(folder / "media.json", doc)
+        return folder
+
+    def assert_single_commons_view(self, media):
+        single = self.into_geo004(media)
+        report = read_json(single / "summary.json")
+        self.assertEqual(report["pairs"], 0)
+        approved = report["stages"]["approved_media"]
+        self.assertEqual(approved["ids"], [CORNER])
+        self.assertEqual(approved["courtyard"], [CORNER])
+        obs, = [o for o in read_json(single / "observations.json")
+                if o["group_id"] == "commons:" + self.selected["candidate_id"]]
+        self.assertEqual(obs["registry_ids"], [CORNER])
+        self.assertEqual(obs["provenance"]["queries"], self.selected["reasons"])
+        self.assertEqual(obs["provenance"]["requests"], self.selected["metadata_requests"])
+        frame, = obs["frames"]
+        self.assertEqual(frame["source_ref"], sha256(self.source / "run.json"))
+        self.assertEqual(frame["warnings"], self.selected["warnings"])
+        self.assertNotIn("conflicting_metadata", obs["reasons"])
 
     def test_approved_media_replay_into_geo004(self):
         self.freeze()
@@ -350,6 +422,124 @@ class CommonsTests(unittest.TestCase):
             self.assertIn(reason, read_json(out / "rights.json")["reasons"])
             self.assertEqual(read_json(out / "summary.json")["distinct_dates"], 0)
 
+    def test_commons_historical_owners_and_conflicts_survive_media_replay(self):
+        at = commons.EXAMPLE_TIME
+        late = "2026-12-18T05:00:01-05:00"
+        changed = {"extmetadata": {"DateTimeOriginal": {"value": "2012"}}}
+        for kind, stamp, extra in (("control", at, ()), ("owner", late, ()),
+                                   ("metadata", late, [changed]), ("repeat", at, ()),
+                                   ("identical", at, [{}])):
+            with self.subTest(kind=kind):
+                self.freeze(kind, cutoff=at, transport=timed_page(kind, stamp),
+                            capture=True, extra=extra)
+                before = hashes(self.source), hashes(self.parent)
+                media = self.media(kind + "-import")
+                frozen = hashes(media)
+                summary = read_json(media / "summary.json")
+                self.assertEqual(summary["decision"], "approved")
+                self.assertEqual(summary["pair_reasons"], ["one_year_only"])
+                replay = self.media(kind + "-replay", "--media-replay", media)
+                self.assertEqual((media / "media.json").read_bytes(),
+                                 (replay / "media.json").read_bytes())
+                if kind == "owner":
+                    self.assertIn(NEXT, self.selected["reasons"])
+                elif kind == "metadata":
+                    self.assertIn("conflicting_metadata", self.selected["warnings"])
+                elif kind == "identical":
+                    self.assertEqual(len(self.selected["metadata_requests"]), 2)
+                elif kind == "repeat":
+                    query, = [q for q in read_json(self.source / "query_log.json")
+                              if q["basis"] == "Second St 2"]
+                    self.assertEqual(len(query["requests"]), 2)
+                self.assert_single_commons_view(media)
+                self.assert_single_commons_view(replay)
+                two = self.with_later_photo(replay)
+                out = self.into_geo004(two)
+                result = read_json(out / "summary.json")
+                self.assertEqual(result["stages"]["confirmed"]["count"], 0)
+                self.assertIsNone(result["verified_photo_coverage"])
+                self.assertIsNone(result["verified_wall_coverage"])
+                pair, = read_json(out / "pairs.json")["pairs"]
+                self.assertEqual(pair["source"]["image_id"], "local:later")
+                context = read_json(out / "review.json")["pairs"][0]["review_context_sha256"]
+                if kind == "control":
+                    baseline = (out / "pairs.json").read_bytes()
+                    proof = self.root / "proof.json"
+                    entry = dict(pair_id=pair["pair_id"], review_context_sha256=context,
+                                 reference_sha256=pair["reference"]["sha256"],
+                                 source_sha256=pair["source"]["sha256"], independent=True,
+                                 reviewer="fixture", basis="synthetic", building="rejected",
+                                 wall="pending", common_region="pending")
+                    write_json(proof, dict(schema="geo-004-reviews-v1", reviews=[entry],
+                                           pairs_sha256=sha256(out / "pairs.json")))
+                self.assertEqual((out / "pairs.json").read_bytes(), baseline)
+                checked = self.into_geo004(two, "--reviews", proof, name=kind + "-checked")
+                decision, = read_json(checked / "review.json")["pairs"]
+                if kind == "control":
+                    self.assertEqual(decision["decision"], "rejected")
+                else:
+                    self.assertNotEqual(context, entry["review_context_sha256"])
+                    self.assertEqual((decision["decision"], decision["reason"]),
+                                     ("pending", "review_context_mismatch"))
+                self.assertEqual(hashes(media), frozen)
+                self.assertEqual((hashes(self.source), hashes(self.parent)), before)
+
+    def test_commons_conflict_at_or_before_cutoff_stays_pending(self):
+        changed = {"extmetadata": {"DateTimeOriginal": {"value": "2012"}}}
+        for kind, extra, reason in (("owner", (), "ambiguous_building"),
+                                    ("metadata", [changed], "conflicting_metadata")):
+            for seconds in (0, 1):
+                name = kind + str(seconds)
+                with self.subTest(kind=kind, seconds=seconds):
+                    self.freeze(name, cutoff=f"2026-12-18T10:00:0{seconds}Z", capture=True,
+                                transport=timed_page(kind, "2026-12-18T13:00:00+03:00"),
+                                extra=extra)
+                    media = self.media(name + "-held", "--media-file", "never-open")
+                    summary = read_json(media / "summary.json")
+                    self.assertEqual(summary["decision"], "pending")
+                    self.assertIn(reason, summary["pair_reasons"])
+                    self.assertEqual(read_json(media / "media.json")["observations"], [])
+                    seen = read_json(self.into_geo004(media) / "summary.json")
+                    self.assertEqual(seen["stages"]["approved_media"]["ids"], [])
+                    out = self.into_geo004(self.with_later_photo(media))
+                    self.assertEqual(read_json(out / "pairs.json")["pairs"], [])
+
+    def test_late_only_owner_cannot_replace_reviewed_commons_building(self):
+        self.freeze(cutoff=commons.EXAMPLE_TIME, capture=True,
+                    transport=timed_page("owner", "2026-12-18T10:00:01Z"))
+        before = hashes(self.source), hashes(self.parent)
+        media = self.media("original")
+        frozen = hashes(media)
+        altered = self.root / "altered"
+        shutil.copytree(media / "media", altered / "media")
+        doc = read_json(media / "media.json")
+        wrong = dict(registry_id=NEXT, side="street", segment=[0, 0, 0])
+        doc["observations"][0].update(wrong)
+        write_json(altered / "media.json", doc)
+        self.into_geo004(altered, error="provider image and building")
+        self.media("wrong-review", "--media-file", "never-open", error="Substituted", **wrong)
+        self.assertEqual(hashes(media), frozen)
+        self.assertEqual((hashes(self.source), hashes(self.parent)), before)
+
+    def test_metadata_only_discovery_and_plan_keep_their_scope(self):
+        self.freeze(cutoff=commons.EXAMPLE_TIME, capture=True,
+                    transport=timed_page("owner", "2026-12-18T10:00:01Z"))
+        out = self.root / "metadata-only"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            review.main(["--registry-run", str(self.parent), "--commons-run", str(self.source),
+                         "--as-of", self.cutoff, "--out", str(out)])
+        self.assert_ledger(out)
+        obs, = [o for o in read_json(out / "observations.json")
+                if o["group_id"] == "commons:" + self.selected["candidate_id"]]
+        self.assertEqual(set(obs["provenance"]["queries"]), {CORNER, NEXT})
+        self.assertEqual(read_json(out / "summary.json")["stages"]["approved_media"]["ids"], [])
+        local = self.with_later_photo(self.media("held", analysis="unknown"))
+        self.source = self.collect("plan", "--as-of", self.cutoff)
+        self.assertEqual(read_json(self.source / "responses.json"), [])
+        result = self.into_geo004(local)
+        observation, = read_json(result / "observations.json")
+        self.assertEqual(observation["provider"], "local")
+
     def test_receipt_cutoff_and_late_conflict_do_not_backdate_evidence(self):
         exact = "2026-12-18T13:00:00+03:00"
         after = "2026-12-18T10:00:01Z"
@@ -423,7 +613,10 @@ class CommonsTests(unittest.TestCase):
                            error=error, **changes)
         self.source = other
         self.media("wrong-parent", error="source_ref")
-        self.media("rebound", source_ref=sha256(other / "run.json"))
+        rebound = self.media("rebound", source_ref=sha256(other / "run.json"))
+        self.assert_single_commons_view(rebound)
+        self.into_geo004(rebound, "--commons-run", source, name="stale-source",
+                         error="Provider provenance mismatch")
         self.assertEqual((hashes(source), hashes(self.parent)), before)
 
     def test_frozen_evidence_is_rebuilt_before_open_or_transfer(self):
