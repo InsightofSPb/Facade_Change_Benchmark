@@ -156,6 +156,36 @@ class FrozenDinoModelTests(unittest.TestCase):
             FrozenDinoSegmenter(backbone, 3, lora_rank=8)
         self.assertIsInstance(backbone.blocks[1].attn.qkv, nn.Linear)
 
+    def assert_reuse_rejected(self, model, **options):
+        rgb = torch.rand(2, 3, 29, 43)
+        with torch.no_grad():
+            before = model.eval()(rgb)
+        modules = [(name, id(layer), layer.training) for name, layer in model.named_modules()]
+        flags = [(id(p), p.requires_grad) for p in model.parameters()]
+        state = deepcopy(model.state_dict())
+        with self.assertRaisesRegex(ValueError, "fresh.*backbone"):
+            FrozenDinoSegmenter(model.backbone, 3, **options)
+        self.assertEqual(modules, [(name, id(layer), layer.training)
+                                   for name, layer in model.named_modules()])
+        self.assertEqual(flags, [(id(p), p.requires_grad) for p in model.parameters()])
+        torch.testing.assert_close(model.state_dict(), state, rtol=0, atol=0)
+        with torch.no_grad():
+            torch.testing.assert_close(model(rgb), before, rtol=0, atol=0)
+
+    def test_lora_cannot_modify_an_existing_frozen_probe(self):
+        for head in ("linear", "cnn"):
+            with self.subTest(head=head):
+                probe = FrozenDinoSegmenter(TinyDino(), 3, head=head)
+                self.assert_reuse_rejected(probe, lora_rank=8)
+
+    def test_existing_lora_cannot_be_frozen_by_another_probe(self):
+        for head in ("linear", "cnn"):
+            with self.subTest(head=head):
+                model = FrozenDinoSegmenter(TinyDino(), 3, lora_rank=8)
+                self.assert_reuse_rejected(model, head=head)
+                self.assertEqual(sum(p.numel() for p in model.backbone.parameters()
+                                     if p.requires_grad), 2048)
+
     def test_forward_backward_freezes_backbone_and_restores_shape(self):
         model = FrozenDinoSegmenter(TinyBackbone(), 3).train()
         self.assertFalse(model.backbone.training)

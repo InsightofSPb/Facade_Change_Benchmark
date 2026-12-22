@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from facade_change.io import read_json, sha256, write_json
+from facade_change.io import read_json, run_record, sha256, write_json
 
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -250,6 +250,133 @@ class TrainingIntegrationTests(unittest.TestCase):
         return dict(dataset=self.dataset, augmentations=augmentations, device="cpu",
                     source_root=self.source, checkpoint=self.weights, smoke=True, batch_size=2)
 
+    @staticmethod
+    def _legacy_linear(folder):
+        """Write the same linear tensors in the parent revision's v1 format."""
+        path = folder / "best.pth"
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        saved.update(schema_version=1, kind="frozen_dinov2_semantic_head")
+        del saved["lora_state_dict"]
+        del saved["config"]["architecture"]
+        del saved["backbone_provenance"]["architecture"]
+        del saved["backbone_provenance"]["lora_block_indices"]
+        torch.save(saved, path)
+        write_json(folder / "config.json", saved["config"])
+        record = read_json(folder / "run.json")
+        record.update(config=saved["config"], model=saved["backbone_provenance"])
+        record["config_sha256"] = run_record(record["kind"], saved["config"])["config_sha256"]
+        for name in ("config.json", "best.pth"):
+            record["artifact_sha256"][name] = sha256(folder / name)
+        write_json(folder / "run.json", record)
+
+    def _check_worker_substitution(self, legacy):
+        from scripts.real_eval import semantic_remote, semantic_routes
+
+        index = self.dataset / "dataset.json"
+        write_json(index, dict(read_json(index), crop_stride=32))
+        inputs = self._tiny_run_inputs()
+        active, other = self.root / "active", self.root / "other"
+        train(**inputs, out=active, seed=42, lora_rank=0 if legacy else 8)
+        if legacy:
+            self._legacy_linear(active)
+        train(**inputs, out=other, seed=24, lora_rank=8)
+        expected = sha256(active / "best.pth")
+        self.assertNotEqual(expected, sha256(other / "best.pth"))
+        config = self.root / "2026-12-22-method.json"
+        grid = self.root / "2026-12-22-grid.json"
+        spec = dict(kind="dino_semantic", training_run=str(active), device="cpu",
+                    confidence=.5, crop_size=32, crop_stride=32)
+        write_json(config, dict(segmenters=dict(dino_semantic=spec)))
+        write_json(grid, dict(schema="s2-grid-v1", class_ids=[3, 9, 11], linear_class_ids=[],
+                              connectivity=8, area_edges_px2=[8, 32], seam_width_px=1,
+                              boundary_tolerance_px=1, path_tolerance_px=1))
+        # Intervene only between worker preflight and scorer construction. The
+        # real worker then returns its own metadata, grids and predictions.
+        script = """
+from pathlib import Path
+from scripts.real_eval import semantic_adapters as adapters, semantic_worker
+
+init = adapters._DinoSegmenter.__init__
+
+
+def substitute(self, config, vocabulary):
+    path = Path(config["training_run"])
+    backup, other = path.with_name("backup"), path.with_name("other")
+    path.rename(backup)
+    other.rename(path)
+    try:
+        init(self, config, vocabulary)
+    finally:
+        path.rename(other)
+        backup.rename(path)
+
+
+adapters._DinoSegmenter.__init__ = substitute
+semantic_worker.main()
+"""
+        launch = semantic_remote._worker_launch
+
+        def invoke(phase):
+            def worker(options):
+                exe, root, env, cmd = launch(options)
+                grid_name = "shift" if options.get("s2_offset") else "native"
+                if "s1_assets_sha256" in options and phase == grid_name:
+                    cmd = [str(exe), "-s", "-B", "-u", "-c", script]
+                return exe, root, env, cmd
+
+            out = self.root / phase
+            args = ["s1-compare-batch", "--config", str(config), "--dataset", str(index),
+                    "--split", "val", "--image-ids", "3", "--include-gla-clip",
+                    "--refine-lposs", "2", "--refine-yoloe", "2", "--s2-grid", str(grid),
+                    "--out", str(out)]
+            with patch.object(semantic_remote, "_worker_launch", worker):
+                code = semantic_routes.main(args)
+            batch = read_json(out / "batch.json")
+            self.assertEqual(sha256(active / "best.pth"), expected)
+            self.assertEqual((batch["status"], batch["comparison_complete"]),
+                             ("incomplete", False))
+            if phase in ("native", "shift"):
+                self.assertEqual(code, 1)
+                self.assertFalse(list((out / "cache/objects").glob("*.npz")))
+                self.assertFalse(list((out / "cache/records").glob("*.json")))
+            else:
+                self.assertEqual(code, 2)  # Five methods deliberately unavailable.
+                self.assertEqual(batch["s2"]["errors"], [])
+            frame, = batch["frames"]
+            return frame["methods"]["dino_semantic"], frame["s2"], batch["s2"]["errors"]
+
+        control, clean, _ = invoke("clean")
+        self.assertEqual(control["status"], "completed")
+        self.assertEqual(control["plan"], "S1.0" if legacy else "S1.3")
+        self.assertEqual(clean["shift"]["status"], "completed")
+        controls = [row for row in clean["classes"] if row["grid"] == "control"]
+        self.assertEqual(len(controls), 3)
+        with self.subTest(phase="native"):
+            native, s2, _ = invoke("native")
+            self.assertEqual(native["status"], "failed")
+            self.assertIn("best.pth", native["reason"])
+            self.assertNotIn("cache_key", native)
+            self.assertEqual(s2["classes"], [])
+        with self.subTest(phase="shift"):
+            native, s2, errors = invoke("shift")
+            self.assertEqual(native["status"], "completed")
+            self.assertEqual(native["artifact_sha256"], control["artifact_sha256"])
+            self.assertEqual(s2["shift"]["status"], "failed")
+            self.assertNotIn("cache_key", s2["shift"])
+            error, = errors
+            self.assertIn("best.pth", error["reason"])
+            self.assertEqual(s2["classes"], controls)
+        native, retry, _ = invoke("retry")
+        self.assertEqual(native["artifact_sha256"], control["artifact_sha256"])
+        self.assertEqual(retry["shift"]["artifact_sha256"], clean["shift"]["artifact_sha256"])
+        self.assertEqual(retry["classes"], clean["classes"])
+
+    def test_worker_rejects_same_rank_checkpoint_substitution(self):
+        self._check_worker_substitution(legacy=False)
+
+    def test_worker_rejects_legacy_to_lora_substitution(self):
+        self._check_worker_substitution(legacy=True)
+
     def test_training_modes_optimizer_exports_and_semantic_adapter(self):
         from facade_change.segmentation.evaluate import _load_trained_model, evaluate_checkpoint
         from scripts.real_eval import semantic_adapters as adapters
@@ -362,6 +489,104 @@ class TrainingIntegrationTests(unittest.TestCase):
                     evaluate_checkpoint(trained, self.root / issue, device="cpu")
                 evaluate.assert_not_called()
                 self.assertFalse((self.root / issue / "metrics.json").exists())
+
+    def test_selected_weights_cannot_change_before_reload_or_registration(self):
+        from facade_change.segmentation import evaluate as evaluation, train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        save, finish = training._save_checkpoint, training.finish_record
+
+        def replace_best(path, model, optimizer, epoch, *args, **kwargs):
+            result = save(path, model, optimizer, epoch, *args, **kwargs)
+            if epoch == 2 and path.name == "last.pth":
+                best = path.with_name("best.pth")
+                selected = torch.load(best, map_location="cpu", weights_only=True)
+                last = torch.load(path, map_location="cpu", weights_only=True)
+                self.assertEqual((selected["epoch"], last["epoch"]), (1, 2))
+                if change == "adapters":
+                    selected["lora_state_dict"] = last["lora_state_dict"]
+                    torch.save(selected, best)
+                elif change == "last":
+                    best.write_bytes(path.read_bytes())
+            return result
+
+        def register(folder, record, status, *args, **kwargs):
+            if change == "late" and status != "failed":
+                (folder / "best.pth").write_bytes((folder / "last.pth").read_bytes())
+            return finish(folder, record, status, *args, **kwargs)
+
+        for change in ("adapters", "last", "late"):
+            with self.subTest(change=change):
+                out = self.root / change
+                with patch.object(training, "_save_checkpoint", replace_best), \
+                        patch.object(training, "finish_record", register), \
+                        self.assertRaisesRegex(ValueError, "best.pth"):
+                    train(**inputs, out=out)
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "failed")
+                self.assertIn("best.pth", record["error"])
+                if change == "late":
+                    self.assertEqual(read_json(out / "summary.json")["status"], "failed")
+                self.assertEqual(record["artifact_sha256"]["best.pth"], sha256(out / "best.pth"))
+                export = out.with_name(change + "-export")
+                with self.assertRaisesRegex(ValueError, "completed semantic training"):
+                    evaluation.evaluate_checkpoint(out, export, device="cpu",
+                                                   export_probabilities=True)
+                self.assertFalse(export.exists())
+                scorer = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
+                with self.assertRaisesRegex(ValueError, "completed semantic training"):
+                    scorer.SemanticDINOScorer(training_run=out)
+                with self.assertRaises(FileExistsError):
+                    train(**inputs, out=out)
+                self.assertEqual(record, read_json(out / "run.json"))
+
+    def test_selected_epoch_score_and_role_are_checked_on_reload(self):
+        inputs = self._tiny_run_inputs()
+        save = torch.save
+
+        def wrong_metadata(value, path, **kwargs):
+            if path.name == "best.tmp":
+                value = dict(value, **{key: wrong})
+            save(value, path, **kwargs)
+
+        for key, wrong in (("selection_metric", "unselected_last_epoch"),
+                           ("epoch", 2), ("val_miou", .99)):
+            with self.subTest(key=key), patch.object(torch, "save", wrong_metadata), \
+                    self.assertRaisesRegex(ValueError, "best.pth"):
+                train(**inputs, out=self.root / key, lora_rank=8)
+
+    def test_earlier_and_later_val_winners_restore_exact_weights_and_optimizer(self):
+        from facade_change.segmentation.evaluate import (
+            _checked_run, _load_trained_model, evaluate_checkpoint,
+        )
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8)
+        for seed, epoch in ((42, 1), (10, 2)):
+            with self.subTest(seed=seed):
+                out = self.root / str(seed)
+                summary = train(**inputs, out=out, seed=seed)
+                self.assertEqual(summary["best_epoch"], epoch)
+                history = read_json(out / "history.json")
+                record = read_json(out / "run.json")
+                for name, role, selected in (
+                        ("best.pth", "val_facade_miou", epoch),
+                        ("last.pth", "unselected_last_epoch", 2),
+                        ("best-train.pth", "original_train_facade_miou",
+                         summary["best_train_epoch"])):
+                    self.assertEqual(record["artifact_sha256"][name], sha256(out / name))
+                    saved = torch.load(out / name, map_location="cpu", weights_only=True)
+                    self.assertEqual((saved["selection_metric"], saved["epoch"]), (role, selected))
+                    self.assertEqual(saved["val_miou"], history[selected - 1]["val_miou"])
+                    model, _ = _load_trained_model(saved, "cpu")
+                    adam = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
+                    adam.load_state_dict(saved["optimizer_state_dict"])
+                    torch.testing.assert_close(adam.state_dict(), saved["optimizer_state_dict"])
+                    if name != "best.pth":
+                        with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
+                            _checked_run(out, head_checkpoint=out / name)
+                result = evaluate_checkpoint(out, self.root / f"val-{seed}", device="cpu",
+                                             evaluation_mode="originals", batch_size=2)
+                self.assertEqual(result["splits"]["val"]["miou"], summary["best_val_miou"])
 
     def test_detached_features_cannot_silently_train_only_the_head(self):
         from tests.test_segmentation_model import TinyDino

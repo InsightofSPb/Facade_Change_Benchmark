@@ -1066,8 +1066,19 @@ def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False, 
                 raise ValueError('DINO worker audit conflicts with the bound training origin '
                                  'and selected manifest')
         origin = check['origin']
-        if ('architecture' in origin['model']
-                and metadata.get('architecture') != origin['model']['architecture']):
+        checkpoint = metadata.get('head_checkpoint')
+        actual = checkpoint.get('sha256') if isinstance(checkpoint, dict) else None
+        expected = checked['files']['best.pth']['sha256']
+        if actual != expected:
+            raise ValueError('DINO worker best.pth SHA-256 differs from preflight: '
+                             f'expected {expected}, got {actual}')
+        declared = origin['model']
+        recipe = saved_recipe(declared)
+        loaded = metadata.get('backbone_provenance')
+        if (metadata.get('architecture') != recipe or not isinstance(loaded, dict)
+                or loaded.get('architecture') != recipe
+                or loaded.get('head', declared['head']) != declared['head']
+                or loaded.get('lora_block_indices', []) != declared.get('lora_block_indices', [])):
             raise ValueError('DINO worker architecture differs from training declaration')
         for field in ('categories', 'category_to_channel', 'crop_size', 'crop_stride'):
             if metadata[field] != origin[field]:

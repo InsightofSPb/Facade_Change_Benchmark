@@ -56,6 +56,11 @@ class FrozenDinoSegmenter(nn.Module):
             raise ValueError("Expected a DINOv2 backbone with patch size 14")
         if not callable(getattr(backbone, "get_intermediate_layers", None)):
             raise TypeError("Backbone must provide get_intermediate_layers")
+        # Frozen probes can share a backbone. LoRA replaces projections in place,
+        # and freezing an adapted backbone would disable its live adapters.
+        previous_rank = getattr(backbone, "_segmentation_lora_rank", None)
+        if previous_rank is not None and (previous_rank or lora_rank):
+            raise ValueError("LoRA requires a fresh DINO backbone for each segmenter")
         self.backbone = backbone
         self.num_classes = int(num_classes)
         self.intermediate_layers = int(intermediate_layers)
@@ -90,6 +95,7 @@ class FrozenDinoSegmenter(nn.Module):
             for layer, wrapper in zip(attention, wrappers):
                 layer.qkv = wrapper
         self.backbone.eval()
+        self.backbone._segmentation_lora_rank = lora_rank
         self.register_buffer("rgb_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 

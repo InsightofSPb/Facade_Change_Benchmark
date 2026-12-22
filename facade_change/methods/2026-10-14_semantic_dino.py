@@ -200,7 +200,7 @@ class SemanticDINOScorer:
             "method": "semantic_dino", "implementation_version": "2026-12-22-v2", "output_kind": "score",
             "architecture": saved_recipe(config),
             "training_run": str(root), "training_status": record["status"],
-            "head_checkpoint": file_provenance(head_checkpoint if head_checkpoint is not None else root / "best.pth"),
+            "head_checkpoint": saved["head_checkpoint"],
             "checkpoint_epoch": saved["epoch"],
             "checkpoint_selection": "previously saved best VAL head; no retraining or reselection",
             "categories": categories, "category_to_channel": mapping, "num_classes": len(categories),

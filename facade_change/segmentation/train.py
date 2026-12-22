@@ -16,7 +16,7 @@ import torch
 from tqdm import tqdm
 
 from ..io import finish_record, new_directory, read_json, run_record, sha256, write_json
-from . import model_recipe
+from . import checkpoint_snapshot, model_recipe
 from .data import PreparedData
 from .metrics import (aggregate_metrics, confusion_counts, group_confusion_counts,
                       loss_statistics, merge_loss_statistics, resolve_groups, write_reports,
@@ -304,7 +304,8 @@ class OnlineTrainingMetrics:
                 "per_group": _group_metrics(groups, self.groups, stats)}
 
 
-def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, train_score=None):
+def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, train_score=None,
+                     *, selection=None):
     layers = {name: {key: tensor.cpu() for key, tensor in layer.state_dict().items()}
               for name, layer in model.checkpoint_layers().items()}
     value = {"schema_version": 2, "kind": "dinov2_semantic", "epoch": epoch,
@@ -317,7 +318,12 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
                                   "val_facade_miou")}
     temporary = path.with_suffix(".tmp")
     torch.save(value, temporary)
+    # Bind the winning write before exposing it at the replaceable best.pth path.
+    digest = sha256(temporary) if selection is not None else None
     temporary.replace(path)
+    if selection is not None:
+        selection.update(sha256=digest, epoch=epoch, val_miou=score,
+                         selection_metric="val_facade_miou")
 
 
 def _training_cost(device, started, updates):
@@ -440,6 +446,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                   if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler")
                   else torch.cuda.amp.GradScaler(enabled=amp))
         best, best_epoch, history = -1., 0, []
+        selection = {}
         best_train_score, best_train_epoch = -1., None
         from .metrics import write_gallery
         for epoch in range(1, epochs + 1):
@@ -503,7 +510,8 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             _save_checkpoint(destination / "last.pth", model, optimizer, epoch, config, provenance, score)
             if score > best:
                 best, best_epoch = score, epoch
-                _save_checkpoint(destination / "best.pth", model, optimizer, epoch, config, provenance, score)
+                _save_checkpoint(destination / "best.pth", model, optimizer, epoch,
+                                 config, provenance, score, selection=selection)
                 write_json(destination / "best-val.json", reports["val"])
                 write_json(destination / "train-at-best-val.json", {
                     "epoch": epoch, "evaluated": "train" in reports,
@@ -521,7 +529,11 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 print(f"Сохранён best-train.pth: TRAIN mIoU={train_score:.2%}, эпоха {epoch}", flush=True)
             scheduler.step()
             print(f"Эпоха {epoch}: лучший VAL mIoU={best:.2%} (эпоха {best_epoch})", flush=True)
-        saved = torch.load(destination / "best.pth", map_location="cpu", weights_only=True)
+        snapshot, _ = checkpoint_snapshot(destination / "best.pth", selection["sha256"])
+        saved = torch.load(snapshot, map_location="cpu", weights_only=True)
+        for key in ("epoch", "selection_metric", "val_miou"):
+            if saved.get(key) != selection[key]:
+                raise ValueError(f"Selected best.pth differs from the VAL winner in {key}")
         if saved["config"] != config or saved["backbone_provenance"] != provenance:
             raise ValueError("Best checkpoint differs from current training run")
         model.restore_layers(saved)
@@ -551,7 +563,15 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         record["cost"] = _training_cost(device, started, updates)
         summary.update(trainable_parameters=record["trainable_parameters"], **record["cost"])
         write_json(destination / "summary.json", summary)
-        finish_record(destination, record, summary["status"])
+        # Keep the run unavailable until the final artifact inventory itself
+        # agrees with the selected write, including any changes after reload.
+        finish_record(destination, record, "running")
+        if record["artifact_sha256"].get("best.pth") != selection["sha256"]:
+            write_json(destination / "summary.json", dict(summary, status="failed"))
+            raise ValueError("Selected best.pth changed before artifact registration "
+                             f"(VAL epoch {best_epoch}, expected SHA-256 {selection['sha256']})")
+        record["status"] = summary["status"]
+        write_json(destination / "run.json", record)
         return summary
     except BaseException as error:
         record["cost"] = _training_cost(device, started, updates)

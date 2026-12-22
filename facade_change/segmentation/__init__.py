@@ -1,4 +1,6 @@
 """Supervised facade segmentation, separate from temporal change detection."""
+import hashlib
+import io
 
 
 # Keep the recipe readable by the CPU preflight without importing torch.
@@ -29,3 +31,14 @@ def saved_recipe(config):
             or saved != model_recipe(saved.get("head"), saved.get("lora_rank"))):
         raise ValueError("Invalid DINO segmentation architecture")
     return saved
+
+
+def checkpoint_snapshot(path, expected_sha256):
+    """Bind the restricted loader's input and its provenance to a single read."""
+    path = path.resolve()
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected_sha256:
+        raise ValueError(f"Training artifact hash mismatch: best.pth ({path}), "
+                         f"expected {expected_sha256}, got {digest}")
+    return io.BytesIO(data), dict(path=str(path), size_bytes=len(data), sha256=digest)

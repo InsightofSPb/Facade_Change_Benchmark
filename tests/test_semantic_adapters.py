@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from facade_change.segmentation import model_recipe
 from facade_change.segmentation.data import PreparedData
 from facade_change.segmentation.metrics import aggregate_metrics, confusion_counts
 from scripts.real_eval import semantic_adapters as adapters
@@ -1177,6 +1178,9 @@ class FrameComparisonTests(unittest.TestCase):
                 expected = read_json(current).get('categories')
             scorer._category_mapping(training, expected)
             metadata['checkpoint_origin_audit'] = scorer._training_origin(training, current)
+            recipe = model_recipe()
+            metadata.update(head_checkpoint=metadata['provenance']['files']['best.pth'],
+                            architecture=recipe, backbone_provenance=dict(architecture=recipe))
             metadata.update(categories=training['categories'], crop_size=config['crop_size'],
                             crop_stride=config['crop_stride'],
                             category_to_channel=training['category_to_channel'])
@@ -1933,7 +1937,7 @@ adapters.yoloe._class_tensor = lambda array, device: array
         return record['metadata']['method_metadata']['checkpoint_origin_audit']
 
     def test_adapted_dino_identity_and_stale_worker(self):
-        from facade_change.segmentation import HEAD_DESCRIPTIONS, model_recipe
+        from facade_change.segmentation import HEAD_DESCRIPTIONS
 
         folder = self.root / 'training'
         record = read_json(folder / 'run.json')
@@ -1943,6 +1947,7 @@ adapters.yoloe._class_tensor = lambda array, device: array
             result = self.predict(pool, config, vocabulary, rgb)
             if config['kind'] == s1.DINO:
                 result['metadata']['architecture'] = recipe
+                result['metadata']['backbone_provenance']['architecture'] = recipe
             return result
 
         for plan, head, rank in [('S1.0', 'linear', 0), ('S1.2', 'cnn', 0), ('S1.3', 'linear', 8)]:
@@ -1961,6 +1966,24 @@ adapters.yoloe._class_tensor = lambda array, device: array
         bad, _ = self.compare('stale', code=1)
         self.assertEqual((bad['status'], bad['records']), ('incomplete', 2))
         self.assertIn('architecture', bad['reason'][s1.DINO])
+
+    def test_legacy_worker_must_match_checkpoint_and_loaded_architecture(self):
+        def predict(pool, config, vocabulary, rgb):
+            result = self.predict(pool, config, vocabulary, rgb)
+            if config['kind'] == s1.DINO:
+                result['metadata'][field] = value
+            return result
+
+        lora = model_recipe(lora_rank=8)
+        for field, value in [('architecture', lora),
+                             ('backbone_provenance', dict(architecture=lora)),
+                             ('head_checkpoint', dict(sha256='0' * 64)), ('head_checkpoint', {})]:
+            with self.subTest(field=field, value=value):
+                name = f'conflict-{len(self.calls)}'
+                run, _ = self.compare(name, predict=predict, code=1)
+                self.assertEqual((run['status'], run['records']), ('incomplete', 2))
+                self.assertIn('best.pth' if field == 'head_checkpoint' else 'architecture',
+                              run['reason'][s1.DINO])
 
     def test_checkpoint_audit_uses_selected_manifest(self):
         self.bind_training_image()
@@ -3572,9 +3595,12 @@ class Frozen(torch.nn.Module):
 
 def init(self, training_run, current_manifest, crop_size, crop_stride, **options):
     training = read_json(Path(training_run) / 'config.json')
+    recipe = dino.saved_recipe(training)
     self.model, self.device, self.batch_size = Frozen().eval(), 'cpu', 2
     self.crop_size, self.crop_stride = crop_size, crop_stride
     self.metadata = dict(num_classes=2, categories=training['categories'],
+                         head_checkpoint=dino.file_provenance(Path(training_run) / 'best.pth'),
+                         architecture=recipe, backbone_provenance=dict(architecture=recipe),
                          category_to_channel=training['category_to_channel'],
                          checkpoint_origin_audit=dino._training_origin(training, current_manifest),
                          crop_size=crop_size, crop_stride=crop_stride)
