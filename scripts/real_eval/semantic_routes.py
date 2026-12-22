@@ -1004,6 +1004,8 @@ def _s1_check(args):
     mode = args.command.removeprefix('s1-') if compare else (
         'synthetic' if args.synthetic else 'preflight')
     visual = batch and args.yoloe_visual_support
+    rns = batch and args.rns_support
+    grid = batch and args.s2_grid
     store = None
     parent = None
     started = time.monotonic()
@@ -1012,7 +1014,7 @@ def _s1_check(args):
             parent = Path(args.resume_from).expanduser().resolve(strict=True)
             if Path(args.out).expanduser().resolve().is_relative_to(parent):
                 raise ValueError('Choose a new --out outside the parent batch')
-        if visual:
+        if visual or grid or rns:
             temporal = importlib.import_module('facade_change.2026-10-14_temporal_experiment')
             store = temporal.RunStore(args.out, vars(args))
             out = store.out
@@ -1056,6 +1058,16 @@ def _s1_check(args):
             config['selection'] = selection
             if batch:
                 selection.update(image_ids=args.image_ids, valid_masks=dict(args.valid_mask))
+                if rns:
+                    path = Path(rns[0]).expanduser().resolve()
+                    selection['rns_support'] = dict(path=str(path),
+                                                    sha256=sha256(path) if path.is_file() else None)
+                if grid:
+                    # Evaluation choices must not enter S1 native or frame identities.
+                    path = Path(grid[0]).expanduser().resolve(strict=True)
+                    run['s2_grid'] = dict(path=str(path), sha256=sha256(path),
+                                          config=strict_json_decoder().decode(
+                                              path.read_text(encoding='utf-8')))
                 if visual:
                     path = Path(visual[0]).expanduser().resolve(strict=True)
                     selection['yoloe_visual_support'] = dict(path=str(path), sha256=sha256(path))
@@ -1160,8 +1172,12 @@ def main(argv=None):
     batch.add_argument('--valid-mask', nargs=2, metavar=('IMAGE_ID', 'PATH'), action='append',
                        default=[], help='Маска bool[H,W] в .npy для указанного кадра')
     batch.add_argument('--resume-from', help='Проверить готовые кадры предыдущего пакета')
+    batch.add_argument('--s2-grid', metavar='PATH', action='append',
+                       help='Диагностика швов DINO и малых областей по протоколу S2')
     batch.add_argument('--yoloe-visual-support', metavar='PATH', action='append',
                        help='Добавить сравнение YOLOE с 1 и 5 примерами TRAIN на кадрах VAL')
+    batch.add_argument('--rns-support', metavar='PATH', action='append',
+                       help='RNS OpenCLIP по патчам с замороженным пулом TRAIN для VAL')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)
         child.add_argument('--config', required=True)
@@ -1186,6 +1202,10 @@ def main(argv=None):
             setattr(args, key, values[0])
         if args.refine_lposs != args.refine_yoloe:
             parser.error('Both refinements require the same per-class cap')
+        if args.s2_grid and len(args.s2_grid) != 1:
+            parser.error('Use exactly one --s2-grid configuration')
+        if args.rns_support and (len(args.rns_support) != 1 or args.split != 'val'):
+            parser.error('Use one --rns-support with explicit VAL targets only')
         if args.yoloe_visual_support and (len(args.yoloe_visual_support) != 1
                                           or args.split != 'val'):
             parser.error('Use one --yoloe-visual-support with explicit VAL targets only')

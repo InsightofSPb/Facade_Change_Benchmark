@@ -278,12 +278,24 @@ class _DinoSegmenter(_BaseSegmenter):
         module = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
         keys = ("training_run", "device", "batch_size", "current_manifest", "expected_categories", "crop_size", "crop_stride")
         self.scorer = module.SemanticDINOScorer(**{k: config[k] for k in keys if k in config})
+        self.offset = config.get("s2_offset", 0)
+        self.audit_grid = "s1_assets_sha256" in config
         self.class_names = [c["name"] for c in self.scorer.metadata["categories"]]
         self.metadata = dict(self.scorer.metadata, runtime_vocabulary_ignored=True)
 
     def _predict(self, rgb):
-        return {"scores": self.scorer._probabilities(rgb), "class_names": self.class_names,
-                "score_kind": "independent_sigmoid", "extra_arrays": {}}
+        if not self.audit_grid:
+            return {"scores": self.scorer._probabilities(rgb), "class_names": self.class_names,
+                    "score_kind": "independent_sigmoid", "extra_arrays": {}}
+        from scripts.real_eval.semantic_cache import hash_array
+
+        audit = {}
+        scores = self.scorer._probabilities(rgb, offset=self.offset, audit=audit)
+        grid = dict(audit["grid"], owners_sha256=hash_array(audit["owners"]),
+                    rgb_sha256=hash_array(rgb))
+        return {"scores": scores, "class_names": self.class_names,
+                "score_kind": "independent_sigmoid", "extra_arrays": {},
+                "metadata": {"native_grid": grid}}
 
     def close(self):
         self.scorer.close()

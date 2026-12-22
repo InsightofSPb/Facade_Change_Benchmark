@@ -4,6 +4,7 @@ import csv
 import importlib.util
 import io
 import json
+import os
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
@@ -3497,6 +3498,1191 @@ class VisualSupportTests(unittest.TestCase):
         self.assertFalse(batch['visual_comparison']['exact_three_way']['paired_by_building'])
         self.assertFalse(any(self.one in (p['left'], p['right'])
                              for p in batch['paired_by_building']))
+
+
+class GridDiagnosticsTests(unittest.TestCase):
+    """Run the native DINO scorer with synthetic logits, including the worker boundary."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prepare(Path(tmp.name))
+
+    def prepare(self, root):
+        self.root = root
+        self.s2 = importlib.import_module('scripts.real_eval.2026-12-21_s2_grid')
+        self.config = dict(schema='s2-grid-v1', class_ids=[42, 17, 57], linear_class_ids=[42],
+                           connectivity=8, area_edges_px2=[8, 32], seam_width_px=1,
+                           boundary_tolerance_px=1, path_tolerance_px=1)
+        self.path = root / '2026-12-21-s2-grid.json'
+        atomic_json(self.path, self.config)
+
+    @contextmanager
+    def workers(self, fixture):
+        # Replace only initialization of the frozen model. Keep real adapter, crop decisions,
+        # subprocess, tensor transport, timing, provenance and native cache.
+        launch = s1.remote._worker_launch
+        predict = s1.remote.SemanticPool.predict
+
+        def command(config):
+            exe, root, env, cmd = launch(config)
+            if config['kind'] == s1.DINO and 's1_assets_sha256' in config:
+                cmd = [str(exe), '-s', '-B', '-u', '-c', """
+import importlib
+from pathlib import Path
+import torch
+from scripts.real_eval import semantic_worker as worker
+from scripts.real_eval.robustness_common import read_json
+dino = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
+
+class Frozen(torch.nn.Module):
+    def forward(self, inputs):
+        red = inputs[:, 0]
+        return torch.stack([red - .9, torch.ones_like(red)], dim=1)
+
+def init(self, training_run, current_manifest, crop_size, crop_stride, **options):
+    training = read_json(Path(training_run) / 'config.json')
+    self.model, self.device, self.batch_size = Frozen().eval(), 'cpu', 2
+    self.crop_size, self.crop_stride = crop_size, crop_stride
+    self.metadata = dict(num_classes=2, categories=training['categories'],
+                         category_to_channel=training['category_to_channel'],
+                         checkpoint_origin_audit=dino._training_origin(training, current_manifest),
+                         crop_size=crop_size, crop_stride=crop_stride)
+
+dino.SemanticDINOScorer.__init__ = init
+worker.main()
+"""]
+            return exe, root, env, cmd
+
+        with patch.object(s1.remote, '_worker_launch', command), \
+                patch.object(fixture, 'predict', predict):
+            yield
+
+    def _late_evidence(self, owner, *, external=False):
+        case = BatchComparisonTests()
+        case.prepare_batch(self.root)
+        opts = [*case.options, '--s2-grid', str(self.path)]
+        original = s1._frame_result
+        paths = []
+
+        def read_frame(folder, child, *args):
+            if paths:
+                path = paths[0]
+                if external:
+                    record = read_json(path)
+                    record['metadata']['changed'] = True
+                    atomic_json(path, record)
+                else:
+                    with np.load(path, allow_pickle=False) as source:
+                        arrays = dict(source)
+                    if owner:
+                        arrays['scores'][0] = 0
+                        arrays['predictions'][0] = False
+                    else:
+                        arrays['support'][:] = False
+                    np.savez_compressed(path, **arrays)
+                paths.append(sha256(path))
+            entry, rows = original(folder, child, *args)
+            if not paths:
+                self.assertEqual(entry['image_id'], 7)
+                self.assertEqual(entry['reused'], external)
+                key = (entry['methods'][owner]['cache_key'] if owner
+                       else entry['input_cache_key'])
+                relative = f'records/{key}.json' if external else f'objects/{key}.npz'
+                paths.append(folder / 'cache' / relative)
+            return entry, rows
+
+        parent = 'parent' if external else None
+        with self.workers(case.fixture):
+            if parent:
+                case.invoke(parent, options=opts)
+            with patch.object(s1, '_frame_result', read_frame):
+                batch = case.invoke('late', options=opts, resume=parent, code=1)
+            path, changed = paths
+            self.assertEqual(sha256(path), changed)
+            failed, healthy = batch['frames']
+            keep = set(s1.BATCH_METHODS) - {owner} if owner else set()
+            self.assertEqual((batch['status'], batch['comparison_complete'], batch['records']),
+                             ('incomplete', False, len(keep) + 6))
+            self.assertEqual((failed['status'], failed['exit_code'], failed['records']),
+                             ('failed', 1, len(keep)))
+            self.assertEqual((healthy['status'], healthy['records']), ('completed', 6))
+            self.assertEqual(healthy['s2']['shift']['status'], 'completed')
+            issue, = batch['s2']['errors']
+            self.assertEqual((issue['image_id'], issue['segmenter']), (7, owner or 'shared input'))
+            self.assertIn(path.name, issue['reason'])
+            if owner:
+                self.assertIn(path.name, case.assert_rejected_method(batch, 7, owner))
+            self.assertEqual({r['segmenter'] for r in failed['s2']['classes']}, keep)
+            self.assertEqual(failed['s2']['shift']['status'],
+                             'completed' if s1.DINO in keep else 'failed')
+            for summary in (batch, batch['s2']):
+                self.assertEqual({r['segmenter'] for r in summary['per_building']
+                                  if r['building_id'] == 'b'}, keep)
+            self.assertEqual({r['segmenter'] for r in batch['classes'] if r['image_id'] == 7},
+                             keep)
+            self.assertTrue(all({r['left'], r['right']} <= keep
+                                for r in batch['paired_by_building'] if r['building_id'] == 'b'))
+            previous = [self.root / 'late']
+            if parent:
+                previous.append(self.root / parent)
+            before = [case.file_hashes(p) for p in previous]
+            retry = case.invoke('retry', options=opts, resume='late')
+            self.assertEqual((retry['records'], retry['comparison_complete']), (12, True))
+            self.assertEqual([f['reused'] for f in retry['frames']], [False, True])
+            self.assertEqual(before, [case.file_hashes(p) for p in previous])
+
+    def test_late_control_archive(self):
+        self._late_evidence(s1.DINO)
+
+    def test_late_shared_input(self):
+        self._late_evidence(None)
+
+    def test_late_external_marker(self):
+        self._late_evidence('sam3', external=True)
+
+    def _shared_case(self):
+        from PIL import Image
+
+        case = BatchComparisonTests()
+        case.prepare_batch(self.root)
+        opts = [*case.options, '--s2-grid', str(self.path)]
+        with Image.open(self.root / 'frame.png') as source:
+            pixels = np.array(source)
+        pixels[0, 0, 3] = 255
+        Image.fromarray(pixels).save(self.root / 'second.png')
+        case.images[1].update(sha256=sha256(self.root / 'second.png'),
+                              building_id=case.images[0]['building_id'])
+        case.write_images()
+        self.assertNotEqual(*[item['sha256'] for item in case.images])
+        return case, opts
+
+    def test_shared_shift_resume(self):
+        case, opts = self._shared_case()
+        with self.workers(case.fixture):
+            clean = case.invoke('clean', options=opts)
+        before = case.file_hashes(self.root / 'clean')
+        with patch.object(s1, '_native_prediction', side_effect=AssertionError) as native, \
+                patch.object(routes.SemanticPool, '_infer', side_effect=AssertionError) as infer, \
+                patch.object(s1.visual, 'copy_native', wraps=s1.visual.copy_native) as transfer:
+            again = case.invoke('again', options=opts, resume='clean')
+        self.assertEqual((native.call_count, infer.call_count, transfer.call_count), (0, 0, 1))
+        self.assertEqual(before, case.file_hashes(self.root / 'clean'))
+        self.assertEqual(again['counts']['reused'], 2)
+        self.assertTrue(all(f['s2']['shift']['reused'] for f in again['frames']))
+        for name, batch in [('clean', clean), ('again', again)]:
+            self.assertTrue(batch['comparison_complete'])
+            self._check_shared_rows(name, batch, {7: (24, 20, 8), 2: (22, 19, 7)},
+                                    resumed=name == 'again')
+
+    def _change_mask(self):
+        path = self.root / 'valid.npy'
+        valid = np.load(path)
+        self.assertTrue(valid[0, 1])
+        valid[0, 1] = False
+        np.save(path, valid)
+
+    def _check_shared_rows(self, name, batch, expected, *, resumed):
+        self.assertEqual((batch['records'], batch['s2']['errors']), (12, []))
+        frames = batch['frames']
+        self.assertEqual(len({f['rgb_sha256'] for f in frames}), 1)
+        self.assertEqual(len({f['s2']['evaluation_key'] for f in frames}), 2)
+        self.assertEqual(len({f['s2']['shift']['support_sha256'] for f in frames}), 2)
+        cache = self.root / name / 'cache'
+        archive, = (cache / 'objects').iterdir()
+        marker, = (cache / 'records').iterdir()
+        self.assertEqual(marker.stem, archive.stem)
+        for index, frame in enumerate(frames):
+            shift = frame['s2']['shift']
+            self.assertEqual(shift['status'], 'completed')
+            self.assertEqual(shift['reused'], resumed or index == 1)
+            self.assertEqual(shift['cache_key'], marker.stem)
+            self.assertEqual(shift['control_key'], frame['methods'][s1.DINO]['cache_key'])
+            self.assertEqual(shift['marker_sha256'], digest(read_json(marker)))
+            self.assertEqual(shift['artifact_sha256'], sha256(archive))
+            row, = [r for r in frame['s2']['classes'] if r['class_id'] == 42
+                    and r['grid'] == 'shifted']
+            self.assertEqual((row['scores']['valid_pixels'], row['change']['near']['support'],
+                              row['change']['far']['support']), expected[frame['image_id']])
+        pooled, = [r for r in batch['s2']['per_building'] if r['class_id'] == 42
+                   and r['grid'] == 'shifted']
+        self.assertEqual((pooled['frames'], pooled['seam_frames']), (2, 2))
+        return pooled
+
+    def test_shared_shift_mask_retry(self):
+        case, opts = self._shared_case()
+        orders = {'first': ('2', '7'), 'last': ('7', '2')}
+        expected = {2: (21, 18, 7), 7: (24, 20, 8)}
+        with self.workers(case.fixture):
+            for name, ids in orders.items():
+                case.invoke(name, ids, options=opts)
+            saved = {name: case.file_hashes(self.root / name) for name in orders}
+            self._change_mask()
+            fresh = case.invoke('fresh', orders['first'], options=opts)
+            reference = self._check_shared_rows('fresh', fresh, expected, resumed=False)
+            self.assertEqual((reference['near']['comparable'], reference['far']['comparable']),
+                             (38, 15))
+            self.assertEqual([reference['counts'][k] for k in ('tp', 'fp', 'fn')], [2, 4, 2])
+            self.assertEqual(reference['metrics']['f1'], .4)
+            for parent, ids in orders.items():
+                name = parent + '-retry'
+                with self.subTest(order=ids):
+                    with patch.object(s1, '_native_prediction',
+                                      wraps=s1._native_prediction) as native:
+                        retry = case.invoke(name, ids, options=opts, resume=parent)
+                    self.assertTrue(retry['comparison_complete'])
+                    self.assertEqual({f['image_id']: f['reused'] for f in retry['frames']},
+                                     {2: False, 7: True})
+                    self.assertFalse(any('s2_offset' in call.args[1]['preflight']['config']
+                                         for call in native.call_args_list))
+                    pooled = self._check_shared_rows(name, retry, expected, resumed=True)
+                    self.assertEqual(pooled, reference)
+                    before = case.file_hashes(self.root / name)
+                    same = name + '-same'
+                    with patch.object(s1, '_native_prediction') as native, \
+                            patch.object(routes.SemanticPool, '_infer') as infer:
+                        replay = case.invoke(same, ids, options=opts, resume=name)
+                    native.assert_not_called()
+                    infer.assert_not_called()
+                    self.assertEqual(replay['counts']['reused'], 2)
+                    run = read_json(self.root / same / 'run.json')
+                    self.assertFalse(run['inference_performed'])
+                    again = self._check_shared_rows(same, replay, expected, resumed=True)
+                    self.assertEqual(again, reference)
+                    self.assertEqual(before, case.file_hashes(self.root / name))
+            self.assertEqual(saved, {name: case.file_hashes(self.root / name) for name in orders})
+
+    def test_shared_shift_after_first_failure(self):
+        case, opts = self._shared_case()
+        predict = s1._native_prediction
+        attempts = []
+
+        def fail_once(pool, check, *args, **kwargs):
+            if 's2_offset' in check['preflight']['config']:
+                attempts.append(True)
+                if len(attempts) == 1:
+                    raise RuntimeError('first shift failed')
+            return predict(pool, check, *args, **kwargs)
+
+        with self.workers(case.fixture), patch.object(s1, '_native_prediction', fail_once):
+            first = case.invoke('first', options=opts, code=1)
+            self.assertEqual([f['s2']['shift']['status'] for f in first['frames']],
+                             ['failed', 'completed'])
+            self.assertEqual(first['records'], 12)
+            before = case.file_hashes(self.root / 'first')
+            retry = case.invoke('retry', options=opts, resume='first')
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(before, case.file_hashes(self.root / 'first'))
+        self.assertEqual(retry['counts']['reused'], 2)
+        self.assertFalse(read_json(self.root / 'retry/run.json')['inference_performed'])
+        self._check_shared_rows('retry', retry, {7: (24, 20, 8), 2: (22, 19, 7)}, resumed=True)
+
+    def test_shared_shift_unknown_first(self):
+        case, opts = self._shared_case()
+        coco = case.fixture.coco
+        coco['annotations'] = [a for a in coco['annotations'] if a['image_id'] != 7]
+        atomic_json(self.root / 'coco.json', coco)
+        with self.workers(case.fixture):
+            first = case.invoke('first', options=opts, code=2)
+            before = case.file_hashes(self.root / 'first')
+            retry = case.invoke('retry', options=opts, resume='first', code=2)
+        self.assertEqual(before, case.file_hashes(self.root / 'first'))
+        for name, batch in [('first', first), ('retry', retry)]:
+            self.assertFalse(batch['comparison_complete'])
+            pooled = self._check_shared_rows(name, batch, {7: (0, 20, 8), 2: (22, 19, 7)},
+                                             resumed=name == 'retry')
+            self.assertEqual(pooled['supervised_frames'], 1)
+
+    def test_shared_shift_damaged_parent_on_mask_retry(self):
+        case, opts = self._shared_case()
+        ids = ('2', '7')
+        with self.workers(case.fixture):
+            case.invoke('first', ids, options=opts)
+            self._change_mask()
+            marker, = (self.root / 'first/cache/records').iterdir()
+            record = read_json(marker)
+            record['metadata']['changed'] = True
+            atomic_json(marker, record)
+            before = case.file_hashes(self.root / 'first')
+            retry = case.invoke('retry', ids, options=opts, resume='first', code=1)
+        self.assertEqual(before, case.file_hashes(self.root / 'first'))
+        self.assertEqual((retry['records'], retry['comparison_complete']), (12, False))
+        self.assertTrue(retry['s2']['errors'])
+        for frame in retry['frames']:
+            self.assertEqual(frame['records'], 6)
+            self.assertEqual(frame['s2']['shift']['status'], 'failed')
+            self.assertEqual({r['segmenter'] for r in frame['s2']['classes']},
+                             set(s1.BATCH_METHODS))
+            self.assertFalse(any('change' in r for r in frame['s2']['classes']))
+
+    def test_grid_stitch_and_phase(self):
+        import torch
+
+        scorer = self.s2.dino.SemanticDINOScorer
+        worker = scorer.__new__(scorer)
+        worker.crop_size, worker.crop_stride = 5, 4
+        worker.metadata = dict(num_classes=1)
+        worker.device, worker.batch_size = 'cpu', 2
+        rgb = np.arange(3 * 12 * 3, dtype=np.uint8).reshape(3, 12, 3)
+
+        def run(offset):
+            audit = {}
+            mask = worker._probabilities(rgb, offset=offset, audit=audit)[0] >= .5
+            return mask, audit['owners']
+
+        worker.model = lambda x: x[:, :1] - .2
+        first, zero = run(0)
+        again, same = run(0)
+        moved, shift = run(2)
+        np.testing.assert_array_equal(first, rgb[..., 0] >= 51)
+        np.testing.assert_array_equal(first, again)
+        np.testing.assert_array_equal(zero, same)
+        np.testing.assert_array_equal(first, moved)
+        np.testing.assert_array_equal(zero, [[0] * 4 + [1] * 4 + [2] * 4] * 3)
+        np.testing.assert_array_equal(shift, [[0] * 2 + [1] * 4 + [2] * 3 + [3] * 3] * 3)
+        valid = np.ones_like(first)
+        m = self.s2.metrics
+        for target, owners in ((again, same), (moved, shift)):
+            band = m.seam_band(zero, owners, 1)
+            result = m.disagreement(first, target, valid, band, valid)
+            self.assertEqual((result['near']['rate'], result['far']['rate']), (0., 0.))
+
+        def edge(inputs):
+            logits = -torch.ones_like(inputs[:, :1])
+            logits[:, :, :, 1] = 1
+            return logits
+
+        worker.model = edge
+        first, zero = run(0)
+        moved, shift = run(2)
+        # The last zero window starts at 7, yet owns only columns 8..11.
+        self.assertEqual(np.flatnonzero(first[0]).tolist(), [1, 5, 8])
+        self.assertEqual(np.flatnonzero(moved[0]).tolist(), [3, 7])
+        band = m.seam_band(zero, shift, 1)
+        result = m.disagreement(first, moved, valid, band, valid)
+        for key, pair in (('near', (15, 27)), ('far', (0, 9))):
+            self.assertEqual((result[key]['changed'], result[key]['comparable']), pair)
+        self.assertEqual(result['near_minus_far'], 15 / 27)
+        cover = valid.copy()
+        cover[0, 1] = False
+        lost = m.disagreement(first, moved, valid, band, cover)
+        self.assertEqual((lost['near']['changed'], lost['near']['lost']), (14, 1))
+        empty = m.disagreement(first, moved, valid, valid, valid)
+        self.assertIsNone(empty['near_minus_far'])
+        self.assertIsNone(empty['far']['rate'])
+
+    def test_control_resume_rescore_and_stale_shift(self):
+        case = BatchComparisonTests()
+        case.prepare_batch(self.root)
+        opts = [*case.options, '--s2-grid', str(self.path)]
+        with self.workers(case.fixture):
+            original = case.invoke('original', ['2'])
+            batch = case.invoke('diagnostic', ['2'], options=opts)
+        before, frame = original['frames'][0], batch['frames'][0]
+        self.assertEqual(batch['records'], 6)
+        self.assertEqual(batch['classes'], original['classes'])
+        for name in s1.BATCH_METHODS:
+            for field in ('cache_key', 'artifact_sha256', 'proposals_sha256'):
+                self.assertEqual(before['methods'][name].get(field),
+                                 frame['methods'][name].get(field))
+        diag = frame['s2']
+        shift = diag['shift']
+        self.assertEqual(shift['shifted']['offset'], 1)
+        self.assertEqual(shift['shifted']['padding_ltrb'], [2, 0, 0, 0])
+        self.assertEqual(shift['status'], 'completed')
+        self.assertNotEqual(shift['cache_key'], shift['control_key'])
+        for name in (s1.GLA, 'lposs_stock', 'sam3', s1.YOLOE_REFINED, s1.REFINED):
+            self.assertEqual(diag['methods'][name]['status'], 'not_applicable')
+            self.assertTrue(diag['methods'][name]['reason'])
+        changed = [r['change'] for r in diag['classes'] if 'change' in r]
+        self.assertEqual(len(changed), 2)
+        for change in changed:
+            self.assertEqual(change['near']['changed'] + change['far']['changed'], 0)
+            self.assertEqual(change['near']['comparable'] + change['far']['comparable'], 26)
+        self.assertTrue(batch['s2']['macro_by_building'])
+        saved = case.file_hashes(self.root / 'diagnostic')
+        with patch.object(routes.SemanticPool, '_infer', side_effect=AssertionError), \
+                patch.object(s1, '_native_prediction', side_effect=AssertionError):
+            same = case.invoke('same', ['2'], options=opts, resume='diagnostic')
+            self.assertEqual(same['counts']['reused'], 1)
+            self.assertTrue(same['frames'][0]['s2']['shift']['reused'])
+            self.assertEqual(same['frames'][0]['s2']['classes'], diag['classes'])
+            atomic_json(self.path, dict(self.config, boundary_tolerance_px=0))
+            scored = case.invoke('tolerance', ['2'], options=opts, resume='same')
+            self.assertNotEqual(scored['frames'][0]['s2']['evaluation_key'],
+                                diag['evaluation_key'])
+            case.fixture.coco['annotations'].pop(2)
+            atomic_json(self.root / 'coco.json', case.fixture.coco)
+            labeled = case.invoke('labels', ['2'], options=opts, resume='tolerance')
+        new = labeled['frames'][0]
+        self.assertFalse(read_json(self.root / 'labels/run.json')['inference_performed'])
+        self.assertNotEqual(scored['frames'][0]['s2']['evaluation_key'],
+                            new['s2']['evaluation_key'])
+        self.assertNotEqual(diag['classes'], new['s2']['classes'])
+        self.assertEqual([r['change'] for r in new['s2']['classes'] if 'change' in r], changed)
+        for name in s1.BATCH_METHODS:
+            self.assertEqual(new['methods'][name]['artifact_sha256'],
+                             frame['methods'][name]['artifact_sha256'])
+        self.assertEqual(new['s2']['shift']['artifact_sha256'], shift['artifact_sha256'])
+        with patch.object(s1, '_native_prediction', side_effect=AssertionError):
+            coco = self.root / 'coco.json'
+            atomic_json(coco, dict(case.fixture.coco, annotations=[]))
+            unknown = case.invoke('unknown', ['2'], options=opts, resume='labels', code=2)
+            rows = unknown['frames'][0]['s2']['classes']
+            self.assertFalse(any(r['scores'].get('valid_pixels') for r in rows))
+            self.assertEqual([r['change'] for r in rows if 'change' in r], changed)
+            atomic_json(coco, case.fixture.coco)
+            back = case.invoke('known', ['2'], options=opts, resume='unknown')
+            self.assertEqual(back['frames'][0]['s2']['classes'], new['s2']['classes'])
+        self.assertEqual(saved, case.file_hashes(self.root / 'diagnostic'))
+        path = self.root / 'labels/cache/objects' / (shift['cache_key'] + '.npz')
+        path.write_bytes(b'corrupt')
+        stale = case.invoke('stale', ['2'], options=opts, resume='labels', code=1)
+        self.assertEqual(stale['records'], 6)
+        self.assertEqual(stale['frames'][0]['s2']['shift']['status'], 'failed')
+        self.assertFalse(any('change' in r for r in stale['frames'][0]['s2']['classes']))
+
+    def test_region_boundary_empty_and_unknown(self):
+        m = self.s2.metrics
+        target = np.zeros((5, 11), bool)
+        target[2, 2:9] = True
+        valid = np.ones_like(target)
+        missing = target.copy()
+        missing[2, 5] = False
+        empty = np.zeros_like(valid)
+
+        def score(gt, pred, known):
+            labels = np.where(known, gt, 255).astype(np.uint8)
+            row = dict(class_id=42, status='evaluated' if known.any() else 'no_evaluable_pixels',
+                       **m.binary.evaluate_mask(pred, labels))
+            return m.supervised(row, gt, pred, known, pred, self.config)
+
+        row = score(target, missing, valid)
+        self.assertEqual([row[k] for k in ('tp', 'fp', 'fn', 'recall', 'iou', 'f1')],
+                         [6, 0, 1, 6/7, 6/7, 12/13])
+        self.assertEqual(row['valid_pixels'], 55)
+        self.assertEqual(row['lost_known'], 49)
+        small = row['area_bins'][0]
+        self.assertEqual((small['regions'], small['region_recall'], small['pixel_recall']),
+                         (1, 1, 6/7))
+        self.assertEqual(row['endpoint_connectivity']['fraction'], 0.)
+        exact = score(target, target, valid)
+        self.assertEqual(exact['native_boundary']['f1'], 1.)
+        self.assertEqual(exact['endpoint_connectivity']['fraction'], 1.)
+        missed = score(target, empty, valid)
+        self.assertTrue(missed['empty_prediction'])
+        self.assertEqual((missed['fn'], missed['native_boundary']['f1']), (7, 0.))
+        negative = score(empty, empty, valid)
+        self.assertTrue(negative['absent_gt'])
+        self.assertIsNone(negative['f1'])
+        self.assertEqual(negative['fpr'], 0.)
+        unknown = score(target, target, empty)
+        self.assertEqual((unknown['valid_pixels'], unknown['status']), (0, 'no_evaluable_pixels'))
+        self.assertIsNone(unknown['f1'])
+        self.assertIsNone(m.boundary(target, target, target, 1)['f1'])
+        border = score(target, target, target)
+        self.assertEqual(border['area_bins'][0]['truncated'], 1)
+        self.assertEqual(border['endpoint_connectivity']['paths'], 0)
+        self.assertIsNotNone(border['endpoint_connectivity']['reason'])
+        thick = target.copy()
+        thick[1, 2:9] = True
+        self.assertIsNone(score(thick, thick, valid)['endpoint_connectivity']['fraction'])
+
+        def frame(building, result):
+            item = dict(segmenter='fixture', class_id=42, grid='control', scores=result)
+            return dict(building_id=building, s2=dict(classes=[item]))
+
+        grouped = m.aggregate([frame('a', exact), frame('a', exact), frame('b', missed),
+                               frame('b', unknown), frame(None, exact)])
+        macro, = grouped['macro_by_building']
+        self.assertEqual(macro['metrics']['f1'], dict(mean=.5, contributors=2))
+        self.assertEqual(grouped['per_building'][0]['supervised_frames'], 2)
+
+    def test_visual_controls_survive_shift_failure(self):
+        case = VisualSupportTests()
+        case.prepare(self.root)
+        case.options.extend(['--s2-grid', str(self.path)])
+        original = s1._native_prediction
+
+        def fail_shift(pool, check, *args, **kwargs):
+            if 's2_offset' in check['preflight']['config']:
+                raise RuntimeError('failed shift only')
+            return original(pool, check, *args, **kwargs)
+
+        with self.workers(case.case.fixture):
+            with patch.object(s1, '_native_prediction', fail_shift):
+                failed = case.invoke('failed', ids=['2'], code=1)
+            retry = case.invoke('retry', ids=['2'], resume='failed')
+        self.assertEqual((failed['records'], failed['visual_comparison']['exact_frame_classes']),
+                         (8, 1))
+        self.assertEqual(failed['frames'][0]['s2']['shift']['status'], 'failed')
+        self.assertEqual(retry['counts']['reused'], 1)
+        self.assertFalse(retry['visual_comparison']['support_forwards'])
+        diag = retry['frames'][0]['s2']
+        self.assertEqual(diag['shift']['status'], 'completed')
+        for name in (case.one, case.five):
+            self.assertEqual(diag['methods'][name]['status'], 'not_applicable')
+            row, = [r for r in diag['classes'] if r['segmenter'] == name and r['class_id'] == 42]
+            self.assertEqual(row['scores']['fn_inside_boxes'] + row['scores']['fn_outside_boxes'],
+                             row['scores']['fn'])
+            self.assertIn('native_boundary', row['scores'])
+            self.assertNotIn('boundary_f1', row['scores'])
+
+    def test_config_and_single_window(self):
+        for field, value in (('schema', 'unknown'), ('class_ids', [3]),
+                             ('linear_class_ids', [11]), ('area_edges_px2', [8, 4]),
+                             ('connectivity', True), ('seam_width_px', 0),
+                             ('path_tolerance_px', -1), ('offset', 8)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.s2.validate(dict(self.config, **{field: value}),
+                                 [dict(id=i) for i in self.config['class_ids']])
+        grid = dict(crop_size=5, crop_stride=3)
+        initial, zero = self.s2.layout((4, 4), grid, 0, 'rgb')
+        shifted, moved = self.s2.layout((4, 4), grid, 1, 'rgb')
+        self.assertEqual(initial['windows_xywh'], shifted['windows_xywh'])
+        np.testing.assert_array_equal(zero, moved)
+        self.assertFalse(self.s2.metrics.seam_band(zero, moved, 1).any())
+        large = dict(crop_size=512, crop_stride=448)
+        plan, owners = self.s2.layout((1043, 1425), large, 224, 'rgb')
+        self.assertEqual(plan['padding_ltrb'], [224, 224, 0, 0])
+        self.assertEqual(plan['windows_xywh'][-1], [913, 531, 512, 512])
+        self.assertEqual((owners >= 0).sum(), 1043 * 1425)
+
+
+def _rns_pinned(bridge, root, torch):
+    """Load the actual pinned Python call chain. No optimizer updates or pretrained model."""
+    from types import ModuleType
+    import yaml
+
+    def stub(name, **values):
+        module = ModuleType(name)
+        vars(module).update(values)
+        sys.modules[name] = module
+        return module
+
+    class Config(dict):
+        __getattr__ = dict.__getitem__
+
+        @staticmethod
+        def load(path):
+            return json.loads(json.dumps(yaml.safe_load(Path(path).read_text())),
+                              object_hook=Config)
+
+        @staticmethod
+        def to_container(cfg, resolve):
+            return json.loads(json.dumps(cfg))
+
+    # Only import-time dependencies for the dataset/config path unused by façade inputs.
+    stub('hydra', compose=None, initialize=None)
+    stub('omegaconf', OmegaConf=Config)
+    stub('addict', Dict=dict)
+    stub('prettytable', PrettyTable=None)
+    stub('yapf.yapflib.yapf_api', FormatCode=None)
+    transforms = stub('torchvision.transforms', Normalize=lambda *args: torch.nn.Identity())
+    stub('torchvision', transforms=transforms)
+
+    class OpenClip(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = SimpleNamespace(
+                proj=torch.ones(768, 512), positional_embedding=torch.ones(197, 768),
+                transformer=SimpleNamespace(resblocks=[torch.nn.Identity()] * 2))
+
+        def encode_text(self, tokens):
+            return torch.ones(len(tokens), 512)
+
+    def weights(name, pretrained):
+        assert name == 'ViT-B-16' and Path(pretrained).read_bytes() == b'fixture only'
+        return OpenClip(), None
+
+    stub('open_clip', get_tokenizer=lambda name: lambda text: torch.ones(1, 1),
+         create_model_from_pretrained=weights)
+
+    class Index:
+        def __init__(self, resources, dim):
+            assert dim == 512
+
+        def add(self, values):
+            assert values.shape == (6, 512)
+
+        def search(self, query, k):
+            assert k == 4
+            return torch.ones(len(query), 4), torch.tensor([[4, 2, 5, 0]]).repeat(len(query), 1)
+
+    stub('faiss', StandardGpuResources=object, GpuIndexFlatIP=Index,
+         contrib=stub('faiss.contrib', torch_utils=stub('faiss.contrib.torch_utils')))
+    api, _ = bridge._imports(root, bridge._checkout(root))
+    api.cfg = Config.load('configs/clip.yaml')
+    api.torch = torch
+    original_to = torch.Tensor.to
+
+    def to(tensor, *args, **kwargs):
+        if args and str(args[0]) == 'cuda':
+            args = ('cpu', *args[1:])
+        return original_to(tensor, *args, **kwargs)
+
+    torch.Tensor.to = to
+    torch.Tensor.cuda = lambda tensor, *args, **kwargs: tensor
+    torch.Tensor.backward = lambda tensor: None
+    torch.optim.AdamW = lambda *a, **kw: SimpleNamespace(zero_grad=lambda: None,
+                                                        step=lambda: None)
+
+    def features(model, rgb):
+        h, w = rgb.shape[-2:]
+        return torch.ones(1, 768, h // 16, w // 16), None
+
+    api.mask.MaskClip.extract_feat = features
+    calls = set()
+    required = {api.main.create_support_set, api.main.set_class_embeddings,
+                api.main.gt_mask_pooling, api.test.slide_inference, api.test.inference,
+                api.clip.CLIP_OVSS.forward, api.mask.MaskClip.forward,
+                api.core.RNS_Inference, api.core.retrieve_similar_feats,
+                api.linear.linear_layer.forward}
+    watch = {f.__code__ for f in required}
+
+    def profile(frame, event, arg):
+        if event == 'call' and frame.f_code in watch:
+            calls.add(frame.f_code)
+
+    inference = api.test.inference
+
+    def observe(*args, **kwargs):
+        try:
+            result = inference(*args, **kwargs)
+        finally:
+            sys.setprofile(None)
+        assert calls == watch, [code.co_name for code in watch - calls]
+        return result
+
+    api.test.inference = observe
+    sys.setprofile(profile)
+    return api
+
+
+def _rns_fixture():
+    """External API spies for the worker process. No weights, optimizer or GPU."""
+    from scripts.real_eval import semantic_worker
+
+    bridge = importlib.import_module('scripts.real_eval.2026-12-21_rns_worker')
+
+    def runtime(config, checked):
+        assert set(config) <= s1.rns.RUNTIME | {'s1_measure', 's1_assets_sha256', 'support'}
+        path = Path(config['source_root']) / 'fixture.txt'
+        mode = path.read_text()
+        checked['sources']['rns'] = dict(root=str(path.parent), files=[
+            dict(path=path.name, sha256=sha256(path))])
+        if mode == 'changed-pin':
+            raise bridge.IntegrityError('wrong RNS revision')
+        if '--preflight' in sys.argv:
+            return None
+        import torch
+        torch.Tensor.cuda = lambda tensor: tensor
+        torch.cuda.synchronize = lambda: None
+        assert len(config['support']) == 3
+        assert all(set(s) == {'rgb_sha256', 'map_sha256'} for s in config['support'])
+        if mode == 'pinned':
+            return _rns_pinned(bridge, Path(os.environ['RNS_CONTRACT_ROOT']).resolve(), torch)
+        api = SimpleNamespace(torch=torch)
+        api.cfg = SimpleNamespace(support=SimpleNamespace(scales=[[2048, 448]]),
+                                  test=SimpleNamespace(scales=[[2048, 448]]), model='clip')
+        calls = []
+
+        def resize(sample):
+            assert sample['scale'] == (2048, 448)
+            for key in ['img', *sample['seg_fields']]:
+                sample[key] = sample[key].repeat(4, axis=0).repeat(4, axis=1)
+            if mode == 'vanish' and 'gt_semantic_seg' in sample:
+                sample['gt_semantic_seg'].fill(255)
+            return dict(sample, img_shape=sample['img'].shape)
+
+        def tensor(sample):
+            return dict(sample, img=torch.from_numpy(sample['img']).permute(2, 0, 1) / 255.)
+
+        api.pipeline = SimpleNamespace(Resize=lambda keep_ratio: resize)
+        api.transforms = SimpleNamespace(ImageToTensorV2=lambda keys: tensor)
+
+        class MaskClip:
+            pass
+
+        class CLIP_OVSS(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.clip_backbone = MaskClip()
+                self.encoder = torch.nn.Parameter(torch.ones(1))
+
+            def cuda(self):
+                return self
+
+        def load(name, pretrained):
+            assert name == 'ViT-B-16' and pretrained == config['clip_checkpoint']
+            calls.append('local')
+
+        def build_model(spec, class_names, dataset_key):
+            assert spec == 'clip' and dataset_key == 'facade'
+            assert class_names == ['other surface', 'wall defect', 'element']
+            for _ in range(2):
+                api.mask.create_model_from_pretrained('ViT-B-16', pretrained='laion2b_s34b_b88k')
+            calls.append('CLIP_OVSS')
+            return CLIP_OVSS()
+
+        def create_support_set(cfg, dataset_key, model):
+            assert not model.training and not model.encoder.requires_grad
+            dataset = api.main.build_seg_dataset(None, scales=cfg.support.scales, split='support')
+            assert dataset_key == 'facade' and dataset.reduce_zero_label is False
+            assert dataset.img_infos == [0, 1, 2]
+            assert len(dataset.CLASSES) == 3
+            # Unapproved labels, overlaps and unknown pixels are not background.
+            mask = dataset[0]['gt_semantic_seg'][0][::4, ::4]
+            assert mask[1, 3] == mask[3, 6] == 255 and mask[0, 6] == 0
+            assert mask[0, 1] == 2
+            assert dataset[1]['gt_semantic_seg'][0][0, -1] == 1
+            dataset.img_infos = [0, 1]
+            model.labels_per_support_image = torch.tensor([[1, 0, 1], [0, 1, 1]]).bool()
+            model.drop_classes = torch.empty(0)
+            bank = torch.eye(6)
+            bank[[1, 3]] = float('inf')
+            model.support_vlm_feats = bank
+            calls.append('create_support_set')
+
+        api.clip = SimpleNamespace(CLIP_OVSS=CLIP_OVSS)
+        api.mask = SimpleNamespace(create_model_from_pretrained=load, MaskClip=MaskClip)
+        api.main = SimpleNamespace(build_seg_dataset=None, build_model=build_model,
+                                   create_support_set=create_support_set)
+
+        class Index:
+            def __init__(self, resources, dim):
+                assert dim == 6
+
+            def add(self, bank):
+                assert bank.size(0) == 6 and bank[1].isinf().all()
+
+            def search(self, features, k):
+                assert k == 4
+                rows = torch.tensor([[4, 2, 5, 0]]).repeat(len(features), 1)
+                if mode == 'empty':
+                    rows = rows[:0]
+                if mode in ('outside', 'absent', 'negative'):
+                    rows[0, 0] = dict(outside=6, absent=1, negative=-1)[mode]
+                calls.append('search')
+                return torch.ones_like(rows).float(), rows
+
+        class Classifier(torch.nn.Module):
+            def forward(self, value):
+                return value
+
+        def classifier(**kwargs):
+            calls.append('linear_layer')
+            return Classifier()
+
+        def inference(model, image, meta, *, rescale):
+            assert rescale and not torch.is_inference_mode_enabled()
+            record = meta.data[0][0]
+            h, w, _ = record['ori_shape']
+            assert record['img_shape'] == (4 * h, 4 * w, 3)
+            assert tuple(image.shape) == (1, 3, 4 * h, 4 * w)
+            calls.append('inference')
+            if mode == 'one-fails' and int((image[0, 0, 4, 16] * 255).item()) == 160:
+                raise RuntimeError('fixture query failure')
+            faiss = api.core.faiss
+            index = faiss.GpuIndexFlatIP(faiss.StandardGpuResources(), 6)
+            index.add(model.support_vlm_feats)
+            patches = ((h + 3) // 4) * ((w + 3) // 4)
+            query = torch.ones(patches, 6)
+            index.search(query, 4)
+            layer = api.core.linear_layer()
+            rows = [0, 2, 4, 5] if mode != 'fit' else [2, 0, 4, 5]
+            values = torch.cat([model.support_vlm_feats[rows], torch.ones(18, 6)])
+            for _ in range(700):
+                layer(values)
+            layer.eval()(query)
+            assert calls == ['local', 'local', 'CLIP_OVSS', 'create_support_set',
+                             'inference', 'search', 'linear_layer']
+            output = torch.tensor([.1, .2, .7])[None, :, None, None].repeat(1, 1, h, w)
+            output[0, :, -1, -1] = torch.tensor([.1, .8, .1])
+            if mode == 'nonfinite':
+                output[0, 0, 0, 0] = float('nan')
+            return output
+
+        api.core = SimpleNamespace(faiss=SimpleNamespace(GpuIndexFlatIP=Index,
+                                                         StandardGpuResources=object),
+                                   linear_layer=classifier)
+        api.linear = SimpleNamespace(linear_layer=classifier)
+        api.test = SimpleNamespace(inference=inference)
+        return api
+
+    bridge._runtime = runtime
+    semantic_worker.main()
+
+
+class RNSTests(unittest.TestCase):
+    """Use the real S1 CLI, RNS bridge, worker streams, numeric archive and evaluator."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.visual = VisualSupportTests()
+        self.visual.prepare(self.root)
+        self.case = self.visual.case
+        self.options = [*self.case.options, '--rns-support', str(self.visual.manifest)]
+        self.mode = self.root / 'fixture.txt'
+        self.mode.write_text('normal')
+        self.spec = dict(kind='rns', worker_python=sys.executable, source_root=str(self.root),
+                         clip_checkpoint=str(self.root / 'clip.bin'),
+                         labels={'17': 'element', '42': 'wall defect', '57': 'other surface'})
+        self.case.fixture.config['segmenters']['rns'] = self.spec
+        self.coco = self.visual.coco
+        self.candidates = {57: [88], 42: [89, 92], 17: [88, 89]}
+        for key in (88, 89, 92):
+            self.coco['annotations'].append(dict(
+                id=key * 10 + 4, image_id=key, category_id=57 if key == 88 else 42,
+                segmentation=[[6, 0, 7, 0, 7, 2, 6, 2]]))
+        self.freeze()
+        self.launches = []
+        original = s1.remote._worker_launch
+
+        def launch(config):
+            exe, root, env, command = original(config)
+            if config['kind'] == 'rns':
+                self.launches.append('init' if 'support' in config else 'preflight')
+                # The prepared CPU dependencies and network guard are on PYTHONPATH.
+                env['PYTHONPATH'] = original(dict(config, kind='fixture'))[2]['PYTHONPATH']
+                script = 'from tests.test_semantic_adapters import _rns_fixture; _rns_fixture()'
+                command = [str(exe), '-s', '-B', '-u', '-c', script]
+            return exe, root, env, command
+
+        worker = patch.object(s1.remote, '_worker_launch', launch)
+        worker.start()
+        self.addCleanup(worker.stop)
+
+    def freeze(self):
+        atomic_json(self.root / 'coco.json', self.coco)
+        data = PreparedData(self.root / 'dataset.json', splits=('train',))
+        self.head = s1._project_head(self.visual.domain, data.categories)
+        frozen = s1.visual.freeze(data, self.head, self.candidates, visual=False)
+        atomic_json(self.visual.manifest, frozen)
+
+    def invoke(self, name, **kwargs):
+        return self.case.invoke(name, options=self.options, **kwargs)
+
+    def test_two_targets_parity_trace_and_replay(self):
+        baseline = self.case.invoke('controls')
+        self.assertEqual((baseline['records'], self.launches), (12, []))
+        batch = self.invoke('rns')
+        self.assertEqual((batch['records'], self.launches), (14, ['preflight', 'init', 'init']))
+        self.assertNotIn('visual_comparison', batch)
+        for before, after in zip(baseline['frames'], batch['frames']):
+            self.assertEqual(set(after['methods']), {*s1.BATCH_METHODS, 'rns'})
+            for name in s1.BATCH_METHODS:
+                for field in ('cache_key', 'artifact_sha256'):
+                    self.assertEqual(before['methods'][name][field], after['methods'][name][field])
+            unit = self.case.units(Path(after['run_path']).parent)['rns']
+            trace = unit['rns']
+            self.assertEqual(trace['class_ids'], [57, 42, 17])
+            self.assertEqual(trace['selected_counts'], [1, 1, 2])
+            self.assertEqual((trace['steps'], trace['fit_samples']), (700, 22))
+            self.assertEqual(trace['selected'], [dict(image_id=88, class_ids=[57, 17]),
+                                                 dict(image_id=89, class_ids=[42, 17])])
+            self.assertEqual(set(trace['seconds']), {'support', 'index', 'search', 'fit',
+                                                     'prediction'})
+            self.assertTrue(all(v >= 0 for v in trace['seconds'].values()))
+            with np.load(unit['cache_artifact'], allow_pickle=False) as arrays:
+                rows = arrays['extra__neighbors'][0]
+                self.assertEqual(rows.tolist(), [4, 2, 5, 0])
+                decoded = [(trace['selected'][i // 3]['image_id'], trace['class_ids'][i % 3])
+                           for i in rows]
+                self.assertEqual(decoded, [(89, 42), (88, 17), (89, 17), (88, 57)])
+                self.assertEqual(arrays['extra__fit_rows'].tolist(), [0, 2, 4, 5])
+                self.assertFalse(arrays['predictions'][0].any())  # Valid empty class.
+                self.assertTrue(arrays['covered'].all())
+        with patch.object(s1, '_attempt_frame', side_effect=AssertionError):
+            replay = self.invoke('again', resume='rns')
+        self.assertEqual(replay['counts']['reused'], 2)
+        self.assertEqual(self.launches.count('init'), 2)
+
+    def request(self, mode):
+        self.mode.write_text(mode)
+        data = PreparedData(self.root / 'dataset.json')
+        manifest = dict(path=str(self.visual.manifest), sha256=sha256(self.visual.manifest))
+        support = s1.rns.Support(data, self.head, self.case.images[:2], manifest)
+        check = s1.rns.check(self.case.fixture.config, self.head, support)
+        self.assertEqual(check['status'], 'resources_checked', check.get('reason'))
+        rgb = np.arange(5 * 9 * 3, dtype=np.uint8).reshape(5, 9, 3)
+        with s1.remote.SemanticPool(log_dir=self.root) as pool:
+            arrays, meta = s1._native_prediction(pool, check, rgb, {}, support=support)
+        trace = s1.rns.evidence(check, arrays, meta, hash_array(rgb))
+        return arrays, trace
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_pinned_upstream_calls(self):
+        arrays, trace = self.request('pinned')
+        self.assertEqual(arrays['scores'].shape, (3, 5, 9))
+        self.assertEqual(trace['patch_hw'], [28, 51])
+        self.assertEqual(trace['fit_rows'], [0, 2, 4, 5])
+        self.assertEqual(trace['selected_counts'], [1, 1, 2])
+        self.assertEqual(trace['steps'], 700)
+
+    def test_native_geometry_and_invalid_outputs(self):
+        arrays, trace = self.request('good')
+        self.assertEqual(trace['patch_hw'], [2, 3])
+        self.assertEqual(arrays['extra__neighbors'].shape, (6, 4))
+        scores = arrays['scores']
+        self.assertEqual((scores.dtype, scores.shape), (np.float32, (3, 5, 9)))
+        np.testing.assert_array_equal(scores[:, -1, -1], np.array([.1, .8, .1], np.float32))
+        np.testing.assert_array_equal(np.argwhere(arrays['predictions'][1]), [[4, 8]])
+        for mode, reason in (('empty', 'retrieval'), ('negative', 'retrieval'),
+                             ('outside', 'retrieval'), ('absent', 'retrieval'),
+                             ('fit', 'Classifier inputs'), ('nonfinite', 'finite native')):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, reason):
+                self.request(mode)
+        with self.assertRaisesRegex(NotImplementedError, 'after Resize'):
+            self.request('vanish')
+
+    def test_ancestor_in_unused_tail_rejected_before_preflight(self):
+        row = self.case.images[-1]  # Third candidate, absent from the selected bank.
+        parent = self.visual._ancestor(row, self.case.fixture.rgb)
+        self.assertNotEqual(sha256(parent), sha256(self.root / 'frame.png'))
+        self.freeze()
+        self.visual._link(row, parent_image_id=777)
+        with patch.object(s1.remote, '_worker_launch', side_effect=AssertionError) as worker, \
+                patch.object(s1, '_resume_frames', side_effect=AssertionError) as reuse:
+            run = self.invoke('leak', code=1)
+        worker.assert_not_called()
+        reuse.assert_not_called()
+        self.assertIn('overlaps VAL 2 on decoded RGB', run['reason'])
+        self.assertEqual(run['records'], 0)
+
+    def test_partial_worker_failure_keeps_matched_frames(self):
+        self.mode.write_text('one-fails')
+        batch = self.invoke('partial', code=1)
+        self.assertEqual(batch['records'], 13)
+        failed, done = batch['frames']
+        self.assertIn('fixture query failure', failed['methods']['rns']['reason'])
+        self.assertEqual(done['methods']['rns']['status'], 'completed')
+        self.assertEqual([r['completed'] for r in batch['methods']], [2] * 6 + [1])
+        pair = next(r for r in batch['paired_differences'] if r['class_id'] == 42
+                    and r['left'] == 'sam3' and r['right'] == 'rns')
+        self.assertEqual((pair['frame_count'], pair['building_count'], pair['left_only']),
+                         (1, 1, 1))
+        self.assertEqual({r['image_id'] for r in batch['classes'] if r['segmenter'] == 'rns'},
+                         {2})
+
+    def test_grid_and_visual_are_independent(self):
+        other = self.root / '2026-12-21-visual.json'
+        self.visual.manifest = other
+        self.visual.freeze()
+        grid = GridDiagnosticsTests()
+        grid.prepare(self.root)
+        self.options += ['--yoloe-visual-support', str(other), '--s2-grid', str(grid.path)]
+        with grid.workers(self.case.fixture):
+            batch = self.invoke('combined', ids=['2'])
+        self.assertEqual(batch['records'], 9)
+        self.assertEqual(batch['visual_comparison']['exact_frame_classes'], 1)
+        diag = batch['frames'][0]['s2']
+        self.assertEqual(diag['shift']['status'], 'completed')
+        self.assertEqual(diag['methods']['rns']['status'], 'not_applicable')
+        self.assertEqual({r['class_id'] for r in diag['classes'] if r['segmenter'] == 'rns'},
+                         {57, 42, 17})
+
+    def test_interrupted_rns_preserves_controls(self):
+        with patch.object(s1.remote.SemanticPool, 'predict_rns', side_effect=KeyboardInterrupt):
+            batch = self.invoke('stopped', code=130)
+        self.assertEqual((batch['status'], batch['records']), ('interrupted', 6))
+        self.assertEqual(batch['counts']['attempted'], 1)
+        self.assertEqual(batch['frames'][0]['methods']['rns']['status'], 'interrupted')
+
+    def test_unavailable_and_integrity(self):
+        def blocked(name, reason, code=2):
+            batch = self.invoke(name, ids=['2'], code=code)
+            self.assertEqual(batch['records'], 6)
+            method = batch['frames'][0]['methods']['rns']
+            self.assertEqual(method['status'], 'blocked' if code == 2 else 'failed')
+            self.assertIn(reason, method['reason'])
+
+        self.spec['worker_python'] = str(self.root / 'absent-python')
+        blocked('runtime', 'worker_python')
+        self.spec['worker_python'] = sys.executable
+        self.mode.write_text('changed-pin')
+        blocked('wrong', 'wrong RNS revision', code=1)
+        self.candidates[57] = []
+        self.freeze()
+        blocked('missing', 'COCO IDs [57]')
+        self.assertEqual(self.launches, ['preflight'])
+        with self.assertRaisesRegex(ValueError, 'single text'):
+            s1.rns.vocabulary(self.head, dict(self.spec['labels'], **{'17': 'a;b'}))
+
+    def test_reject_coverage_override_before_publication(self):
+        def compare(name, **options):
+            return self.invoke(name, ids=['2'], **options)
+
+        with patch.object(s1.rns, 'evidence', wraps=s1.rns.evidence) as verify:
+            clean = compare('clean')['frames'][0]['methods']['rns']
+        self.assertEqual(clean['covered_pixels'], 28)
+        check, arrays, meta, rgb_hash = verify.call_args.args
+        with self.assertRaisesRegex(ValueError, 'Unexpected RNS native arrays'):
+            extra = dict(arrays, extra__covered=arrays['covered'])
+            s1.rns.evidence(check, extra, meta, rgb_hash)
+        # A bad decision or partial coverage must also fail without an extra array.
+        for field in ('predictions', 'covered'):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                altered = dict(arrays)
+                altered[field] = np.zeros_like(arrays[field])
+                s1.rns.evidence(check, altered, meta, rgb_hash)
+
+        original = s1.remote.SemanticPool._request
+
+        def inject(pool, operation, **payload):
+            response = original(pool, operation, **payload)
+            if operation == 'predict_rns':
+                path = payload['output_path']
+                with np.load(path, allow_pickle=False) as archive:
+                    values = dict(archive)
+                values['extra__covered'] = np.zeros(values['scores'].shape[1:], bool)
+                np.savez(path, **values)
+            return response
+
+        with patch.object(s1.remote.SemanticPool, '_request', inject):
+            bad = compare('bad', code=1)
+        self.assertEqual((bad['status'], bad['records']), ('incomplete', 6))
+        frame, = bad['frames']
+        self.assertEqual(frame['methods']['rns']['status'], 'failed')
+        folder = Path(frame['run_path']).parent
+        self.assertEqual(set(self.case.units(folder)), set(s1.BATCH_METHODS))
+        key = clean['cache_key']
+        self.assertFalse((folder / 'cache/records' / (key + '.json')).exists())
+        self.assertFalse((folder / 'cache/objects' / (key + '.npz')).exists())
+        self.assertFalse(any(r['frame_count'] for r in bad['paired_differences']
+                             if 'rns' in (r['left'], r['right'])))
+
+        self.launches.clear()
+        retry = compare('retry', resume='bad')
+        self.assertEqual((retry['records'], self.launches.count('init')), (7, 1))
+        restored = retry['frames'][0]['methods']['rns']
+        for field in ('cache_key', 'artifact_sha256', 'covered_pixels'):
+            self.assertEqual(restored[field], clean[field])
+        row = next(r for r in retry['classes'] if r['segmenter'] == 'rns' and r['class_id'] == 17)
+        self.assertEqual((row['tp'], row['fp'], row['fn'], row['f1']), (22, 0, 0, 1.))
+        with patch.object(s1, '_attempt_frame', side_effect=AssertionError):
+            replay = compare('replay', resume='retry')
+        self.assertEqual(replay['counts']['reused'], 1)
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_native_freeze_preserves_single_pixel(self):
+        from PIL import Image
+
+        path = self.root / 'train-89.png'
+        Image.fromarray(np.full((448, 448, 3), 113, np.uint8)).save(path)
+        row = next(r for r in self.case.images if r['image_id'] == 89)
+        row.update(width=448, sha256=sha256(path))
+        self.case.write_images()  # Keep the procedural crop records at 4 x 4.
+        row['height'] = 448
+        atomic_json(self.root / 'manifest.json', dict(images=self.case.images))
+        next(r for r in self.coco['images'] if r['id'] == 89).update(width=448, height=448)
+        self.coco['annotations'] = [
+            a for a in self.coco['annotations'] if (a['image_id'], a['category_id']) != (89, 42)]
+        self.coco['annotations'].append(dict(
+            id=894, image_id=89, category_id=42,
+            segmentation=[[102, 100, 103, 100, 103, 101, 102, 101]]))
+        atomic_json(self.root / 'coco.json', self.coco)
+        data = PreparedData(self.root / 'dataset.json', splits=('train',))
+        _, packed, opaque = data.load_image(89)
+        mask = opaque & (packed == 1 << data.category_to_channel[42])
+        np.testing.assert_array_equal(np.argwhere(mask), [[100, 102]])
+        candidates = {57: [88], 42: [89], 17: [88, 89, 92]}
+        with self.assertRaisesRegex(ValueError, 'disappears on the YOLOE prompt grid'):
+            s1.visual.freeze(data, self.head, candidates)
+        with patch.object(s1.visual.yoloe, 'visual_inputs', side_effect=AssertionError):
+            frozen = s1.visual.freeze(data, self.head, candidates, visual=False)
+            atomic_json(self.visual.manifest, frozen)
+            arrays, trace = self.request('pinned')
+        self.assertEqual(trace['class_ids'], [57, 42, 17])
+        self.assertEqual(trace['selected_counts'], [1, 1, 2])
+        self.assertEqual(trace['steps'], 700)
+        self.assertEqual(arrays['scores'].shape, (3, 5, 9))
+
+    def _unlabeled_target(self):
+        path = self.root / 'coco.json'
+        annotations = [a for a in self.coco['annotations'] if a['image_id'] != 7]
+        atomic_json(path, dict(self.coco, annotations=annotations))
+        first = self.invoke('unknown', ids=['7'], mask=[], code=2)
+        frame, = first['frames']
+        self.assertEqual((frame['status'], frame['records'], frame['grid']['known_pixels']),
+                         ('unavailable', 7, 0))
+        atomic_json(path, self.coco)
+        self.launches.clear()
+        return frame
+
+    def _check_first_labels(self):
+        before = self._unlabeled_target()
+        saved = self.case.file_hashes(self.root / 'unknown')
+        with patch.object(s1, '_native_prediction', wraps=s1._native_prediction) as infer:
+            scored = self.invoke('labeled', ids=['7'], mask=[], resume='unknown')
+        self.assertEqual(infer.call_count, 0)
+        self.assertNotIn('init', self.launches)
+        self.assertFalse(read_json(self.root / 'labeled/run.json')['inference_performed'])
+        after, = scored['frames']
+        self.assertEqual((after['records'], after['grid']['known_pixels']), (7, 23))
+        self.assertNotEqual(before['input_cache_key'], after['input_cache_key'])
+        for name, method in before['methods'].items():
+            self.assertTrue(after['methods'][name]['reused'])
+            for field in ('cache_key', 'artifact_sha256'):
+                self.assertEqual(after['methods'][name][field], method[field])
+        self.assertEqual(saved, self.case.file_hashes(self.root / 'unknown'))
+        return after
+
+    def test_rescore_first_labels(self):
+        self._check_first_labels()
+
+    def test_rescore_first_labels_with_grid(self):
+        grid = GridDiagnosticsTests()
+        grid.prepare(self.root)
+        self.options += ['--s2-grid', str(grid.path)]
+        with grid.workers(self.case.fixture):
+            after = self._check_first_labels()
+        self.assertTrue(after['s2']['shift']['reused'])
+
+    def test_first_labels_detect_damaged_archive(self):
+        frame = self._unlabeled_target()
+        folder = Path(frame['run_path']).parent
+        archive = Path(self.case.units(folder)['rns']['cache_artifact'])
+        archive.write_bytes(b'corrupt')
+        saved = self.case.file_hashes(self.root / 'unknown')
+        retry = self.invoke('retry', ids=['7'], mask=[], resume='unknown', code=1)
+        self.assertIn('Artifact SHA-256 mismatch', retry['frames'][0]['reason']['integrity'])
+        self.assertEqual(self.launches.count('init'), 1)
+        self.assertFalse(retry['frames'][0]['methods']['rns']['reused'])
+        self.assertEqual(saved, self.case.file_hashes(self.root / 'unknown'))
+
+    def test_rescore_then_mask_and_source_invalidation(self):
+        def compare(name, parent=None):
+            batch = self.invoke(name, ids=['2'], resume=parent)
+            frame = batch['frames'][0]
+            row = next(r for r in batch['classes']
+                       if r['segmenter'] == 'rns' and r['class_id'] == 42)
+            method = frame['methods']['rns']
+            return method['cache_key'], method['artifact_sha256'], row['fn']
+
+        before = compare('before')
+        self.coco['annotations'].pop(2)
+        atomic_json(self.root / 'coco.json', self.coco)
+        with patch.object(s1.remote.SemanticPool, '_infer', side_effect=AssertionError), \
+                patch.object(s1, '_native_prediction', side_effect=AssertionError):
+            after = compare('labels', 'before')
+        self.assertEqual(before[:2], after[:2])
+        self.assertEqual((before[2], after[2]), (2, 1))
+        self.assertFalse(read_json(self.root / 'labels/run.json')['inference_performed'])
+        self.coco['annotations'][-1]['segmentation'] = [[6, 0, 7, 0, 7, 3, 6, 3]]
+        atomic_json(self.root / 'coco.json', self.coco)
+        with patch.object(s1, '_frame_checks', side_effect=AssertionError):
+            stale = self.invoke('stale', ids=['2'], resume='labels', code=1)
+        self.assertIn('Frozen TRAIN', stale['reason'])
+        self.freeze()
+        mask = compare('refrozen', 'labels')
+        self.assertNotEqual(after[0], mask[0])
+        self.mode.write_text('other upstream digest')
+        changed = compare('source', 'refrozen')
+        self.assertNotEqual(mask[0], changed[0])
+        self.assertEqual(self.launches.count('init'), 3)
 
 
 if __name__ == "__main__":

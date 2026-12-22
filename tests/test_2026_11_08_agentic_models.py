@@ -131,6 +131,15 @@ class PoolTests(unittest.TestCase):
             pool.call("jina", {"op": "embed", "texts": ["crack"]})
             self.assertTrue(all(w.closed for w in FakeWorker.made[:2]))
 
+    def test_bounded_request_can_decline_oom_retry(self):
+        FakeWorker.replies = [{"status": "error", "error": {"code": "out_of_memory"},
+                               "usage": {"model_calls": 1}}]
+        with self.pool() as pool:
+            result = pool.call("qwen", self.payload(retry_oom=False))
+        self.assertEqual((result["status"], result["usage"]["retries"]), ("error", 0))
+        self.assertEqual(len(FakeWorker.made), 1)
+        self.assertNotIn("retry_oom", FakeWorker.made[0].requests[0])
+
     def test_oom_retries_identical_request_once_and_counts_both(self):
         FakeWorker.replies = [
             {"status": "error", "error": {"code": "out_of_memory", "message": "test OOM"},

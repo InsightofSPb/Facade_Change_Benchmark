@@ -28,6 +28,8 @@ PAIRED_CONTRASTS = (("photos_only", "fixed_retrieval"), ("fixed_retrieval", "bou
 
 
 def contrasts_for(contract):
+    if runner.actions.MODE in contract:
+        return (runner.actions.MODES,)
     if runner.template.E in contract:
         return (runner.template.MODES,)
     if runner.policy.D in contract:
@@ -50,7 +52,7 @@ def _reference_corpus(labels, corpus_sha256, identity_source=None):
 def plan(questions_path, answers_path, inventory_path, config, out, *, archive_index=None,
          allow_empty_archive=False, protocol=None, synthetic=False, identity_map=None, include_reviewed=False,
          conditions=runner.CONDITIONS, condition_major=False, diagnostic=False, policy_d=False,
-         policy_e=False):
+         policy_e=False, distinct_photos=False, adaptive=False):
     """Freeze reviewed stratum/cohort membership before any model outcomes exist."""
     fingerprints = Fingerprints()
     identities = runner.archive.identity.Identities(identity_map, fingerprints)
@@ -97,16 +99,19 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = runner.controls.MODES
         selected = runner.controls.selection(public["questions"], labels, archive)
-    if policy_d or policy_e:
-        if (policy_d and policy_e) or tuple(conditions) != runner.CONDITIONS or archive is None:
+    if policy_d or policy_e or adaptive:
+        if (sum(map(bool, (policy_d, policy_e, adaptive))) != 1
+                or tuple(conditions) != runner.CONDITIONS or archive is None):
             raise ValueError("Use one policy comparison with a frozen index and no other mode flags")
-        conditions = runner.template.MODES if policy_e else runner.policy.MODES
+        conditions = runner.policy_modes(policy_e, adaptive)
         runner.policy.check_review(labels, corpus_sha, archive.records)
     contract = runner.execution_contract(questions_path, config, archive.sha256 if archive else None,
-                                         conditions, protocol, budgets, synthetic, identities.source, condition_major)
+                                         conditions, protocol, budgets, synthetic,
+                                         identities.source, condition_major,
+                                         distinct_photos=distinct_photos)
     if diagnostic:
         runner.controls.freeze(contract, public["questions"], selected)
-    if policy_d or policy_e:
+    if policy_d or policy_e or adaptive:
         runner.freeze_policy(contract, public["questions"], fingerprints)
     journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
         "inventory_sha256": sha256(inventory_path), "execution_contract_sha256": digest(contract)}, "www_cohort_freeze")
@@ -285,25 +290,32 @@ def annotation_diagnostics(answers_path, labels, fingerprints):
         earliest_annotated_matches_reviewed_rate=ratio(sum(r["earliest_annotation_matches_reviewed_visible_presence"] is True for r in earliest), len(earliest)))
 
 
-def validated_result(saved, folder, question, prepared, common, support, protocol, fingerprints):
+def validated_result(saved, folder, question, prepared, common, support, protocol, fingerprints,
+                     *, contract=None, search=None, replay=False):
     result = (saved or {"status": "missing", "answer": None, "costs": {"incomplete": True}}).copy()
     exposed = {}
     try:
         if (folder / "exposure.json").is_file():
             exposure = qa.read_bound(folder / "exposure.json", fingerprints)
             reject_forbidden(exposure)
+            if contract and runner.actions.MODE in contract:
+                ledger = result.get("source_costs", result["costs"])
+                runner.policy.verify_access(contract, question, exposure, ledger)
             exposed = exposure["evidence"]
         if result["status"] in {"completed", "abstained"}:
             raw = qa.read_bound(folder / "final_raw.json", fingerprints)
             answer = runner.validate_answer(raw, question, exposed, prepared, common, support, protocol)
             if result.get("condition") == runner.template.E:
                 runner.verify_template_answer(question, prepared, exposure, folder, result,
-                                              raw, answer, fingerprints)
+                                              raw, answer, fingerprints, contract=contract or {})
+            if result.get("condition") == runner.actions.MODE:
+                runner.actions.verify(contract, question, prepared, search, folder, exposure,
+                                      result, raw, answer, fingerprints, replay=replay)
             if answer != result["answer"] or answer["status"] != result["status"]:
                 raise ValueError("Saved answer differs from its validated raw final JSON")
     except PrivateEvidenceError:
         raise
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
         result.update(status="error", answer=None, error="Saved answer validation: " + str(exc))
     if result["status"] not in {"completed", "abstained", "error", "failed", "missing"}:
         result.update(status="error", answer=None, error="Unknown saved execution status")
@@ -437,6 +449,14 @@ def score(questions_path, answers_path, run_path, plan_path, out):
     else:
         saved = [qa.read_bound(p, fingerprints) for p in sorted((root / "questions").glob("*/*/result.json"))]
     results = index_results(saved, questions, conditions)
+    search = None
+    if runner.actions.MODE in contract:
+        links = qa.read_bound(root / "input_hashes.json", fingerprints)
+        index, = [p for p, h in links.items() if h == contract["archive_index_sha256"]]
+        fingerprints.add(index, contract["archive_index_sha256"])
+        search = runner.archive.ArchiveSearch(index, contract["config"], fingerprints,
+                                              synthetic=contract["synthetic_fixture"],
+                                              identities=identities)
     journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
         "plan_sha256": sha256(plan_path), "inference_run": str(root), "primary_endpoint": "reviewed_task_specific_structured_answer"}, "www_offline_metrics")
     try:
@@ -466,7 +486,8 @@ def score(questions_path, answers_path, run_path, plan_path, out):
                     if qa.read_bound(folder / "exposure.json", fingerprints).get("search_decision") != choice:
                         raise ValueError("Search decision differs from the frozen plan")
                 result, exposed = validated_result(results.get((identifier, condition)), folder, question,
-                                                   prepared, common, support, contract["protocol"], fingerprints)
+                                                   prepared, common, support, contract["protocol"],
+                                                   fingerprints, contract=contract, search=search)
                 normalized[identifier, condition] = result
                 row = structured_case(question, condition, label, result, members[identifier],
                                       identities.physical(question["building_id"]), local, exposed,
@@ -551,6 +572,8 @@ def score(questions_path, answers_path, run_path, plan_path, out):
             report[key] = contract[key]
             if runner.template.E in contract:
                 report[runner.template.E] = contract[runner.template.E]
+            if runner.actions.MODE in contract:
+                report[runner.actions.MODE] = contract[runner.actions.MODE]
         write_json(journal.out / "metrics.private.json", report)
         write_json(journal.out / "annotation-diagnostics.private.json", annotation_report)
         write_static_gallery(gold_root, "PRIVATE — reviewed localization, never an inference input", gold_panels)
