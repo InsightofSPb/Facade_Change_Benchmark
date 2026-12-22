@@ -1,4 +1,4 @@
-"""GEO-002: bounded Commons file discovery for review, offline unless --capture."""
+"""GEO-002/005. Discover Commons metadata or verify one reviewed file revision."""
 from __future__ import annotations
 
 import argparse
@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import importlib
 import json
+import os
 import re
 import socket
 import sys
@@ -16,11 +17,14 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from tempfile import TemporaryDirectory
+from urllib.parse import unquote, urlencode, urlsplit
+
+from PIL import Image
 
 from .agentic.runner import complete_run
 from .history_features import Fingerprints, _inside, digest
-from .io import sha256, strict_json_decoder, write_json
+from .io import load_rgb, sha256, strict_json_decoder, write_json
 
 geo = importlib.import_module(".2026-12-17_geo_import", __package__)
 KIND = "commons_candidate_discovery"
@@ -220,13 +224,20 @@ class Reply:
     retry_after: str | None = None
 
 
+def _check_agent(user_agent, flag):
+    if (not user_agent or not user_agent.isascii() or not user_agent.isprintable()
+            or not re.search(r"\S+/\S+ .*(?:https?://\S+|\S+@\S+)", user_agent)):
+        raise ValueError(f"{flag} needs an identifying User-Agent with version and contact")
+    if flag == "--fetch-media" and not re.match(
+            r"[\w.-]+/[\w.-]+ .*(?:https?://[\w.-]+\.\w+|[\w.+-]+@[\w.-]+\.\w+)", user_agent):
+        raise ValueError("Media User-Agent needs a product/version and URL or email")
+
+
 class Capture:
     """Serial GETs to a single host. No redirects, authentication or media access."""
 
     def __init__(self, user_agent):
-        if (not user_agent or not user_agent.isascii() or not user_agent.isprintable()
-                or not re.search(r"\S+/\S+ .*(?:https?://\S+|\S+@\S+)", user_agent)):
-            raise ValueError("--capture needs an identifying User-Agent with version and contact")
+        _check_agent(user_agent, "--capture")
         self.user_agent = user_agent
         self.first = True
 
@@ -329,8 +340,9 @@ class Client:
     def __init__(self, transport, settings, out):
         self.transport = transport
         self.settings = settings
-        self.raw = out / "raw"
-        self.raw.mkdir()
+        self.raw = out / "raw" if out else None
+        if self.raw:
+            self.raw.mkdir()
         self.manifest = []
         self.stopped = None
 
@@ -346,10 +358,10 @@ class Client:
                      "status": reply.status, "error": reply.error,
                      "retry_after": reply.retry_after, "path": None, "sha256": None}
             if reply.body is not None:
-                path = self.raw / (key + ".body")
-                with path.open("xb") as stream:
-                    stream.write(reply.body)
-                entry.update(path="raw/" + path.name,
+                if self.raw:
+                    with (self.raw / (key + ".body")).open("xb") as stream:
+                        stream.write(reply.body)
+                entry.update(path="raw/" + key + ".body",
                              sha256=hashlib.sha256(reply.body).hexdigest())
             outcome, data = _decode(reply)
             entry.update(outcome=outcome, continuation=data.get("continue"))
@@ -535,6 +547,10 @@ def _candidate(candidate_id, versions, reasons, aliases, locations, evidence, cu
     }
 
 
+def _candidate_id(number, info):
+    return f"commons/{number}/" + digest(_revision(number, info))
+
+
 def _discover(client, queries, evidence, cutoff):
     reasons = defaultdict(lambda: defaultdict(set))
     aliases, locations = defaultdict(set), defaultdict(list)
@@ -561,7 +577,7 @@ def _discover(client, queries, evidence, cutoff):
             metadata[number] = _metadata_query(number, reasons[number])
             for page, entry in client.fetch(metadata[number]):
                 for info in page["imageinfo"]:
-                    candidate_id = f"commons/{number}/" + digest(_revision(number, info))
+                    candidate_id = _candidate_id(number, info)
                     versions[number][candidate_id].append((page, info, entry))
 
     candidates = []
@@ -724,13 +740,495 @@ def _inputs(args, parent, rows, fingerprints):
     return contract, hints, transport
 
 
+MEDIA_KIND = "commons_reviewed_original"
+MEDIA_OUTPUTS = ("media.json", "provenance.json", "rights.json", "summary.json")
+MEDIA_POLICY = {"host": "upload.wikimedia.org", "timeout_seconds": 15,
+                "max_bytes": 32 * 1024 * 1024, "max_pixels": 40_000_000,
+                "redirects": 0, "formats": {"JPEG": "image/jpeg", "PNG": "image/png"}}
+VIEW = ("registry_id", "side", "segment", "wall_candidate_id")
+
+
+class _FrozenClient(Client):
+    """Replay all metadata, indexing only the evidence received through the cutoff."""
+
+    def __init__(self, replay, contract):
+        super().__init__(replay, contract["settings"], None)
+        self.limit = _instant(contract["as_of"])
+        self.info = defaultdict(list)
+        self.owners = defaultdict(set)
+
+    def fetch(self, query):
+        hits = super().fetch(query)
+        for page, entry in hits:
+            if _instant(_utc(entry["received_at"])) > self.limit:
+                continue
+            number = page["pageid"]
+            if query["kind"] == "imageinfo":
+                for info in page["imageinfo"]:
+                    self.info[_candidate_id(number, info)].append(info)
+            else:
+                self.owners[number].update(query["registry_ids"])
+        return hits
+
+
+def _check_sequence(root, outputs, *, media=False, fetch=False):
+    """Check the route-specific events in addition to RunStore IDs and hashes."""
+    events = [_json(line) for line in (root / "events.jsonl").read_bytes().splitlines()]
+    expected = ["started", "preflight_verified"]
+    if media:
+        expected.append("review_checked")
+    if fetch:
+        expected.append("media_request")
+    expected.extend(["artifact_saved"] * len(outputs))
+    expected.append("completed")
+    if ([e["event_type"] for e in events] != expected
+            or media and (events[2]["decision"] != "approved" or events[2]["reasons"])
+            or fetch and events[3]["host"] != MEDIA_POLICY["host"]):
+        raise ValueError("Inconsistent Commons event sequence or authorization")
+
+
+def _frozen_metadata(root, parent, rows, cutoff, fp, review):
+    record, contract = _checked_run(root, KIND, OUTPUTS, fp)
+    _check_sequence(root, OUTPUTS)
+    replay = Replay(root, record)
+    files = {*OUTPUTS, "request.json", "events.jsonl", "experiment_contract.json",
+             "hints.json", ".run.lock"}
+    files.update(r["path"] for r in replay.pending.values() if r["path"])
+    review.mp._check_files(root, record, files)
+    config = record["config"]
+    geo._fields(config, {"registry_run", "as_of", "example", "capture", "replay",
+                         "hints", "user_agent", *LIMITS}, "Commons request")
+    mode = contract["mode"]
+    inputs = {"registry_run": parent["run_sha256"], "registry": parent["registry_sha256"],
+              "hints": record["artifact_sha256"]["hints.json"]}
+    options = {k: config[k] for k in LIMITS if config[k] is not None}
+    if config["replay"] is not None:
+        if (options or config["hints"] or not geo._text(config["replay"])
+                or any(not re.fullmatch("[0-9a-f]{64}", record["input_sha256"][k])
+                       for k in ("replay_run", "responses"))):
+            raise ValueError("Invalid Commons replay configuration")
+        inputs.update(replay_run=record["input_sha256"]["replay_run"],
+                      responses=record["artifact_sha256"]["responses.json"])
+        options = contract["settings"]
+    elif config["user_agent"] != contract["user_agent"]:
+        raise ValueError("Commons capture configuration mismatch")
+    if mode == "capture":
+        _check_agent(contract["user_agent"], "--capture")
+    if (mode not in ("example", "capture")
+            or (mode == "example" and not parent["synthetic"])
+            or config["example"] is not (mode == "example" and config["replay"] is None)
+            or config["capture"] is not (mode == "capture" and config["replay"] is None)
+            or (not config["capture"] and config["user_agent"] is not None)
+            or _utc(config["as_of"]) != cutoff or contract["as_of"] != cutoff
+            or contract["settings"] != _settings(options) or record["input_sha256"] != inputs
+            or contract["hints_sha256"] != inputs["hints"]
+            or contract["parent"] != parent or record["parent"] != parent):
+        raise ValueError("Commons registry, configuration or cutoff mismatch")
+    start = _instant(_utc(contract["collected_at"]))
+    for entry in replay.pending.values():
+        if _instant(_utc(entry["received_at"])) < start:
+            raise ValueError("Response predates Commons collection")
+    hints = _json((root / "hints.json").read_bytes())
+    client = _FrozenClient(replay, contract)
+    queries = _plan(rows, hints, client.settings)
+    candidates = _discover(client, queries, _hints(hints, rows), cutoff)
+    outputs = (queries, client.manifest, candidates, *_account(rows, queries, candidates))
+    if replay.pending:
+        raise ValueError("Unused Commons responses")
+    for name, data in zip(OUTPUTS, outputs):
+        if digest(data) != digest(_json((root / name).read_bytes())):
+            raise ValueError(f"Frozen Commons replay differs from {name}")
+    return candidates, client, record["run_id"]
+
+
+def _reviewed_candidate(item, source, candidates):
+    geo._fields(item, {"schema", "purpose", "reviewer", "evidence", "analysis", "display",
+                       "source_ref", "candidate_id", "page_id", "reported_sha1",
+                       "version_timestamp", *VIEW}, "media review", {"other_views"})
+    if (item["schema"] != "geo-005-review-v1" or item["purpose"] != "geo-004"
+            or not all(geo._text(item[k]) for k in ("reviewer", "evidence"))
+            or any(item[k] not in ("approved", "denied", "unknown")
+                   for k in ("analysis", "display"))
+            or not isinstance(item.get("other_views", []), list)):
+        raise ValueError("Invalid media review purpose, evidence or rights")
+    if item["source_ref"] != source:
+        raise ValueError("Media review source_ref mismatch")
+    candidate = next((c for c in candidates if c["candidate_id"] == item["candidate_id"]), None)
+    if (candidate is None or not _page_id(item["page_id"]) or not _valid_sha1(item["reported_sha1"])
+            or candidate["page_id"] != item["page_id"]
+            or candidate["reported_sha1"] != item["reported_sha1"]
+            or _utc(candidate["version_timestamp"]) != _utc(item["version_timestamp"])):
+        raise ValueError("Reviewed Commons revision mismatch")
+    return candidate
+
+
+def _view(item, candidate, registry, review):
+    key, side, segment = item["registry_id"], item["side"], item["segment"]
+    if key is not None and (key not in registry or key not in candidate["reasons"]):
+        raise ValueError("Substituted registry ID")
+    if item["wall_candidate_id"] is not None and not geo._text(item["wall_candidate_id"]):
+        raise ValueError("Invalid wall hypothesis")
+    if key is not None:
+        review._segment(registry[key], segment, side)
+    elif side != "unknown" or segment is not None or item["wall_candidate_id"] is not None:
+        raise ValueError("Unresolved ownership needs an unknown view")
+    return {k: item[k] for k in VIEW}
+
+
+def _timing(candidate, limit, review):
+    frame = {"captured_at": review._date(candidate["capture_date"]),
+             "published_at": review._date(candidate["publication_date"]),
+             "available_at": candidate["availability"]["first_known_available_at"]}
+    reasons = set(review._time_reasons(frame, limit))
+    # A private original can be checked even when no capture date is established.
+    reasons.discard("unknown_capture")
+    if not candidate["metadata_known_by_cutoff"]:
+        reasons.add("metadata_after_cutoff")
+    if not candidate["availability"]["eligible_by_cutoff"]:
+        reasons.add(candidate["availability"]["reason"])
+    version = _instant(_utc(candidate["version_timestamp"]))
+    if version > limit:
+        reasons.add("revision_after_cutoff")
+    if frame["captured_at"] and review._bounds(frame["captured_at"])[0] > version:
+        reasons.add("capture_after_revision")
+    if candidate["publication_date"]["raw"] is not None and not frame["published_at"]:
+        reasons.add("uncertain_publication")
+    return reasons
+
+
+def _decision(item, candidate, candidates, client, registry, review):
+    view = _view(item, candidate, registry, review)
+    reasons = _timing(candidate, client.limit, review)
+    excluded = any(r.endswith("_after_cutoff") for r in reasons)
+    if item["analysis"] != "approved":
+        reasons.add("analysis_" + item["analysis"])
+    if view["registry_id"] is None:
+        reasons.add("unresolved_building")
+    copies = {}
+    for c in candidates:
+        if not _valid_sha1(c["reported_sha1"]) or (
+                c["reported_sha1"].lower() != candidate["reported_sha1"].lower()):
+            continue
+        key = c["candidate_id"]
+        owners = sorted(client.owners[c["page_id"]])
+        current = c["metadata_known_by_cutoff"] and c["availability"]["eligible_by_cutoff"]
+        if current:
+            current = not any(r.endswith("_after_cutoff") for r in _timing(c, client.limit, review))
+        copies[key] = {"page_id": c["page_id"], "version_timestamp": c["version_timestamp"],
+                       "capture_date": c["capture_date"],
+                       "metadata_requests": c["metadata_requests"],
+                       "owners_by_cutoff": owners, "current": current}
+        if not current:
+            continue
+        if view["registry_id"] is not None and owners != [view["registry_id"]]:
+            reasons.add("ambiguous_building" if c is candidate else "conflicting_copy_building")
+        if review._date(c["capture_date"]) != review._date(candidate["capture_date"]):
+            reasons.add("conflicting_copy_date")
+        infos = client.info[key]
+        if not infos:
+            raise ValueError("Missing recorded imageinfo")
+        if len({digest({k: v for k, v in info.items() if k not in ("timestamp", "sha1")})
+                for info in infos}) > 1:
+            reasons.add("conflicting_metadata")
+    by_id = {c["candidate_id"]: c for c in candidates}
+    for other in item.get("other_views", []):
+        geo._fields(other, {"candidate_id", "evidence", *VIEW}, "other view")
+        key = other["candidate_id"]
+        if key not in copies or not geo._text(other["evidence"]):
+            raise ValueError("Unrelated copy or missing evidence")
+        other_view = _view(other, by_id[key], registry, review)
+        if copies[key]["current"] and other_view != view:
+            reasons.add("conflicting_copy_view")
+    decision = ("excluded" if excluded or item["analysis"] == "denied" else
+                "pending" if reasons else "approved")
+    display = "not_released" if decision != "approved" else item["display"]
+    rights = {"review": item, "decision": decision, "reasons": sorted(reasons),
+              "display_decision": display, "public_display": display == "approved"}
+    return rights, copies
+
+
+def _original_url(info):
+    url = info["url"]
+    if (not geo._text(url) or not url.isascii() or not url.isprintable()
+            or any(c in url for c in " ?#\\") or url == info.get("thumburl")):
+        raise ValueError("Invalid original URL")
+    location = urlsplit(url)
+    path = unquote(location.path, errors="strict")
+    original = r"/wikipedia/commons/(?:archive/)?([0-9a-f])/\1[0-9a-f]/[^/]+"
+    if (location.scheme != "https" or location.netloc != MEDIA_POLICY["host"]
+            or not path.isprintable() or "\\" in path or "%" in path
+            or path.count("/") != location.path.count("/")
+            or not re.fullmatch(original, path)
+            or Path(path).suffix.lower() not in (".jpg", ".jpeg", ".png")):
+        raise ValueError("Expected a Wikimedia HTTPS original URL")
+    mime = "image/png" if path.lower().endswith(".png") else "image/jpeg"
+    if (info.get("mime", mime) != mime
+            or any(k in info and (type(info[k]) is not int or info[k] < 1)
+                   for k in ("width", "height", "size"))
+            or info.get("size", 0) > MEDIA_POLICY["max_bytes"]
+            or info.get("width", 1) * info.get("height", 1) > MEDIA_POLICY["max_pixels"]):
+        raise ValueError("Invalid imageinfo type, size or pixels")
+    return location
+
+
+def _fetch_original(location, agent, journal):
+    """Exactly one direct GET. Never follow Location, retry or request a thumbnail."""
+    timeout, maximum = MEDIA_POLICY["timeout_seconds"], MEDIA_POLICY["max_bytes"]
+    conn = http.client.HTTPSConnection(location.hostname, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    try:
+        journal.record["actual_http_requests"] += 1
+        journal.event("media_request", host=location.hostname)
+        conn.request("GET", location.path, headers={"User-Agent": agent,
+                                                   "Accept": "image/jpeg, image/png"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"Media HTTP {response.status}, redirects are forbidden")
+        mime = response.getheader("Content-Type", "").split(";")[0].strip().lower()
+        if (mime not in MEDIA_POLICY["formats"].values()
+                or response.getheader("Content-Encoding", "identity") != "identity"):
+            raise ValueError("Unsupported HTTP media type or encoding")
+        length = response.getheader("Content-Length")
+        if length is not None and (not length.isdecimal() or int(length) > maximum):
+            raise ValueError("Invalid or excessive media length")
+        data = bytearray()
+        while len(data) <= maximum:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Media deadline exceeded")
+            if conn.sock:
+                conn.sock.settimeout(remaining)
+            block = response.read1(min(65536, maximum + 1 - len(data)))
+            if not block:
+                break
+            data.extend(block)
+            journal.record["http_bytes"] = len(data)
+        if len(data) > maximum or (length is not None and len(data) != int(length)):
+            raise ValueError("Excessive or incomplete media body")
+        return data, mime
+    finally:
+        conn.close()
+
+
+def _local_original(path, fp):
+    if not path.is_file() or path.stat().st_size > MEDIA_POLICY["max_bytes"]:
+        raise ValueError("Missing or excessive local original")
+    with path.open("rb") as stream:
+        data = stream.read(MEDIA_POLICY["max_bytes"] + 1)
+    if len(data) > MEDIA_POLICY["max_bytes"]:
+        raise ValueError("Excessive local original")
+    fp.add(path, hashlib.sha256(data).hexdigest())
+    return data
+
+
+def _verify_original(folder, data, info, location, mime):
+    if hashlib.sha1(data).hexdigest() != info["sha1"].lower():
+        raise ValueError("Original SHA-1 differs from reviewed revision")
+    checksum = hashlib.sha256(data).hexdigest()
+    path = folder / checksum
+    with path.open("xb") as stream:
+        stream.write(data)
+    try:
+        with Image.open(path, formats=tuple(MEDIA_POLICY["formats"])) as image:
+            width, height = image.size
+            if width * height > MEDIA_POLICY["max_pixels"] or getattr(image, "is_animated", False):
+                raise ValueError("Excessive pixels or animated original")
+            actual = MEDIA_POLICY["formats"][image.format]
+            suffix = ".png" if image.format == "PNG" else ".jpg"
+            expected = {"width": width, "height": height, "size": len(data), "mime": actual}
+            if (mime not in (None, actual)
+                    or (unquote(location.path).lower().endswith(".png") != (suffix == ".png"))
+                    or any(k in info and (type(info[k]) is not type(v) or info[k] != v)
+                           for k, v in expected.items())):
+                raise ValueError("Original type, size or dimensions disagree with imageinfo")
+            image.verify()
+        load_rgb(path)  # Native uint8 RGB/RGBA, no rotation, resampling or re-encoding.
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("Cannot decode original") from exc
+    target = path.with_suffix(suffix)
+    path.rename(target)
+    if sha256(target) != checksum:
+        raise ValueError("Stored original changed")
+    return {"path": target.name, "sha256": checksum, "bytes": len(data), "mime": actual,
+            "width": width, "height": height, "native_pixels": width * height}
+
+
+def _previous(root, contract, fp, review):
+    """Never dereference a path from a replay manifest outside its verified media root."""
+    if (root / "media").is_symlink():
+        raise ValueError("Symlink in media snapshot")
+    manifest = _json(review._file(root, "media.json").read_bytes())
+    row, = manifest["observations"]
+    if (row["source_ref"] != contract["input_sha256"]["commons"]
+            or row["image_id"] != "commons:" + contract["candidate_id"]):
+        raise ValueError("Media replay differs from reviewed source_ref or revision")
+    if not re.fullmatch(r"[0-9a-f]{64}\.(?:png|jpg)", row["path"]):
+        raise ValueError("Invalid replay path")
+    path = review._file(root / "media", row["path"])
+    if path.stat().st_size > MEDIA_POLICY["max_bytes"]:
+        raise ValueError("Excessive media snapshot")
+    outputs = (*MEDIA_OUTPUTS, "media/" + row["path"])
+    record, previous = _checked_run(root, MEDIA_KIND, outputs, fp)
+    review.mp._check_files(root, record, {*outputs, ".run.lock", "events.jsonl", "request.json",
+                                         "experiment_contract.json"})
+    config = record["config"]
+    modes = set(config) & {"fetch_media", "media_replay", "media_file"}
+    fetch = "fetch_media" in modes
+    _check_sequence(root, outputs, media=True, fetch=fetch)
+    if fetch:
+        _check_agent(config["user_agent"], "--fetch-media")
+    elif config["user_agent"] is not None:
+        raise ValueError("Unexpected offline User-Agent")
+    if (len(modes) != 1 or not all(config[k] for k in modes)
+            or config["example"] or config["capture"] or config["replay"] or config["hints"]
+            or any(config[k] is not None for k in LIMITS)
+            or _utc(config["as_of"]) != contract["as_of"]
+            or previous != contract or record["parent"] != contract["parent"]
+            or record["input_sha256"] != contract["input_sha256"]
+            or record["actual_http_requests"] != int(fetch)
+            or record["summary"]["actual_http_requests"] != record["actual_http_requests"]
+            or record["http_bytes"] != (path.stat().st_size if fetch else 0)
+            or record["original_sha256"] != row["sha256"]
+            or record["artifact_sha256"][outputs[-1]] != row["sha256"]):
+        raise ValueError("Different media review, source, original or configuration")
+    return record, path
+
+
+def _media_summary(review, args, folder, registry, hashes, rights, fp, requests):
+    """Pass the staged exchange to the actual GEO-004 reader and pair selector."""
+    observed = list(review._commons_observations(args.media_from, hashes["commons"]))
+    settings = argparse.Namespace(media_manifest=folder / "media.json",
+                                  media_root=folder / "media", as_of=args.as_of)
+    review._attach_media(settings, registry, observed, dict(hashes), fp)
+    pairs = review._exchange(observed, hashes["registry"], args.as_of)["pairs"]
+    image_id = "commons:" + rights["review"]["candidate_id"]
+    chosen, = [obs for obs in observed if obs["group_id"] == image_id]
+    frame, = chosen["frames"]
+    count = int(frame.get("rights") == "approved")
+    return {"candidate_versions": len(observed), "not_reviewed": len(observed) - 1,
+            "registry_buildings": len(registry),
+            "reviewed_revisions": 1, "decision": rights["decision"], "reasons": rights["reasons"],
+            "checked_revisions": count, "unique_photos": count, "buildings": count,
+            "distinct_dates": int(count and frame["captured_at"] is not None),
+            "sides": {s: int(count and chosen["side"] == s)
+                      for s in ("street", "courtyard", "unknown")},
+            "public_display_approvals": int(rights["public_display"]),
+            "display_decision": rights["display_decision"],
+            "pairs": len(pairs), "pair_reasons": sorted(set(chosen["reasons"] + frame["reasons"])),
+            "verified_photo_coverage": None, "verified_wall_coverage": None,
+            "actual_http_requests": requests}
+
+
+def _media_run(args, journal):
+    # Import lazily: GEO-004 already imports the Commons discovery module.
+    review = importlib.import_module(".2026-12-21_geo_review", __package__)
+    fp = Fingerprints()
+    args.as_of = _utc(args.as_of, "--as-of")
+    parent, rows = review._registry(args.registry_run, fp)
+    registry = {row["registry_id"]: row for row in rows}
+    candidates, client, source_id = _frozen_metadata(
+        args.media_from, parent, rows, args.as_of, fp, review)
+    if journal.out.name in (source_id, parent["run_id"]):
+        raise ValueError("Choose a distinct media run ID")
+    inputs = {"registry_run": parent["run_sha256"], "registry": parent["registry_sha256"],
+              "snapshot": fp.add(args.registry_run / "inputs/snapshot.json"),
+              "commons": fp.add(args.media_from / "run.json"), "review": fp.add(args.media_review)}
+    item = _json(args.media_review.read_bytes())
+    candidate = _reviewed_candidate(item, inputs["commons"], candidates)
+    rights, copies = _decision(item, candidate, candidates, client, registry, review)
+    contract = {"parent": parent, "as_of": args.as_of, "input_sha256": inputs,
+                "candidate_id": candidate["candidate_id"], "policy": MEDIA_POLICY,
+                "source_sha256": fp.add(Path(__file__)), "seed": None}
+    if getattr(args, "fetch_media", False):
+        _check_agent(args.user_agent, "--fetch-media")
+    journal.record.update(parent=parent, input_sha256=inputs)
+    journal.contract(contract)
+    journal.event("review_checked", decision=rights["decision"], reasons=rights["reasons"])
+    manifest = {"schema": "geo-004-media-v1", "approved": True,
+                "registry_sha256": inputs["registry"], "snapshot_sha256": inputs["snapshot"],
+                "as_of": args.as_of, "observations": []}
+    previous = original = None
+    with TemporaryDirectory(dir=journal.out) as staging:
+        folder = Path(staging)
+        media = folder / "media"
+        media.mkdir(mode=0o700)
+        if rights["decision"] == "approved":
+            info = client.info[candidate["candidate_id"]][0]
+            location = _original_url(info)
+            fp.verify()
+            mime = None
+            if hasattr(args, "media_replay"):
+                previous, path = _previous(args.media_replay, contract, fp, review)
+                if journal.out.name == previous["run_id"]:
+                    raise ValueError("Choose a distinct replay run ID")
+                journal.record["replay_run_sha256"] = fp.add(args.media_replay / "run.json")
+                data = _local_original(path, fp)
+            elif hasattr(args, "media_file"):
+                data = _local_original(args.media_file, fp)
+            elif getattr(args, "fetch_media", False):
+                data, mime = _fetch_original(location, args.user_agent, journal)
+            else:
+                raise ValueError("Missing explicit media source")
+            original = _verify_original(media, data, info, location, mime)
+            journal.record["original_sha256"] = original["sha256"]
+            manifest["observations"].append({
+                "image_id": "commons:" + candidate["candidate_id"], "source_ref": inputs["commons"],
+                **{k: item[k] for k in VIEW}, "rights": "approved",
+                "path": original["path"], "sha256": original["sha256"]})
+        elif hasattr(args, "media_replay"):
+            raise ValueError("Replay requires the same approved review")
+
+        provenance = {"source_ref": inputs["commons"], "candidate": candidate,
+                      "copies": copies, "original": original,
+                      "not_reviewed": [c["candidate_id"] for c in candidates if c is not candidate]}
+        write_json(folder / "media.json", manifest)
+        summary = _media_summary(review, args, folder, registry, inputs, rights, fp,
+                                 journal.record["actual_http_requests"])
+        for name, value in (("provenance.json", provenance), ("rights.json", rights),
+                            ("summary.json", summary)):
+            write_json(folder / name, value)
+        if previous:
+            for name in ("media.json", "rights.json", "provenance.json"):
+                if sha256(folder / name) != previous["artifact_sha256"][name]:
+                    raise ValueError(f"Media replay differs from {name}")
+            if {**previous["summary"], "actual_http_requests": 0} != summary:
+                raise ValueError("Inconsistent media summary")
+        fp.verify()
+        # Publish the manifest only after verifying every staged artifact and input.
+        for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+            journal.event("artifact_saved", path=path.relative_to(folder).as_posix(),
+                          sha256=sha256(path))
+        for name in ("media", "provenance.json", "rights.json", "summary.json", "media.json"):
+            (folder / name).rename(journal.out / name)
+    return summary
+
+
 def run(args):
+    media = hasattr(args, "media_from")
+    if media:
+        for key, value in vars(args).items():
+            if isinstance(value, Path):
+                setattr(args, key, value.expanduser().resolve())
     config = {key: str(v.expanduser().resolve()) if isinstance(v, Path) else v
               for key, v in vars(args).items() if key != "out"}
-    journal = geo.RunStore(args.out, config)
-    journal.record["kind"] = KIND
+    started = time.monotonic()
+    if media:
+        mask = os.umask(0o077)
+        try:
+            journal = geo.RunStore(args.out, config)
+        finally:
+            os.umask(mask)
+        journal.record.update(kind=MEDIA_KIND, actual_http_requests=0, http_bytes=0)
+    else:
+        journal = geo.RunStore(args.out, config)
+        journal.record["kind"] = KIND
     try:
         write_json(journal.out / "run.json", journal.record)
+        if media:
+            summary = _media_run(args, journal)
+            journal.record["elapsed_seconds"] = time.monotonic() - started
+            complete_run(journal, "completed", summary=summary)
+            return summary
         fingerprints = Fingerprints()
         parent, rows = _registry(args.registry_run.expanduser().resolve(), fingerprints)
         contract, raw_hints, transport = _inputs(args, parent, rows, fingerprints)
@@ -766,6 +1264,12 @@ def run(args):
         complete_run(journal, "completed", summary=summary)
         return summary
     except BaseException as exc:
+        if media:
+            journal.record["elapsed_seconds"] = time.monotonic() - started
+            for name in ("media.json", "media"):
+                path = journal.out / name
+                if path.exists():
+                    path.rename(journal.out / (".unpublished-" + name))
         complete_run(journal, "failed", error=str(exc))
         raise
     finally:
@@ -781,25 +1285,54 @@ def main(argv=None):
     mode.add_argument("--example", action="store_true", help="Use generated replies")
     mode.add_argument("--replay", type=Path, help="Verify and replay a local snapshot")
     mode.add_argument("--capture", action="store_true", help="Allow live Commons metadata GETs")
-    parser.add_argument("--user-agent", help="Product/version and contact for --capture only")
+    # Suppress new options on the legacy routes to preserve their saved configurations.
+    mode.add_argument("--media-from", type=Path, default=argparse.SUPPRESS,
+                      help="Completed GEO-002 run for one reviewed revision")
+    parser.add_argument("--media-review", type=Path, default=argparse.SUPPRESS,
+                        help="Private geo-005-review-v1 JSON")
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--media-file", type=Path, default=argparse.SUPPRESS,
+                        help="Verify an authorized local original offline")
+    origin.add_argument("--media-replay", type=Path, default=argparse.SUPPRESS,
+                        help="Recheck a completed GEO-005 snapshot offline")
+    origin.add_argument("--fetch-media", action="store_true", default=argparse.SUPPRESS,
+                        help="Permit one HTTPS GET of the reviewed original")
+    parser.add_argument("--user-agent", help="Product/version and contact for capture or fetch")
     parser.add_argument("--hints", type=Path, help="Private JSON keyed by registry_id")
     for name, (default, low, high) in LIMITS.items():
         parser.add_argument("--" + name.replace("_", "-"), type=int,
                             help=f"{low}..{high}, default {default}")
     args = parser.parse_args(argv)
-    if args.user_agent is not None and not args.capture:
-        parser.error("--user-agent is only used with --capture")
+    media = hasattr(args, "media_from")
+    if media:
+        flags = Counter(token.partition("=")[0] for token in (
+            sys.argv[1:] if argv is None else argv))
+        if any(flags[k] > 1 for k in ("--media-from", "--media-review", "--media-file",
+                                      "--media-replay", "--fetch-media")):
+            parser.error("Supply a single review and media source")
+    source = any(hasattr(args, k) for k in ("media_file", "media_replay", "fetch_media"))
+    if media != hasattr(args, "media_review") or source != media:
+        parser.error("Supply --media-from, --media-review and exactly one media source together")
+    if media and (args.hints or any(getattr(args, k) is not None for k in LIMITS)):
+        parser.error("Media mode uses the frozen discovery settings")
+    if args.user_agent is not None and not (args.capture or hasattr(args, "fetch_media")):
+        parser.error("--user-agent is only used with --capture or --fetch-media")
     out = args.out.expanduser().resolve()
-    for source in (args.registry_run, args.replay):
+    for source in (args.registry_run, args.replay, getattr(args, "media_from", None),
+                   getattr(args, "media_replay", None)):
         if source and out.is_relative_to(source.expanduser().resolve()):
             parser.error("Keep --out separate from input runs")
-    if out.exists():
+    if out.exists() or args.out.expanduser().is_symlink():
         parser.error("Choose a fresh --out directory")
+    if media and any((p / "run.json").is_file() for p in out.parents):
+        parser.error("Keep media output outside existing runs")
     try:
         with redirect_stdout(sys.stderr):
             summary = run(args)
-    except (ValueError, KeyError, OSError) as exc:
-        parser.exit(1, f"GEO-002: {exc}\n")
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
+            OSError, http.client.HTTPException) as exc:
+        code = "GEO-005" if media else "GEO-002"
+        parser.exit(1, f"{code}: {exc}\n")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
