@@ -1789,6 +1789,20 @@ def _check_matrix_crop(pair, shape):
                          f"({seq}, grid {w}x{h}): {crop}")
 
 
+def _matrix_archive(root, name, pair_id, archives):
+    """Track selected paths and hard links only for this preflight."""
+    path = safe_path(root, name)
+    declared = root / name
+    info = path.stat()
+    for key in (path, (info.st_dev, info.st_ino)):
+        owner, other = archives.setdefault(key, (pair_id, declared))
+        if owner != pair_id:
+            raise ValueError(
+                f"Pairs {owner} and {pair_id} share the same archive: "
+                f"{other} and {declared}")
+    return path
+
+
 def _batch_inputs(config, fp):
     """Authenticate the whole request before starting even the first baseline."""
     from .robustness_common import load_prepared, load_selection
@@ -1856,14 +1870,13 @@ def _batch_inputs(config, fp):
                 or any(type(i) not in (int, str) or not str(i).strip() for i in images)
                 or any(unit.get(k, v) != v for k, v in identity.items())):
             raise ValueError("Invalid view or chronology on reviewed pair")
-        source_path = safe_path(source, unit["artifact_path"])
         if config.get("all_conditions"):
-            for path in (source_path, safe_path(root, pair["artifact_path"])):
-                owner = archives.setdefault(path, pair_id)
-                if owner != pair_id:
-                    raise ValueError(f"Pairs {owner} and {pair_id} share "
-                                     f"the same archive: {path}")
+            source_path = _matrix_archive(source, unit["artifact_path"],
+                                          pair_id, archives)
+            _matrix_archive(root, pair["artifact_path"], pair_id, archives)
             _check_matrix_crop(pair, arrays["support"].shape)
+        else:
+            source_path = safe_path(source, unit["artifact_path"])
         fp.add(source_path, unit["artifact_sha256"])
         payload = payload_sha256(arrays)
         if (payload != payload_sha256(_saved_rgb(source, unit))
@@ -2567,23 +2580,27 @@ def _finish_pairs(store, index):
     return artifacts
 
 
-def _check_matrix_owner(case, owners):
+def _check_matrix_owner(case, owners, children):
     """Reconcile the rebuilt links with the batch that produced this pair."""
     origin = Path(case["origin"])
     status, hashes = owners[origin]
 
     def check(path, expected):
         name = str(Path(path).relative_to(origin))
-        # Interruptions index only the four top-level documents.
+        # Interrupted runs may index only the four top-level documents.
         if status == "interrupted" and name not in hashes:
             return
-        if hashes.get(name) != expected:
-            raise ValueError(f"Owner index mismatch for {path}")
+        recorded = hashes.get(name)
+        if not isinstance(recorded, str) or recorded != expected:
+            raise ValueError(f"Owner index mismatch for {name} in {origin}")
 
     check(case["c25"]["path"], case["c25"]["sha256"])
     for row in case["maps"].values():
         check(row["unit_path"], row["unit_sha256"])
         check(row["artifact_path"], row["artifact_sha256"])
+    for root, artifacts in children.items():
+        for name, expected in artifacts.items():
+            check(root / name, expected)
 
 
 def _resume_pairs(history, store, fp, contract, index):
@@ -2607,6 +2624,7 @@ def _resume_pairs(history, store, fp, contract, index):
             or [r["pair_id"] for r in saved["pairs"]] != run["config"]["pair_ids"]):
         raise ValueError("Changed batch inputs, model or index")
     index["resume_from"] = dict(path=str(previous), run_sha256=run_sha)
+    full = run["config"].get("all_conditions")
     for case, old in zip(index["pairs"], saved["pairs"]):
         if old["status"] != "completed":
             continue
@@ -2615,17 +2633,18 @@ def _resume_pairs(history, store, fp, contract, index):
         case.update(origin=old["origin"], reused=old["reused"])
         _batch_chain(store, case, contract["model"], contract["inputs"], reuse=True)
         verified = case
-        if run["config"].get("all_conditions"):
+        if full:
             rows = [r for r in saved["per_pair"] if r["pair_id"] == case["pair_id"]]
             if _matrix_rows(case) != rows:
                 raise ValueError("Stored condition rows differ from verified child maps")
-            _check_matrix_owner(case, owners)
             verified = dict(case, unit_ids=list(case["maps"]))
             del verified["maps"]
         if verified != old:
             raise ValueError("Stored pair differs from verified child results")
-        for child in case["children"].values():
-            _verified_child_artifacts(child)
+        children = {Path(child["path"]): _verified_child_artifacts(child)
+                    for child in case["children"].values()}
+        if full:
+            _check_matrix_owner(case, owners, children)
     for case in index["pairs"]:
         if case["status"] != "completed":
             continue
