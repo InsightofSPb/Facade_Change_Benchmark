@@ -311,9 +311,34 @@ def same_inputs(previous, run):
         hashes = {k: v for k, v in data['sha256'].items() if k not in ('source_coco', 'dataset')}
         return dict(data, sha256=hashes)
 
-    return ('visual_support' in run and previous.get('visual_support') == run['visual_support']
+    if 'visual_support' not in run:
+        # S2 can also rescore a six-control batch, with the same dataset recipe.
+        if 's2_grid' not in run:
+            return False
+        recipe = previous.get('s2_grid', {}).get('dataset_recipe_sha256')
+        if recipe != run['s2_grid']['dataset_recipe_sha256']:
+            old = previous['dataset_provenance']['sha256']
+            if old['dataset'] != run['dataset_provenance']['sha256']['dataset']:
+                return False
+    return (previous.get('visual_support') == run.get('visual_support')
             and without_labels(previous['dataset_provenance']) ==
             without_labels(run['dataset_provenance']))
+
+
+def copy_native(cache, folder, inventory, key):
+    """Transfer a committed marker and object without opening a writable parent cache."""
+    if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+        raise ValueError('Invalid parent key')
+    for name in (f'objects/{key}.npz', f'records/{key}.json'):
+        destination = cache.root / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source = folder / 'cache' / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f'Missing or non-regular native evidence: {source}')
+        with source.open('rb') as src, destination.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
+        if sha256(destination) != inventory['cache/' + name]:
+            raise ValueError('Native evidence changed during transfer')
 
 
 def restore(cache, folder, saved):
@@ -324,15 +349,7 @@ def restore(cache, folder, saved):
         for key in (unit['cache_key'], unit['detector_key']):
             if key is None:
                 continue
-            if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
-                raise ValueError('Invalid parent key')
-            for name in (f'objects/{key}.npz', f'records/{key}.json'):
-                destination = cache.root / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with (folder / 'cache' / name).open('rb') as src, destination.open('xb') as dst:
-                    shutil.copyfileobj(src, dst)
-                if sha256(destination) != saved['artifact_sha256']['cache/' + name]:
-                    raise ValueError('Native evidence changed during transfer')
+            copy_native(cache, folder, saved['artifact_sha256'], key)
     return bindings
 
 
