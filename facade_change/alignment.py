@@ -1,16 +1,32 @@
-"""Small interchangeable SIFT/LoFTR matchers, shared native-coordinate estimator."""
+"""Interchangeable proxy matchers and one native-coordinate estimator."""
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 import inspect
-from pathlib import Path
-from typing import Protocol
 import warnings
+from collections.abc import Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from time import monotonic
+from typing import Protocol
+
 import numpy as np
 
 from .geometry import proxy_transform, transform_points
 from .io import sha256
+
+
+class MatcherUnavailable(RuntimeError):
+    """An optional matcher lacks a resource on this host."""
+
+
+@contextmanager
+def timed(evidence, stage):
+    start = monotonic()
+    try:
+        yield
+    finally:
+        evidence.setdefault("seconds", {})[stage] = monotonic() - start
 
 
 def opencv():
@@ -73,8 +89,10 @@ class SIFTMatcher:
         source = np.array([ks[m.queryIdx].pt for m in good], dtype=float).reshape(-1, 2)
         reference = np.array([kr[m.trainIdx].pt for m in good], dtype=float).reshape(-1, 2)
         keep = valid_locations(source, source_support) & valid_locations(reference, reference_support)
-        return Matches(source[keep], reference[keep], {"id": "sift-v1", "ratio": .75,
-                       "nfeatures": 8000, "contrast_threshold": .01, "edge_threshold": 10})
+        return Matches(source[keep], reference[keep], {
+            "id": "sift-v1", "ratio": .75, "raw_matches": len(good),
+            "nfeatures": 8000, "contrast_threshold": .01, "edge_threshold": 10,
+        })
 
 
 LOFTR_OUTDOOR_URL = "https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt"
@@ -157,11 +175,12 @@ class LoFTRMatcher:
             import kornia
             from kornia.feature import LoFTR
         except ImportError as exc:
-            raise RuntimeError("LoFTR requires torch and kornia in the selected environment") from exc
+            raise MatcherUnavailable(
+                "LoFTR requires torch and kornia in the selected environment") from exc
         if device != "cpu" and not device.startswith("cuda"):
             raise ValueError("Device must be cpu or cuda[:index]")
         if device.startswith("cuda") and not torch.cuda.is_available():
-            raise RuntimeError("CUDA requested but unavailable; no silent CPU fallback")
+            raise MatcherUnavailable("CUDA requested but unavailable; no silent CPU fallback")
         if device == "cuda":
             device = f"cuda:{torch.cuda.current_device()}"
         self.torch, self.device, self.confidence = torch, device, confidence
@@ -218,7 +237,7 @@ class Alignment:
 
 
 def align(reference_rgb, reference_opaque, source_rgb, source_opaque, matcher: Matcher,
-          max_side=1024, ransac_threshold=3., seed=42) -> Alignment:
+          max_side=1024, ransac_threshold=3., seed=42, *, evidence=None) -> Alignment:
     cv2 = opencv()
     if not np.isfinite(ransac_threshold) or ransac_threshold <= 0:
         raise ValueError("RANSAC threshold must be finite and positive")
@@ -226,31 +245,45 @@ def align(reference_rgb, reference_opaque, source_rgb, source_opaque, matcher: M
     cv2.setNumThreads(1)
     if not hasattr(cv2, "USAC_MAGSAC"):
         raise RuntimeError("This pipeline requires OpenCV USAC_MAGSAC")
-    gs, ms, ps = make_proxy(source_rgb, source_opaque, max_side)
-    gr, mr, pr = make_proxy(reference_rgb, reference_opaque, max_side)
-    matches = matcher.match(gs, gr, ms, mr)
-    if len(matches.source) != len(matches.reference) or len(matches.source) < 8:
-        raise ValueError(f"Insufficient correspondences: {len(matches.source)}; need at least 8")
-    matches.source = transform_points(matches.source, np.linalg.inv(ps))
-    matches.reference = transform_points(matches.reference, np.linalg.inv(pr))
-    h, mask = cv2.findHomography(matches.source, matches.reference, cv2.USAC_MAGSAC,
-                                 ransacReprojThreshold=ransac_threshold, confidence=.999, maxIters=10000)
+    evidence = {} if evidence is None else evidence
+    with timed(evidence, "proxy"):
+        gs, ms, ps = make_proxy(source_rgb, source_opaque, max_side)
+        gr, mr, pr = make_proxy(reference_rgb, reference_opaque, max_side)
+    with timed(evidence, "match"):
+        matches = matcher.match(gs, gr, ms, mr)
+    evidence["matcher"] = matches.metadata
+    diagnostics = {"matches": len(matches.source),
+                   "raw_matches": matches.metadata.get("raw_matches", len(matches.source)),
+                   "source_native_to_proxy": ps.tolist(), "reference_native_to_proxy": pr.tolist(),
+                   "source_proxy_shape": list(gs.shape), "reference_proxy_shape": list(gr.shape)}
+    evidence["diagnostics"] = diagnostics
+    with timed(evidence, "native_estimation"):
+        if len(matches.source) != len(matches.reference) or len(matches.source) < 8:
+            raise ValueError(
+                f"Insufficient correspondences: {len(matches.source)}; need at least 8")
+        matches.source = transform_points(matches.source, np.linalg.inv(ps))
+        matches.reference = transform_points(matches.reference, np.linalg.inv(pr))
+        h, mask = cv2.findHomography(
+            matches.source, matches.reference, cv2.USAC_MAGSAC,
+            ransacReprojThreshold=ransac_threshold, confidence=.999, maxIters=10000)
     if h is None or mask is None or not np.isfinite(h).all() or int(mask.sum()) < 4:
         raise ValueError("Homography estimation failed or has fewer than 4 inliers")
     inliers = mask.ravel().astype(bool)
     errors = np.linalg.norm(transform_points(matches.source, h) - matches.reference, axis=1)
+
     def coverage(points, shape):
         hull = cv2.convexHull(points.astype(np.float32))
         return float(cv2.contourArea(hull) / (shape[0] * shape[1]))
-    diagnostics = {"opencv_runtime_version": cv2.__version__, "matches": len(inliers),
-                   "inliers": int(inliers.sum()), "inlier_ratio": float(inliers.mean()),
-                   "inlier_reprojection_median_px": float(np.median(errors[inliers])),
-                   "inlier_reprojection_p95_px": float(np.percentile(errors[inliers], 95)),
-                   "source_inlier_hull_fraction": coverage(matches.source[inliers], source_rgb.shape),
-                   "reference_inlier_hull_fraction": coverage(matches.reference[inliers], reference_rgb.shape),
-                   "source_native_to_proxy": ps.tolist(), "reference_native_to_proxy": pr.tolist(),
-                   "source_proxy_shape": list(gs.shape), "reference_proxy_shape": list(gr.shape),
-                   "ransac": {"method": "USAC_MAGSAC", "threshold_native_reference_px": ransac_threshold,
-                              "confidence": .999, "max_iters": 10000, "seed": seed},
-                   "review_status": "needs_visual_review"}
-    return Alignment(h, matches, inliers, diagnostics)
+
+    diagnostics.update({
+        "opencv_runtime_version": cv2.__version__,
+        "inliers": int(inliers.sum()), "inlier_ratio": float(inliers.mean()),
+        "inlier_reprojection_median_px": float(np.median(errors[inliers])),
+        "inlier_reprojection_p95_px": float(np.percentile(errors[inliers], 95)),
+        "source_inlier_hull_fraction": coverage(matches.source[inliers], source_rgb.shape),
+        "reference_inlier_hull_fraction": coverage(matches.reference[inliers], reference_rgb.shape),
+        "ransac": {"method": "USAC_MAGSAC", "threshold_native_reference_px": ransac_threshold,
+                   "confidence": .999, "max_iters": 10000, "seed": seed},
+        "review_status": "needs_visual_review",
+    })
+    return Alignment(h, matches, inliers, dict(diagnostics))

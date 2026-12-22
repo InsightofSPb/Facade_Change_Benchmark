@@ -480,5 +480,15 @@ class UnifiedPreparationTests(unittest.TestCase):
         self.assertEqual(len(read_json(out / "batch/results.json")), 1)
 
 
+def load_tests(loader, suite, pattern):
+    # ISO dates contain hyphens, so unittest discovery needs an explicit load.
+    path = Path(__file__).with_name("2026-12-21_registration.py")
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    suite.addTests(loader.loadTestsFromModule(module))
+    return suite
+
+
 if __name__ == "__main__":
     unittest.main()

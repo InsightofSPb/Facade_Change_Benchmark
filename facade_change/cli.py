@@ -8,12 +8,14 @@ import subprocess
 import sys
 
 from .io import environment
+from .pipeline import ALIGNMENT_METHODS
 
 
 def alignment_options(command):
     command.add_argument("--max-side", type=int, default=1024)
     command.add_argument("--ransac-threshold", type=float, default=3.)
     command.add_argument("--checkpoint", default="auto", help="Local checkpoint or auto: standard Torch cache")
+    command.add_argument("--lightglue-config", help="Local reviewed SuperPoint and LightGlue pins")
     command.add_argument("--device", default="cpu")
     command.add_argument("--confidence", type=float, default=.4)
     command.add_argument("--seed", type=int, default=42)
@@ -46,7 +48,7 @@ def parser():
     pair.add_argument("--reference-id", required=True)
     pair.add_argument("--source-id", required=True)
     pair.add_argument("--out", required=True)
-    pair.add_argument("--method", choices=["sift", "loftr", "cascade"], default="sift")
+    pair.add_argument("--method", choices=ALIGNMENT_METHODS, default="sift")
     alignment_options(pair)
     prep = sub.add_parser("prepare", help="Prepare pairs/splits from an existing manifest; no image rescan")
     prep.add_argument("--manifest", required=True, dest="manifest_path")
@@ -60,9 +62,15 @@ def parser():
     prep.add_argument("--test-fraction", type=float, default=.20)
     prep.add_argument("--assets-config", help="Optional bounded code/config/log/weight inventory")
     batch = sub.add_parser("batch", help="Compare methods and optionally create native crops/controlled cases")
-    batch.add_argument("--manifest", required=True, dest="manifest_path")
+    inputs = batch.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--manifest", dest="manifest_path")
+    inputs.add_argument("--geo-pairs", help="Private geo-cd-pairs-v1 diagnostic input")
+    batch.add_argument("--media-root", help="Explicit local root for --geo-pairs")
+    batch.add_argument("--judgments",
+                       help="Independent identities and landmarks for evaluation only")
     batch.add_argument("--out", required=True)
-    batch.add_argument("--methods", nargs="+", choices=["sift", "loftr", "cascade"], default=["sift", "loftr", "cascade"])
+    batch.add_argument("--methods", nargs="+", choices=ALIGNMENT_METHODS,
+                       default=["sift", "loftr", "cascade"])
     batch.add_argument("--pair", action="append", dest="pairs", help="REFERENCE_ID:SOURCE_ID; repeat for explicit pairs")
     batch.add_argument("--limit", type=int, default=3, help="Pair limit; 0 means all selected pairs")
     batch.add_argument("--split", choices=["all", "dev", "train", "val", "test"], default="all")
@@ -385,7 +393,8 @@ def main(argv=None):
             return 2  # Completed inventory with unresolved images; inspect the saved manifest.
         if command == "align" and not result["quality_gate"]["passed"]:
             return 2
-        if command == "batch" and any(result[name] for name in ("failed_runs", "rejected_runs", "derivative_failures")):
+        if command == "batch" and any(result[name] for name in (
+                "failed_runs", "unavailable_runs", "rejected_runs", "derivative_failures")):
             return 2
         if command in ("geoscd", "geoscd-full") and result["failed_runs"]:
             return 2
