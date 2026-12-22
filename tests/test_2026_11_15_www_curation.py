@@ -1677,6 +1677,187 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             guard.start()
             self.addCleanup(guard.stop)
 
+    def test_f_repeated_wording(self):
+        root = self.root / "same"
+        ids = ("document", "empty")
+        self.inputs(root, records=3, images=2, only=ids)
+        public = root / "public/questions.json"
+        answers = root / "public/answers.private.json"
+        before = sha256(public), sha256(answers)
+        data = self.f_example(root, source=root)
+        actions = demo.runner.actions
+        self.assertEqual((sha256(public), sha256(answers)), before)
+        questions = read_json(public)["questions"]
+        self.assertEqual({q["question"] for q in questions}, {"Что сообщает документ?"})
+        self.assertEqual(Counter((c["question_id"], c["condition"]) for c in data["cases"]),
+                         Counter((qid, mode) for qid in ids for mode in actions.F_MODES))
+        pair, = data["pairs"]
+        self.assertEqual((pair["matched_pairs"], pair["independent_buildings"]), (2, 2))
+        self.assertEqual([b["questions"] for b in data["f_buildings"]], [1, 1])
+        archive = SimpleNamespace(records={}, identities=SimpleNamespace(groups=[]))
+        for invalid in ([], [questions[0]] * 2, [dict(questions[0], question=" ? ")]):
+            with self.assertRaises(ValueError):
+                actions.independent_examples(invalid, archive, ())
+        # Reusing a live template is allowed. Copying a demonstration is not.
+        questions[0]["question"] = "  " + actions.EXAMPLES[0]["question"].upper().rstrip("?")
+        with self.assertRaisesRegex(ValueError, "collision"):
+            actions.independent_examples(questions, archive, ())
+
+    @staticmethod
+    def run_f_plan(source, dest, pool, previous=None):
+        public = source / "public/questions.json"
+        plan = source / "plan/plan.private.json"
+        out = dest / "inference"
+        clock = SimpleNamespace(monotonic=lambda: 0.)
+        with patch.object(demo.runner, "time", clock), patch.object(demo.archive, "time", clock):
+            demo.runner.run(public, read_json(source / "config.json"), out, synthetic=True,
+                            adaptive_f=source / "plan/run.json", pool_factory=pool,
+                            archive_index=source / "index/index.json",
+                            protocol=read_json(source / "protocol.json"),
+                            resume_from=previous / "inference" if previous else None)
+        metrics.score(public, source / "public/answers.private.json", out, plan, dest / "score")
+        diagnostic.diagnose(out, dest / "diagnosis", plan=plan,
+                            metrics=dest / "score/metrics.private.json")
+        return read_json(dest / "diagnosis/diagnosis.private.json")
+
+    def test_f_trajectory_costs(self):
+        marker = demo.runner.actions._BEGIN
+
+        class FailOnce(ExamplePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                if role == "qwen":
+                    messages = payload["messages"]
+                    question = json.loads(messages[1]["content"][0]["text"])
+                    if (marker in messages[0]["content"][0]["text"]
+                            and question["question_id"] == "earlier"
+                            and json.loads(reply["text"])["type"] == "final"):
+                        reply.update(status="error", error="scripted failure")
+                        reply.pop("text")
+                        reply["usage"]["output_tokens"] = 0
+                return reply
+
+        class OpenInF(ExamplePool):
+            def call(self, role, payload):
+                if role == "qwen" and marker in payload["messages"][0]["content"][0]["text"]:
+                    return AdaptivePool.call(self, role, payload)
+                return super().call(role, payload)
+
+        src = self.root / "fault"
+        fault = self.f_example(src, FailOnce, run_status=1)
+        self.assertEqual(sum(c["technical_error"] for c in fault["cases"]), 1)
+        failed = src / "inference/questions/earlier/adaptive_f/result.json"
+        original = sha256(failed)
+        partial = self.run_f_plan(src, self.root / "partial", ExamplePool, src)
+        self.assertEqual(sha256(failed), original)
+        self.assertEqual(sum(c["reused"] for c in partial["cases"]), 11)
+        fields = ("qwen_requests", "jina_requests", "qwen_input_tokens")
+        group = partial["summary"]["groups"][0]
+        self.assertEqual(group["new_calls_adaptive_f_minus_adaptive"], {"qwen": 3, "jina": 1})
+        row = next(r for r in partial["f_questions"] if r["question_id"] == "earlier")
+        delta = row["f_minus_adaptive"]
+        self.assertEqual([delta[k] for k in (*fields, "new_presented_images", "new_searches")],
+                         [3, 1, 96, 7, 1])
+        measures = [f"trajectory_{k}" for k in (*fields, "presented_images", "searches")]
+        self.assertEqual([delta[k] for k in measures], [0] * 5)
+        self.assertEqual(group["f_minus_adaptive"]["qwen_requests"]["mean"], 1 / 2)
+        self.assertEqual(group["f_minus_adaptive"][measures[0]],
+                         {"mean": 0, "paired_buildings": 3})
+        missing = "trajectory_qwen_elapsed_seconds"
+        self.assertIsNone(delta[missing])
+        self.assertIn(missing, row["trajectory_unavailable"]["adaptive"])
+        self.assertEqual(group["f_minus_adaptive"][missing], {"mean": None, "paired_buildings": 0})
+
+        opened = self.root / "opened"
+        fresh = self.run_f_plan(src, opened, OpenInF)
+        with patch.object(OpenInF, "call", side_effect=AssertionError):
+            replay = self.run_f_plan(src, self.root / "all", OpenInF, opened)
+        self.assertEqual(sum(c["reused"] for c in replay["cases"]), 12)
+        for data, billed in ((fresh, 1), (replay, 0)):
+            row = next(r for r in data["f_questions"] if r["question_id"] == "photo")
+            delta = row["f_minus_adaptive"]
+            self.assertEqual([delta[k] for k in measures], [1, 0, 32, 3, 0])
+            self.assertEqual(delta["correct"], 1)
+            self.assertEqual(delta["qwen_requests"], billed)
+            turns = row["request_comparison"]["turns"]
+            self.assertEqual([t["same_reply"] for t in turns], [True, False])
+            group = data["summary"]["groups"][0]
+            self.assertEqual(group["new_calls_adaptive_f_minus_adaptive"]["qwen"], billed)
+            b0 = next(b for b in data["f_buildings"] if b["physical_building_id"] == "b0")
+            for key in (measures[0], "correct"):
+                self.assertEqual(b0["f_minus_adaptive"][key],
+                                 {"mean": 1 / 2, "paired_questions": 2})
+                self.assertEqual(group["f_minus_adaptive"][key],
+                                 {"mean": 1 / 6, "paired_buildings": 3})
+        for left, right in zip(fresh["cases"], replay["cases"]):
+            for field in ("question_id", "condition", "hit_at_k", "verified_delivery",
+                          "verified_citation", "citations", "correct", "legitimate_abstention"):
+                self.assertEqual(left[field], right[field])
+
+    def test_f_worker_cache_usage(self):
+        class Cached(ExamplePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                return {**reply, "cache_hit": True, "source_usage": reply["usage"],
+                        "usage": {"input_tokens": 0, "output_tokens": 0, "images": 0,
+                                  "cache_hits": 1, "model_calls": 0, "elapsed_seconds": 0.25}}
+
+        root = self.root / "cache"
+        self.inputs(root, records=3, images=2, only=("local",))
+        fresh = self.f_example(root, Cached, source=root)
+        replay = self.run_f_plan(root, self.root / "replayed", Cached, root)
+        for data, new in ((fresh, 1), (replay, 0)):
+            row, = data["f_questions"]
+            arm = row["adaptive_f"]
+            self.assertEqual(arm["qwen_requests"], new)
+            self.assertEqual(arm["trajectory_qwen_requests"], 1)
+            self.assertEqual(arm["trajectory_qwen_model_calls"], 0)
+            self.assertEqual(arm["trajectory_qwen_cache_hits"], 1)
+            self.assertEqual(arm["trajectory_qwen_input_tokens"], 0)
+            self.assertEqual(arm["trajectory_qwen_cached_source_input_tokens"], 32)
+            self.assertEqual(arm["trajectory_budget_input_tokens"], 32)
+            self.assertEqual(arm["trajectory_qwen_images"], 0)
+            self.assertEqual(arm["trajectory_presented_images"], 2)
+            self.assertEqual(arm["trajectory_qwen_elapsed_seconds"], 0.25)
+
+    def test_f_verified_crop_alignment(self):
+        class TwoCrops(ExamplePool):
+            zoom = True
+
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                if role == "qwen" and len(payload["messages"]) == 6:
+                    control = json.loads(payload["messages"][-1]["content"][0]["text"])
+                    action = control["action_contract"]["crop_image"]
+                    action.update(bbox_xyxy=[2, 2, 7, 8],
+                                  observation_id=action["observation_id"][-1])
+                    reply["text"] = json.dumps(action)
+                return reply
+
+        root, dest = self.root / "crops", self.root / "replay"
+        self.inputs(root, records=3, images=2, only=("local",))
+        fresh = self.f_example(root, TwoCrops, source=root)
+        with patch.object(TwoCrops, "call", side_effect=AssertionError):
+            replay = self.run_f_plan(root, dest, TwoCrops, root)
+        for data in (fresh, replay):
+            row, = data["f_questions"]
+            turns = row["request_comparison"]["turns"]
+            self.assertEqual([t["same_serialized_messages"] for t in turns], [True, False, False])
+            self.assertTrue(all(t["equal_without_examples"] and t["same_reply"]
+                                and t["context_tokens_delta"] is None for t in turns))
+        folder = dest / "inference/questions/local/adaptive_f"
+        crop = next(folder.glob("crop-*.png"))
+        # The serialized request still points to the original directory.
+        original = root / "inference" / crop.relative_to(dest / "inference")
+        original.rename(self.root / "original.png")
+        detached = self.root / "detached"
+        diagnostic.diagnose(dest / "inference", detached)
+        row, = read_json(detached / "diagnosis.private.json")["f_questions"]
+        self.assertEqual(len(row["request_comparison"]["turns"]), 3)
+        crop.write_bytes(b"changed pixels")
+        bad = diagnostic.diagnose(dest / "inference", self.root / "changed")
+        self.assertEqual(bad["trace_status"], "incompatible")
+
     def test_f_examples_and_exposure(self):
         runner = demo.runner
         root = self.root / "trial"
@@ -1878,7 +2059,7 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                     actions.independent_examples(questions["questions"], archive, ())
             start.assert_not_called()
         original = read_json(inference / "contract.json")
-        for field in ("examples", "block", "prompt_sha256"):
+        for field in ("examples", "block", "prompt_sha256", "comparison_version"):
             changed = copy.deepcopy(original)
             del changed[actions.F][field]
             self.assertFalse(runner.valid_conditions(changed, replay=True))
@@ -1922,6 +2103,11 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             folder = bad / "inference/questions" / case["question_id"] / case["condition"]
             ledger = read_json(folder / "costs.json")
             self.assertEqual(ledger["invalid_replies"], 2)
+            if case["condition"] in demo.runner.actions.ADAPTIVE_MODES:
+                row = next(r for r in data["f_questions"]
+                           if r["question_id"] == case["question_id"])
+                self.assertEqual(row[case["condition"]]["trajectory_qwen_requests"],
+                                 ledger["qwen_requests"])
             self.assertEqual(sum(bool(read_json(p)["validation_error"])
                                  for p in folder.glob("reply-*.json")), 2)
             self.assertEqual(ledger["input_tokens"], 32 * len(ledger["calls"]))

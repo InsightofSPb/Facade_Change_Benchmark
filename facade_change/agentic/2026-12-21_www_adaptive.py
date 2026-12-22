@@ -157,9 +157,11 @@ def _strings(value):
 def independent_examples(questions, search, provenance):
     """Check identities across all records, including excluded hits, aliases and known copies."""
     frozen = example_set()
-    live = [_normalized(q["question"]) for q in questions]
-    if len(set(live)) != len(live) or not all(live):
-        raise ValueError("Duplicate or empty normalized cohort question")
+    # The generator deliberately shares templates across independent tracks.
+    if not questions or any(not _normalized(q["question"]) for q in questions):
+        raise ValueError("Empty cohort or normalized question")
+    if len({q["question_id"] for q in questions}) != len(questions):
+        raise ValueError("Duplicate cohort question ID")
     ids = {s for s in _strings(EXAMPLES) if s.startswith("fx7-")}
     identities = {digest(_CANDIDATE), digest(_PIXELS)}
     for example in EXAMPLES:
@@ -179,8 +181,9 @@ def independent_examples(questions, search, provenance):
 
 def f_specification(contract):
     options = {**DEFAULTS["qwen"], **contract["config"]["models"]["qwen"]}
-    return {**example_set(), "decoding": {key: options[key] for key in (
-        "seed", "do_sample", "enable_thinking", "temperature", "top_p")}}
+    return {**example_set(), "comparison_version": "2026-12-22-rag007-v2",
+            "decoding": {key: options[key] for key in (
+                "seed", "do_sample", "enable_thinking", "temperature", "top_p")}}
 
 
 def prompt(mode):

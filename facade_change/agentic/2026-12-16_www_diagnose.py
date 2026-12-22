@@ -623,7 +623,7 @@ def qwen_action(response, reply, control, condition):
             "source_call_sha256": (reply or {}).get("source_call_sha256")}
 
 
-def tool_observations(run, folder, recorded, blocks, metadata):
+def tool_observations(run, folder, recorded, blocks, metadata, crop_hashes):
     """Bind receipts to tool messages and crop bytes inside the recorded request."""
     for message in blocks[2:]:
         if message["role"] != "user":
@@ -648,16 +648,14 @@ def tool_observations(run, folder, recorded, blocks, metadata):
                 name = f"{crop}-{n}.png"
                 require(block == {"type": "image", "path": str(recorded / name)},
                         "different_crop_path")
-                check_file(folder / name, item["sha256"], run.fingerprints, "different_crop")
+                # A resumed request still names the original folder. Bind the local copy.
+                crop_hashes[block["path"]] = check_file(
+                    folder / name, item["sha256"], run.fingerprints, "different_crop")
         yield digest(data)
 
 
-def comparable_request(mode, request, response):
-    """Compare saved bytes after exactly one intervention. Keep budget differences visible."""
-    blocks = copy.deepcopy(request["messages"])
-    if mode == F:
-        text = blocks[0]["content"][0]["text"]
-        blocks[0]["content"][0]["text"] = text[:-len(runner.actions.example_set()["block"])]
+def message_hashes(blocks):
+    """Hash both the exact control messages and a copy ignoring prior input charges."""
     exact = digest(blocks)
     balances = []
     for message in blocks[2:]:
@@ -670,9 +668,34 @@ def comparable_request(mode, request, response):
         if data.get("stage") == "choose_action":
             balances.append(data["remaining"].pop("input_tokens"))
             first["text"] = json.dumps(data, ensure_ascii=False)
+    return exact, digest(blocks), balances[-1]
+
+
+def comparable_request(run, mode, request, response, exposure, crop_hashes):
+    """Keep the serialized paths for audit. Align on verified images in message order."""
+    blocks = copy.deepcopy(request["messages"])
+    if mode == F:
+        text = blocks[0]["content"][0]
+        text["text"] = text["text"].removesuffix(run.contract[F]["block"])
+    exact, normalized, balance = message_hashes(copy.deepcopy(blocks))
+    for message in blocks:
+        for block in message["content"]:
+            if block["type"] != "image":
+                continue
+            if "evidence_id" in block:
+                photo = exposure["evidence"][block["evidence_id"]]
+                require(photo["image_path"] == block["path"], "requested_image_mismatch")
+                block["path"] = check_file(block["path"], photo["image_sha256"],
+                                           run.fingerprints, "evidence_image_hash_mismatch")
+            else:
+                require(block["path"] in crop_hashes, "unbound_crop")
+                block["path"] = crop_hashes[block["path"]]
+    content, aligned, _ = message_hashes(blocks)
     return {"messages_without_examples_sha256": exact,
-            "without_input_balances_sha256": digest(blocks),
-            "remaining_input_tokens": balances[-1],
+            "without_input_balances_sha256": normalized,
+            "content_without_examples_sha256": content,
+            "content_without_input_balances_sha256": aligned,
+            "remaining_input_tokens": balance,
             "reply_sha256": digest([response.get("status"), response.get("text")]),
             "request_limits": fields(request, "max_input_tokens", "max_new_tokens", "max_images"),
             "timeout_seconds": request["timeout_seconds"]}
@@ -685,12 +708,15 @@ def request_comparison(calls):
     prefix = []
     marginal = None
     for number, (left, right) in enumerate(zip(*arms), 1):
-        identical = (left["messages_without_examples_sha256"]
-                     == right["messages_without_examples_sha256"])
+        serialized = (left["messages_without_examples_sha256"]
+                      == right["messages_without_examples_sha256"])
+        identical = (left["content_without_examples_sha256"]
+                     == right["content_without_examples_sha256"])
         limits = left["request_limits"] == right["request_limits"]
         if number == 1:
-            require(identical and limits, "different_initial_adaptive_requests")
-        aligned = left["without_input_balances_sha256"] == right["without_input_balances_sha256"]
+            require(serialized and identical and limits, "different_initial_adaptive_requests")
+        aligned = (left["content_without_input_balances_sha256"]
+                   == right["content_without_input_balances_sha256"])
         same_reply = left["reply_sha256"] == right["reply_sha256"]
         balance = right["remaining_input_tokens"] - left["remaining_input_tokens"]
         first, second = left["context"], right["context"]
@@ -699,7 +725,7 @@ def request_comparison(calls):
                 and None not in (first["context_tokens"], second["context_tokens"])):
             delta = second["context_tokens"] - first["context_tokens"]
         # Full worker inputs yield a marginal count only for exactly matched contexts.
-        if (identical and delta is not None and first["counter"] == "worker"
+        if (serialized and identical and delta is not None and first["counter"] == "worker"
                 and first["truncated"] is False and second["truncated"] is False):
             require(delta >= 0, "inconsistent_matched_context_lengths")
             if number == 1:
@@ -707,6 +733,7 @@ def request_comparison(calls):
             second.update(example_tokens=delta, example_token_source="matched_full_inputs")
             second["unavailable"].pop("example_tokens", None)
         prefix.append({"turn": number, "equal_without_examples": identical,
+                       "same_serialized_messages": serialized,
                        "equal_except_input_balances": aligned, "same_reply": same_reply,
                        "remaining_input_tokens_delta": balance, "same_limits": limits,
                        "context_tokens_delta": delta})
@@ -721,10 +748,69 @@ def request_comparison(calls):
     return {"turns": prefix, "adaptive_requests": len(arms[0]), "f_requests": len(arms[1])}
 
 
+def trajectory_measures(ledger, measured, calls, status):
+    """Describe the selected attempts, independently of this invocation's billing."""
+    values, unknown = {}, {}
+    missing = status == "missing"
+    complete = (len(calls) == len(ledger.get("calls", [])) == len(measured["calls"])
+                and ledger.get("qwen_requests") == measured["roles"]["qwen"]["requests"]
+                and all("budget" in c for c in calls))
+
+    def record(key, value, reason=None):
+        key = "trajectory_" + key
+        if missing:
+            reason = "missing_result"
+        if reason or value is None:
+            unknown[key] = reason or "not_recorded"
+        values[key] = None if reason else value
+
+    searches = measured["retrieval_calls"]
+    verified = (searches == ledger.get("retrieval_rounds")
+                == sum(measured["retrieval_status_counts"].values())
+                and not ledger.get("pending_retrieval"))
+    record("searches", searches, None if verified else "unconfirmed_retrieval_count")
+    record("elapsed_seconds", measured["elapsed_seconds"])
+    for role, usage in measured["roles"].items():
+        rows = [c for c in measured["calls"] if c["role"] == role]
+        for field in ("requests", "model_calls", "retries", "input_tokens", "output_tokens",
+                      "images", "elapsed_seconds", "cache_hits", "cached_source_input_tokens",
+                      "cached_source_output_tokens"):
+            reason = None
+            if not complete:
+                reason = "unconfirmed_call"
+            elif usage["missing_measurements"].get(field):
+                reason = "missing_worker_measurement"
+            elif field.startswith("cached_source_"):
+                token = field.removeprefix("cached_source_")
+                known = sum(factual.costs.number(c["source_usage"].get(token)) for c in rows)
+                if usage["missing_measurements"].get("cache_hits"):
+                    reason = "unknown_cache_hits"
+                elif known != usage["cache_hits"]:
+                    reason = "missing_cached_source_usage"
+            record(role + "_" + field, usage[field], reason)
+    # A worker cache hit can have zero billable tokens and images. The public
+    # presentation and the budget debit are bound to the actual request.
+    totals = Counter()
+    for call in calls:
+        totals.update(call.get("budget", {}))
+    totals["presented_images"] = sum(c.get("presented_images", 0) for c in calls)
+    for key in ("presented_images", "budget_requests", "budget_images",
+                "budget_input_tokens", "budget_output_tokens"):
+        if complete and not missing and key in ledger:
+            require(ledger[key] == totals[key], "trajectory_ledger_mismatch")
+            record(key, totals[key])
+        else:
+            record(key, None, "unconfirmed_call" if not complete else "not_recorded")
+    return values, unknown
+
+
 def f_measures(trace, score):
     values = fields(trace, "new_searches", "hit_at_k", "verified_delivery",
                     "verified_citation", "avoidable_search")
     values.update(fields(score, "correct", "legitimate_abstention"))
+    values.update(trace["trajectory_values"])
+    values["new_presented_images"] = (0 if trace["reused"]
+                                      else values["trajectory_presented_images"])
     values["completion"] = evaluation.ratio(trace["completion"]["completed"],
                                             trace["completion"]["applicable"])
     for role, usage in trace["costs"]["roles"].items():
@@ -749,6 +835,8 @@ def paired_f(tables, group, traces, scored, requests):
         tables["f_questions"].append({
             "group": group["group"], "question_id": qid, "physical_building_id": building,
             ADAPTIVE: left, F: right, "f_minus_adaptive": delta,
+            "trajectory_unavailable": {m: cases[qid, m]["trajectory_unavailable"]
+                                       for m in ADAPTIVE_MODES},
             "request_comparison": request_comparison(calls)})
         if building is not None:
             by_building[building].append(delta)
@@ -826,6 +914,14 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
                "attempts": [a.get("status") for a in response.get("usage", {}).get("attempts", [])]}
         if name not in paths:
             row["pending"] = True
+        elif F in run.contract and mode in ADAPTIVE_MODES and not pending and entry.get("sha256"):
+            require(entry.get("source_usage") == response.get("source_usage"),
+                    "call_source_usage_mismatch")
+            debit = Counter()
+            runner.actions.charge(debit, request, response)
+            row["budget"] = dict(debit)
+            if role == "qwen":
+                row["presented_images"] = runner.actions.image_count(request["messages"])
         if role == "jina":
             rows.append(row)
             embedded.append((index, digest(fields(call, "request", "response")) if name in paths else None))
@@ -847,8 +943,6 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
             row["context"] = runner.actions.context_cost(
                 mode, request, response, run.contract["synthetic_fixture"])
             require(pending or entry.get("context") == row["context"], "context_cost_mismatch")
-            if mode in ADAPTIVE_MODES:
-                row.update(comparable_request(mode, request, response))
         if mode == E:
             runner.template.verify_request(q, run.prepared[q["question_id"]], exposure, blocks)
         initial = json.loads(blocks[1]["content"][0]["text"])
@@ -906,7 +1000,11 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
         metadata, images = runner.template.request_blocks(blocks)
         if mode in ADAPTIVE_MODES:
             recorded = Path(entry.get("artifact", path)).parent.parent
-            row["observations"] = list(tool_observations(run, folder, recorded, blocks, metadata))
+            crop_hashes = {}
+            row["observations"] = list(tool_observations(
+                run, folder, recorded, blocks, metadata, crop_hashes))
+            if F in run.contract:
+                row.update(comparable_request(run, mode, request, response, exposure, crop_hashes))
         if selected:
             local = {o["observation_id"] for o in q["observations"]}
             require(set(images) & local == set(selected), "unplanned_local_photo")
@@ -1611,6 +1709,11 @@ def trace_case(run, q, mode, label, available):
         require(costs.get("source_costs", ledger) == ledger, "different_resume_costs")
         if Path(prior["path"]).is_file():
             check_file(prior["path"], prior["sha256"], run.fingerprints, "resume_hash_mismatch")
+            if F in run.contract:
+                original = qa.read_bound(prior["path"], run.fingerprints, prior["sha256"])
+                require(fields(original, *key) == key
+                        and original.get("source_costs", original["costs"]) == ledger,
+                        "different_trajectory_source")
         else:
             run.issues.append({**key, "reason": "resume_source_unavailable"})
     else:
@@ -1737,6 +1840,14 @@ def trace_case(run, q, mode, label, available):
             case["completion"] = {"completed": len(case["completed_steps"]),
                                   "applicable": len(case["required_steps"])}
     if F in run.contract:
+        if mode in ADAPTIVE_MODES:
+            trajectory = measured
+            if reused:
+                trajectory = factual.costs.case_costs(
+                    saved, folder, run.read, policy_version=run.contract[D]["version"],
+                    trajectory=True)
+            case["trajectory_values"], case["trajectory_unavailable"] = trajectory_measures(
+                ledger, trajectory, calls, status)
         case["verified_citation"] = UNKNOWN
         if case["verified_delivery"] in (YES, NO) and citations is not None:
             case["verified_citation"] = state(any(
@@ -1883,7 +1994,8 @@ def analyze(run, plan_path, report_path, launch, tables):
                 traces.append(case)
                 if F in contract:
                     requests[qid].extend(calls)
-                row.update({k: v for k, v in case.items() if k not in ("costs", "status")})
+                row.update({k: v for k, v in case.items() if k not in (
+                    "costs", "status", "trajectory_values", "trajectory_unavailable")})
                 tables["costs"].append({**key, **case["costs"]})
                 tables["calls"].extend(calls)
                 tables["searches"].extend(rounds)
@@ -1969,6 +2081,10 @@ def analyze(run, plan_path, report_path, launch, tables):
     for mode in ADAPTIVE_MODES:
         if mode in contract:
             tables["source"][mode] = contract[mode]
+    if F in contract:
+        tables["source"]["paired_cost_basis"] = {
+            "trajectory_*": "selected bound calls, including reused results",
+            "other_cost_fields": "current execution only"}
     return {"status": status, "quality_status": quality, "trace_status": trace,
             "planned_questions": len(run.questions), "groups": groups,
             "synthetic_fixture": contract.get("synthetic_fixture")}
