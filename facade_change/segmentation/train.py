@@ -1,4 +1,4 @@
-"""Small frozen-feature training loop with native-grid, facade-level validation."""
+"""DINO probe and Q/V adaptation with native-grid, facade-level validation."""
 from __future__ import annotations
 
 import contextlib
@@ -7,6 +7,7 @@ import math
 import random
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import torch
 from tqdm import tqdm
 
 from ..io import finish_record, new_directory, read_json, run_record, sha256, write_json
+from . import model_recipe
 from .data import PreparedData
 from .metrics import (aggregate_metrics, confusion_counts, group_confusion_counts,
                       loss_statistics, merge_loss_statistics, resolve_groups, write_reports,
@@ -303,8 +305,10 @@ class OnlineTrainingMetrics:
 
 
 def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, train_score=None):
-    value = {"schema_version": 1, "kind": "frozen_dinov2_semantic_head", "epoch": epoch,
-             "head_state_dict": {key: tensor.detach().cpu() for key, tensor in model.head.state_dict().items()},
+    layers = {name: {key: tensor.cpu() for key, tensor in layer.state_dict().items()}
+              for name, layer in model.checkpoint_layers().items()}
+    value = {"schema_version": 2, "kind": "dinov2_semantic", "epoch": epoch,
+             "head_state_dict": layers.pop("head"), "lora_state_dict": layers,
              "optimizer_state_dict": optimizer.state_dict(), "config": config,
              "backbone_provenance": provenance, "val_miou": score,
              "train_miou": train_score,
@@ -314,6 +318,19 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
     temporary = path.with_suffix(".tmp")
     torch.save(value, temporary)
     temporary.replace(path)
+
+
+def _training_cost(device, started, updates):
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_rss = rss if sys.platform == "darwin" else rss * 1024
+    except ImportError:
+        peak_rss = None
+    return {"optimizer_updates": updates, "elapsed_seconds": time.monotonic() - started,
+            "process_peak_rss_bytes": peak_rss,
+            "peak_cuda_allocated_bytes": (torch.cuda.max_memory_allocated(device)
+                                          if torch.device(device).type == "cuda" else None)}
 
 
 def _format_metrics(values):
@@ -339,7 +356,9 @@ def _print_epoch_report(split, report):
 def train(dataset, out, augmentations=None, methods_config=None, source_root=None,
           checkpoint=None, device="cuda:0", epochs=20, batch_size=4,
           learning_rate=1e-3, seed=42, no_amp=False, smoke=False,
-          trust_checkpoint=False, class_groups=None, train_eval_fraction=.2):
+          trust_checkpoint=False, class_groups=None, train_eval_fraction=.2,
+          head="linear", lora_rank=0):
+    architecture = model_recipe(head, lora_rank)
     if min(epochs, batch_size) < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("Epochs, batch size and learning rate must be positive")
     if not augmentations:
@@ -377,7 +396,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
     config = {"dataset": str(data.dataset_path), "dataset_provenance": data.metadata,
               "source_root": root, "checkpoint": weights, "methods_config_sha256": config_hashes,
               "device": str(device), "epochs": epochs, "batch_size": batch_size,
-              "learning_rate": learning_rate, "seed": seed,
+              "learning_rate": learning_rate, "seed": seed, "architecture": architecture,
               "amp": amp, "smoke": smoke, "trust_checkpoint": trust_checkpoint,
               "categories": data.categories, "category_to_channel": data.metadata["category_to_channel"],
               "class_groups": groups,
@@ -399,16 +418,23 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
     record["environment"]["packages"]["pycocotools"] = importlib.metadata.version("pycocotools")
     write_json(destination / "run.json", record)
     write_json(destination / "config.json", config)
+    started, updates = time.monotonic(), 0
     try:
         print(f"TRAIN: {len(train_ids)} фото, {len(samples)} сохранённых примеров/эпоха; "
               f"VAL: {len(val_ids)} фото; классов: {len(data.categories)}; TEST не оценивается.", flush=True)
         print(f"Результаты: {destination}", flush=True)
-        print("DINOv2 заморожен. Аугментации читаются с диска. VAL — на оригиналах каждую эпоху.", flush=True)
+        print(f"DINOv2: head={head}, LoRA rank={lora_rank}. "
+              "Аугментации читаются с диска. VAL — на оригиналах каждую эпоху.", flush=True)
         print(f"Полная TRAIN оценка: эпохи {train_eval_epochs}; TRAIN online — каждую эпоху на учебных batch.", flush=True)
-        model, provenance = load_model(root, weights, len(data.categories), device, trust_checkpoint)
+        if torch.device(device).type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        model, provenance = load_model(root, weights, len(data.categories), device,
+                                       trust_checkpoint, head=head, lora_rank=lora_rank)
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        record["trainable_parameters"] = sum(p.numel() for p in trainable)
         record["model"] = provenance
         write_json(destination / "run.json", record)
-        optimizer = torch.optim.AdamW(model.head.parameters(), lr=learning_rate, weight_decay=.01)
+        optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=.01)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
         scaler = (torch.amp.GradScaler("cuda", enabled=amp)
                   if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler")
@@ -434,10 +460,13 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                     raise RuntimeError("Non-finite training loss; reduce LR or try --no-amp")
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                norm = torch.nn.utils.clip_grad_norm_(model.head.parameters(), 1.)
+                if any(p.grad is None for p in trainable):
+                    raise RuntimeError("Missing gradient for a trainable head or LoRA parameter")
+                norm = torch.nn.utils.clip_grad_norm_(trainable, 1.)
                 if not torch.isfinite(norm):
                     raise RuntimeError("Non-finite training gradients; try --no-amp")
                 scaler.step(optimizer)
+                updates += 1
                 scaler.update()
                 online.update(logits, target, valid)
                 losses.append(float(loss.detach()))
@@ -462,7 +491,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             entry = {"epoch": epoch, "optimizer_loss": float(np.mean(losses)),
                      "optimizer_loss_aggregation": "mean augmented mini-batch objectives during weight updates",
                      "learning_rate": optimizer.param_groups[0]["lr"],
-                     "seconds": time.monotonic() - start,
+                     "seconds": time.monotonic() - start, "optimizer_updates": updates,
                      "train_evaluated": "train" in reports,
                      "train_online": online_report["primary"],
                      "train": reports.get("train", {}).get("primary"), "val": reports["val"]["primary"]}
@@ -493,7 +522,9 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             scheduler.step()
             print(f"Эпоха {epoch}: лучший VAL mIoU={best:.2%} (эпоха {best_epoch})", flush=True)
         saved = torch.load(destination / "best.pth", map_location="cpu", weights_only=True)
-        model.head.load_state_dict(saved["head_state_dict"], strict=True)
+        if saved["config"] != config or saved["backbone_provenance"] != provenance:
+            raise ValueError("Best checkpoint differs from current training run")
+        model.restore_layers(saved)
         # The saved report and gallery already correspond to the exact best VAL
         # head. Reuse them instead of running another full inference pass.
         final = read_json(destination / "best-val.json")
@@ -517,9 +548,12 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                    "augmentations": str(prepared.path), "test_evaluated": False,
                    "scope": "semantic multilabel metrics on annotated union; no background or temporal-change claim",
                    "physical_disjointness_verified": data.metadata["leakage_check"]["physical_disjointness_verified"]}
+        record["cost"] = _training_cost(device, started, updates)
+        summary.update(trainable_parameters=record["trainable_parameters"], **record["cost"])
         write_json(destination / "summary.json", summary)
         finish_record(destination, record, summary["status"])
         return summary
     except BaseException as error:
+        record["cost"] = _training_cost(device, started, updates)
         finish_record(destination, record, "interrupted" if isinstance(error, KeyboardInterrupt) else "failed", str(error))
         raise

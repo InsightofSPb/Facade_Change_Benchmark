@@ -1932,6 +1932,36 @@ adapters.yoloe._class_tensor = lambda array, device: array
         record = read_json(out / 'cache/records' / (unit['cache_key'] + '.json'))
         return record['metadata']['method_metadata']['checkpoint_origin_audit']
 
+    def test_adapted_dino_identity_and_stale_worker(self):
+        from facade_change.segmentation import HEAD_DESCRIPTIONS, model_recipe
+
+        folder = self.root / 'training'
+        record = read_json(folder / 'run.json')
+        keys = set()
+
+        def predict(pool, config, vocabulary, rgb):
+            result = self.predict(pool, config, vocabulary, rgb)
+            if config['kind'] == s1.DINO:
+                result['metadata']['architecture'] = recipe
+            return result
+
+        for plan, head, rank in [('S1.0', 'linear', 0), ('S1.2', 'cnn', 0), ('S1.3', 'linear', 8)]:
+            recipe = model_recipe(head, rank)
+            record['model'].update(architecture=recipe, head=HEAD_DESCRIPTIONS[head])
+            record['config']['architecture'] = recipe
+            atomic_json(folder / 'config.json', record['config'])
+            record['artifact_sha256']['config.json'] = sha256(folder / 'config.json')
+            atomic_json(folder / 'run.json', record)
+            run, _ = self.compare(plan, predict=predict)
+            unit = read_json(self.root / plan / 'units' / (run['units'][0] + '.json'))
+            self.assertEqual((unit['plan'], unit['confidence']), (plan, .5))
+            keys.add(unit['cache_key'])
+        self.assertEqual(len(keys), 3)
+        # The legacy worker supplies no evidence of the requested LoRA adapters.
+        bad, _ = self.compare('stale', code=1)
+        self.assertEqual((bad['status'], bad['records']), ('incomplete', 2))
+        self.assertIn('architecture', bad['reason'][s1.DINO])
+
     def test_checkpoint_audit_uses_selected_manifest(self):
         self.bind_training_image()
         selected = self.root / 'manifest.json'

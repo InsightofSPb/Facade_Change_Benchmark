@@ -15,9 +15,9 @@ import torch
 from ..augmentations import apply_nuisance
 from ..io import finish_record, new_directory, read_json, run_record, sha256, write_json
 from ..methods.dinov2 import _source_provenance
+from . import HEAD_DESCRIPTIONS, saved_recipe
 from .data import PreparedData
 from .metrics import write_reports
-from .model import load_model
 from .prepared import PreparedAugmentations
 from .train import evaluate, gpu_preflight, ownership_masks
 
@@ -120,11 +120,55 @@ def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, he
     if not allow_source_change and actual_source != sources["python_tree_sha256"]:
         raise ValueError("Frozen DINO source/checkpoint fingerprint differs from training")
     saved = torch.load(head, map_location="cpu", weights_only=True)
-    if (saved.get("kind") != "frozen_dinov2_semantic_head" or saved.get("schema_version") != 1
-            or saved.get("config") != config or saved.get("backbone_provenance") != record.get("model")
+    if (saved.get("config") != config or saved.get("backbone_provenance") != record.get("model")
             or saved.get("epoch") != read_json(root / "summary.json").get("best_epoch")):
         raise ValueError("Best checkpoint contract differs from completed training record")
+    version = saved.get("schema_version")
+    if type(version) is not int:
+        raise ValueError("Invalid DINO semantic checkpoint version")
+    if version == 1 and saved.get("kind") == "frozen_dinov2_semantic_head":
+        if ("architecture" in config or "architecture" in provenance or "lora_state_dict" in saved
+                or provenance.get("head", HEAD_DESCRIPTIONS["linear"]) != HEAD_DESCRIPTIONS["linear"]):
+            raise ValueError("Legacy v1 checkpoint only supports a linear head without LoRA")
+    elif version == 2 and saved.get("kind") == "dinov2_semantic":
+        if ("architecture" not in config or saved_recipe(config) != provenance.get("architecture")
+                or saved.get("selection_metric") != "val_facade_miou"
+                or "lora_state_dict" not in saved):
+            raise ValueError("Invalid v2 architecture or best VAL checkpoint")
+    else:
+        raise ValueError("Unsupported DINO semantic checkpoint kind or version")
     return root, record, config, saved
+
+
+def _load_trained_model(saved, device, *, source_root=None, backbone_checkpoint=None,
+                        allow_source_change=False):
+    """Reconstruct the same probe for originals, probability exports and S1/S2."""
+    from .model import load_model
+
+    config, expected = saved["config"], saved["backbone_provenance"]
+    recipe = saved_recipe(config)
+    options = {} if saved["schema_version"] == 1 else {
+        "head": recipe["head"], "lora_rank": recipe["lora_rank"]}
+    model, provenance = load_model(
+        config["source_root"] if source_root is None else source_root,
+        config["checkpoint"] if backbone_checkpoint is None else backbone_checkpoint,
+        len(config["categories"]), device, config.get("trust_checkpoint", False), **options)
+    if (provenance["checkpoint"]["sha256"] != expected["checkpoint"]["sha256"]
+            or (not allow_source_change and provenance["sources"]["python_tree_sha256"]
+                != expected["sources"]["python_tree_sha256"])):
+        raise ValueError("Loaded semantic backbone/source fingerprint differs from training")
+    if saved["schema_version"] == 1:
+        state = saved.get("head_state_dict")
+        if not isinstance(state, dict) or any(
+                not torch.is_tensor(t) or not torch.isfinite(t).all() for t in state.values()):
+            raise ValueError("Invalid legacy head tensors")
+        model.head.load_state_dict(state, strict=True)
+    else:
+        for key in ("architecture", "lora_block_indices", "num_classes", "head"):
+            if provenance[key] != expected.get(key):
+                raise ValueError(f"Loaded semantic model differs from training in {key}")
+        model.restore_layers(saved)
+    return model.eval(), provenance
 
 
 def _delta(current, baseline):
@@ -182,6 +226,7 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
     gpu = gpu_preflight(device)
     destination = new_directory(out)
     settings = {"training_run": str(root), "training_run_sha256": sha256(root / "run.json"),
+                "architecture": saved_recipe(config),
                 "head_checkpoint": str(root / "best.pth"), "head_sha256": sha256(root / "best.pth"),
                 "dataset_provenance": data.metadata, "augmentations": prepared.metadata,
                 "categories": data.categories, "category_to_channel": data.metadata["category_to_channel"],
@@ -199,12 +244,7 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
     write_json(destination / "run.json", record)
     write_json(destination / "config.json", settings)
     try:
-        model, provenance = load_model(config["source_root"], config["checkpoint"], len(data.categories),
-                                       device, config.get("trust_checkpoint", False))
-        for key, fingerprint in (("sources", "python_tree_sha256"), ("checkpoint", "sha256")):
-            if provenance[key][fingerprint] != saved["backbone_provenance"][key][fingerprint]:
-                raise ValueError("Loaded backbone fingerprint differs from saved checkpoint")
-        model.head.load_state_dict(saved["head_state_dict"], strict=True)
+        model, _ = _load_trained_model(saved, device)
         reports, exports = {}, []
         for condition in CONDITIONS:
             name = condition["id"]
@@ -297,6 +337,7 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
     gpu = gpu_preflight(device)
     destination = new_directory(out)
     settings = {"training_run": str(root), "training_run_sha256": sha256(root / "run.json"),
+                "architecture": saved_recipe(config),
                 "head_checkpoint": str(root / "best.pth"), "head_sha256": sha256(root / "best.pth"),
                 "checkpoint_epoch": saved["epoch"], "checkpoint_selection": "saved best VAL mIoU; unchanged",
                 "dataset_provenance": training_data.metadata, "augmentations": prepared.metadata,
@@ -316,12 +357,7 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
     write_json(destination / "run.json", record)
     write_json(destination / "config.json", settings)
     try:
-        model, provenance = load_model(config["source_root"], config["checkpoint"], len(training_data.categories),
-                                       device, config.get("trust_checkpoint", False))
-        for key, fingerprint in (("sources", "python_tree_sha256"), ("checkpoint", "sha256")):
-            if provenance[key][fingerprint] != saved["backbone_provenance"][key][fingerprint]:
-                raise ValueError("Loaded backbone fingerprint differs from saved checkpoint")
-        model.head.load_state_dict(saved["head_state_dict"], strict=True)
+        model, _ = _load_trained_model(saved, device)
         reports, exports, all_sections = {}, [], []
         for split, data in readers.items():
             folder = destination / split

@@ -1,6 +1,9 @@
 """CPU contracts for the frozen feature extractor and masked supervision."""
 import importlib.util
+import tempfile
 import unittest
+from copy import deepcopy
+from pathlib import Path
 
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -27,11 +30,131 @@ if HAS_TORCH:
             return tuple(features * (index + 1) for index in range(n))
 
 
+    class TinyBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = nn.Module()
+            self.attn.qkv = nn.Linear(16, 48)
+
+        def forward(self, tokens):
+            q, k, v = self.attn.qkv(tokens).chunk(3, dim=-1)
+            return tokens + (q @ k.transpose(1, 2) / 4).softmax(-1) @ v
+
+
+    class TinyDino(TinyBackbone):
+        embed_dim = 16
+
+        def __init__(self):
+            super().__init__()
+            self.bn = nn.BatchNorm2d(16)
+            self.blocks = nn.ModuleList(TinyBlock() for _ in range(5))
+            self.norm = nn.LayerNorm(16)
+
+        def get_intermediate_layers(self, value, n, reshape):
+            assert reshape and n == 4
+            features = self.bn(self.project(value))
+            self.last_grid = features.shape[-2:]
+            tokens = features.flatten(2).transpose(1, 2)
+            maps = []
+            for block in self.blocks:
+                tokens = block(tokens)
+                maps.append(self.norm(tokens).transpose(1, 2).reshape_as(features))
+            return maps[-n:]
+
+
 @unittest.skipUnless(HAS_TORCH, "optional torch dependency is unavailable")
 class FrozenDinoModelTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(17)
         torch.set_num_threads(1)
+
+    def test_three_modes_and_reload(self):
+        from facade_change.segmentation.train import _save_checkpoint
+
+        torch.manual_seed(42)
+        backbone = TinyDino().eval()
+        rgb = torch.rand(2, 3, 29, 43)
+        labels = (torch.rand(2, 3, 29, 43) > .6).float()
+        valid = torch.ones(2, 29, 43, dtype=torch.bool)
+        probe = FrozenDinoSegmenter(deepcopy(backbone), 3).eval()
+        with torch.no_grad():
+            # Original linear path, independent of the new model's forward.
+            x = F.pad((rgb - probe.rgb_mean) / probe.rgb_std, (0, 13, 0, 13), mode="reflect")
+            maps = backbone.get_intermediate_layers(x, n=4, reshape=True)
+            old = F.interpolate(probe.head(torch.cat(maps, dim=1)), (42, 56),
+                                mode="bilinear", align_corners=False)[..., :29, :43]
+            torch.testing.assert_close(probe(rgb), old, atol=1e-6, rtol=0)
+
+        for head, rank in (("linear", 0), ("cnn", 0), ("linear", 8)):
+            with self.subTest(head=head, rank=rank), tempfile.TemporaryDirectory() as folder:
+                options = dict(head=head, lora_rank=rank)
+                model = FrozenDinoSegmenter(deepcopy(backbone), 3, **options).eval()
+                if head == "linear":
+                    model.head.load_state_dict(probe.head.state_dict())
+                    torch.testing.assert_close(model(rgb), old, atol=1e-6, rtol=0)
+                self.assertEqual(model.lora_blocks, [1, 2, 3, 4] if rank else [])
+                self.assertIsInstance(model.backbone.blocks[0].attn.qkv, nn.Linear)
+                trainable = [p for p in model.parameters() if p.requires_grad]
+                adapters = [p for p in model.backbone.parameters() if p.requires_grad]
+                self.assertEqual(sum(p.numel() for p in adapters), 2048 if rank else 0)
+                self.assertEqual(len(adapters), 16 if rank else 0)
+                self.assertTrue(all(tuple(p.shape) in ((8, 16), (16, 8)) for p in adapters))
+                state = model.backbone.state_dict(keep_vars=True)
+                frozen = [(t, t.detach().clone()) for t in state.values() if not t.requires_grad]
+                before = [p.detach().clone() for p in model.head.parameters()]
+                optimizer = torch.optim.AdamW(trainable, lr=.001, weight_decay=.01)
+                model.train()
+                for step in range(2):
+                    optimizer.zero_grad(set_to_none=True)
+                    logits = model(rgb)
+                    self.assertEqual(model.backbone.last_grid, (3, 4))
+                    self.assertEqual(logits.shape, (2, 3, 29, 43))
+                    masked_multilabel_loss(logits, labels, valid).backward()
+                    self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all()
+                                        for p in trainable))
+                    for index in model.lora_blocks:
+                        qkv = model.backbone.blocks[index].attn.qkv
+                        self.assertEqual(set(qkv.adapters), {"q", "v"})
+                        for a, b in qkv.adapters.values():
+                            self.assertEqual(bool(a.weight.grad.abs().sum()), step == 1)
+                            self.assertGreater(b.weight.grad.abs().sum().item(), 0)
+                    torch.nn.utils.clip_grad_norm_(trainable, 1.)
+                    optimizer.step()
+                self.assertFalse(model.backbone.training)
+                self.assertTrue(all(torch.equal(t, ref) and t.grad is None for t, ref in frozen))
+                self.assertTrue(any(not torch.equal(t, ref)
+                                    for t, ref in zip(model.head.parameters(), before)))
+                for index in model.lora_blocks:
+                    qkv = model.backbone.blocks[index].attn.qkv
+                    self.assertTrue(all(b.weight.any() for a, b in qkv.adapters.values()))
+                    x = torch.rand(2, 12, 16)
+                    self.assertTrue(torch.equal(qkv(x)[..., 16:32], qkv.base(x)[..., 16:32]))
+
+                path = Path(folder) / "last.pth"
+                _save_checkpoint(path, model, optimizer, 1, {"architecture": model.architecture},
+                                 {}, .25)
+                saved = torch.load(path, map_location="cpu", weights_only=True)
+                restored = FrozenDinoSegmenter(deepcopy(backbone), 3, **options)
+                restored.restore_layers(saved)
+                reloaded = torch.optim.AdamW(p for p in restored.parameters() if p.requires_grad)
+                reloaded.load_state_dict(saved["optimizer_state_dict"])
+                torch.testing.assert_close(reloaded.state_dict(), optimizer.state_dict())
+                with torch.no_grad():
+                    torch.testing.assert_close(restored.eval()(rgb), model.eval()(rgb),
+                                               atol=1e-6, rtol=0)
+
+    def test_reject_invalid_architecture_and_missing_qkv(self):
+        for head, rank in (("cnn", 8), ("other", 0), ("linear", -1), ("linear", True),
+                           ("linear", 17)):
+            with self.subTest(head=head, rank=rank), self.assertRaises(ValueError):
+                FrozenDinoSegmenter(TinyDino(), 3, head=head, lora_rank=rank)
+        with self.assertRaisesRegex(ValueError, "four final"):
+            FrozenDinoSegmenter(TinyBackbone(), 3, lora_rank=2)
+        backbone = TinyDino()
+        backbone.blocks[-1].attn.qkv = nn.Linear(16, 32)
+        with self.assertRaisesRegex(ValueError, "fused"):
+            FrozenDinoSegmenter(backbone, 3, lora_rank=8)
+        self.assertIsInstance(backbone.blocks[1].attn.qkv, nn.Linear)
 
     def test_forward_backward_freezes_backbone_and_restores_shape(self):
         model = FrozenDinoSegmenter(TinyBackbone(), 3).train()
