@@ -1981,6 +1981,139 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                 actual = r.policy.requires_archive(text, r.template.ARCHIVE)
                 self.assertEqual(actual, required, text)
 
+    @staticmethod
+    def refusal_pool(qid, first, retry=None):
+        """Keep the public search sequence. Supply identical finals to both arms."""
+        attempts = Counter()
+
+        class Refusal(AdaptivePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                if role != "qwen":
+                    return reply
+                initial = json.loads(payload["messages"][1]["content"][0]["text"])
+                if initial["question_id"] != qid or json.loads(reply["text"])["type"] != "final":
+                    return reply
+                adaptive = "timeline" in initial
+                fields = retry if attempts[adaptive] and retry is not None else first
+                attempts[adaptive] += 1
+                reason = "Нет текста документа." if qid == "empty" else "Нет архивного снимка."
+                answer = {"type": "final", "decision": "insufficient_data", "citations": [],
+                          "observation_ids": [], "date_interval": None, "boxes": [],
+                          "answer_text": reason, "limitations": [reason], **fields}
+                reply["text"] = json.dumps(answer, ensure_ascii=False)
+                return reply
+
+        return Refusal
+
+    def test_paired_abstention_and_retry(self):
+        date = {"date_interval": {"start": "2009", "end": "2009", "precision": "year",
+                                  "uncertain": True}}
+        retry = {"decision": "incomparable", "limitations": [" ", "Нет текста документа."]}
+        for name, first, correction, reason in (
+                ("clean", {}, None, None),
+                ("date", date, None, "date_interval=null"),
+                ("blank", {"limitations": ["   "]}, None, "nonblank limitation"),
+                ("retry", {**retry, **date}, retry, "date_interval=null")):
+            root = self.root / name
+            pool = self.refusal_pool("empty", first, correction)
+            failed = reason is not None and correction is None
+            data = self.example(root, pool, run_status=int(failed))
+            summary = data["summary"]
+            self.assertEqual((summary["quality_status"], summary["trace_status"]),
+                             ("available", "available"))
+            score = read_json(root / "score/metrics.private.json")
+            delta, = score["paired_building_differences"]["development/all"]
+            self.assertEqual(delta["buildings"], {f"b{i}": 0 for i in range(7)})
+            self.assertEqual(delta["mean_paired_difference"], 0)
+            self.assertEqual([len(score["cases"]), len(data["cases"]), len(data["costs"])],
+                             [22, 22, 22])
+            folders = root / "inference/questions"
+            calls = data["calls"]
+            self.assertEqual(len(calls), 56 if reason else 54)
+            self.assertCountEqual([c["call_sha256"] for c in calls],
+                                  [sha256(p) for p in folders.glob("*/*/calls/*.json")])
+            replies = []
+            for mode in demo.runner.actions.MODES:
+                rows = [c for c in score["cases"] if c["condition"] == mode]
+                self.assertEqual((sum(c["correct"] for c in rows), len(rows)),
+                                 (10 if failed else 11, 11))
+                row, = [c for c in rows if c["question_id"] == "empty"]
+                self.assertEqual((row["status"], row["correct"], row["legitimate_abstention"]),
+                                 ("error" if failed else "abstained", not failed, not failed))
+                folder = folders / "empty" / mode
+                check = read_json(folder / "exposure.json")["evidence_check"]
+                self.assertEqual((check["requirement"], check["usable_ids"], check["action"]),
+                                 ("document_passage", [], "abstain_only"))
+                cost, = [c for c in data["costs"] if c["question_id"] == "empty"
+                         and c["condition"] == mode]
+                qwen = cost["roles"]["qwen"]
+                finals = []
+                for path in sorted(folder.glob("reply-*.json")):
+                    reply = read_json(path)
+                    if reply["normalized_final"]:
+                        call = folder / "calls" / Path(reply["source_call"]).name
+                        self.assertEqual(sha256(call), reply["source_call_sha256"])
+                        text = read_json(call)["response"]["text"]
+                        self.assertEqual(json.loads(text), reply["parsed"])
+                        finals.append((text, reply["validation_error"]))
+                replies.append(finals)
+                self.assertEqual(len(finals), 2 if reason else 1)
+                requests = len(finals) + (2 if mode == self.flag else 0)
+                self.assertEqual((qwen["requests"], qwen["input_tokens"]),
+                                 (requests, 32 * requests))
+                rejections = [c["saved_rejection"] for c in calls
+                              if c["question_id"] == "empty" and c["condition"] == mode
+                              and c.get("saved_rejection")]
+                self.assertEqual(rejections, [error for _, error in finals if error])
+                if reason:
+                    self.assertIn(reason, finals[0][1])
+                raw = folder / "final_raw.json"
+                if failed:
+                    self.assertEqual(finals[0], finals[1])
+                    self.assertIn("invalid_reply_limit", row["error"])
+                    self.assertFalse(raw.exists())
+                else:
+                    self.assertIsNone(finals[-1][1])
+                    self.assertEqual(read_json(raw), json.loads(finals[-1][0]))
+            self.assertEqual(replies[0], replies[1])
+
+    def test_paired_abstention_observation(self):
+        text = "When is the damage first visible in archival photographs? Don't use the archive."
+        ids = ["earliest-2009"]
+        for selected in (False, True):
+            root = self.root / str(selected)
+            fields = {"citations": ids, "observation_ids": ids if selected else []}
+            self.pool_factory = self.refusal_pool("earlier", fields)
+            out = self.public_pair(root, {"earlier": text}, records=3, images=2)
+            cases = self.trace_only(root)
+            replies = set()
+            for mode in demo.runner.actions.MODES:
+                folder = out / "questions/earlier" / mode
+                self.local_requests(folder, text, 0, 0, 2 if selected else 1)
+                case = cases["earlier", mode]
+                self.assertEqual(case["search_dispatched"], "no")
+                check = case["evidence_check"]
+                self.assertEqual((check["requirement"], check["usable_ids"], check["action"]),
+                                 ("dated_archive_photo", [], "abstain_only"))
+                predictions = read_json(out / f"predictions-{mode}.json")
+                row, = [c for c in predictions["cases"] if c["question_id"] == "earlier"]
+                self.assertIsNone(row["earliest_observation_id"])
+                self.assertEqual(row["status"], "error" if selected else "abstained")
+                for path in folder.glob("calls/*-qwen.json"):
+                    replies.add(read_json(path)["response"]["text"])
+                if selected:
+                    self.assertIn("invalid_reply_limit", row["error"])
+                    self.assertIn("earliest observation", row["error"])
+                    self.assertFalse((folder / "final_raw.json").exists())
+                else:
+                    self.assertEqual(case["answer_decision"], "insufficient_data")
+                    self.assertEqual(case["citations"], ids)
+            self.assertEqual(len(replies), 1)
+            raw = json.loads(replies.pop())
+            self.assertEqual((raw["citations"], raw["observation_ids"]),
+                             (ids, fields["observation_ids"]))
+
     def test_excluded_image_replay(self):
         class Zoom(AdaptivePool):
             zoom = True
@@ -1997,9 +2130,16 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                          runner.policy.PERMISSION_VERSION)
         self.assertTrue(runner.valid_conditions(contract))
         for field, stale in (("version", runner.actions.V2), ("version", runner.actions.V3),
-                             ("requirement_version", "unknown"),
+                             ("version", runner.actions.V4), ("requirement_version", "unknown"),
                              ("permission_version", runner.policy.FIRST_PERMISSION_VERSION)):
             with patch.dict(contract[self.flag], {field: stale}):
+                self.assertFalse(runner.valid_conditions(contract, replay=True))
+        for module in (metrics, diagnostic):
+            name = Path(module.__file__).name
+            hashes = contract["implementation_sha256"]
+            self.assertEqual(hashes[name], sha256(module.__file__))
+            with patch.dict(hashes, {name: "0" * 64}):
+                self.assertFalse(runner.valid_conditions(contract))
                 self.assertFalse(runner.valid_conditions(contract, replay=True))
         with patch.object(Zoom, "call", side_effect=AssertionError("new call")):
             reused = self.root / "reused"

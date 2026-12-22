@@ -15,10 +15,18 @@ tools = importlib.import_module(".2026-12-21_www_tools", __package__)
 template = tools.template
 MODE = "adaptive"
 MODES = (template.E, MODE)
-VERSION = "2026-12-21-r1.4-v4"
+VERSION = "2026-12-22-r1.4-v5"
+V4 = "2026-12-21-r1.4-v4"
 V3 = "2026-12-21-r1.4-v3"
 V2 = "2026-12-21-r1.4-v2"
 V1 = "2026-12-21-r1.4-v1"
+_PAIRED_READERS = ("2026-11-15_www_evaluation.py", "2026-12-16_www_diagnose.py")
+_V4_SOURCES = {
+    "2026-12-21_www_adaptive.py":
+        "2127394bfc96ed4b60c05367f9ce0cc2a88febb91135de82dcc682d55bbeca4b",
+    "2026-12-21_www_tools.py":
+        "3b3831b36fd22addb85e4d328b0898d00aca2836fd135d5d4e624e12d5edf64e",
+}
 _V3_SOURCES = {
     "2026-12-21_www_adaptive.py":
         "b39822fdac28c64b401a71e05884964f137eb9599f2a1bfb0ab105bb15c54bf7",
@@ -65,7 +73,8 @@ def specification():
 def source_hashes():
     directory = Path(__file__).parent
     return {name: sha256(directory / name) for name in (
-        Path(__file__).name, Path(tools.__file__).name, "evaluation.py", "../history_features.py")}
+        Path(__file__).name, Path(tools.__file__).name, "evaluation.py", "../history_features.py",
+        *_PAIRED_READERS)}
 
 
 def freeze(contract, questions):
@@ -78,6 +87,11 @@ def freeze(contract, questions):
                       "permissions": {q["question_id"]: tools.policy.permission(q)
                                       for q in questions}}
     contract["implementation_sha256"].update(source_hashes())
+
+
+def shared_abstention(contract):
+    """Only the current E/Adaptive pair shares the terminal refusal contract."""
+    return contract.get(MODE, {}).get("version") == VERSION
 
 
 def legacy(contract):
@@ -93,7 +107,13 @@ def matches(contract, *, replay=False):
     if revision is not None:
         if not replay:
             return False
-        expected.pop("requirement_version")
+        # The v1–v4 contracts predate explicit binding of the offline readers.
+        for reader in _PAIRED_READERS:
+            if reader in contract["implementation_sha256"]:
+                return False
+            sources.pop(reader)
+        if revision < 4:
+            expected.pop("requirement_version")
     if revision == 1:
         expected.update(version=V1, tools="2026-12-21-www-tools-v1")
         sources.update(_V1_SOURCES)
@@ -111,6 +131,9 @@ def matches(contract, *, replay=False):
         elif revision == 3:
             expected.update(version=V3, tools="2026-12-21-www-tools-v3")
             sources.update(_V3_SOURCES)
+        elif revision == 4:
+            expected.update(version=V4, tools="2026-12-21-www-tools-v3")
+            sources.update(_V4_SOURCES)
     return (paired == expected and all(contract["implementation_sha256"].get(k) == v
                                        for k, v in sources.items()))
 
@@ -127,12 +150,10 @@ def query_key(text):
     return " ".join(text.casefold().split())
 
 
-def validate_final(answer, check, evidence):
-    template.validate(answer, check)
-    if answer["status"] == "abstained":
-        if (not any(s.strip() for s in answer["limitations"])
-                or answer["date_interval"] is not None):
-            raise ValueError("Abstain with a specific limitation and no claimed date")
+def validate_final(answer, check, evidence, *, historical=False):
+    template.validate(answer, check, shared_abstention=not historical)
+    if historical and answer["status"] == "abstained":
+        template.validate_abstention(answer, None)
     if not set(answer["observation_ids"]) <= set(answer["citations"]):
         raise ValueError("Cite each used observation")
     for key in answer["citations"]:
@@ -406,7 +427,7 @@ def verify(contract, question, prepared, search, folder, exposure, result, raw, 
                   and step["action"] == terminal and step["arguments"] == {}
                   and step["result"] == {"citations": answer["citations"],
                                          "decision": answer["decision"]})
-            validate_final(answer, expected, evidence)
+            validate_final(answer, expected, evidence, historical=not shared_abstention(contract))
             continue
         check(step["dispatched"] and {"type": step["action"], **step["arguments"]} == action)
         choices.accept(action, allowed)

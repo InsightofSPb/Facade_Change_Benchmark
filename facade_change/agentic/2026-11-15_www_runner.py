@@ -295,7 +295,8 @@ def search_choice(contract, mode, question, prepared):
     return policy.checked_choice(contract, route, question, prepared)
 
 
-def verify_template_answer(question, prepared, exposure, folder, result, raw, answer, fingerprints):
+def verify_template_answer(question, prepared, exposure, folder, result, raw, answer, fingerprints,
+                           *, contract):
     """Replay the final successful request on both offline validation and reuse."""
     ledger = result.get("source_costs", result["costs"])
     if not ledger.get("calls"):
@@ -324,7 +325,7 @@ def verify_template_answer(question, prepared, exposure, folder, result, raw, an
             or parse_reply(call["response"]["text"]) != raw):
         raise ValueError("E answer is not backed by the saved final request")
     check = template.verify_request(question, prepared, exposure, call["request"]["messages"])
-    template.validate(answer, check)
+    template.validate(answer, check, shared_abstention=actions.shared_abstention(contract))
 
 
 def _text(text):
@@ -693,7 +694,8 @@ def _expose_archive(search, match, remaining_images, *, shown_hashes=None, photo
 
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
                protocol, budgets, out, contract_sha, journal, *, oracle=None, search_decision=None,
-               paired_e=False, distinct_photos=False, adaptive_scope=None):
+               paired_e=False, distinct_photos=False, adaptive_scope=None,
+               shared_abstention=False):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -1079,7 +1081,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                                     result={"decision": answer["decision"],
                                             "citations": answer["citations"]})
                     elif evidence_check is not None:
-                        template.validate(answer, evidence_check)
+                        template.validate(answer, evidence_check,
+                                          shared_abstention=shared_abstention)
                     write_json(out / "final_raw.json", parsing["parsed"])
                     result = {"status": answer["status"], "decision": answer["decision"], "answer": answer}
                 elif choices:
@@ -1314,7 +1317,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                         answer = validate_answer(raw, question, exposed, prepared, common, support_record, protocol)
                         if condition == template.E:
                             verify_template_answer(question, prepared, exposure, prior, cached,
-                                                   raw, answer, fingerprints)
+                                                   raw, answer, fingerprints, contract=contract)
                         if condition == actions.MODE:
                             actions.verify(contract, question, prepared, search, prior,
                                            exposure, cached, raw, answer, fingerprints)
@@ -1332,6 +1335,8 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                             kwargs["search_decision"] = decision
                         if condition == actions.MODE:
                             kwargs["adaptive_scope"] = scope
+                        if condition == template.E:
+                            kwargs["shared_abstention"] = actions.shared_abstention(contract)
                         if distinct_photos and condition == controls.PLUS:
                             kwargs["distinct_photos"] = True
                         if policy_e is not None or adaptive is not None:

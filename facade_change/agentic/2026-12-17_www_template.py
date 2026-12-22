@@ -69,7 +69,10 @@ def freeze(contract):
 
 
 def v4_hash(contract, replay):
-    if replay and policy.paired_revision(contract) == 3:
+    revision = policy.paired_revision(contract) if replay else None
+    if revision == 4:
+        return "7442213a7e797d7784ac41d44406001526c4064f11678dc44b258541592e51f7"
+    if revision == 3:
         return "ddee4a199ac2c3d5205794cfc8c6dbe58917549b943605a9cafb0b55b8d30a09"
     if replay and (policy.prior_v4(contract) or policy.reviewed_v4(contract)):
         return "552a67de9217093a5e743ccba635dfbf0b6b95f827e3b8ac0d076d7ee3f306e6"
@@ -228,8 +231,21 @@ def verify_request(question, preparation, exposure, messages):
     return expected
 
 
-def validate(answer, check):
+def validate_abstention(answer, check):
+    """Historical Adaptive checked the reason and date only, without a source check."""
+    if not any(reason.strip() for reason in answer["limitations"]):
+        raise ValueError("Abstention requires a nonblank limitation")
+    if answer["date_interval"] is not None:
+        raise ValueError("Abstention requires date_interval=null")
+    if (check is not None and check["requirement"] == "dated_archive_photo"
+            and not check["usable_ids"] and answer["observation_ids"]):
+        raise ValueError("Cannot select an earliest observation without a usable archive photo")
+
+
+def validate(answer, check, *, shared_abstention=False):
     if answer["status"] == "abstained":
+        if shared_abstention:
+            validate_abstention(answer, check)
         return
     if check["action"] == "abstain_only":
         raise ValueError("This evidence permits only a justified abstention")

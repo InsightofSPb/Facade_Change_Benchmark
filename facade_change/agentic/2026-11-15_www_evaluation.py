@@ -307,7 +307,7 @@ def validated_result(saved, folder, question, prepared, common, support, protoco
             answer = runner.validate_answer(raw, question, exposed, prepared, common, support, protocol)
             if result.get("condition") == runner.template.E:
                 runner.verify_template_answer(question, prepared, exposure, folder, result,
-                                              raw, answer, fingerprints)
+                                              raw, answer, fingerprints, contract=contract or {})
             if result.get("condition") == runner.actions.MODE:
                 runner.actions.verify(contract, question, prepared, search, folder, exposure,
                                       result, raw, answer, fingerprints, replay=replay)

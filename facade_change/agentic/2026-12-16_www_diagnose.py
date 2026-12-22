@@ -1507,6 +1507,16 @@ def trace_case(run, q, mode, label, available):
         if not requests:
             rounds, hits, count = [], [], None
     answer = saved.get("answer") or {}
+    if status == "abstained" and runner.actions.shared_abstention(run.contract):
+        # Inference-only traces have no score row to trigger matched_case.
+        check = exposure["evidence_check"]
+        require(answer["decision"] in runner.template.ABSTAIN and isinstance(check, dict),
+                "invalid_paired_abstention")
+        runner.template.validate_abstention(answer, check)
+        if final is not None:
+            raw = runner.normalize_final(final)
+            keys = ("decision", "limitations", "date_interval", "observation_ids", "citations")
+            require(fields(raw, *keys) == fields(answer, *keys), "abstention_reply_mismatch")
     citations = answer.get("citations")
     # Keep the independent search-need judgment. An unbound ID cannot label
     # even an exact duplicate, a cited item or an exhaustive negative.
