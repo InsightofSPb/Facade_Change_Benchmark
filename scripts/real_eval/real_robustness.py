@@ -56,6 +56,8 @@ def main(argv=None):
     batch.add_argument('--layer-weights', nargs=4, type=float, required=True, action='append',
                        help='Веса CD-007 в порядке блоков 2, 5, 8, 11')
     batch.add_argument('--layer-head', choices=('diagnostic',), required=True, action='append')
+    batch.add_argument('--all-conditions', action='append_const', const=True,
+                       help='CD-010: десять условий CD-008 и общие окна 32×32 для C2.5')
     batch.add_argument('--resume-from', action='append',
                        help='Предыдущий запуск в другом каталоге')
     layers = sub.add_parser('compare-layers', help='CPU: сравнение четырёх блоков DINOv2')

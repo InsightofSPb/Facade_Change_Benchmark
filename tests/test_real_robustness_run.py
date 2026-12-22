@@ -1767,6 +1767,314 @@ class BatchPairTests(unittest.TestCase):
                     checkpoint_path=self.checkpoint, layer_weights=LayerRunTests.weights,
                     layer_head="diagnostic")
 
+    def _condition_fixture(self):
+        """Keep the reviewed source chain, with one regular and one ragged grid."""
+        rng = np.random.default_rng(42)
+        shapes = [(48, 64), (45, 59)]
+        original = self.adapter
+
+        def adapter(*args):
+            sequences, loader, provenance = original(*args)
+            for seq, (h, w) in zip(sequences.values(), shapes):
+                seq["crop_xywh"] = [0, 0, w, h]
+            return sequences, loader, provenance
+
+        self.adapter = adapter
+        for (seq, i), frame in self.frames.items():
+            h, w = shapes[int(seq.split("-")[1], 16)]
+            rgb = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+            rgb[0, 0] = 0 if i == 0 else 255
+            packed = np.ones((h, w), np.uint16)
+            packed[6:9, 9:13] = 0
+            if i > 0:
+                packed[12:15, 20:23] = 3
+            support = np.ones((h, w), bool)
+            support[:, -1] = False
+            frame.update(rgb=rgb, support=support, packed=packed)
+        for row in self.records[:6]:
+            seq, i = row["sequence_id"], row["frame"]
+            a, b = self.frames[seq, i - 1], self.frames[seq, i]
+            row["artifact_sha256"] = atomic_npz(
+                self.source / row["artifact_path"],
+                dict(reference=a["rgb"], source=b["rgb"], support=a["support"] & b["support"]))
+        atomic_json(self.snapshot / "2026-10-17_source_units.json", self.records)
+        self.options = self._prepared("matrix-prepared")
+
+    def test_all_conditions_batch_parity_and_resume(self):
+        import csv
+        from facade_change.methods.dinov2 import DINOv2Scorer
+
+        self._condition_fixture()
+        ids = self.options["pair_ids"]
+        original = DINOv2Scorer.compare_layers
+        attempted = []
+
+        def fail_second(scorer, *args, **kwargs):
+            maps, final = original(scorer, *args, **kwargs)
+            attempted.append(1)
+            if len(attempted) == 11:
+                maps[11][0, 0] += .01
+            return maps, final
+
+        with patch.object(DINOv2Scorer, "compare_layers", fail_second), \
+                self.assertRaises(SystemExit) as exc:
+            self._cli(self.out, "--all-conditions")
+        self.assertEqual(exc.exception.code, 1)
+        failed = read_json(self.out / "summary.json")
+        self.assertEqual(failed["status"], "completed_with_failures")
+        self.assertEqual(failed["work"]["backbone_passes"], 22)
+        self.assertEqual([r["pair_id"] for r in failed["per_pair"]], [ids[0]] * 90)
+        self.assertIn("parity failed", failed["pairs"][1]["reason"])
+        for matched in failed["matched"]["by_condition"]:
+            self.assertEqual((matched["requested"], matched["pair_ids"]), (2, ids[:1]))
+        frozen = tree_hashes(self.out)
+        retry = self.root / "resume-matrix"
+        with patch.object(self.model, "forward_features",
+                          wraps=self.model.forward_features) as calls:
+            self._cli(retry, "--all-conditions", "--resume-from", str(self.out))
+        result = read_json(retry / "summary.json")
+        self.assertEqual((calls.call_count, result["work"]["backbone_passes"]), (20, 20))
+        self.assertEqual((result["work"]["reused"], result["work"]["extractions"]), (1, 10))
+        self.assertEqual(tree_hashes(self.out), frozen)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual([p["reused"] for p in result["pairs"]], [True, False])
+        self.assertEqual(result["matched"]["case_count"], 20)
+        for matched in result["matched"]["by_condition"]:
+            self.assertEqual((matched["pair_ids"], matched["building_count"]), (ids, 2))
+        keys = [(pid, spec["id"], v) for pid in ids for spec in prep.CONTROL_SPECS
+                for v in result["variants"]]
+        with (retry / "per_pair.csv").open(encoding="utf-8") as stream:
+            for rows in (result["per_pair"], csv.DictReader(stream)):
+                self.assertEqual([(r["pair_id"], r["condition"], r["variant"]) for r in rows], keys)
+        self.assertEqual(len(set(keys)), 180)
+        legacy = runner.score_pairs(self.root / "classic", **self.options)
+        self.assertEqual(sum(len(p["maps"]) for p in legacy["pairs"]), 18)
+        self.assertNotIn("all_conditions", read_json(self.root / "classic/request.json"))
+        for i, pair in enumerate(result["pairs"]):
+            self.assertEqual(len(pair["parity"]), 10)
+            self.assertTrue(all(p["passed"] and p["max_abs_error"] <= 1e-6 and p["shared_pixels"]
+                                for p in pair["parity"]))
+            rgb = self.root / f"single-rgb-{i}"
+            runner.score_pair(rgb, pair_id=ids[i], prepared=self.options["prepared"],
+                              selection=self.options["selection"])
+            single = runner.compare_layers(
+                self.root / f"single-layers-{i}", pair_run=rgb, pair_id=ids[i],
+                source_root=self.dino, checkpoint_path=self.checkpoint, include_mean=True,
+                layer_head="diagnostic", layer_weights=self.options["layer_weights"],
+                all_conditions=True)
+            self.assertEqual(sha256(pair["c25"]["path"]), pair["c25"]["sha256"])
+            plan = read_json(pair["c25"]["path"])
+            self._check_windows(plan, i)
+            batch = [r for r in result["per_pair"] if r["pair_id"] == ids[i]]
+            self.assertEqual(len(batch), 90)
+            for actual, expected in zip(batch, single["per_pair"]):
+                name, condition = expected["variant"], expected["condition"]
+                group = plan["conditions"][condition]
+                self.assertEqual(actual["grid_id"], group["grid_id"])
+                self.assertEqual(group["units"][name], actual["unit_id"])
+                for key in ("pair_id", "condition", "variant", "status", "reason", "unit_id",
+                            "input_sha256", "scores_sha256", "support_sha256", "evaluable_sha256",
+                            "average_precision", "average_precision_reason", "stable_scores",
+                            "valid_pixels", "stable_pixels", "positive_pixels", "known_pixels",
+                            "synthetic_occluded_pixels", "threshold_reason"):
+                    self.assertEqual(actual.get(key), expected.get(key), key)
+                self.assertIsNone(actual["threshold"])
+                self.assertIsNone(actual["visible_pixels"])
+                self.assertFalse({"fp", "fpr", "tp", "fn", "tn", "operator"} & actual.keys())
+                with np.load(actual["artifact_path"]) as a, np.load(expected["score_path"]) as b:
+                    self.assertNotIn("prediction", a)
+                    if condition != "shift_0" or name not in ("rgb_diff", "ssim"):
+                        self.assertNotIn("reference", a)
+                        self.assertEqual("source" in a, name == "rgb_diff")
+                    for key in b.files:
+                        if key in ("reference", "source"):
+                            ref = plan["reference"] if key == "reference" else group["source"]
+                            with np.load(ref["path"]) as data:
+                                np.testing.assert_array_equal(data[key], b[key])
+                        else:
+                            np.testing.assert_array_equal(a[key], b[key])
+                    g = a["support"]
+                    self.assertTrue(np.isfinite(a["scores"][g]).all())
+                    self.assertTrue(np.isnan(a["scores"][~g]).all())
+                    np.testing.assert_array_equal(a["method_support"], g)
+                    base = legacy["pairs"][i]["maps"][name]
+                    with np.load(base["artifact_path"]) as clean:
+                        if condition == "shift_0":
+                            for key in ("scores", "support", "evaluable",
+                                        "method_support", "labels"):
+                                np.testing.assert_array_equal(a[key], clean[key])
+                        common = g & clean["support"]
+                        if condition == "occlusion":
+                            common &= ~a["synthetic_occlusion"]
+                        delta = np.abs(a["scores"][common] - clean["scores"][common])
+                        self.assertEqual(actual["common_pixels"], int(common.sum()))
+                        self.assertEqual(actual["valid_loss_vs_shift_0"],
+                                         int(clean["evaluable"].sum() - a["evaluable"].sum()))
+                        self.assertEqual(actual["mean_abs_delta_vs_shift_0"],
+                                         float(delta.mean(dtype=np.float64)))
+
+    def _check_windows(self, plan, index):
+        reference = plan["reference"]
+        with np.load(reference["path"]) as data:
+            early = data["reference"]
+        self.assertEqual(early.dtype, np.uint8)
+        self.assertEqual(hashlib.sha256(early.tobytes()).hexdigest(), reference["array_sha256"])
+        for condition, group in plan["conditions"].items():
+            for key in ("source", "masks"):
+                self.assertEqual(sha256(group[key]["path"]), group[key]["sha256"])
+            with np.load(group["source"]["path"]) as data:
+                late = data["source"]
+            self.assertEqual(hashlib.sha256(late.tobytes()).hexdigest(),
+                             group["source"]["array_sha256"])
+            with np.load(group["masks"]["path"]) as data:
+                for key, expected in group["masks"]["arrays"].items():
+                    self.assertEqual(hashlib.sha256(data[key].tobytes()).hexdigest(), expected)
+                valid = data["support"] & ~data["synthetic_occlusion"]
+            windows = {r["window_id"]: r for r in group["windows"]}
+            self.assertEqual(len(windows), 6)
+            for y in (0, 16):
+                for x in (0, 16, 32):
+                    key = json.dumps([group["grid_id"], x, y], separators=(",", ":"))
+                    uid = hashlib.sha256(key.encode()).hexdigest()[:32]
+                    window = windows[uid]
+                    region = np.s_[y:y + 32, x:x + 32]
+                    h, w = valid[region].shape
+                    self.assertEqual(window["xywh"], [x, y, w, h])
+                    self.assertEqual((window["pad_right"], window["pad_bottom"]), (32 - w, 32 - h))
+                    self.assertEqual(window["valid_fraction"], valid[region].sum() / 1024)
+                    if not index:
+                        self.assertEqual((h, w), (32, 32))
+                    diff = np.abs(late[region].astype(np.int16) - early[region])
+                    if not index and not x and not y and condition == "shift_0":
+                        self.assertTrue(valid[0, 0])
+                        self.assertEqual(diff[0, 0, 0], 255)
+        if index:
+            self.assertEqual((w, h), (27, 29))
+
+    def test_matrix_rechecks_frozen_inputs_and_resume_identity(self):
+        self._condition_fixture()
+        opts = dict(self.options, all_conditions=True)
+        result = runner.score_pairs(self.out, **opts)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["work"]["backbone_passes"], 40)
+        pair = result["pairs"][0]
+        plan = read_json(pair["c25"]["path"])
+        archive = plan["conditions"]["jpeg"]["source"]["path"]
+        row = result["per_pair"][-1]
+        selection = opts["selection"]
+        frozen = tree_hashes(self.out)
+        with patch.object(self.model, "forward_features", side_effect=AssertionError):
+            for tag, change in (("order", dict(pair_ids=opts["pair_ids"][::-1])),
+                                ("mode", dict(all_conditions=False))):
+                with self.subTest(tag=tag), self.assertRaisesRegex(ValueError, "batch history"):
+                    runner.score_pairs(self.root / tag, resume_from=self.out,
+                                       **dict(opts, **change))
+            with self.assertRaisesRegex(ValueError, "selection order"):
+                reversed_ids = opts["pair_ids"][::-1]
+                runner.score_pairs(self.root / "reversed", **dict(opts, pair_ids=reversed_ids))
+            for tag, file in (("rgb", archive), ("windows", pair["c25"]["path"]),
+                              ("map", row["artifact_path"]), ("selection", selection)):
+                path = Path(file)
+                original = path.read_bytes()
+                try:
+                    if tag == "rgb":
+                        with np.load(path) as data:
+                            arrays = dict(data)
+                        arrays["source"][0, 0, 0] ^= 1
+                        atomic_npz(path, arrays)
+                    elif tag == "windows":
+                        changed = copy.deepcopy(plan)
+                        changed["conditions"]["shift_0"]["windows"][1]["xywh"][0] += 1
+                        atomic_json(path, changed)
+                    else:
+                        path.write_bytes(original + b" ")
+                    with self.subTest(tag=tag), self.assertRaises(ValueError):
+                        runner.score_pairs(self.root / tag, resume_from=self.out, **opts)
+                finally:
+                    path.write_bytes(original)
+            clean = runner.score_pairs(self.root / "all-reused", resume_from=self.out, **opts)
+        self.assertEqual((clean["work"]["reused"], clean["work"]["backbone_passes"]), (2, 0))
+        self.assertTrue(all(row["reused"] for row in clean["per_pair"]))
+        self.assertEqual(tree_hashes(self.out), frozen)
+
+    def test_matrix_late_changes_and_shared_selection(self):
+        first, second = self.options["pair_ids"]
+        real = runner.score_pair
+        selection = self.options["selection"]
+
+        def change(path, **kwargs):
+            if kwargs["pair_id"] == second:
+                if kind == "selection":
+                    target = selection
+                elif kind == "windows":
+                    target, = (out / "windows").glob("*.json")
+                else:
+                    layers, = (out / "children").glob(f"*-{first}-layers")
+                    row = next(r for r in read_json(layers / "summary.json")["per_pair"]
+                               if r["condition"] == "blur" and r["variant"] == kind)
+                    target = Path(row["score_path"])
+                with target.open("ab") as stream:
+                    stream.write(b" ")
+            return real(path, **kwargs)
+
+        for kind in ("windows", "rgb_diff", "block_8", "selection"):
+            out = self.root / kind
+            with self.subTest(kind=kind), patch.object(runner, "score_pair", change):
+                if kind == "selection":
+                    with self.assertRaisesRegex(ValueError, "reviewed_selection"):
+                        self._cli(out, "--all-conditions")
+                    self.assertEqual(read_json(out / "run.json")["status"], "failed")
+                    self.assertFalse((out / "summary.json").exists())
+                    continue
+                with self.assertRaises(SystemExit) as exc:
+                    self._cli(out, "--all-conditions")
+                self.assertEqual(exc.exception.code, 1)
+                result = read_json(out / "summary.json")
+                self.assertEqual(result["status"], "completed_with_failures")
+                self.assertIn("Hash mismatch", result["pairs"][0]["reason"])
+                self.assertEqual([r["pair_id"] for r in result["per_pair"]], [second] * 90)
+                self.assertEqual(result["matched"]["case_count"], 10)
+
+    def test_matrix_rechecks_published_links_after_csv(self):
+        original = runner._finish_matrix
+
+        def change_after_join(store, index):
+            original(store, index)
+            path = Path(index["pairs"][0]["c25"]["path"])
+            path.write_bytes(path.read_bytes() + b" ")
+
+        with patch.object(runner, "_finish_matrix", change_after_join), self.assertRaisesRegex(
+                ValueError, "Hash mismatch.*windows"):
+            self._cli(self.out, "--all-conditions")
+        self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
+        self.assertFalse((self.out / "summary.json").exists())
+
+    def test_matrix_gap_excludes_only_the_affected_nine(self):
+        from facade_change.methods.dinov2 import DINOv2Scorer
+
+        compare = DINOv2Scorer.compare_layers
+        calls = []
+
+        def gap(scorer, *args, **kwargs):
+            maps, final = compare(scorer, *args, **kwargs)
+            calls.append(1)
+            if len(calls) == 1:
+                maps[5][6, 9] = np.nan  # Geometric support with an unknown label.
+            return maps, final
+
+        with patch.object(DINOv2Scorer, "compare_layers", gap):
+            result = runner.score_pairs(self.out, all_conditions=True, **self.options)
+        self.assertEqual(result["status"], "completed_with_failures")
+        self.assertEqual(result["matched"]["case_count"], 19)
+        self.assertEqual(result["matched"]["by_condition"][0]["pair_count"], 1)
+        self.assertEqual(len(result["per_pair"]), 180)
+        first = result["per_pair"][:9]
+        self.assertEqual(first[3]["lost_geometric_pixels"], 1)
+        self.assertEqual(first[3]["lost_valid_pixels"], 0)
+        self.assertTrue(all(row["status"] == "unavailable" for row in first[-3:]))
+        self.assertTrue(all(row["mean_abs_delta_vs_shift_0"] is None
+                            for row in result["per_pair"][15:18]))
+
     def test_two_mocked_chains_match_all_nine_maps(self):
         originals = []
         for i, pair_id in enumerate(self.options["pair_ids"]):

@@ -739,9 +739,23 @@ def _cpu_run(out_path, config, kind, operation):
         # A batch owns no top-level units. Publish only the children whose
         # accepted hashes still match, never a new recursive snapshot of them.
         artifacts = _finish_pairs(store, summary) if kind == _BATCH_KIND else {}
-        if full:
+        if full and kind != _BATCH_KIND:
             artifacts = _condition_files(store)
             _check_condition_rows(store, summary)
+        elif full:
+            from facade_change.methods.dinov2 import _source_provenance
+
+            # Do not accept a new snapshot of a file changed during the join.
+            for pair in summary["pairs"]:
+                if "c25" in pair:
+                    _check_windows(pair)
+                    for child in pair["children"].values():
+                        _verified_child_artifacts(child)
+            artifacts.update(_condition_files(store))
+            fp.verify()
+            issued = read_json(out / "experiment_contract.json")
+            if _source_provenance(config["source_root"]) != issued["model"]["sources"]:
+                raise ValueError("DINOv2 source changed during the batch")
         incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
@@ -1012,7 +1026,7 @@ def _mean_spec():
 
 def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
                    source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None,
-                   layer_head=None, all_conditions=False):
+                   layer_head=None, all_conditions=False, _shared_rgb=False):
     """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
@@ -1048,6 +1062,8 @@ def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
 
         config.update(task="CD-008", all_conditions=True, include_mean=include_mean,
                       conditions=[s["id"] for s in CONTROL_SPECS], condition_specs=CONTROL_SPECS)
+        if _shared_rgb and not synthetic:
+            config["shared_rgb"] = True
     if synthetic:
         config.update(seed=42, fpr_target=.05, substitute_version="rgb_patch_mean_tanh_v1")
     else:
@@ -1199,6 +1215,13 @@ def _save_layer_unit(store, record, arrays):
     """Pin the bytes and the result returned by RunStore before another case runs."""
     from .robustness_prepare import array_sha256
 
+    if store.record["config"].get("shared_rgb"):
+        # The clean score-pair owns the reference. Each new RGB-DIFF unit
+        # stores the perturbed source once for all nine variants.
+        arrays = arrays.copy()
+        del arrays["reference"]
+        if record["method"] != "rgb_diff":
+            del arrays["source"]
     saved = store.save_unit(record, arrays)
     if store.record["config"].get("all_conditions"):
         uid = record["unit_id"]
@@ -1649,7 +1672,10 @@ def _batch_history(out, previous, config):
                 or run["status"] not in ("completed", "completed_with_failures", "interrupted")
                 or run["config"] != config):
             raise ValueError("Incompatible batch history")
-        for name in ("request.json", "summary.json", "experiment_contract.json"):
+        files = ["request.json", "summary.json", "experiment_contract.json"]
+        if config.get("all_conditions"):
+            files.append("per_pair.csv")
+        for name in files:
             digest = run["artifact_sha256"].get(name)
             if not isinstance(digest, str):
                 raise ValueError(f"Missing batch history hash for {name}")
@@ -1689,7 +1715,7 @@ def _batch_history(out, previous, config):
 
 
 def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpoint_path,
-                layer_weights, layer_head, resume_from=None):
+                layer_weights, layer_head, resume_from=None, all_conditions=False):
     """Run the two reviewed local owners with one fixed nine-map specification."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
@@ -1717,6 +1743,13 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
                   selection=str(selection), pair_ids=list(pair_ids), source_root=str(source),
                   checkpoint_path=str(checkpoint), indices=list(_MEAN_BLOCKS), parity_atol=1e-6,
                   mean=_mean_spec(), weighted=weighted, head=_head_spec(), include_mean=True)
+    if all_conditions:
+        from .robustness_prepare import CONTROL_SPECS
+
+        config.update(task="CD-010", all_conditions=True, seed=42,
+                      conditions=[s["id"] for s in CONTROL_SPECS], condition_specs=CONTROL_SPECS,
+                      window_grid=dict(size=32, stride=16, padding="bottom_right_zero",
+                                       valid="geometric support minus introduced occlusion"))
     history = _batch_history(out, previous, config) if previous is not None else None
     return _cpu_run(out, config, _BATCH_KIND, partial(_run_pairs, history=history))
 
@@ -1757,6 +1790,10 @@ def _batch_inputs(config, fp):
     allowed = {p["pair_id"]: p for p in selected}
     if not set(config["pair_ids"]) <= allowed.keys():
         raise ValueError("Every requested pair must belong to the same reviewed selection")
+    if config.get("all_conditions"):
+        ids = set(config["pair_ids"])
+        if [p for p in allowed if p in ids] != config["pair_ids"]:
+            raise ValueError("Expected pair IDs in reviewed selection order")
     source, snapshot = Path(manifest["source_run"]), Path(manifest["snapshot"])
     for path, field in ((snapshot / "2026-10-17_source_units.json", "source_records"),
                         (snapshot / "2026-10-17_quick_summary.json", "source_summary"),
@@ -1816,6 +1853,13 @@ def _batch_inputs(config, fp):
                              source_sha256=unit["artifact_sha256"],
                              prepared_artifact=pair["artifact_path"]))
     _check_batch_sequences(requests)
+    if config.get("all_conditions"):
+        transitions = {(str(r["reference_image_id"]), str(r["source_image_id"]),
+                        tuple(r["crop_xywh"] or ())) for r in requests}
+        if (len(transitions) != len(requests)
+                or len({r["source_unit_id"] for r in requests}) != len(requests)
+                or len({r["prepared_artifact"] for r in requests}) != len(requests)):
+            raise ValueError("Duplicate source transition, unit or prepared artifact")
     return requests
 
 
@@ -1850,10 +1894,10 @@ def _child_snapshot(root, owner, expected, store, inputs, returned):
     return run, contract, summary
 
 
-def _batch_map(root, row, run, inputs, name, uid, pair):
+def _batch_map(root, row, run, inputs, name, uid, pair, *, matrix=False):
     """Link the immutable unit and map. Re-evaluate only continuous diagnostics."""
     from .robustness_prepare import array_sha256
-    from .robustness_report import batch_map_metrics
+    from .robustness_report import batch_map_metrics, condition_metrics
 
     if (row["unit_id"] != uid or row["pair_id"] != pair["pair_id"]
             or row["input_sha256"] != pair["input_sha256"]
@@ -1873,8 +1917,13 @@ def _batch_map(root, row, run, inputs, name, uid, pair):
             or sha256(safe_path(root, artifact)) != hashes[artifact]):
         raise ValueError(f"Stale unit or map hash for {name}")
     unit = read_json(root / marker)
-    if (any(k not in unit or unit[k] != v for k, v in row.items())
-            or unit["method_metadata"]["method"] != row["method"]):
+    if matrix:
+        # CD-008 adds links and baseline IDs to the joined view of the unit.
+        matches = all(row.get(k) == v for k, v in unit.items()
+                      if k not in ("method_metadata", "source_event_id"))
+    else:
+        matches = all(k in unit and unit[k] == v for k, v in row.items())
+    if not matches or unit["method_metadata"]["method"] != row["method"]:
         raise ValueError(f"Unit and summary disagree for {name}")
     with np.load(root / artifact, allow_pickle=False) as saved:
         if ({"prediction", "native_prediction"}.intersection(saved.files)
@@ -1884,7 +1933,8 @@ def _batch_map(root, row, run, inputs, name, uid, pair):
         output = _validated_output(dict(scores=scores), inputs["support"], name)
         if not np.array_equal(saved["method_support"], output["method_support"]):
             raise ValueError(f"Wrong score support for {name}")
-    metrics = batch_map_metrics(dict(inputs, **output))
+    arrays = dict(inputs, **output)
+    metrics = condition_metrics(arrays, None)[0] if matrix else batch_map_metrics(arrays)
     if (any(row[k] != v for k, v in metrics.items() if k in row)
             or row.get("threshold_reason") != "no_authorised_frozen_threshold"):
         raise ValueError(f"Wrong metrics for {name}")
@@ -1896,6 +1946,8 @@ def _batch_map(root, row, run, inputs, name, uid, pair):
     for key in ("elapsed_seconds", "extraction_id", "aggregation_seconds", "head_seconds"):
         if key in unit:
             item[key] = unit[key]
+    if matrix:
+        item["method_support_sha256"] = array_sha256(output["method_support"])
     return item
 
 
@@ -1915,34 +1967,51 @@ def _child_link(root, case):
                     or event["run_id"] != run["run_id"]):
                 raise ValueError("Child ledger does not match its run")
             if event["event_type"] == "final_layer_parity":
-                case["extraction"] = event["extraction"]
-                case["final_layer_parity"] = {k: event[k] for k in (
+                parity = {k: event[k] for k in (
                     "pair_id", "condition", "passed", "max_abs_error", "atol", "shared_pixels",
                     "geometric_pixels", "layer_pixels", "reference_pixels")}
+                if "extractions" in case:
+                    case["extractions"].append(event["extraction"])
+                    case["parity"].append(parity)
+                else:
+                    case.update(extraction=event["extraction"], final_layer_parity=parity)
     return link
 
 
 def _check_batch_layers(case, summary, contract, model, baseline, meta, inputs, config):
-    g = int(inputs["support"].sum())
-    parity, = summary["parity"]
-    extraction, = summary["extractions"]
-    expected = dict(meta, cohort="local", condition="original")
-    expected["source_artifact_sha256"] = expected.pop("artifact_sha256")
     actual = contract["model"]
-    if (summary["baselines"] != baseline["per_pair"] or contract["cases"] != [expected]
-            or actual["sources"] != model["sources"] or actual["checkpoint"] != model["checkpoint"]
+    if (actual["sources"] != model["sources"] or actual["checkpoint"] != model["checkpoint"]
             or actual.get("substitute") or actual["backbone"] != "dinov2_vits14"
             or summary["layers"] != contract["layers"]
-            or [r["block_index"] for r in summary["layers"]] != config["indices"]
-            or extraction != case["extraction"] or extraction["backbone_passes"] != 2
-            or extraction["pair_id"] != meta["pair_id"] or extraction["condition"] != "original"
-            or parity != case["final_layer_parity"] or parity["passed"] is not True
-            or parity["atol"] != config["parity_atol"]
-            or parity["pair_id"] != meta["pair_id"] or parity["condition"] != "original"
-            or not 0 <= parity["max_abs_error"] <= config["parity_atol"]
+            or [r["block_index"] for r in summary["layers"]] != config["indices"]):
+        raise ValueError("Wrong layer provenance")
+    if config.get("all_conditions"):
+        if (summary["parity"] != case["parity"] or summary["extractions"] != case["extractions"]
+                or summary["condition_specs"] != config["condition_specs"]
+                or summary["variants"] != _batch_names(config) or summary["calibration"]
+                or actual.get("checkpoint_loading") != "weights_only" or actual["downloads"]
+                or actual["device"] != "cpu" or actual["checkpoint_keys"] < 1):
+            raise ValueError("Wrong condition comparison, loader or parity log")
+    else:
+        expected = dict(meta, cohort="local", condition="original")
+        expected["source_artifact_sha256"] = expected.pop("artifact_sha256")
+        if (summary["baselines"] != baseline["per_pair"] or contract["cases"] != [expected]
+                or summary["parity"] != [case["final_layer_parity"]]
+                or summary["extractions"] != [case["extraction"]]):
+            raise ValueError("Wrong layer provenance, extraction or parity")
+        _check_extraction(case["pair_id"], "original", inputs["support"], case["extraction"],
+                          case["final_layer_parity"], config["parity_atol"])
+
+
+def _check_extraction(pair_id, condition, support, extraction, parity, tolerance):
+    g = int(support.sum())
+    if (any(e["pair_id"] != pair_id or e["condition"] != condition for e in (extraction, parity))
+            or extraction["extraction_id"] != digest([pair_id, condition])[:32]
+            or extraction["backbone_passes"] != 2 or parity["passed"] is not True
+            or parity["atol"] != tolerance or not 0 <= parity["max_abs_error"] <= tolerance
             or not g or any(parity[k] != g for k in ("geometric_pixels", "layer_pixels",
                                                      "reference_pixels", "shared_pixels"))):
-        raise ValueError("Wrong layer provenance, extraction or parity")
+        raise ValueError("Wrong layer extraction or parity")
 
 
 def _check_combinations(rows, maps, config):
@@ -1966,14 +2035,204 @@ def _check_combinations(rows, maps, config):
                 raise ValueError(f"Wrong {key} support or scores")
 
 
+def _window_grid(pair_id, condition, crop, masks, grid):
+    """Cover the native grid, stopping at the first window that reaches each edge."""
+    support = masks["support"]
+    h, w = support.shape
+    size, step = grid["size"], grid["stride"]
+    grid_id = digest([pair_id, condition, crop, [h, w], grid])
+    visible = support & ~masks["synthetic_occlusion"]
+    windows = []
+    for y in range(0, max(0, h - size) + step, step):
+        for x in range(0, max(0, w - size) + step, step):
+            region = np.s_[y:y + size, x:x + size]
+            height, width = support[region].shape
+            count = int(visible[region].sum())
+            windows.append(dict(window_id=digest([grid_id, x, y])[:32],
+                                xywh=[x, y, width, height], pad_right=size - width,
+                                pad_bottom=size - height, valid_pixels=count,
+                                valid_fraction=count / (size * size),
+                                geometric_pixels=int(support[region].sum()),
+                                evaluable_pixels=int(masks["evaluable"][region].sum())))
+    return dict(grid_id=grid_id, shape_hw=[h, w], windows=windows)
+
+
+def _common_delta(item, clean, masks, original):
+    """Measure sensitivity on the same observable pixels, without using GT to select scores."""
+    from .robustness_report import batch_map_metrics
+
+    region = masks["support"] & original["support"] & ~masks["synthetic_occlusion"]
+    known = region & masks["evaluable"]
+    item.update(common_pixels=int(region.sum()), common_valid_pixels=int(known.sum()),
+                geometric_loss_vs_shift_0=int(original["support"].sum() - masks["support"].sum()),
+                valid_loss_vs_shift_0=int(original["evaluable"].sum() - known.sum()),
+                mean_abs_delta_vs_shift_0=None, delta_ap_vs_shift_0=None,
+                delta_stable_median_vs_shift_0=None)
+    if not region.any() or clean is None or any(r["lost_geometric_pixels"] for r in (item, clean)):
+        return
+    if item is clean:
+        item["mean_abs_delta_vs_shift_0"] = 0.
+        if item["average_precision"] is not None:
+            item["delta_ap_vs_shift_0"] = 0.
+        if item["stable_scores"] is not None:
+            item["delta_stable_median_vs_shift_0"] = 0.
+        return
+    with np.load(clean["artifact_path"], allow_pickle=False) as data:
+        reference = data["scores"]
+    with np.load(item["artifact_path"], allow_pickle=False) as data:
+        scores = data["scores"]
+    delta = np.abs(scores[region] - reference[region])
+    item["mean_abs_delta_vs_shift_0"] = float(delta.mean(dtype=np.float64))
+    # The current condition already evaluates exactly this intersection.
+    if item["status"] == "completed":
+        baseline = batch_map_metrics(dict(masks, method_support=masks["support"], scores=reference))
+        if item["average_precision"] is not None:
+            item["delta_ap_vs_shift_0"] = item["average_precision"] - baseline["average_precision"]
+        if item["stable_scores"] is not None:
+            item["delta_stable_median_vs_shift_0"] = (
+                item["stable_scores"]["median"] - baseline["stable_scores"]["median"])
+
+
+def _batch_matrix(case, config, layers, run, contract, summary, inputs, reuse):
+    """Read CD-008's ten ordered groups, sharing one RGB pair and one grid per group."""
+    from .robustness_prepare import array_sha256
+    from .robustness_report import condition_metrics
+
+    pair_id = case["pair_id"]
+    names = _batch_names(config)
+    conditions = config["conditions"]
+    rows = summary["per_pair"]
+    if ([(r["condition"], r["variant"]) for r in rows] !=
+            [(c, n) for c in conditions for n in names]
+            or len(contract["cases"]) != len(conditions)
+            or any(len(case[k]) != len(conditions) for k in ("parity", "extractions"))
+            or summary["baseline_run"] != case["children"]["pair"]["path"]):
+        raise ValueError("Missing, duplicate or reordered condition results")
+    clean = case["maps"].copy()
+    reference = clean["rgb_diff"]
+    grid = config["window_grid"]
+    plan = dict(pair_id=pair_id, grid=grid, crop_xywh=case["crop_xywh"],
+                reference=dict(path=reference["artifact_path"], key="reference",
+                               sha256=reference["artifact_sha256"],
+                               array_sha256=array_sha256(inputs["reference"])), conditions={})
+    table = {}
+    keys = [*config["indices"], config["mean"]["variant"],
+            config["weighted"]["weight_spec_sha256"], config["head"]["head_spec_sha256"]]
+    for i, condition in enumerate(conditions):
+        group = rows[i * len(names):(i + 1) * len(names)]
+        meta = contract["cases"][i]
+        extraction = case["extractions"][i]
+        fields = ("pair_id", "building_id", "sequence_id", "frame", "view_id", "crop_xywh",
+                  "source_unit_id", "source_sha256", "reference_image_id", "source_image_id",
+                  "reference_year", "source_year", "mode", "target", "split", "domain")
+        if (any(meta[k] != case[k] for k in fields) or meta["condition"] != condition
+                or meta["natural_visibility"] != "unknown" or meta["cohort"] != "local"
+                or meta["support_policy"] != "joint_intersection_shifted_joint"):
+            raise ValueError("Mismatched local condition identity")
+
+        # shift_0 reuses CD-002. Block 2 carries CD-008 masks even on the clean grid.
+        rgb, block = group[0], group[2]
+        rgb_path = (safe_path(layers, f"maps/{digest([pair_id, 'rgb_diff', condition])[:32]}.npz")
+                    if i else Path(reference["artifact_path"]))
+        mask_path = safe_path(layers, f"maps/{digest([pair_id, condition, 2])[:32]}.npz")
+        if rgb["score_path"] != str(rgb_path) or block["score_path"] != str(mask_path):
+            raise ValueError(f"Unexpected RGB or mask path for {condition}")
+        with np.load(rgb_path, allow_pickle=False) as saved:
+            source = saved["source"]
+        with np.load(mask_path, allow_pickle=False) as saved:
+            masks = {k: saved[k] for k in ("support", "synthetic_occlusion", "evaluable",
+                                          "known", "labels", "target", "reference_bits",
+                                          "source_bits")}
+        g = masks["support"]
+        hidden = masks["synthetic_occlusion"]
+        expected = g & (inputs["labels"] != 255) & ~hidden
+        if (source.dtype != np.uint8 or source.shape != inputs["source"].shape
+                or g.dtype != bool or g.shape != inputs["support"].shape
+                or hidden.dtype != bool or hidden.shape != g.shape or np.any(hidden & ~g)
+                or (condition != "occlusion" and hidden.any())
+                or (not i and not np.array_equal(g, inputs["support"]))
+                or np.any(g & ~inputs["support"])
+                or not np.array_equal(masks["known"], inputs["labels"] != 255)
+                or not np.array_equal(masks["target"], inputs["labels"])
+                or not np.array_equal(masks["evaluable"], expected)
+                or not np.array_equal(masks["labels"], np.where(expected, inputs["labels"], 255))
+                or any(not np.array_equal(masks[k], inputs[k])
+                       for k in ("reference_bits", "source_bits"))):
+            raise ValueError(f"Wrong native inputs for {condition}")
+        _check_extraction(pair_id, condition, g, extraction, case["parity"][i],
+                          config["parity_atol"])
+        payload = payload_sha256(dict(reference=inputs["reference"], source=source, support=g))
+        window = _window_grid(pair_id, condition, case["crop_xywh"], masks, grid)
+        maps = {}
+        for j, row in enumerate(group):
+            name = row["variant"]
+            borrowed = i == 0 and j < 2
+            method = name if j < 2 else "dinov2"
+            if (any(row[k] != v for k, v in meta.items()) or row["method"] != method
+                    or row["input_sha256"] != payload or row["threshold"] is not None
+                    or row.get("reused", False) != borrowed
+                    or (j >= 2 and (row["extraction_id"] != extraction["extraction_id"]
+                                    or row["substitute"] is not False))):
+                raise ValueError(f"Wrong map identity for {condition}/{name}")
+            if borrowed:
+                item = clean[name].copy()
+                with np.load(item["artifact_path"], allow_pickle=False) as saved:
+                    arrays = dict(masks, scores=saved["scores"],
+                                  method_support=saved["method_support"])
+                    item.update(condition_metrics(arrays, None)[0],
+                                method_support_sha256=array_sha256(arrays["method_support"]))
+            else:
+                key = keys[j - 2] if j >= 2 else name
+                identity = [pair_id, condition, key] if j >= 2 else [pair_id, key, condition]
+                if row["run_id"] != layers.name:
+                    raise ValueError("Mismatched layer run ID")
+                item = _batch_map(layers, row, run, masks, name, digest(identity)[:32],
+                                  dict(case, input_sha256=payload), matrix=True)
+            if "artifact_path" in item:
+                if (row["unit_id"] != item["unit_id"] or row["score_path"] != item["artifact_path"]
+                        or row["artifact_sha256"] != item["artifact_sha256"]
+                        or row["unit_path"] != item["unit_path"]
+                        or row["unit_sha256"] != item["unit_sha256"]
+                        or any(row[k] != v for k, v in item.items() if k in row
+                               and k not in ("artifact_path",))):
+                    raise ValueError(f"Mismatched saved {condition}/{name} map")
+                if i == 0:
+                    clean[name] = item
+            else:
+                item.update(condition_metrics(masks, None, unavailable=row["reason"])[0])
+            _common_delta(item, clean.get(name), masks, inputs)
+            item.update(pair_id=pair_id, condition=condition, variant=name, method=method,
+                        building_id=case["building_id"], run_id=row["run_id"],
+                        grid_id=window["grid_id"], natural_visibility="unknown",
+                        input_sha256=payload, threshold=None, reason=row.get("reason"))
+            maps[name] = table[item["unit_id"]] = item
+        _check_combinations(group[2:], maps, config)
+        window.update(source=dict(path=rgb["score_path"], key="source",
+                                  sha256=rgb["artifact_sha256"], array_sha256=array_sha256(source)),
+                      masks=dict(path=block["score_path"], sha256=block["artifact_sha256"],
+                                 arrays={k: array_sha256(v) for k, v in masks.items()}),
+                      input_sha256=payload, units={k: v["unit_id"] for k, v in maps.items()})
+        plan["conditions"][condition] = window
+
+    date = run["started_utc"][:10]
+    path = safe_path(case["origin"], f"windows/{date}-{pair_id}.json")
+    if not reuse:
+        atomic_json(path, plan)
+    payload = path.read_bytes()
+    if json.loads(payload) != plan:
+        raise ValueError(f"Changed C2.5 windows: {path}")
+    case.update(c25=dict(path=str(path), sha256=hashlib.sha256(payload).hexdigest()), maps=table)
+
+
 def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
     """Use the same validation on newly produced and previously completed children."""
     from facade_change.history_features import Fingerprints
     from .robustness_prepare import reviewed_pair
 
     cfg = store.record["config"]
+    full = cfg.get("all_conditions")
     pair_id = case["pair_id"]
-    fp = Fingerprints()
+    fp = _ConditionInputs() if full else Fingerprints()
     meta, inputs = reviewed_pair(cfg["prepared"], cfg["selection"], pair_id, fp)
     if (any(meta[k] != case[k] for k in meta) or payload_sha256(inputs) != case["input_sha256"]
             or any(frozen_inputs[p] != h for p, h in fp.files.items())):
@@ -1998,7 +2257,9 @@ def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
                         layers, pair_run=base, pair_id=pair_id, source_root=cfg["source_root"],
                         checkpoint_path=cfg["checkpoint_path"],
                         layer_weights=cfg["weighted"]["weights"],
-                        layer_head="diagnostic")
+                        layer_head="diagnostic",
+                        **(dict(include_mean=True, all_conditions=True, _shared_rgb=True)
+                           if full else {}))
                 if not isinstance(returned, dict):
                     raise ValueError("Child did not return a summary")
         finally:
@@ -2013,6 +2274,11 @@ def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
                             conditions=["original"], **{k: cfg[k] for k in (
                                 "source_root", "checkpoint_path", "indices", "parity_atol",
                                 "mean", "weighted", "head", "include_mean")})
+            if full:
+                expected.update(task="CD-008", all_conditions=True, shared_rgb=True,
+                                conditions=cfg["conditions"],
+                                condition_specs=cfg["condition_specs"])
+                _batch_inputs(dict(cfg, pair_ids=[pair_id]), fp)
             fp.add(cfg["checkpoint_path"], model["checkpoint"]["sha256"])
         run, contract, summary = _child_snapshot(path, role, expected, store, fp.files, returned)
         rows = summary["per_pair"]
@@ -2026,11 +2292,19 @@ def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
                 raise ValueError("Wrong baseline identity or methods")
             for f in ("run.json", "summary.json", "experiment_contract.json"):
                 fp.add(base / f, case["children"]["pair"]["sha256"][f])
+            if full:
+                fp.add(base / "request.json", run["artifact_sha256"]["request.json"])
             for row in rows:
                 fp.add(safe_path(base, row["artifact_path"]), row["artifact_sha256"])
                 key = row["method"]
                 uid = digest(["local", pair_id, key])[:32]
+                if full:
+                    marker = f"units/{uid}.json"
+                    fp.add(safe_path(base, marker), run["artifact_sha256"][marker])
                 case["maps"][key] = _batch_map(base, row, run, inputs, key, uid, case)
+        elif full:
+            _check_batch_layers(case, summary, contract, model, baseline, meta, inputs, cfg)
+            _batch_matrix(case, cfg, layers, run, contract, summary, inputs, reuse)
         else:
             _check_batch_layers(case, summary, contract, model, baseline, meta, inputs, cfg)
             keys = [*cfg["indices"], cfg["mean"]["variant"], cfg["weighted"]["weight_spec_sha256"],
@@ -2063,10 +2337,11 @@ def _batch_names(cfg):
 
 def _batch_work(pairs):
     fresh = [p for p in pairs if not p["reused"]]
-    extractions = [p["extraction"] for p in fresh if p.get("extraction")]
+    extractions = [e for p in fresh for e in p.get("extractions", [p.get("extraction")]) if e]
     seconds = {}
     for case in fresh:
         for name, row in case["maps"].items():
+            name = row.get("variant", name)
             for key in ("elapsed_seconds", "aggregation_seconds", "head_seconds"):
                 if key in row:
                     seconds[name] = seconds.get(name, 0.) + row[key]
@@ -2100,11 +2375,79 @@ def _verified_child_artifacts(child):
     return artifacts
 
 
+def _matrix_rows(case):
+    return [dict(row, reused=case["reused"], origin=case["origin"],
+                 windows_path=case["c25"]["path"], windows_sha256=case["c25"]["sha256"])
+            for row in case["maps"].values()]
+
+
+def _finish_matrix(store, index):
+    """Keep requested denominators even for failed pairs. Match each condition separately."""
+    from .robustness_report import batch_comparisons, write_csv
+
+    variants = index["variants"]
+    by_condition = []
+    rows = []
+    for pair in index["pairs"]:
+        if "c25" in pair:
+            rows.extend(_matrix_rows(pair))
+            pair["unit_ids"] = list(pair["maps"])
+        else:
+            pair["unit_ids"] = []
+        del pair["maps"]
+    groups = {(p["pair_id"], spec["id"]): dict(pair_id=p["pair_id"],
+                                               building_id=p["building_id"], maps={})
+              for p in index["pairs"] for spec in index["condition_specs"]}
+    for row in rows:
+        maps = groups[row["pair_id"], row["condition"]]["maps"]
+        if row["variant"] in maps:
+            raise ValueError("Duplicate batch condition map")
+        maps[row["variant"]] = row
+    for spec in index["condition_specs"]:
+        group = [groups[p["pair_id"], spec["id"]] for p in index["pairs"]]
+        for item in group:
+            maps = item["maps"]
+            complete = list(maps) == variants and all(r["status"] == "completed"
+                                                      for r in maps.values())
+            item["status"] = "completed" if complete else "unavailable"
+        matched = batch_comparisons(group, variants)
+        matched.update(condition=spec["id"], requested=len(group),
+                       pair_ids=[p["pair_id"] for p in group if p["status"] == "completed"])
+        for name in variants:
+            for field in ("mean_abs_delta_vs_shift_0", "delta_ap_vs_shift_0",
+                          "delta_stable_median_vs_shift_0", "valid_loss_vs_shift_0"):
+                buildings = {}
+                for p in group:
+                    if p["status"] == "completed":
+                        value = p["maps"][name][field]
+                        if value is not None:
+                            buildings.setdefault(p["building_id"], []).append(value)
+                means = [np.mean(values) for values in buildings.values()]
+                matched["maps"][name]["building_mean_" + field] = (
+                    float(np.mean(means)) if means else None)
+                matched["maps"][name][field + "_building_count"] = len(means)
+        by_condition.append(matched)
+    index.update(per_pair=rows, matched=dict(by_condition=by_condition,
+                 case_count=sum(r["pair_count"] for r in by_condition)))
+    table = [{k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+              for k, v in row.items()} for row in rows]
+    write_csv(store.out / "per_pair.csv", table)
+    store.condition_hashes["per_pair.csv"] = sha256(store.out / "per_pair.csv")
+
+
+def _check_windows(case):
+    path = Path(case["c25"]["path"])
+    if path.resolve() != path or sha256(path) != case["c25"]["sha256"]:
+        raise ValueError(f"Hash mismatch: {path}")
+    return path
+
+
 def _finish_pairs(store, index):
     """Recheck fresh and reused children before computing the final matched population."""
     from .robustness_report import batch_comparisons
 
     artifacts = {}
+    full = store.record["config"].get("all_conditions")
     for case in index["pairs"]:
         for role, child in case["children"].items():
             if child["status"] not in ("completed", "completed_with_failures"):
@@ -2114,6 +2457,7 @@ def _finish_pairs(store, index):
                 verified = _verified_child_artifacts(child)
             except (OSError, ValueError, KeyError, RuntimeError, TypeError) as exc:
                 reason = f"{type(exc).__name__}: {exc}"
+                case.pop("c25", None)
                 if case["status"] == "completed":
                     case.update(status="failed", stage=f"verify_{role}", reason=reason)
                 for row in case["maps"].values():
@@ -2125,8 +2469,23 @@ def _finish_pairs(store, index):
             if not case["reused"]:
                 relative = root.relative_to(store.out)
                 artifacts.update({str(relative / k): v for k, v in verified.items()})
+        if "c25" in case:
+            try:
+                path = _check_windows(case)
+                if not case["reused"]:
+                    artifacts[str(path.relative_to(store.out))] = case["c25"]["sha256"]
+            except (OSError, ValueError) as exc:
+                case.pop("c25")
+                reason = f"{type(exc).__name__}: {exc}"
+                case.update(status="failed", stage="verify_windows", reason=reason)
+                store.event("child_invalidated", pair_id=case["pair_id"], role="windows",
+                            reason=reason)
     pairs = index["pairs"]
-    index.update(work=_batch_work(pairs), matched=batch_comparisons(pairs, index["variants"]))
+    index["work"] = _batch_work(pairs)
+    if full:
+        _finish_matrix(store, index)
+    else:
+        index["matched"] = batch_comparisons(pairs, index["variants"])
     if index.get("status") != "interrupted" and index["work"]["completed"] != len(pairs):
         index["reason"] = "incomplete_pairs"
     return artifacts
@@ -2160,7 +2519,14 @@ def _resume_pairs(history, store, fp, contract, index):
             raise ValueError("Mismatched child origin")
         case.update(origin=old["origin"], reused=old["reused"])
         _batch_chain(store, case, contract["model"], contract["inputs"], reuse=True)
-        if case != old:
+        verified = case
+        if run["config"].get("all_conditions"):
+            rows = [r for r in saved["per_pair"] if r["pair_id"] == case["pair_id"]]
+            if _matrix_rows(case) != rows:
+                raise ValueError("Stored condition rows differ from verified child maps")
+            verified = dict(case, unit_ids=list(case["maps"]))
+            del verified["maps"]
+        if verified != old:
             raise ValueError("Stored pair differs from verified child results")
         for child in case["children"].values():
             _verified_child_artifacts(child)
@@ -2182,12 +2548,19 @@ def _run_pairs(store, fp, contract, _x1, *, history):
     store.record["environment"].update(_torch_cpu_environment())
     contract = dict(contract, model=model, pairs=requests, inputs=fp.files.copy())
     store.contract(contract)
+    if config.get("all_conditions"):
+        _bind_condition_json(store, "experiment_contract.json", contract)
     pairs = [dict(req, origin=str(store.out), status="pending", stage="pending",
                   reason=None, children={}, maps={}, reused=False) for req in requests]
     names = _batch_names(config)
     index = dict(mode="local", substitute=False, scope="reviewed_val_previous",
                  threshold_reason="no_authorised_frozen_threshold", variants=names, pairs=pairs,
                  stable_quantiles="linear interpolation at (n - 1) * q", run_id=store.out.name)
+    if config.get("all_conditions"):
+        index.update(scope="all_conditions", condition_specs=config["condition_specs"],
+                     window_grid=config["window_grid"])
+        for case in pairs:
+            case.update(extractions=[], parity=[])
     if history is not None:
         _resume_pairs(history, store, fp, contract, index)
     try:
@@ -2213,7 +2586,9 @@ def _run_pairs(store, fp, contract, _x1, *, history):
         index["status"] = "interrupted"
         _finish_pairs(store, index)
         atomic_json(store.out / "summary.json", index)
-        files = ("summary.json", "request.json", "experiment_contract.json")
+        files = ["summary.json", "request.json", "experiment_contract.json"]
+        if config.get("all_conditions"):
+            files.append("per_pair.csv")
         store.record["artifact_sha256"] = {name: sha256(store.out / name) for name in files}
         raise
     return index
