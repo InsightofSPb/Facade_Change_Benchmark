@@ -1800,6 +1800,57 @@ class BatchPairTests(unittest.TestCase):
         atomic_json(self.snapshot / "2026-10-17_source_units.json", self.records)
         self.options = self._prepared("matrix-prepared")
 
+    def test_matrix_distinguishes_archives_even_with_identical_rgb(self):
+        first, second = self.records[0], self.records[4]
+        a, b = first["sequence_id"], second["sequence_id"]
+        for i in (0, 1):
+            self.frames[b, i + 1]["rgb"] = self.frames[a, i]["rgb"].copy()
+        for row in self.records[3:6]:
+            i = row["frame"]
+            early, late = self.frames[b, i - 1], self.frames[b, i]
+            row["artifact_sha256"] = atomic_npz(
+                self.source / row["artifact_path"],
+                dict(reference=early["rgb"], source=late["rgb"],
+                     support=early["support"] & late["support"]))
+        records = self.snapshot / "2026-10-17_source_units.json"
+        atomic_json(records, self.records)
+        opts = self._prepared("equal")
+        result = runner.score_pairs(self.out, all_conditions=True, **opts)
+        self.assertEqual(result["matched"]["case_count"], 20)
+        left, right = result["pairs"]
+        self.assertEqual(left["input_sha256"], right["input_sha256"])
+
+        for tag, prefix in (("same", ""), ("alias", "./")):
+            second.update(artifact_path=prefix + first["artifact_path"],
+                          artifact_sha256=first["artifact_sha256"])
+            atomic_json(records, self.records)
+            opts = self._prepared(tag)
+            with self.subTest(tag=tag), patch.object(
+                    runner, "score_pair", side_effect=AssertionError):
+                with self.assertRaises(ValueError) as exc:
+                    runner.score_pairs(self.root / (tag + "-out"),
+                                       all_conditions=True, **opts)
+                for label in (*opts["pair_ids"], first["artifact_path"]):
+                    self.assertIn(label, str(exc.exception))
+
+    def test_matrix_checks_prepared_alias_and_native_crop_before_scoring(self):
+        manifest = read_json(self.options["prepared"] / "manifest.json")
+        first = next(p for p in manifest["pairs"]
+                     if p["source_unit_id"] == "rgb-0-1")
+        with patch.object(runner, "score_pair", side_effect=AssertionError):
+            self._select_frames(
+                manifest, (1, 2), artifact_path="./" + first["artifact_path"],
+                artifact_sha256=first["artifact_sha256"])
+            with self.assertRaisesRegex(ValueError, first["artifact_path"]):
+                self._cli(self.root / "alias", "--all-conditions")
+            for i, crop in enumerate(([0, 0, 1, 1], [40, 0, 12, 8],
+                                      [False, 0, 12, 8], [0, 0, 12., 8],
+                                      [0, -1, 12, 8], [0, 0, 12])):
+                with self.subTest(crop=crop):
+                    self._select_frames(manifest, (1, 2), crop_xywh=crop)
+                    with self.assertRaisesRegex(ValueError, "crop_xywh"):
+                        self._cli(self.root / f"crop-{i}", "--all-conditions")
+
     def test_all_conditions_batch_parity_and_resume(self):
         import csv
         from facade_change.methods.dinov2 import DINOv2Scorer
@@ -1997,6 +2048,72 @@ class BatchPairTests(unittest.TestCase):
         self.assertTrue(all(row["reused"] for row in clean["per_pair"]))
         self.assertEqual(tree_hashes(self.out), frozen)
 
+    def test_matrix_rejects_wrong_owner_index_before_retry(self):
+        opts = dict(self.options, all_conditions=True)
+        original = runner.score_pair
+
+        def fail_second(path, **kw):
+            if kw["pair_id"] == opts["pair_ids"][1]:
+                raise ValueError("second pair needs retry")
+            return original(path, **kw)
+
+        with patch.object(runner, "score_pair", fail_second):
+            partial = runner.score_pairs(self.out, **opts)
+        self.assertEqual(partial["status"], "completed_with_failures")
+        marker = self.out / "run.json"
+        saved = marker.read_bytes()
+        row = partial["per_pair"][-1]
+        files = (partial["pairs"][0]["c25"]["path"], row["artifact_path"],
+                 row["unit_path"])
+        with patch.object(runner, "score_pair", side_effect=AssertionError):
+            for i, path in enumerate(files):
+                name = str(Path(path).relative_to(self.out))
+                for action in ("missing", "wrong", "malformed"):
+                    with self.subTest(name=name, action=action):
+                        changed = json.loads(saved)
+                        index = changed["artifact_sha256"]
+                        if action == "missing":
+                            del index[name]
+                        else:
+                            index[name] = "0" * 64 if action == "wrong" else 1
+                        atomic_json(marker, changed)
+                        out = self.root / f"retry-{i}-{action}"
+                        with self.assertRaises(ValueError) as exc:
+                            runner.score_pairs(out, resume_from=self.out,
+                                               **opts)
+                        self.assertIn(name, str(exc.exception))
+                        self.assertFalse((out / "summary.json").exists())
+        marker.write_bytes(saved)
+
+    def test_matrix_reuses_sparse_interruption_through_three_generations(self):
+        opts = dict(self.options, all_conditions=True)
+        original = runner.score_pair
+
+        def interrupt(path, **kw):
+            if kw["pair_id"] == opts["pair_ids"][1]:
+                raise KeyboardInterrupt
+            return original(path, **kw)
+
+        with patch.object(runner, "score_pair", interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            runner.score_pairs(self.out, **opts)
+        saved = read_json(self.out / "summary.json")
+        self.assertEqual(saved["status"], "interrupted")
+        self.assertEqual(len(saved["per_pair"]), 90)
+        previous = self.out
+        for i, expected in enumerate((20, 0, 0)):
+            frozen = tree_hashes(previous)
+            out = self.root / f"continuation-{i}"
+            with patch.object(self.model, "forward_features",
+                              wraps=self.model.forward_features) as calls:
+                result = runner.score_pairs(out, resume_from=previous, **opts)
+            self.assertEqual(calls.call_count, expected)
+            self.assertEqual(result["work"]["backbone_passes"], expected)
+            self.assertEqual(result["work"]["reused"], 2 if i else 1)
+            self.assertEqual(result["pairs"][0]["origin"], str(self.out))
+            self.assertEqual(tree_hashes(previous), frozen)
+            previous = out
+
     def test_matrix_late_changes_and_shared_selection(self):
         first, second = self.options["pair_ids"]
         real = runner.score_pair
@@ -2049,9 +2166,65 @@ class BatchPairTests(unittest.TestCase):
         self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
         self.assertFalse((self.out / "summary.json").exists())
 
+    def test_matrix_rejects_short_csv_before_commit(self):
+        from scripts.real_eval import robustness_report as report
+
+        write = report.write_csv
+        path = self.out / "per_pair.csv"
+
+        def truncate(target, rows):
+            write(target, rows[:-1] if target == path else rows)
+
+        with patch.object(report, "write_csv", truncate), \
+                self.assertRaisesRegex(ValueError, "per_pair.csv"):
+            self._cli(self.out, "--all-conditions")
+        self.assertEqual(read_json(self.out / "run.json")["status"], "failed")
+        self.assertFalse((self.out / "summary.json").exists())
+        self.assertTrue(path.is_file())
+
+    def test_matrix_rechecks_summary_and_links_at_publication(self):
+        write = runner.atomic_json
+        for kind in ("summary", "map", "window", "request", "selection"):
+            out = self.root / kind
+            changed = []
+
+            def corrupt(path, obj):
+                write(path, obj)
+                if path != out / "summary.json":
+                    return
+                target = {
+                    "summary": path,
+                    "map": Path(obj["per_pair"][0]["artifact_path"]),
+                    "window": Path(obj["pairs"][0]["c25"]["path"]),
+                    "request": out / "request.json",
+                    "selection": self.options["selection"],
+                }[kind]
+                changed.append(target)
+                if kind == "summary":
+                    doc = read_json(path)
+                    doc["matched"]["case_count"] = 999
+                    write(path, doc)
+                elif kind == "map":
+                    target.unlink()
+                else:
+                    with target.open("ab") as stream:
+                        stream.write(b" ")
+
+            with self.subTest(kind=kind), patch.object(
+                    runner, "atomic_json", corrupt):
+                with self.assertRaises((OSError, ValueError)):
+                    self._cli(out, "--all-conditions")
+                run = read_json(out / "run.json")
+                self.assertEqual(run["status"], "failed")
+                self.assertEqual(len(changed), 1)
+                self.assertIn(changed[0].name, run["error"])
+                self.assertFalse((out / "summary.json").exists())
+                self.assertTrue((out / "children").is_dir())
+
     def test_matrix_gap_excludes_only_the_affected_nine(self):
         from facade_change.methods.dinov2 import DINOv2Scorer
 
+        self._condition_fixture()
         compare = DINOv2Scorer.compare_layers
         calls = []
 
@@ -2074,6 +2247,47 @@ class BatchPairTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "unavailable" for row in first[-3:]))
         self.assertTrue(all(row["mean_abs_delta_vs_shift_0"] is None
                             for row in result["per_pair"][15:18]))
+        ids = self.options["pair_ids"]
+        shift = result["matched"]["by_condition"][1]
+        self.assertEqual(shift["pair_ids"], ids)
+        field = "mean_abs_delta_vs_shift_0"
+        self.assertEqual(shift["paired_ids"][field], ids[1:])
+        self.assertEqual(shift["paired_ids"]["delta_ap_vs_shift_0"], [])
+        stable = "delta_stable_median_vs_shift_0"
+        self.assertEqual(shift["paired_ids"][stable], ids[1:])
+        paired = [r for r in result["per_pair"] if r["pair_id"] == ids[1]
+                  and r["condition"] == "shift_1"]
+        self.assertEqual(len(paired), 9)
+        for row in paired:
+            values = shift["maps"][row["variant"]]
+            for metric in (field, stable):
+                self.assertEqual(values[metric + "_building_count"], 1)
+                self.assertEqual(values["building_mean_" + metric],
+                                 row[metric])
+            self.assertIsNone(values["building_mean_delta_ap_vs_shift_0"])
+            self.assertEqual(values["valid_loss_vs_shift_0_building_count"], 2)
+
+    def test_matrix_averages_changes_within_each_building_first(self):
+        self._condition_fixture()
+        manifest = read_json(self.options["prepared"] / "manifest.json")
+        units = {p["source_unit_id"]: p["pair_id"] for p in manifest["pairs"]}
+        ids = [units[k] for k in ("rgb-0-1", "rgb-0-2", "rgb-1-2")]
+        selection = self.options["selection"]
+        atomic_json(selection, dict(read_json(selection), pair_ids=ids))
+        self.options["pair_ids"] = ids
+        result = runner.score_pairs(self.out, all_conditions=True,
+                                    **self.options)
+        rows = result["per_pair"]
+        self.assertEqual(len(rows), 270)
+        field = "mean_abs_delta_vs_shift_0"
+        for group in result["matched"]["by_condition"]:
+            self.assertEqual(group["paired_ids"][field], ids)
+            for variant, values in group["maps"].items():
+                a, b, c = [r[field] for r in rows if r["variant"] == variant
+                           and r["condition"] == group["condition"]]
+                self.assertEqual(values[field + "_building_count"], 2)
+                self.assertAlmostEqual(values["building_mean_" + field],
+                                       ((a + b) / 2 + c) / 2, places=14)
 
     def test_two_mocked_chains_match_all_nine_maps(self):
         originals = []

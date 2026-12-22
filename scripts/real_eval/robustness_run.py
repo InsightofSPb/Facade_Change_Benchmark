@@ -6,9 +6,11 @@ selection metadata stay in the parent process. No training or downloads occur.
 from __future__ import annotations
 
 import copy
+import csv
 from functools import partial
 import hashlib
 import importlib
+import io
 import json
 import math
 from numbers import Real
@@ -742,31 +744,22 @@ def _cpu_run(out_path, config, kind, operation):
         if full and kind != _BATCH_KIND:
             artifacts = _condition_files(store)
             _check_condition_rows(store, summary)
-        elif full:
-            from facade_change.methods.dinov2 import _source_provenance
-
-            # Do not accept a new snapshot of a file changed during the join.
-            for pair in summary["pairs"]:
-                if "c25" in pair:
-                    _check_windows(pair)
-                    for child in pair["children"].values():
-                        _verified_child_artifacts(child)
-            artifacts.update(_condition_files(store))
-            fp.verify()
-            issued = read_json(out / "experiment_contract.json")
-            if _source_provenance(config["source_root"]) != issued["model"]["sources"]:
-                raise ValueError("DINOv2 source changed during the batch")
         incomplete = bool(summary.get("reason"))
         status = "completed_with_failures" if incomplete else "completed"
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=_peak_rss_bytes())
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
-        atomic_json(out / "summary.json", summary)
-        files = out.iterdir() if full or kind == _BATCH_KIND else out.rglob("*")
-        excluded = ("run.json", "events.jsonl", ".run.lock")
-        artifacts.update({str(p.relative_to(out)): sha256(p) for p in sorted(files)
-                          if p.is_file() and p.name not in excluded
-                          and (not full or p.name not in artifacts)})
+        if full and kind == _BATCH_KIND:
+            artifacts.update(_publish_matrix(store, summary, fp))
+        else:
+            atomic_json(out / "summary.json", summary)
+            top_level = full or kind == _BATCH_KIND
+            files = out.iterdir() if top_level else out.rglob("*")
+            excluded = ("run.json", "events.jsonl", ".run.lock")
+            artifacts.update({
+                str(p.relative_to(out)): sha256(p) for p in sorted(files)
+                if p.is_file() and p.name not in excluded
+                and (not full or p.name not in artifacts)})
         store.finish(status, cost=cost, artifact_sha256=artifacts, reason=summary.get("reason"))
         return summary
     except BaseException as exc:
@@ -1660,6 +1653,7 @@ def _batch_history(out, previous, config):
     fp = Fingerprints()
     visited = set()
     inherited = {}
+    owners = {}
     current, expected = previous, None
     while True:
         _separate_batch_output(out, current)
@@ -1674,7 +1668,10 @@ def _batch_history(out, previous, config):
             raise ValueError("Incompatible batch history")
         files = ["request.json", "summary.json", "experiment_contract.json"]
         if config.get("all_conditions"):
+            if not isinstance(run.get("artifact_sha256"), dict):
+                raise ValueError(f"Invalid index: {current / 'run.json'}")
             files.append("per_pair.csv")
+            owners[current] = run["status"], run["artifact_sha256"]
         for name in files:
             digest = run["artifact_sha256"].get(name)
             if not isinstance(digest, str):
@@ -1704,7 +1701,7 @@ def _batch_history(out, previous, config):
         if "resume_from" not in saved:
             if borrowed:
                 raise ValueError("Missing batch history for reused pairs")
-            return previous, fp.files
+            return previous, fp.files, owners
         link = saved["resume_from"]
         if (not isinstance(link, dict) or not isinstance(link.get("path"), str)
                 or not Path(link["path"]).is_absolute()
@@ -1777,6 +1774,21 @@ def _check_batch_sequences(requests):
             raise ValueError(f"Non-increasing years in sequence {seq}")
 
 
+def _check_matrix_crop(pair, shape):
+    """Bind a native C2.5 crop to its grid and, for real tiles, its origin."""
+    seq, crop = pair["sequence_id"], pair["crop_xywh"]
+    tile = re.fullmatch(r"real-[a-f0-9]+-x(\d+)-y(\d+)", seq)
+    if crop is None and not tile:
+        return  # An uncropped source has no tile origin.
+    h, w = shape
+    if (not isinstance(crop, list) or len(crop) != 4
+            or any(type(v) is not int or v < 0 for v in crop)
+            or crop[2:] != [w, h]
+            or (tile and crop[:2] != [int(tile[1]), int(tile[2])])):
+        raise ValueError(f"Invalid crop_xywh for {pair['pair_id']} "
+                         f"({seq}, grid {w}x{h}): {crop}")
+
+
 def _batch_inputs(config, fp):
     """Authenticate the whole request before starting even the first baseline."""
     from .robustness_common import load_prepared, load_selection
@@ -1815,6 +1827,7 @@ def _batch_inputs(config, fp):
                 or state["status"] != "prepared_awaiting_review"):
             raise ValueError("Preparation and manifest hashes disagree")
     requests = []
+    archives = {}
     for pair_id in config["pair_ids"]:
         pair = allowed[pair_id]
         meta, arrays = reviewed_pair(root, config["selection"], pair_id, fp)
@@ -1843,7 +1856,15 @@ def _batch_inputs(config, fp):
                 or any(type(i) not in (int, str) or not str(i).strip() for i in images)
                 or any(unit.get(k, v) != v for k, v in identity.items())):
             raise ValueError("Invalid view or chronology on reviewed pair")
-        fp.add(safe_path(source, unit["artifact_path"]), unit["artifact_sha256"])
+        source_path = safe_path(source, unit["artifact_path"])
+        if config.get("all_conditions"):
+            for path in (source_path, safe_path(root, pair["artifact_path"])):
+                owner = archives.setdefault(path, pair_id)
+                if owner != pair_id:
+                    raise ValueError(f"Pairs {owner} and {pair_id} share "
+                                     f"the same archive: {path}")
+            _check_matrix_crop(pair, arrays["support"].shape)
+        fp.add(source_path, unit["artifact_sha256"])
         payload = payload_sha256(arrays)
         if (payload != payload_sha256(_saved_rgb(source, unit))
                 or pair.get("input_sha256", payload) != payload
@@ -1856,10 +1877,9 @@ def _batch_inputs(config, fp):
     if config.get("all_conditions"):
         transitions = {(str(r["reference_image_id"]), str(r["source_image_id"]),
                         tuple(r["crop_xywh"] or ())) for r in requests}
-        if (len(transitions) != len(requests)
-                or len({r["source_unit_id"] for r in requests}) != len(requests)
-                or len({r["prepared_artifact"] for r in requests}) != len(requests)):
-            raise ValueError("Duplicate source transition, unit or prepared artifact")
+        units = {r["source_unit_id"] for r in requests}
+        if len(transitions) != len(requests) or len(units) != len(requests):
+            raise ValueError("Duplicate source transition or unit")
     return requests
 
 
@@ -2383,7 +2403,7 @@ def _matrix_rows(case):
 
 def _finish_matrix(store, index):
     """Keep requested denominators even for failed pairs. Match each condition separately."""
-    from .robustness_report import batch_comparisons, write_csv
+    from .robustness_report import batch_comparisons
 
     variants = index["variants"]
     by_condition = []
@@ -2403,25 +2423,34 @@ def _finish_matrix(store, index):
         if row["variant"] in maps:
             raise ValueError("Duplicate batch condition map")
         maps[row["variant"]] = row
+    for item in groups.values():
+        maps = item["maps"]
+        complete = list(maps) == variants and all(
+            r["status"] == "completed" for r in maps.values())
+        item["status"] = "completed" if complete else "unavailable"
     for spec in index["condition_specs"]:
         group = [groups[p["pair_id"], spec["id"]] for p in index["pairs"]]
-        for item in group:
-            maps = item["maps"]
-            complete = list(maps) == variants and all(r["status"] == "completed"
-                                                      for r in maps.values())
-            item["status"] = "completed" if complete else "unavailable"
+        current = [p for p in group if p["status"] == "completed"]
+        paired = [p for p in current
+                  if groups[p["pair_id"], "shift_0"]["status"] == "completed"]
         matched = batch_comparisons(group, variants)
         matched.update(condition=spec["id"], requested=len(group),
-                       pair_ids=[p["pair_id"] for p in group if p["status"] == "completed"])
-        for name in variants:
-            for field in ("mean_abs_delta_vs_shift_0", "delta_ap_vs_shift_0",
-                          "delta_stable_median_vs_shift_0", "valid_loss_vs_shift_0"):
+                       pair_ids=[p["pair_id"] for p in current], paired_ids={})
+        for field in ("mean_abs_delta_vs_shift_0", "delta_ap_vs_shift_0",
+                      "delta_stable_median_vs_shift_0",
+                      "valid_loss_vs_shift_0"):
+            # Geometric counts do not require clean scores. Score changes
+            # use one population per metric, shared by all nine variants.
+            eligible = current
+            if field != "valid_loss_vs_shift_0":
+                eligible = [p for p in paired if all(
+                    r[field] is not None for r in p["maps"].values())]
+                matched["paired_ids"][field] = [p["pair_id"] for p in eligible]
+            for name in variants:
                 buildings = {}
-                for p in group:
-                    if p["status"] == "completed":
-                        value = p["maps"][name][field]
-                        if value is not None:
-                            buildings.setdefault(p["building_id"], []).append(value)
+                for p in eligible:
+                    value = p["maps"][name][field]
+                    buildings.setdefault(p["building_id"], []).append(value)
                 means = [np.mean(values) for values in buildings.values()]
                 matched["maps"][name]["building_mean_" + field] = (
                     float(np.mean(means)) if means else None)
@@ -2429,10 +2458,57 @@ def _finish_matrix(store, index):
         by_condition.append(matched)
     index.update(per_pair=rows, matched=dict(by_condition=by_condition,
                  case_count=sum(r["pair_count"] for r in by_condition)))
-    table = [{k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
-              for k, v in row.items()} for row in rows]
-    write_csv(store.out / "per_pair.csv", table)
-    store.condition_hashes["per_pair.csv"] = sha256(store.out / "per_pair.csv")
+    _write_matrix_csv(store, rows)
+
+
+def _write_matrix_csv(store, rows):
+    """Bind the header, row order and cells to the bytes actually saved."""
+    from .robustness_report import write_csv
+
+    path = store.out / "per_pair.csv"
+    table = [{k: json.dumps(v, ensure_ascii=False)
+              if isinstance(v, (dict, list)) else v for k, v in row.items()}
+             for row in rows]
+    columns = list(dict.fromkeys(k for r in table for k in r)) or ["status"]
+    expected = [[str(r[k]) if r.get(k) is not None else "" for k in columns]
+                for r in table]
+    write_csv(path, table)
+    payload = path.read_bytes()
+    try:
+        stream = io.StringIO(payload.decode("utf-8"), newline="")
+        saved = csv.reader(stream, strict=True)
+        if next(saved, None) != columns or list(saved) != expected:
+            raise ValueError("header or rows differ from the issued table")
+    except (csv.Error, ValueError) as exc:
+        raise ValueError(f"Invalid batch table {path}: {exc}") from exc
+    store.condition_hashes[path.name] = hashlib.sha256(payload).hexdigest()
+
+
+def _publish_matrix(store, summary, fp):
+    """Include the summary write in the final check of accepted evidence."""
+    from facade_change.methods.dinov2 import _source_provenance
+
+    path = store.out / "summary.json"
+    try:
+        atomic_json(path, copy.deepcopy(summary))
+        _bind_condition_json(store, path.name, summary)
+        for pair in summary["pairs"]:
+            if "c25" in pair:
+                _check_windows(pair)
+                for child in pair["children"].values():
+                    _verified_child_artifacts(child)
+        fp.verify()
+        files = _condition_files(store)
+        issued = read_json(store.out / "experiment_contract.json")
+        source = store.record["config"]["source_root"]
+        if _source_provenance(source) != issued["model"]["sources"]:
+            raise ValueError(f"DINOv2 source changed during batch: {source}")
+        return files
+    except BaseException:
+        if path.is_file():
+            date = store.record["started_utc"][:10]
+            path.rename(store.out / f"{date}-failed-summary.json")
+        raise
 
 
 def _check_windows(case):
@@ -2491,9 +2567,28 @@ def _finish_pairs(store, index):
     return artifacts
 
 
+def _check_matrix_owner(case, owners):
+    """Reconcile the rebuilt links with the batch that produced this pair."""
+    origin = Path(case["origin"])
+    status, hashes = owners[origin]
+
+    def check(path, expected):
+        name = str(Path(path).relative_to(origin))
+        # Interruptions index only the four top-level documents.
+        if status == "interrupted" and name not in hashes:
+            return
+        if hashes.get(name) != expected:
+            raise ValueError(f"Owner index mismatch for {path}")
+
+    check(case["c25"]["path"], case["c25"]["sha256"])
+    for row in case["maps"].values():
+        check(row["unit_path"], row["unit_sha256"])
+        check(row["artifact_path"], row["artifact_sha256"])
+
+
 def _resume_pairs(history, store, fp, contract, index):
     """Verify the full reuse set before scoring any retries. Leave the source untouched."""
-    previous, fingerprints = history
+    previous, fingerprints, owners = history
     for name, expected in fingerprints.items():
         fp.add(name, expected)
     run_sha = fingerprints[str(safe_path(previous, "run.json"))]
@@ -2524,12 +2619,16 @@ def _resume_pairs(history, store, fp, contract, index):
             rows = [r for r in saved["per_pair"] if r["pair_id"] == case["pair_id"]]
             if _matrix_rows(case) != rows:
                 raise ValueError("Stored condition rows differ from verified child maps")
+            _check_matrix_owner(case, owners)
             verified = dict(case, unit_ids=list(case["maps"]))
             del verified["maps"]
         if verified != old:
             raise ValueError("Stored pair differs from verified child results")
         for child in case["children"].values():
             _verified_child_artifacts(child)
+    for case in index["pairs"]:
+        if case["status"] != "completed":
+            continue
         case["reused"] = True
         store.event("pair_reused", pair_id=case["pair_id"], origin=case["origin"])
 
@@ -2585,10 +2684,13 @@ def _run_pairs(store, fp, contract, _x1, *, history):
     except KeyboardInterrupt:
         index["status"] = "interrupted"
         _finish_pairs(store, index)
-        atomic_json(store.out / "summary.json", index)
-        files = ["summary.json", "request.json", "experiment_contract.json"]
         if config.get("all_conditions"):
-            files.append("per_pair.csv")
-        store.record["artifact_sha256"] = {name: sha256(store.out / name) for name in files}
+            store.record["artifact_sha256"] = _publish_matrix(store, index, fp)
+        else:
+            atomic_json(store.out / "summary.json", index)
+            files = ("summary.json", "request.json",
+                     "experiment_contract.json")
+            store.record["artifact_sha256"] = {
+                name: sha256(store.out / name) for name in files}
         raise
     return index
