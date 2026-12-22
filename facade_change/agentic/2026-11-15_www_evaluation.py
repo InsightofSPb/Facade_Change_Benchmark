@@ -13,7 +13,7 @@ from ..history_features import Fingerprints, digest
 from ..io import read_json, sha256, write_json
 from ..visualization import write_static_gallery
 from .evaluation import _verify_recorded_artifacts
-from .runner import complete_run, new_run
+from .runner import new_run
 from .store import PrivateEvidenceError, reject_forbidden, temporal_value
 
 qa = importlib.import_module(".2026-11-10_questions", __package__)
@@ -28,6 +28,8 @@ PAIRED_CONTRASTS = (("photos_only", "fixed_retrieval"), ("fixed_retrieval", "bou
 
 
 def contrasts_for(contract):
+    if runner.actions.F in contract:
+        return ((runner.actions.MODE, runner.actions.F),)
     if runner.actions.MODE in contract:
         return (runner.actions.MODES,)
     if runner.template.E in contract:
@@ -52,7 +54,7 @@ def _reference_corpus(labels, corpus_sha256, identity_source=None):
 def plan(questions_path, answers_path, inventory_path, config, out, *, archive_index=None,
          allow_empty_archive=False, protocol=None, synthetic=False, identity_map=None, include_reviewed=False,
          conditions=runner.CONDITIONS, condition_major=False, diagnostic=False, policy_d=False,
-         policy_e=False, distinct_photos=False, adaptive=False):
+         policy_e=False, distinct_photos=False, adaptive=False, adaptive_f=False):
     """Freeze reviewed stratum/cohort membership before any model outcomes exist."""
     fingerprints = Fingerprints()
     identities = runner.archive.identity.Identities(identity_map, fingerprints)
@@ -99,11 +101,11 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = runner.controls.MODES
         selected = runner.controls.selection(public["questions"], labels, archive)
-    if policy_d or policy_e or adaptive:
-        if (sum(map(bool, (policy_d, policy_e, adaptive))) != 1
+    if policy_d or policy_e or adaptive or adaptive_f:
+        if (sum(map(bool, (policy_d, policy_e, adaptive, adaptive_f))) != 1
                 or tuple(conditions) != runner.CONDITIONS or archive is None):
             raise ValueError("Use one policy comparison with a frozen index and no other mode flags")
-        conditions = runner.policy_modes(policy_e, adaptive)
+        conditions = runner.policy_modes(policy_e, adaptive, adaptive_f)
         runner.policy.check_review(labels, corpus_sha, archive.records)
     contract = runner.execution_contract(questions_path, config, archive.sha256 if archive else None,
                                          conditions, protocol, budgets, synthetic,
@@ -111,11 +113,17 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
                                          distinct_photos=distinct_photos)
     if diagnostic:
         runner.controls.freeze(contract, public["questions"], selected)
-    if policy_d or policy_e or adaptive:
-        runner.freeze_policy(contract, public["questions"], fingerprints)
-    journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
-        "inventory_sha256": sha256(inventory_path), "execution_contract_sha256": digest(contract)}, "www_cohort_freeze")
+    if policy_d or policy_e or adaptive or adaptive_f:
+        runner.freeze_policy(contract, public["questions"], fingerprints, archive,
+                             provenance=(originals["candidates"], inv))
+    binding = {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
+               "inventory_sha256": sha256(inventory_path),
+               "execution_contract_sha256": digest(contract)}
+    if adaptive_f:
+        binding[runner.actions.F] = contract[runner.actions.F]
+    journal = new_run(out, binding, "www_cohort_freeze")
     try:
+        runner.identify_trial(journal, contract)
         payload = qa._private("www_cohort_plan", created_at=datetime.now(timezone.utc).isoformat(),
             cohort_scope="all_reviewed" if include_reviewed else "audited_cohorts",
             qa_preparation_policy=inv.get("qa_policy", {"id": curation.rgb_policy.LEGACY}),
@@ -129,10 +137,10 @@ def plan(questions_path, answers_path, inventory_path, config, out, *, archive_i
         summary = {"status": "completed", "questions": len(members), "cohorts": dict(Counter(r["cohort"] for r in members)),
             "archival_stratum_questions": sum(r["archival_stratum"] for r in members), "models_executed": False}
         write_json(journal.out / "summary.json", summary)
-        complete_run(journal, "completed", summary=summary)
+        runner.finish_stage(journal, "completed", summary=summary)
         return summary
     except BaseException as exc:
-        complete_run(journal, "failed", error=str(exc))
+        runner.finish_stage(journal, "failed", error=str(exc))
         raise
     finally:
         journal.close()
@@ -301,6 +309,9 @@ def validated_result(saved, folder, question, prepared, common, support, protoco
             if contract and runner.actions.MODE in contract:
                 ledger = result.get("source_costs", result["costs"])
                 runner.policy.verify_access(contract, question, exposure, ledger)
+                runner.actions.verify_context(
+                    contract, result, folder,
+                    lambda path, sha: qa.read_bound(path, fingerprints, sha))
             exposed = exposure["evidence"]
         if result["status"] in {"completed", "abstained"}:
             raw = qa.read_bound(folder / "final_raw.json", fingerprints)
@@ -308,7 +319,7 @@ def validated_result(saved, folder, question, prepared, common, support, protoco
             if result.get("condition") == runner.template.E:
                 runner.verify_template_answer(question, prepared, exposure, folder, result,
                                               raw, answer, fingerprints, contract=contract or {})
-            if result.get("condition") == runner.actions.MODE:
+            if result.get("condition") in runner.actions.ADAPTIVE_MODES:
                 runner.actions.verify(contract, question, prepared, search, folder, exposure,
                                       result, raw, answer, fingerprints, replay=replay)
             if answer != result["answer"] or answer["status"] != result["status"]:
@@ -460,6 +471,7 @@ def score(questions_path, answers_path, run_path, plan_path, out):
     journal = new_run(out, {"questions_sha256": sha256(questions_path), "answers_sha256": sha256(answers_path),
         "plan_sha256": sha256(plan_path), "inference_run": str(root), "primary_endpoint": "reviewed_task_specific_structured_answer"}, "www_offline_metrics")
     try:
+        runner.identify_trial(journal, contract)
         rows, normalized, blind, blind_key, panels, blind_items = [], {}, [], [], [], []
         (journal.out / "assets").mkdir()
         blind_salt = secrets.token_hex(16)
@@ -572,8 +584,9 @@ def score(questions_path, answers_path, run_path, plan_path, out):
             report[key] = contract[key]
             if runner.template.E in contract:
                 report[runner.template.E] = contract[runner.template.E]
-            if runner.actions.MODE in contract:
-                report[runner.actions.MODE] = contract[runner.actions.MODE]
+            for mode in runner.actions.ADAPTIVE_MODES:
+                if mode in contract:
+                    report[mode] = contract[mode]
         write_json(journal.out / "metrics.private.json", report)
         write_json(journal.out / "annotation-diagnostics.private.json", annotation_report)
         write_static_gallery(gold_root, "PRIVATE — reviewed localization, never an inference input", gold_panels)
@@ -585,10 +598,10 @@ def score(questions_path, answers_path, run_path, plan_path, out):
             "synthetic_fixture": contract["synthetic_fixture"],
             "metrics": str(journal.out / "metrics.private.json"), "statistical_unit": "physical_building"}
         write_json(journal.out / "summary.json", summary)
-        complete_run(journal, "completed", summary=summary)
+        runner.finish_stage(journal, "completed", summary=summary)
         return summary
     except BaseException as exc:
-        complete_run(journal, "failed", error=str(exc))
+        runner.finish_stage(journal, "failed", error=str(exc))
         raise
     finally:
         journal.close()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import copy
 import importlib
 import json
 from pathlib import Path
@@ -13,7 +14,7 @@ import numpy as np
 
 from ..history_features import Fingerprints, digest
 from ..io import sha256, write_json
-from .runner import complete_run, new_run
+from .runner import new_run
 from .store import temporal_value
 
 evaluation = importlib.import_module(".2026-11-15_www_evaluation", __package__)
@@ -24,6 +25,8 @@ PLUS, ORACLE = controls.PLUS, controls.ORACLE
 D = runner.policy.D
 E = runner.template.E
 ADAPTIVE = runner.actions.MODE
+F = runner.actions.F
+ADAPTIVE_MODES = runner.actions.ADAPTIVE_MODES
 YES, NO, UNKNOWN, NA = "yes", "no", "unknown", "not_applicable"
 STEPS = ("allowed", "proposed", "accepted", "started", "delivered")
 CELLS = ("both_correct", "first_only", "second_only", "both_wrong")
@@ -441,8 +444,11 @@ def checked_plan(run, plan_path, launch):
         require(plan["archive_corpus_sha256"] is None, "different_corpus")
     bindings = fields(plan, "questions_sha256", "answers_sha256")
     if config:
-        require(config == {**bindings, "inventory_sha256": plan["inventory_sha256"],
-                           "execution_contract_sha256": digest(contract)}, "plan_config_mismatch")
+        expected = {**bindings, "inventory_sha256": plan["inventory_sha256"],
+                    "execution_contract_sha256": digest(contract)}
+        if F in contract:
+            expected[F] = contract[F]
+        require(config == expected, "plan_config_mismatch")
     if launch and launch.is_file():
         original = qa.read_bound(launch, run.fingerprints)
         check_links(original, run.fingerprints, run.issues, "launch")
@@ -487,7 +493,8 @@ def checked_quality(run, frozen, report_path):
     require(report.get("diagnostic") == contract.get("diagnostic"), "different_diagnostic_policy")
     require(report.get(D) == contract.get(D), "different_search_policy")
     require(report.get(E) == contract.get(E), "different_evidence_template")
-    require(report.get(ADAPTIVE) == contract.get(ADAPTIVE), "different_adaptive_policy")
+    for mode in ADAPTIVE_MODES:
+        require(report.get(mode) == contract.get(mode), "different_adaptive_policy")
     scored = unique(report["cases"], lambda r: (r["question_id"], r["condition"]), "score_case")
     expected = {(q, c) for q in run.questions for c in contract["conditions"]}
     require(not set(scored) - expected, "different_score_cohort_or_conditions")
@@ -566,8 +573,8 @@ def contrasts(rows, contract, protocol, *, comparisons=None):
 
 def qwen_action(response, reply, control, condition):
     """A present-day transport parse can locate a proposal, never a historical dispatch."""
-    choice = condition in (C, ADAPTIVE) and control.get("stage") == "choose_action"
-    search = "search_archive" if condition == ADAPTIVE else "retrieve"
+    choice = condition in (C, *ADAPTIVE_MODES) and control.get("stage") == "choose_action"
+    search = "search_archive" if condition in ADAPTIVE_MODES else "retrieve"
     allowed = control.get("allowed_action")
     saved = (reply or {}).get("normalized_action")
     error = (reply or {}).get("validation_error")
@@ -576,7 +583,7 @@ def qwen_action(response, reply, control, condition):
     if isinstance(raw, str):
         try:
             parsed = runner.parse_reply(raw)
-            if condition == ADAPTIVE:
+            if condition in ADAPTIVE_MODES:
                 current = parsed.get("type")
             elif choice:
                 normalized, kind = runner.normalize_stage_reply(parsed, "choose_action")
@@ -590,7 +597,7 @@ def qwen_action(response, reply, control, condition):
             require(reply["parsed"] == parsed, "reply_content_mismatch")
     discriminators = [parsed.get(k) for k in ("type", "action")] if parsed else []
     proposed = search in discriminators if parsed else None
-    if condition == ADAPTIVE and saved is not None:
+    if condition in ADAPTIVE_MODES and saved is not None:
         # Even a rejected object must be exactly the proposal in the bound call.
         require(saved == parsed == reply.get("parsed"), "reply_action_mismatch")
     accepted = None
@@ -603,7 +610,7 @@ def qwen_action(response, reply, control, condition):
     inactive = UNKNOWN if condition == C and not control.get("stage") else NA
     description = control.get("action_contract")
     permitted = allowed == "retrieve_or_decide" if allowed else None
-    if condition == ADAPTIVE:
+    if condition in ADAPTIVE_MODES:
         permitted = search in description
     return {"stage": control.get("stage"), "allowed_action": allowed,
             "allowed": state(permitted) if choice else inactive,
@@ -643,6 +650,123 @@ def tool_observations(run, folder, recorded, blocks, metadata):
                         "different_crop_path")
                 check_file(folder / name, item["sha256"], run.fingerprints, "different_crop")
         yield digest(data)
+
+
+def comparable_request(mode, request, response):
+    """Compare saved bytes after exactly one intervention. Keep budget differences visible."""
+    blocks = copy.deepcopy(request["messages"])
+    if mode == F:
+        text = blocks[0]["content"][0]["text"]
+        blocks[0]["content"][0]["text"] = text[:-len(runner.actions.example_set()["block"])]
+    exact = digest(blocks)
+    balances = []
+    for message in blocks[2:]:
+        if message["role"] != "user":
+            continue
+        first = message["content"][0]
+        if not first.get("text", "").startswith("{"):
+            continue
+        data = json.loads(first["text"])
+        if data.get("stage") == "choose_action":
+            balances.append(data["remaining"].pop("input_tokens"))
+            first["text"] = json.dumps(data, ensure_ascii=False)
+    return {"messages_without_examples_sha256": exact,
+            "without_input_balances_sha256": digest(blocks),
+            "remaining_input_tokens": balances[-1],
+            "reply_sha256": digest([response.get("status"), response.get("text")]),
+            "request_limits": fields(request, "max_input_tokens", "max_new_tokens", "max_images"),
+            "timeout_seconds": request["timeout_seconds"]}
+
+
+def request_comparison(calls):
+    """Stop at the first divergent trajectory, retaining that turn and its incoming balances."""
+    arms = [[c for c in calls if c["role"] == "qwen" and c["condition"] == mode]
+            for mode in ADAPTIVE_MODES]
+    prefix = []
+    marginal = None
+    for number, (left, right) in enumerate(zip(*arms), 1):
+        identical = (left["messages_without_examples_sha256"]
+                     == right["messages_without_examples_sha256"])
+        limits = left["request_limits"] == right["request_limits"]
+        if number == 1:
+            require(identical and limits, "different_initial_adaptive_requests")
+        aligned = left["without_input_balances_sha256"] == right["without_input_balances_sha256"]
+        same_reply = left["reply_sha256"] == right["reply_sha256"]
+        balance = right["remaining_input_tokens"] - left["remaining_input_tokens"]
+        first, second = left["context"], right["context"]
+        delta = None
+        if (first["counter"] == second["counter"] != "scripted"
+                and None not in (first["context_tokens"], second["context_tokens"])):
+            delta = second["context_tokens"] - first["context_tokens"]
+        # Full worker inputs yield a marginal count only for exactly matched contexts.
+        if (identical and delta is not None and first["counter"] == "worker"
+                and first["truncated"] is False and second["truncated"] is False):
+            require(delta >= 0, "inconsistent_matched_context_lengths")
+            if number == 1:
+                marginal = delta
+            second.update(example_tokens=delta, example_token_source="matched_full_inputs")
+            second["unavailable"].pop("example_tokens", None)
+        prefix.append({"turn": number, "equal_without_examples": identical,
+                       "equal_except_input_balances": aligned, "same_reply": same_reply,
+                       "remaining_input_tokens_delta": balance, "same_limits": limits,
+                       "context_tokens_delta": delta})
+        if not (aligned and same_reply and limits):
+            break
+    if marginal is not None:
+        for call in arms[1]:
+            context = call["context"]
+            if context["example_tokens"] is None:
+                context.update(example_tokens_estimate=marginal,
+                               estimate_source="same_question_first_matched_worker_inputs")
+    return {"turns": prefix, "adaptive_requests": len(arms[0]), "f_requests": len(arms[1])}
+
+
+def f_measures(trace, score):
+    values = fields(trace, "new_searches", "hit_at_k", "verified_delivery",
+                    "verified_citation", "avoidable_search")
+    values.update(fields(score, "correct", "legitimate_abstention"))
+    values["completion"] = evaluation.ratio(trace["completion"]["completed"],
+                                            trace["completion"]["applicable"])
+    for role, usage in trace["costs"]["roles"].items():
+        for field in ("requests", "input_tokens", "output_tokens", "images", "elapsed_seconds"):
+            value = usage[field]
+            if trace["status"] == "missing" or usage["missing_measurements"].get(field):
+                value = None
+            values[role + "_" + field] = value
+    return {k: int(v == YES) if v in (YES, NO) else v for k, v in values.items()}
+
+
+def paired_f(tables, group, traces, scored, requests):
+    """Keep physical buildings equally weighted and retain unknown denominators per endpoint."""
+    cases = {(r["question_id"], r["condition"]): r for r in traces}
+    by_building = defaultdict(list)
+    for qid, calls in requests.items():
+        building = cases[qid, ADAPTIVE]["physical_building_id"]
+        left, right = [f_measures(cases[qid, m], scored.get((qid, m), {}))
+                       for m in ADAPTIVE_MODES]
+        delta = {k: right[k] - v if all(isinstance(x, (int, float)) for x in (v, right[k]))
+                 else None for k, v in left.items()}
+        tables["f_questions"].append({
+            "group": group["group"], "question_id": qid, "physical_building_id": building,
+            ADAPTIVE: left, F: right, "f_minus_adaptive": delta,
+            "request_comparison": request_comparison(calls)})
+        if building is not None:
+            by_building[building].append(delta)
+    macro = {}
+    for building, rows in by_building.items():
+        stats = {}
+        for key in rows[0]:
+            known = [r[key] for r in rows if r[key] is not None]
+            mean = evaluation.ratio(sum(known), len(known))
+            stats[key] = {"mean": mean, "paired_questions": len(known)}
+            macro.setdefault(key, [])
+            if known:
+                macro[key].append(mean)
+        tables["f_buildings"].append({"group": group["group"], "physical_building_id": building,
+                                      "questions": len(rows), "f_minus_adaptive": stats})
+    group["f_minus_adaptive"] = {
+        key: {"mean": evaluation.ratio(sum(v), len(v)), "paired_buildings": len(v)}
+        for key, v in macro.items()}
 
 
 def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure):
@@ -719,6 +843,12 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
                     and geometry["question_id"] == q["question_id"] and geometry["frame"] == q["frame"],
                     "request_contract_mismatch")
         blocks = request["messages"]
+        if F in run.contract:
+            row["context"] = runner.actions.context_cost(
+                mode, request, response, run.contract["synthetic_fixture"])
+            require(pending or entry.get("context") == row["context"], "context_cost_mismatch")
+            if mode in ADAPTIVE_MODES:
+                row.update(comparable_request(mode, request, response))
         if mode == E:
             runner.template.verify_request(q, run.prepared[q["question_id"]], exposure, blocks)
         initial = json.loads(blocks[1]["content"][0]["text"])
@@ -726,8 +856,8 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
                   "region_id", "knowledge_cutoff", "task_mode"):
             require(initial[k] == q[k], "request_question_mismatch")
         control = json.loads(blocks[-1]["content"][0]["text"])
-        if mode == ADAPTIVE:
-            expected = run.contract[ADAPTIVE]["prompt_sha256"]
+        if mode in ADAPTIVE_MODES:
+            expected = run.contract[mode]["prompt_sha256"]
             paired = run.contract[ADAPTIVE]
             if (paired.get("permission_version") == runner.policy.PERMISSION_VERSION
                     and not paired["permissions"][q["question_id"]]["photos"]):
@@ -767,14 +897,14 @@ def model_calls(run, q, mode, folder, ledger, messages, final, reused, exposure)
             run.issues.append({**key, "reason": "missing_reply", "call_index": index})
         row.update(qwen_number=ordinal or (number if entries else None),
                    **qwen_action(response, reply, control, mode))
-        if mode == ADAPTIVE and row["proposed"] == YES:
+        if mode in ADAPTIVE_MODES and row["proposed"] == YES:
             row["search_proposal"] = (reply or {}).get("parsed")
         if run.fragment and (not reply or "www_contract_sha256" not in geometry):
             run.issues.append({**key, "reason": "unbound_fragment_call", "call_index": index})
             continue
         rows.append(row)
         metadata, images = runner.template.request_blocks(blocks)
-        if mode == ADAPTIVE:
+        if mode in ADAPTIVE_MODES:
             recorded = Path(entry.get("artifact", path)).parent.parent
             row["observations"] = list(tool_observations(run, folder, recorded, blocks, metadata))
         if selected:
@@ -809,7 +939,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
             logged.clear()
         pending = ledger.get("pending_retrieval")
         if pending:
-            number = count if mode == ADAPTIVE else 1
+            number = count if mode in ADAPTIVE_MODES else 1
             if number in logged:
                 require(logged[number]["arguments"] == pending, "different_pending_search")
             else:
@@ -827,7 +957,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
     for number, tool in sorted(logged.items()):
         args, result = tool.get("arguments", {}), tool.get("result", {})
         source, action = dispatched.get(number, (None, None))
-        if mode == ADAPTIVE:
+        if mode in ADAPTIVE_MODES:
             query = args.get("query")
             require(isinstance(query, str) and query.strip()
                     and len(query) <= run.contract["protocol"]["max_query_chars"],
@@ -853,7 +983,7 @@ def search_rounds(run, key, folder, exposure, ledger, dispatched, embedded, reus
         require(not set(excluded) & (set(ranked) | set(matches)), "excluded_search_hit")
         limit = args.get("limit")
         base_rank, base, policy_excluded = {}, {}, {}
-        if mode == ADAPTIVE:
+        if mode in ADAPTIVE_MODES:
             protocol = run.contract["protocol"]
             remaining = protocol["max_archive_records"] - sum(
                 len(r["returned_ids"] or []) for r in rounds)
@@ -1086,7 +1216,7 @@ def support_path(run, case, label, available, rounds, hits, evidence, requests, 
         case["returned_ids"] = rounds[0]["returned_ids"] if rounds and rounds[0]["status"] in (
             "ok", "no_matches") else None
     # Check the public presentation even if this question has no relevance labels.
-    if mode == ADAPTIVE:
+    if mode in ADAPTIVE_MODES:
         if any(r["returned_ids"] is not None for r in rounds):
             case["returned_ids"] = [k for r in rounds for k in (r["returned_ids"] or [])]
         if run.archive:
@@ -1122,7 +1252,7 @@ def support_path(run, case, label, available, rounds, hits, evidence, requests, 
         unique_groups = {groups[name] for name in returned}
         case["unique_returned"] = len(unique_groups)
         if known:
-            if mode == ADAPTIVE:
+            if mode in ADAPTIVE_MODES:
                 for row in rounds:
                     for rank, name in enumerate(row["returned_ids"] or [], 1):
                         if name in supported and case["first_known_round"] is None:
@@ -1207,10 +1337,15 @@ def support_summary(traces, scored):
         result["building_macro_" + key] = evaluation.ratio(sum(rates), len(rates))
         result[key + "_buildings"] = len(rates)
         result[key + "_denominator"] = sum(map(len, by_building.values()))
+    if "verified_citation" in traces[0]:
+        result.update(verified_citation=dict(Counter(r["verified_citation"] for r in traces)),
+                      completion={k: sum(r["completion"][k] for r in traces)
+                                  for k in ("completed", "applicable")},
+                      budget_failures=sum(bool(r["budget_failure"]) for r in traces))
     if traces[0]["condition"] != ORACLE:
         n = sum(r["hit_at_k"] == YES for r in measured)
         result.update(k=traces[0]["k"], hit_questions=n, hit_at_k=evaluation.ratio(n, len(measured)))
-    if traces[0]["condition"] == ADAPTIVE:
+    if traces[0]["condition"] in ADAPTIVE_MODES:
         result.update(hit_at_k_denominator=len(measured),
                       end_to_end_verified_delivery=evaluation.ratio(len(delivered), len(eligible)),
                       end_to_end_verified_delivery_denominator=len(eligible))
@@ -1226,7 +1361,7 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
     """Keep code intent, physical dispatch, retrieval and successful presentation distinct."""
     mode, qid = case["condition"], q["question_id"]
     decision = exposure.get("search_decision")
-    if mode == ADAPTIVE:
+    if mode in ADAPTIVE_MODES:
         decision = {"initiator": "model", "action": "search" if rounds else "local",
                     "reason": "model_choice", "budget_blocked": False}
     elif decision is not None:
@@ -1248,7 +1383,7 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
                 "unexpected_search_dispatch")
         outcome = "budget_blocked"
         case["search_block_reason"] = blocked
-    elif mode == ADAPTIVE and dispatched == YES:
+    elif mode in ADAPTIVE_MODES and dispatched == YES:
         outcomes = case["round_outcomes"]
         if "error" in outcomes:
             outcome = "error"
@@ -1269,7 +1404,7 @@ def policy_trace(run, case, q, exposure, rounds, calls, saved):
         case["avoidable_search"] = state(dispatched == YES) if needed == NO else NA
     if dispatched == NO:
         case["hit_at_k"] = NA
-    confirmed = mode == ADAPTIVE and case["verified_delivery"] == YES
+    confirmed = mode in ADAPTIVE_MODES and case["verified_delivery"] == YES
     if outcome in ("error", UNKNOWN) and not confirmed:
         case["verified_delivery"] = UNKNOWN
 
@@ -1424,10 +1559,14 @@ def policy_summary(rows, scored):
               "dispatch_unknown": sum(r["search_dispatched"] == UNKNOWN for r in rows),
               "outcomes": dict(Counter(r["search_outcome"] for r in rows)),
               "reasons": dict(Counter((r["search_decision"] or {}).get("reason", UNKNOWN) for r in rows))}
-    if rows[0]["condition"] == ADAPTIVE:
+    if rows[0]["condition"] in ADAPTIVE_MODES:
         result.update(round_outcomes=dict(Counter(s for r in rows for s in r["round_outcomes"])),
                       completed_retrievals=sum(r["retrieval_complete"] == YES for r in rows),
                       completed_retrievals_denominator=result["dispatched"])
+    if "verified_citation" in rows[0]:
+        unneeded = [r for r in rows if r["search_needed"] == NO and r["new_searches"] is not None]
+        result.update(avoidable_new_search_calls=sum(r["new_searches"] for r in unneeded),
+                      avoidable_new_search_questions=len(unneeded))
     for field in ("missed_required_search", "avoidable_search"):
         values = [r[field] for r in rows if r[field] in (YES, NO)]
         result[field] = values.count(YES) if values else UNKNOWN
@@ -1543,7 +1682,7 @@ def trace_case(run, q, mode, label, available):
     if not complete:
         run.issues.append({**key, "reason": "incomplete_qwen_trace"})
     stages = dict.fromkeys(STEPS, NA)
-    if mode in (C, ADAPTIVE):
+    if mode in (C, *ADAPTIVE_MODES):
         for step in STEPS[:3]:
             stages[step] = any_stage([c[step] for c in qwen], complete)
     if mode not in (A, ORACLE):
@@ -1563,7 +1702,8 @@ def trace_case(run, q, mode, label, available):
                 bool(run.contract.get("archive_index_sha256"))),
             "search_policy": {A: NA, B: "before_generation", C: "model_choice",
                               PLUS: "fixed_public_policy", ORACLE: "provided_source",
-                              D: "code", E: "code", ADAPTIVE: "model_choice"}[mode],
+                              D: "code", E: "code", ADAPTIVE: "model_choice",
+                              F: "model_choice"}[mode],
             **stages, "new_searches": 0 if reused else count if count is not None else len(rounds) or None,
             "original_searches": count if reused else None, "retrieval_logs": len(rounds),
             "resumed_from": saved.get("resumed_from") or costs.get("resumed_from"),
@@ -1573,8 +1713,9 @@ def trace_case(run, q, mode, label, available):
             "costs": measured}
     if runner.comparison(run.contract):
         case["search_needed"] = state((label or {}).get("search_needed"))
-        if mode == ADAPTIVE:
+        if mode in ADAPTIVE_MODES:
             adaptive_rounds(case, rounds, count, calls)
+        if mode in ADAPTIVE_MODES or F in run.contract:
             case["invalid_replies"] = ledger.get("invalid_replies")
             measured["invalid_replies"] = 0 if reused else case["invalid_replies"]
         case["control_unavailable"] = unavailable
@@ -1585,7 +1726,7 @@ def trace_case(run, q, mode, label, available):
         case["archive_title_presentation"] = archive_stage("photo_title")
         policy_trace(run, case, q, exposure, rounds, calls, saved)
     if E in run.contract:
-        if mode == ADAPTIVE:
+        if mode in ADAPTIVE_MODES:
             adaptive_trace(case, exposure, calls, requests, evidence, rounds)
         else:
             template_trace(case, exposure, calls, requests, evidence, run.prepared[qid], rounds,
@@ -1595,6 +1736,15 @@ def trace_case(run, q, mode, label, available):
         if ADAPTIVE in run.contract:
             case["completion"] = {"completed": len(case["completed_steps"]),
                                   "applicable": len(case["required_steps"])}
+    if F in run.contract:
+        case["verified_citation"] = UNKNOWN
+        if case["verified_delivery"] in (YES, NO) and citations is not None:
+            case["verified_citation"] = state(any(
+                r.get("required_content") == YES and r["evidence_id"] in citations
+                for r in evidence))
+        error = saved.get("error") or ""
+        exhausted = re.search(r"budget|invalid_reply_limit|max_input_tokens|deadline", error)
+        case["budget_failure"] = error if exhausted else None
     return case, calls, rounds, hits, evidence
 
 
@@ -1691,6 +1841,7 @@ def analyze(run, plan_path, report_path, launch, tables):
         tables["groups"].append({**group_summary, "cohort": cohort, "split": split,
                                  "task_mode": task_mode, "knowledge_cutoff": cutoff})
         traces = []
+        requests = {qid: [] for qid in ids}
         for qid in ids:
             q = run.questions[qid]
             available = availability(run, q) if run.identities else {}
@@ -1730,6 +1881,8 @@ def analyze(run, plan_path, report_path, launch, tables):
                 if E in contract:
                     tables["steps"].extend(case.pop("steps"))
                 traces.append(case)
+                if F in contract:
+                    requests[qid].extend(calls)
                 row.update({k: v for k, v in case.items() if k not in ("costs", "status")})
                 tables["costs"].append({**key, **case["costs"]})
                 tables["calls"].extend(calls)
@@ -1737,6 +1890,8 @@ def analyze(run, plan_path, report_path, launch, tables):
                 tables["candidates"].extend(hits)
                 tables["evidence"].extend(evidence)
         if len(traces) == len(ids) * len(contract["conditions"]):
+            if F in contract:
+                paired_f(tables, group_summary, traces, scored, requests)
             modes = contract["conditions"] if runner.comparison(contract) else runner.CONDITIONS
             group_summary["trace"] = {m: trace_summary(traces, m) for m in modes}
             if runner.comparison(contract):
@@ -1753,9 +1908,12 @@ def analyze(run, plan_path, report_path, launch, tables):
                     summaries[mode]["by_task"] = {
                         task: policy_summary([r for r in subset if r["task"] == task], scored)
                         for task in sorted({r["task"] for r in subset})}
-                first, second = (group_summary["trace"][m] for m in modes)
+                comparison = (ADAPTIVE, F) if F in contract else modes
+                first, second = (group_summary["trace"][m] for m in comparison)
                 delta = "new_calls_e_minus_d" if E in contract else "new_calls_d_minus_plus"
-                if ADAPTIVE in contract:
+                if F in contract:
+                    delta = "new_calls_adaptive_f_minus_adaptive"
+                elif ADAPTIVE in contract:
                     delta = "new_calls_adaptive_minus_e"
                 group_summary[delta] = {
                     role: second["roles"][role]["requests"] - first["roles"][role]["requests"]
@@ -1808,8 +1966,9 @@ def analyze(run, plan_path, report_path, launch, tables):
         tables["source"].update(models=contract["config"]["models"], policy_d=contract[D])
     if E in contract:
         tables["source"][E] = contract[E]
-    if ADAPTIVE in contract:
-        tables["source"][ADAPTIVE] = contract[ADAPTIVE]
+    for mode in ADAPTIVE_MODES:
+        if mode in contract:
+            tables["source"][mode] = contract[mode]
     return {"status": status, "quality_status": quality, "trace_status": trace,
             "planned_questions": len(run.questions), "groups": groups,
             "synthetic_fixture": contract.get("synthetic_fixture")}
@@ -1840,6 +1999,7 @@ def diagnose(run_path, out, *, plan=None, metrics=None):
     try:
         try:
             run = saved_inference(root.resolve(), fingerprints, issues)
+            runner.identify_trial(journal, run.contract)
             summary = analyze(run, plan, metrics, launch, tables)
         except INPUT_ERRORS as exc:
             tables.clear()
@@ -1862,10 +2022,10 @@ def diagnose(run_path, out, *, plan=None, metrics=None):
         write_json(out / "diagnosis.private.json", qa._private(
             "www_offline_diagnosis", summary=summary, input_sha256=fingerprints.files, **tables))
         write_json(out / "summary.json", summary)
-        complete_run(journal, summary["status"], summary=summary)
+        runner.finish_stage(journal, summary["status"], summary=summary)
         return summary
     except BaseException as exc:
-        complete_run(journal, "failed", error=type(exc).__name__)
+        runner.finish_stage(journal, "failed", error=type(exc).__name__)
         raise
     finally:
         journal.close()

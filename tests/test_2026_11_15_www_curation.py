@@ -516,20 +516,21 @@ class ControlPool(demo.SyntheticPool):
         return reply
 
 
-def comparison_cli(root, flag, binding, pool, *, options=(), run_status=1):
+def comparison_cli(root, flag, binding, pool, *, options=(), run_status=1, source=None):
     """Use the actual WWW parser and handlers. Only the workers/index are synthetic."""
     from contextlib import redirect_stdout
     from functools import partial
     from io import StringIO
 
     www = importlib.import_module("facade_change.agentic.2026-11-15_www")
-    public = ["--questions", root / "public/questions.json"]
-    approved = [*public, "--answers", root / "public/answers.private.json"]
-    shared = ["--archive-index", root / "index/index.json", "--config", root / "config.json",
-              "--protocol", root / "protocol.json", *options]
+    source = source or root
+    public = ["--questions", source / "public/questions.json"]
+    approved = [*public, "--answers", source / "public/answers.private.json"]
+    shared = ["--archive-index", source / "index/index.json", "--config", source / "config.json",
+              "--protocol", source / "protocol.json", *options]
     inference = root / "inference"
     commands = [
-        ("plan", [*approved, "--inventory", root / "inventory/inventory.json", *shared, flag]),
+        ("plan", [*approved, "--inventory", source / "inventory/inventory.json", *shared, flag]),
         ("run", [*public, *shared, flag, binding]),
         ("score", [*approved, "--run", inference, "--plan", root / "plan/plan.private.json"]),
         ("costs", ["--run", inference]),
@@ -1308,7 +1309,8 @@ class PolicyFixture:
         self.root = Path(tmp.name)
 
     @classmethod
-    def inputs(cls, root, records=1, images=1, *, wording=None, extra_hit=False, attach=None):
+    def inputs(cls, root, records=1, images=1, *, wording=None, extra_hit=False, attach=None,
+               only=None):
         from PIL import Image
 
         _, package, config = demo.fixture(root / "fixture")
@@ -1369,6 +1371,8 @@ class PolicyFixture:
         if paired_e:
             tasks.append(("earliest", "photo", True))
         for region, qid, need in tasks:
+            if only is not None and qid not in only:
+                continue
             row = copy.deepcopy(next(r for r in original["candidates"] if r["region_id"] == region))
             row["question_id"] = qid
             label = {"assessment": "confirmed_stability", "observability": "visible", "events": [],
@@ -1619,6 +1623,26 @@ class AdaptivePool(demo.SyntheticPool):
             **{k: date[k] for k in ("start", "end", "precision")}, "uncertain": True}}
 
 
+class ExamplePool(AdaptivePool):
+    """Leave one public photo request at the candidate stage in both adaptive arms."""
+
+    def call(self, role, payload):
+        if "PRIVATE_" in json.dumps(payload):
+            raise AssertionError("Private input")
+        reply = super().call(role, payload)
+        if role == "qwen" and reply["status"] == "ok":
+            messages = payload["messages"]
+            initial = json.loads(messages[1]["content"][0]["text"])
+            action = json.loads(reply["text"])
+            if initial["task"] == "archival_qa" and action["type"] == "open_source":
+                reply["text"] = json.dumps({
+                    "type": "final", "decision": "insufficient_data", "answer_text": "Нет данных.",
+                    "citations": [], "observation_ids": [], "date_interval": None, "boxes": [],
+                    "limitations": ["Есть заголовок, но сам снимок не открыт."]},
+                    ensure_ascii=False)
+        return reply
+
+
 class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
     flag = "adaptive"
     pool_factory = AdaptivePool
@@ -1634,6 +1658,378 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
     def requests(root, qid):
         folder = root / "inference/questions" / qid / "adaptive"
         return [read_json(p) for p in sorted(folder.glob("calls/*-qwen.json"))]
+
+    @classmethod
+    def f_example(cls, root, pool=ExamplePool, *, source=None, run_status=0):
+        root = Path(root).resolve()
+        if source is None:
+            cls.inputs(root, records=3, images=2, only=("local", "earlier", "photo", "empty"))
+        clock = SimpleNamespace(monotonic=lambda: 0.)
+        with patch.object(demo.runner, "time", clock), patch.object(demo.archive, "time", clock):
+            return comparison_cli(root, "--adaptive-f", root / "plan/run.json", pool,
+                                  source=source, run_status=run_status)
+
+    def setUp(self):
+        super().setUp()
+        for guard in (patch("socket.socket.connect", side_effect=AssertionError),
+                      patch.object(demo.runner, "ModelPool", side_effect=AssertionError),
+                      patch.object(demo.archive, "ModelPool", side_effect=AssertionError)):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def test_f_examples_and_exposure(self):
+        runner = demo.runner
+        root = self.root / "trial"
+        data = self.f_example(root)
+        self.check_f_trace(root, data)
+        repeated = self.root / "repeated"
+        repeat = self.f_example(repeated, source=root)
+        run_ids = set()
+        for trial in (root, repeated):
+            stages = [trial / name for name in ("plan", "inference", "score", "costs")]
+            stages.append(trial.with_name(trial.name + "-diagnosis"))
+            run_ids.update(read_json(p / "run.json")["run_id"] for p in stages)
+        self.assertEqual(len(run_ids), 10)
+        control = self.root / "pair"
+        clock = SimpleNamespace(monotonic=lambda: 0.)
+        with patch.object(runner, "time", clock), patch.object(demo.archive, "time", clock):
+            pair = comparison_cli(control, "--adaptive", control / "plan/run.json",
+                                  ExamplePool, source=root, run_status=0)
+        for table, keys in (("cases", ("status", "answer_decision", "citations", "new_searches")),
+                            ("calls", ("role", "call_index", "status", "saved_action")),
+                            ("costs", ("roles", "retrieval_calls"))):
+            def signature(report, modes):
+                return [(r["question_id"], r["condition"], *(r.get(k) for k in keys))
+                        for r in report[table] if r["condition"] in modes]
+
+            for other, modes in ((repeat, runner.actions.F_MODES), (pair, runner.actions.MODES)):
+                self.assertEqual(signature(data, modes), signature(other, modes))
+        self.check_f_binding(root, control)
+        self.check_f_failures(root)
+        self.check_f_ban()
+
+    def check_f_trace(self, root, data):
+        actions = demo.runner.actions
+        summary = data["summary"]
+        self.assertEqual((summary["trace_status"], summary["quality_status"]),
+                         ("available", "available"), data["issues"])
+        inference = root / "inference"
+        plan = read_json(root / "plan/plan.private.json")
+        contract = read_json(inference / "contract.json")
+        self.assertEqual(contract, plan["execution_contract"])
+        self.assertEqual(contract["conditions"], list(actions.F_MODES))
+        examples = contract[actions.F]
+        self.assertEqual(examples, read_json(root / "plan/run.json")["config"][actions.F])
+        self.assertEqual(len(examples["examples"]), 3)
+        block = examples["block"]
+        self.assertEqual(digest(block), examples["block_sha256"])
+        self.assertEqual(digest(actions.PROMPT + block), examples["prompt_sha256"])
+        ids = {"local", "earlier", "empty", "photo"}
+        expected = Counter((q, m) for q in ids for m in actions.F_MODES)
+        for rows in (read_json(inference / "results.json")["results"],
+                     data["cases"], data["costs"],
+                     read_json(root / "score/metrics.private.json")["cases"],
+                     read_json(root / "costs/costs.private.json")["cases"]):
+            self.assertEqual(Counter((r["question_id"], r["condition"]) for r in rows), expected)
+        pair, = data["pairs"]
+        self.assertEqual((pair["first"], pair["second"], pair["matched_pairs"]),
+                         ("adaptive", "adaptive_f", 4))
+        self.assertEqual(len(data["f_buildings"]), 3)
+        self.assertEqual(len(data["f_questions"]), 4)
+        self.assertEqual(summary["groups"][0]["new_calls_adaptive_f_minus_adaptive"],
+                         {"qwen": 0, "jina": 0})
+        self.assertNotIn("new_calls_adaptive_minus_e", summary["groups"][0])
+        for row in data["f_questions"]:
+            self.assertTrue(all(t["equal_without_examples"] and t["context_tokens_delta"] is None
+                                for t in row["request_comparison"]["turns"]))
+        costs = {(r["question_id"], r["condition"]): r["roles"] for r in data["costs"]}
+        for case in read_json(root / "costs/costs.private.json")["cases"]:
+            count = 3 if case["condition"] == actions.F else 0
+            for call in case["costs"]["calls"]:
+                if call["role"] == "qwen":
+                    self.assertEqual(call["context"]["example_count"], count)
+        for row in data["cases"]:
+            qid, mode = row["question_id"], row["condition"]
+            folder = inference / "questions" / qid / mode
+            ledger = read_json(folder / "costs.json")
+            exposure = read_json(folder / "exposure.json")
+            raw = read_json(folder / "final_raw.json")
+            self.assertEqual(row["completion"]["completed"], row["completion"]["applicable"])
+            counts, shown, target = Counter(), 0, []
+            for entry in ledger["calls"]:
+                path = Path(entry["artifact"])
+                self.assertEqual(sha256(path), entry["sha256"])
+                call = read_json(path)
+                self.assertNotIn("PRIVATE_", json.dumps(call))
+                role, response = call["role"], call["response"]
+                self.assertEqual(entry["usage"], response["usage"])
+                counts[role] += 1
+                if role != "qwen":
+                    continue
+                messages = call["request"]["messages"]
+                self.assertEqual(json.loads(messages[1]["content"][0]["text"])["question_id"], qid)
+                system = messages[0]["content"][0]["text"]
+                self.assertEqual(system.count(block), int(mode == actions.F))
+                self.assertNotIn(block, str(messages[1:]))
+                if mode == actions.F:
+                    self.assertEqual(system, actions.PROMPT + block)
+                    self.assertIsNone(entry["context"]["example_tokens"])
+                    self.assertEqual(entry["context"]["unavailable"]["example_tokens"],
+                                     "fixed_scripted_usage")
+                for msg in messages:
+                    for item in msg["content"]:
+                        if item["type"] == "image":
+                            shown += 1
+                            if item.get("evidence_id") == "early" and response["status"] == "ok":
+                                target.append(sha256(item["path"]))
+            self.assertEqual(json.loads(response["text"]), raw)
+            self.assertEqual((shown, shown), (ledger["presented_images"], ledger["images"]))
+            for role in ("qwen", "jina"):
+                self.assertEqual(counts[role], costs[qid, mode][role]["requests"])
+            self.assertEqual(ledger["input_tokens"], 32 * sum(counts.values()))
+            if qid in ("photo", "earlier"):
+                opened = mode == actions.template.E or qid == "earlier"
+                self.assertEqual(row["hit_at_k"], "yes")
+                self.assertEqual(row["known_support_ids"], ["early"])
+                self.assertEqual(len(target), int(opened))
+                if opened:
+                    self.assertEqual(target, [exposure["evidence"]["early"]["image_sha256"]])
+                self.assertEqual(row["verified_delivery"], "yes" if opened else "no")
+                self.assertEqual(row["verified_citation"], "yes" if opened else "no")
+                self.assertEqual(raw["citations"].count("early"), int(opened))
+                self.assertEqual(row["claim_support"], "unreviewed")
+                self.assertEqual(row["correct"], opened)
+            if qid == "empty":
+                self.assertEqual((row["status"], raw["date_interval"]), ("abstained", None))
+                self.assertTrue(row["legitimate_abstention"] and raw["limitations"][0].strip())
+                self.assertEqual(row["hit_at_k"], "unknown")
+            if mode in actions.ADAPTIVE_MODES:
+                steps = [s["action"] for s in exposure["adaptive_steps"]]
+                searches = {"local": 0, "empty": 2}.get(qid, 1)
+                self.assertEqual(steps.count("search_archive"), searches)
+                self.assertEqual(steps.count("open_source"), int(qid == "earlier"))
+                self.assertEqual(len(steps), counts["qwen"])
+
+    def check_f_binding(self, root, pair):
+        from functools import partial
+
+        runner = demo.runner
+        actions = runner.actions
+        www = importlib.import_module("facade_change.agentic.2026-11-15_www")
+        public = root / "public/questions.json"
+        inference = root / "inference"
+        plan = root / "plan/run.json"
+        dest = self.root / "resumed"
+        common = ["--questions", public, "--archive-index", root / "index/index.json",
+                  "--protocol", root / "protocol.json", "--config", root / "config.json"]
+        args = ["run", *common, "--adaptive-f", plan, "--resume-from", inference,
+                "--out", dest, "--quiet"]
+        execute = partial(runner.run, synthetic=True, pool_factory=ExamplePool)
+        with patch.object(ExamplePool, "call", side_effect=AssertionError) as worker, \
+                patch.object(runner, "run", execute), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(www.main(list(map(str, args))), 0)
+            worker.assert_not_called()
+        saved = read_json(dest / "results.json")["results"]
+        self.assertEqual(len(saved), 12)
+        self.assertTrue(all(r["resumed_from"] and not r["costs"]["model_calls"] for r in saved))
+        summary = diagnostic.diagnose(dest, self.root / "resume-diagnosis")
+        self.assertEqual(summary["trace_status"], "available", summary["reasons"])
+        with self.assertRaises(ValueError):
+            metrics.score(public, root / "public/answers.private.json", inference,
+                          pair / "plan/plan.private.json", self.root / "wrong-score")
+        config = read_json(root / "config.json")
+        opts = dict(synthetic=True, archive_index=root / "index/index.json",
+                    protocol=read_json(root / "protocol.json"), resume_from=inference)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            www.parser().parse_args(list(map(str, [*args, "--adaptive", plan])))
+        invalid = self.root / "invalid"
+        with patch.object(runner, "ModelPool", side_effect=AssertionError) as start:
+            for manifest in (pair / "plan/run.json", self.root / "repeated/plan/run.json"):
+                with self.assertRaises(ValueError):
+                    runner.run(public, config, invalid, adaptive_f=manifest, **opts)
+            items = actions.EXAMPLES
+            for altered in ((), items[1:], tuple(reversed(items)), (*items, items[0]),
+                            ({**items[0], "question": "PRIVATE_REFERENCE"}, *items[1:]),
+                            ({**items[0], "question": "Другая формулировка"}, *items[1:])):
+                with patch.object(actions, "EXAMPLES", altered), self.assertRaises(ValueError):
+                    runner.run(public, config, invalid, adaptive_f=plan, **opts)
+            modified = read_json(plan)
+            modified["config"][actions.F]["block_sha256"] = "0" * 64
+            modified["config_sha256"] = digest(modified["config"])
+            bad = self.root / "bad/run.json"
+            bad.parent.mkdir()
+            write_json(bad, modified)
+            with self.assertRaises(ValueError):
+                runner.run(public, config, invalid, adaptive_f=bad, **opts)
+            questions = read_json(public)
+            for field, value in (("question", "  " + items[0]["question"].upper().rstrip("?")),
+                                 ("question_id", items[0]["question_id"])):
+                test = copy.deepcopy(questions)
+                test["questions"][0][field] = value
+                path = self.root / "overlap.json"
+                write_json(path, test)
+                with self.assertRaisesRegex(ValueError, "collision"):
+                    runner.run(path, config, invalid, adaptive_f=plan, **opts)
+            for collision in ({"parent_evidence_id": actions._SOURCE},
+                              {"assets": [{"sha256": digest(actions._PIXELS)}]}):
+                archive = SimpleNamespace(records={"different": collision},
+                                          identities=SimpleNamespace(groups=[]))
+                with self.assertRaisesRegex(ValueError, "collision"):
+                    actions.independent_examples(questions["questions"], archive, ())
+            start.assert_not_called()
+        original = read_json(inference / "contract.json")
+        for field in ("examples", "block", "prompt_sha256"):
+            changed = copy.deepcopy(original)
+            del changed[actions.F][field]
+            self.assertFalse(runner.valid_conditions(changed, replay=True))
+        messages = self.requests(root, "local")[0]["request"]["messages"]
+        with self.assertRaises(ValueError):
+            actions.check_prompt(actions.F, messages)
+        messages[0]["content"][0]["text"] += 2 * actions.example_set()["block"]
+        with self.assertRaises(ValueError):
+            actions.check_prompt(actions.F, messages)
+
+    def check_f_failures(self, root):
+        class Invalid(ExamplePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                if role == "qwen":
+                    action = json.loads(reply["text"])
+                    if action["type"] == "final":
+                        if action["decision"] == "insufficient_data":
+                            action.update(decision="incomparable", limitations=["   "])
+                        elif action["decision"] == "no_change":
+                            action["citations"] = [demo.runner.actions._SOURCE]
+                        else:
+                            action.update(decision="insufficient_data",
+                                          limitations=["Нет снимка."],
+                                          date_interval={"start": "2004", "end": "2004",
+                                                         "precision": "year", "uncertain": True})
+                        reply["text"] = json.dumps(action)
+                return reply
+
+        bad = self.root / "rejections"
+        data = self.f_example(bad, Invalid, source=root, run_status=1)
+        self.assertEqual(len(data["cases"]), 12)
+        for case in data["cases"]:
+            self.assertEqual(case["status"], "error")
+            self.assertFalse(case["correct"] or case["legitimate_abstention"])
+            self.assertIn("invalid_reply_limit", case["error"])
+            reason = {"empty": "nonblank", "earlier": "date_interval=null",
+                      "local": "Citations must name"}
+            if case["question_id"] in reason:
+                self.assertIn(reason[case["question_id"]], case["error"])
+            folder = bad / "inference/questions" / case["question_id"] / case["condition"]
+            ledger = read_json(folder / "costs.json")
+            self.assertEqual(ledger["invalid_replies"], 2)
+            self.assertEqual(sum(bool(read_json(p)["validation_error"])
+                                 for p in folder.glob("reply-*.json")), 2)
+            self.assertEqual(ledger["input_tokens"], 32 * len(ledger["calls"]))
+            self.assertFalse((folder / "final_raw.json").exists())
+
+        class Length(ExamplePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                if role == "jina":
+                    return reply
+                # One mock token per three Unicode characters, including the added block.
+                size = sum(len(b.get("text", ""))
+                           for m in payload["messages"] for b in m["content"])
+                block = demo.runner.actions.example_set()["block"]
+                examples = block in payload["messages"][0]["content"][0]["text"]
+                count = size // 3
+                tokens = count - (size - len(block)) // 3 if examples else 0
+                reply["usage"].update(input_tokens=count, elapsed_seconds=0.)
+                reply["processing"] = {"counter": "scripted_length", "input_tokens": count,
+                                       "example_tokens": tokens}
+                initial = json.loads(payload["messages"][1]["content"][0]["text"])
+                if (initial["task"] == "archival_qa" and "документ" in initial["question"]
+                        and json.loads(reply["text"])["type"] == "final"):
+                    reply.update(status="error", error="scripted service failure")
+                    reply.pop("text")
+                    reply["usage"]["output_tokens"] = 0
+                elif count > payload["max_input_tokens"]:
+                    reply.update(status="error", error="max_input_tokens")
+                    reply.pop("text")
+                    reply["usage"]["output_tokens"] = 0
+                return reply
+
+        overflow = self.root / "overflow"
+        data = self.f_example(overflow, Length, source=root, run_status=1)
+        cases = {c["condition"]: c for c in data["cases"] if c["question_id"] == "earlier"}
+        errors = [r for r in data["cases"] if r["question_id"] == "empty"]
+        self.assertEqual(len(errors), 3)
+        for row in errors:
+            self.assertIn("scripted service failure", row["error"])
+            self.assertFalse(row["correct"] or row["legitimate_abstention"])
+        failed = cases["adaptive_f"]
+        self.assertEqual(cases["adaptive"]["status"], "completed")
+        self.assertEqual((failed["status"], failed["verified_delivery"]), ("error", "unknown"))
+        self.assertTrue(failed["budget_failure"])
+        self.assertAlmostEqual(data["pairs"][0]["mean_paired_difference"], -1 / 6)
+        self.assertFalse(failed["legitimate_abstention"])
+        calls = [r for r in data["calls"] if r["condition"] == "adaptive_f"
+                 and r["question_id"] == "earlier" and r["role"] == "qwen"]
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[-1]["context"]["context_overflow"])
+        self.assertEqual(calls[-1]["context"]["budget_failure"], "input_tokens")
+        self.assertFalse(any(c["context"]["truncated"] for c in calls))
+        folder = overflow / "inference/questions/earlier/adaptive_f"
+        ledger = read_json(folder / "costs.json")
+        self.assertEqual(ledger["budget_input_tokens"],
+                         sum(c["context"]["context_tokens"] for c in calls) + 32)
+        before = next(r for r in data["f_questions"] if r["question_id"] == "earlier")
+        turns = before["request_comparison"]["turns"]
+        self.assertTrue(all(t["equal_except_input_balances"] for t in turns))
+        self.assertEqual(turns[1]["remaining_input_tokens_delta"],
+                         -calls[0]["context"]["example_tokens"])
+        last = read_json(Path(ledger["calls"][-1]["artifact"]))["request"]
+        self.assertEqual(last["max_input_tokens"], 4096)
+        self.assertTrue(any(b["type"] == "image" and b.get("evidence_id") == "early"
+                            for m in last["messages"] for b in m["content"]))
+
+    def check_f_ban(self):
+        root = self.root / "ban"
+        self.inputs(root, only=("earlier",), wording={
+            "earlier": "Когда впервые видно повреждение на архивном фото? Не ищи в архиве."})
+        public = root / "public/questions.json"
+        config = read_json(root / "config.json")
+        opts = dict(archive_index=root / "index/index.json", synthetic=True,
+                    protocol=read_json(root / "protocol.json"))
+        metrics.plan(public, root / "public/answers.private.json",
+                     root / "inventory/inventory.json", config, root / "plan",
+                     adaptive_f=True, **opts)
+        out = root / "inference"
+
+        class LocalSelection(ExamplePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                metadata, _ = demo.runner.template.request_blocks(payload["messages"])
+                local = next(iter(metadata))
+                final = json.loads(reply["text"])
+                final.update(decision="insufficient_data", limitations=["Нет снимка из архива."],
+                             date_interval=None, citations=[local], observation_ids=[local])
+                reply["text"] = json.dumps(final)
+                return reply
+
+        with patch.object(demo.archive.ArchiveSearch, "search", side_effect=AssertionError):
+            demo.runner.run(public, config, out, adaptive_f=root / "plan/run.json",
+                            pool_factory=LocalSelection, **opts)
+            trace = diagnostic.diagnose(out, self.root / "ban-trace")
+        self.assertEqual(trace["quality_status"], "insufficient_artifacts")
+        self.assertEqual(trace["trace_status"], "available")
+        for mode in demo.runner.actions.F_MODES:
+            folder = out / "questions/earlier" / mode
+            self.assertEqual(read_json(folder / "exposure.json")["tools"], [])
+            result = read_json(folder / "result.json")
+            self.assertEqual(result["status"], "error")
+            self.assertIn("earliest observation", result["error"])
+            for path in folder.glob("calls/*.json"):
+                call = read_json(path)
+                self.assertEqual(call["role"], "qwen")
+                control = json.loads(call["request"]["messages"][-1]["content"][0]["text"])
+                allowed = control.get("action_contract", {})
+                self.assertFalse({"search_archive", "open_source"} & allowed.keys())
 
     def test_adaptive_routes_and_choice(self):
         class First(AdaptivePool):
