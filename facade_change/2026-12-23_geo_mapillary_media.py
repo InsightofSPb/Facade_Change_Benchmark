@@ -144,12 +144,20 @@ def _get(journal, host, target, headers, limit):
         raise Unavailable("transport_unavailable") from None
 
 
+def _fetch_evidence(value):
+    return (_note(value) and any(c.isalnum() for c in value)
+            and not re.search(r"[<>]|\b(?:todo|tbd|placeholder)\b", value, re.I)
+            and value.strip().casefold() not in {"n/a", "none", "unknown", "denied", "approved"})
+
+
 def _fetch(journal, item, candidate):
     permission = item.get("fetch")
-    if not permission:
-        raise Unavailable("access_or_storage_unverified")
-    geo._fields(permission, {"access", "storage"}, "fetch evidence")
-    if not all(_note(permission[k]) for k in ("access", "storage")):
+    if permission is not None:
+        geo._fields(permission, set(), "fetch permission",
+                    {"access", "storage", "access_evidence", "storage_evidence"})
+    if not permission or not all(
+            permission.get(key) == "approved" and _fetch_evidence(permission.get(key + "_evidence"))
+            for key in ("access", "storage")):
         raise Unavailable("access_or_storage_unverified")
     token = os.environ.get("MAPILLARY_ACCESS_TOKEN")
     if not token or not re.fullmatch(r"[!-~]{1,4096}", token):
@@ -218,6 +226,22 @@ def _stage(folder, data, receipt, mime):
             "mime": actual, "width": width, "height": height, "bytes": len(data)}
 
 
+def _check_replay_provenance(mode, record, verified):
+    # A replay links to its immediate input. The ancestor need not be available.
+    if mode != "replay":
+        fields = {"replay_run_sha256", "replayed_at"}
+        _check(fields.isdisjoint(record) and fields.isdisjoint(verified),
+               "unexpected_replay_metadata")
+        return
+    parent = record.get("replay_run_sha256")
+    stamp = record.get("replayed_at")
+    _check(isinstance(parent, str) and re.fullmatch("[0-9a-f]{64}", parent)
+           and parent == verified.get("replay_run_sha256"), "invalid_replay_parent")
+    _check(isinstance(stamp, str) and stamp.endswith(("Z", "+00:00"))
+           and stamp == verified.get("replayed_at"), "invalid_replay_time")
+    utc(stamp)
+
+
 def _replay(root, item, contract, journal, fp):
     record, old = commons._checked_run(root, KIND, OUTPUTS, fp)
     _check(old == contract and record["input_sha256"] == contract["input_sha256"]
@@ -228,7 +252,6 @@ def _replay(root, item, contract, journal, fp):
     acquisition = "file" if item.get("receipt") is not None else "fetch"
     expected = {"mode": mode, "as_of": contract["as_of"], "representation": FIELD}
     _check(mode in (acquisition, "replay") and previous == expected
-           and (mode == "replay") == ("replay_run_sha256" in record)
            and record["actual_http_requests"] == (2 if mode == "fetch" else 0)
            and record["summary"]["decision"] == "approved"
            and record["summary"]["actual_http_requests"] == record["actual_http_requests"],
@@ -243,6 +266,7 @@ def _replay(root, item, contract, journal, fp):
     _check([e["event_type"] for e in events] == [
         "started", "preflight_verified", "review_checked", "file_verified",
         *(["artifact_saved"] * (len(OUTPUTS) + 1)), "completed"], "invalid_replay_events")
+    _check_replay_provenance(mode, record, events[3])
     _check(events[2]["image_id"] == events[3]["image_id"] == item["image_id"]
            and events[2]["reasons"] == [] and events[3]["received_at"] == receipt["received_at"]
            and events[3]["file_sha256"] == receipt["sha256"]
@@ -256,8 +280,6 @@ def _replay(root, item, contract, journal, fp):
     _check(record["artifact_sha256"]["media/" + name] == receipt["sha256"]
            and any(e["path"] == "media/" + name and e["sha256"] == receipt["sha256"]
                    for e in events[4:-1]), "replay_digest_mismatch")
-    journal.record["replay_run_sha256"] = fp.add(root / "run.json")
-    journal.record["replayed_at"] = commons._now()
     data = _read_bytes(review._file(root / "media", name), fp)
     return data, receipt, proof["file"]["mime"], record
 
@@ -308,9 +330,13 @@ def _process(args, journal, folder):
             received = instant(receipt["received_at"])
             _check(received >= instant(candidate["captured_at"]), "file_predates_capture")
             file = _stage(folder, data, receipt, mime)
-            journal.record.update(receipt_sha256=digest(receipt), file_sha256=file["sha256"])
+            verified = {"receipt_sha256": digest(receipt), "file_sha256": file["sha256"]}
+            if previous is not None:
+                verified.update(replay_run_sha256=fp.add(args.media_replay / "run.json"),
+                                replayed_at=commons._now())
+            journal.record.update(verified)
             journal.event("file_verified", image_id=image, received_at=receipt["received_at"],
-                          receipt_sha256=digest(receipt), file_sha256=file["sha256"])
+                          **verified)
             if received > instant(args.as_of):
                 decision = "pending"
                 reasons.append("file_after_cutoff")

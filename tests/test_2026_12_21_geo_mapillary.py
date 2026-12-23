@@ -696,17 +696,52 @@ class MapillaryMediaTests(unittest.TestCase):
         self.assertIsNone(run["summary"]["verified_wall_coverage"])
         return out
 
-    def test_one_thumbnail_and_exact_offline_replay(self):
-        with patch.object(media.http.client, "HTTPSConnection") as http:
-            local = self.collect("import")
-            before = hashes(local)
-            replay = self.collect("replay", "--media-replay", local)
-            twice = self.collect("again", "--media-replay", replay)
+    def check_chain(self, original, item):
+        runs = [original]
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(media.http.client, "HTTPSConnection") as http:
+            for name, stamp in (("replay", "2026-12-23T09:00:00.000001Z"),
+                                ("again", "2026-12-23T10:00:00Z")):
+                parent = runs[-1]
+                before = hashes(parent)
+                with patch.object(m.commons, "_now", return_value=stamp):
+                    run = self.collect(name, "--media-replay", parent, item=item)
+                self.assertEqual(hashes(parent), before)
+                record = read_json(run / "run.json")
+                log = (run / "events.jsonl").read_text().splitlines()
+                events = [json.loads(line) for line in log]
+                verified, = [e for e in events if e["event_type"] == "file_verified"]
+                for entry in (record, verified):
+                    self.assertEqual(entry["replay_run_sha256"], sha256(parent / "run.json"))
+                    self.assertEqual(entry["replayed_at"], stamp)
+                runs.append(run)
             http.assert_not_called()
-        self.assertEqual(hashes(local), before)
-        outputs = [self.read_media(f"read-{d.name}", d) for d in (local, replay, twice)]
-        for run, checked in zip((local, replay, twice), outputs):
+        outputs = [self.read_media(f"read-{d.name}", d) for d in runs]
+        for run, checked in zip(runs, outputs):
+            for filename in ("media.json", "provenance.json", "rights.json"):
+                self.assertEqual((run / filename).read_bytes(), (original / filename).read_bytes())
+            row, = read_json(run / "media.json")["observations"]
+            self.assertEqual(row["image_id"], "mapillary:201")
+            self.assertEqual(row["source_ref"], sha256(self.source / "run.json"))
+            self.assertEqual((run / "media" / row["path"]).read_bytes(), self.photo.read_bytes())
+            self.assertEqual(row["sha256"], sha256(self.photo))
+            for filename in ("observations.json", "pairs.json", "review.json", "summary.json"):
+                self.assertEqual((checked / filename).read_bytes(),
+                                 (outputs[0] / filename).read_bytes())
+            self.assertEqual(read_json(checked / "pairs.json")["pairs"], [])
+            summary = read_json(checked / "summary.json")
+            self.assertEqual(summary["stages"]["approved_media"]["ids"], [C])
+        return runs
+
+    def test_one_thumbnail_and_exact_offline_replay(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(media.http.client, "HTTPSConnection") as http:
+            local = self.collect("import")
+            http.assert_not_called()
+        for run in self.check_chain(local, self.item):
             summary = read_json(run / "summary.json")
+            self.assertEqual((run / "summary.json").read_bytes(),
+                             (local / "summary.json").read_bytes())
             self.assertEqual([summary[k] for k in ("candidate_ids", "selected_ids", "unique_files",
                                                    "passes", "distinct_dates", "buildings",
                                                    "pairs", "public_display_approvals")],
@@ -719,19 +754,42 @@ class MapillaryMediaTests(unittest.TestCase):
             self.assertEqual((proof["file"]["width"], proof["file"]["height"]), (32, 18))
             rows = read_json(self.registry / "registry.json")
             self.assertEqual(proof["split"], rows[2]["split"])
-            row, = read_json(run / "media.json")["observations"]
-            self.assertEqual(row["image_id"], "mapillary:201")
-            self.assertEqual(row["source_ref"], sha256(self.source / "run.json"))
-            self.assertEqual((run / "media" / row["path"]).read_bytes(), self.photo.read_bytes())
-            self.assertEqual(row["sha256"], sha256(self.photo))
-            for filename in media.OUTPUTS:
-                self.assertEqual((run / filename).read_bytes(), (local / filename).read_bytes())
-            for filename in ("observations.json", "pairs.json", "review.json", "summary.json"):
-                self.assertEqual((checked / filename).read_bytes(),
-                                 (outputs[0] / filename).read_bytes())
-            self.assertEqual(read_json(checked / "pairs.json")["pairs"], [])
-            summary = read_json(checked / "summary.json")
-            self.assertEqual(summary["stages"]["approved_media"]["ids"], [C])
+
+    def reject_changed_record(self, parent, name, field, value, item=None):
+        copy = shutil.copytree(parent, self.root / ("copy-" + name))
+        record = read_json(copy / "run.json")
+        if value is ...:
+            del record[field]
+        else:
+            record[field] = value
+        write_json(copy / "run.json", record)
+        with patch.object(media.http.client, "HTTPSConnection") as http:
+            self.collect("reject-" + name, "--media-replay", copy, item=item, status="failed")
+            http.assert_not_called()
+
+    def test_replay_rejects_changed_parent_hash_or_time(self):
+        original = self.collect("r0")
+        first = self.collect("r1", "--media-replay", original)
+        before = hashes(original), hashes(first)
+        self.collect("r2", "--media-replay", first)
+        for field, variants in (
+                ("replay_run_sha256", (..., None, "invalid", sha256(first / "run.json"))),
+                ("replayed_at", (..., None, "2026-02-30T00:00:00Z", "2026-12-23T12:00:00",
+                                 "2026-12-24T12:00:00Z"))):
+            for i, value in enumerate(variants):
+                with self.subTest(field=field, value=value):
+                    self.reject_changed_record(first, f"{field}-{i}", field, value)
+        self.collect("retry", "--media-replay", first)
+        self.assertEqual((hashes(original), hashes(first)), before)
+
+    def test_acquisition_rejects_replay_metadata(self):
+        local = self.collect("import")
+        fetched = self.fetch("fetch", [self.response(self.provider()),
+                                       self.response(self.photo.read_bytes(), "image/jpeg")])
+        for run, item in ((local, self.item), (fetched, self.fetch_review())):
+            for field, value in (("replayed_at", CUTOFF), ("replay_run_sha256", "a" * 64)):
+                with self.subTest(mode=run.name, field=field):
+                    self.reject_changed_record(run, f"{run.name}-{field}", field, value, item)
 
     def test_one_pass_then_independent_early_photo(self):
         from tests.test_2026_12_21_geo_review import make_control
@@ -789,17 +847,21 @@ class MapillaryMediaTests(unittest.TestCase):
                 self.assertEqual(group["side"], "street")
 
     def test_analysis_and_display_require_distinct_permissions(self):
-        with patch.object(media.http.client, "HTTPSConnection") as http:
+        with patch.dict(os.environ, MAPILLARY_ACCESS_TOKEN=SECRET), \
+                patch.object(media.http.client, "HTTPSConnection") as http, \
+                patch.object(media, "_read_bytes") as read:
             for flag, decision in (("unknown", "pending"), ("denied", "excluded")):
-                item = dict(self.item, analysis=flag, display="approved")
-                for idx, mode in enumerate((("--media-file", "not-present"), ("--fetch-media",))):
-                    out = self.collect(f"{flag}-{idx}", *mode, item=item,
+                for name, mode, review in (("file", self.flags, self.item),
+                                           ("fetch", ["--fetch-media"], self.fetch_review())):
+                    item = dict(review, analysis=flag, display="approved")
+                    out = self.collect(f"{flag}-{name}", *mode, item=item,
                                        reason="analysis_" + flag)
                     rights = read_json(out / "rights.json")
                     self.assertEqual(rights["decision"], decision)
                     self.assertFalse(rights["public_display"])
                     self.assertEqual(read_json(out / "media.json")["observations"], [])
                     self.assertEqual(hashes(out / "media"), {})
+            read.assert_not_called()
             http.assert_not_called()
         out = self.collect("display", item=dict(self.item, display="approved"))
         self.assertTrue(read_json(out / "rights.json")["public_display"])
@@ -875,7 +937,40 @@ class MapillaryMediaTests(unittest.TestCase):
 
     def fetch_review(self):
         return dict(self.item, receipt=None,
-                    fetch={"access": "Synthetic app", "storage": "Test storage permission"})
+                    fetch={"access": "approved", "storage": "approved",
+                           "access_evidence": "Synthetic application approval A-01",
+                           "storage_evidence": "Synthetic permission to retain thumbnail 201 S-01"})
+
+    def test_fetch_requires_explicit_permissions_and_evidence(self):
+        item = self.fetch_review()
+        valid = item["fetch"]
+        cases = [
+            {"access": "denied", "storage": "unknown"},
+            {"access": "Synthetic app", "storage": "Test storage permission"},
+            {"access": "<основание доступа>", "storage": "<основание хранения>"},
+            {"access": "approved", "storage": "approved"},
+            None,
+        ]
+        for key in ("access", "storage", "access_evidence", "storage_evidence"):
+            cases.append({k: v for k, v in valid.items() if k != key})
+            if key in ("access", "storage"):
+                invalid = ("denied", "unknown", "Approved", True)
+            else:
+                invalid = ("", "   ", "<основание>", "TBD", "https://example.invalid", "a\nb")
+            cases.extend({**valid, key: value} for value in invalid)
+        with patch.dict(os.environ, MAPILLARY_ACCESS_TOKEN=SECRET):
+            for i, permission in enumerate(cases):
+                with self.subTest(fetch=permission), \
+                        patch.object(media.http.client, "HTTPSConnection") as http:
+                    http.return_value.getresponse.return_value = self.response({}, status=403)
+                    self.collect(f"unverified-{i}", "--fetch-media",
+                                 item=dict(item, fetch=permission), status="unavailable",
+                                 reason="access_or_storage_unverified")
+                    http.assert_not_called()
+            with patch.object(media.http.client, "HTTPSConnection") as http:
+                self.collect("malformed", "--fetch-media", status="failed",
+                             item=dict(item, fetch=dict(valid, extra="unexpected")))
+                http.assert_not_called()
 
     def provider(self):
         return {**frame(201, x=.0084), "thumb_1024_url":
@@ -924,11 +1019,7 @@ class MapillaryMediaTests(unittest.TestCase):
         thumbnail = self.response(self.photo.read_bytes(), "image/jpeg")
         out = self.fetch("fetch", [graph, thumbnail])
         self.assertEqual(read_json(out / "summary.json")["decision"], "approved")
-        with patch.dict(os.environ, {}, clear=True), \
-                patch.object(media.http.client, "HTTPSConnection") as http:
-            again = self.collect("again", "--media-replay", out, item=self.fetch_review())
-            http.assert_not_called()
-        self.assertEqual((out / "media.json").read_bytes(), (again / "media.json").read_bytes())
+        self.check_chain(out, self.fetch_review())
         late = self.fetch("late", [graph, thumbnail], received="2026-12-21T00:00:00.000001Z",
                           reason="file_after_cutoff")
         self.assertEqual(hashes(late / "media"), {})
