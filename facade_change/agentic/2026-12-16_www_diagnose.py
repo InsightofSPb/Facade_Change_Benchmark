@@ -27,6 +27,7 @@ E = runner.template.E
 ADAPTIVE = runner.actions.MODE
 F = runner.actions.F
 ADAPTIVE_MODES = runner.actions.ADAPTIVE_MODES
+WORKER_CONSUMPTION = ("input_tokens", "output_tokens", "model_calls", "images")
 YES, NO, UNKNOWN, NA = "yes", "no", "unknown", "not_applicable"
 STEPS = ("allowed", "proposed", "accepted", "started", "delivered")
 CELLS = ("both_correct", "first_only", "second_only", "both_wrong")
@@ -772,12 +773,15 @@ def trajectory_measures(ledger, measured, calls, status):
     record("elapsed_seconds", measured["elapsed_seconds"])
     for role, usage in measured["roles"].items():
         rows = [c for c in measured["calls"] if c["role"] == role]
-        for field in ("requests", "model_calls", "retries", "input_tokens", "output_tokens",
-                      "images", "elapsed_seconds", "cache_hits", "cached_source_input_tokens",
-                      "cached_source_output_tokens"):
+        # Supervisor counters can start at zero or include only earlier attempts.
+        unobserved = any(c["usage"].get("unobserved_worker_cost") for c in rows)
+        for field in ("requests", *WORKER_CONSUMPTION, "retries", "elapsed_seconds",
+                      "cache_hits", "cached_source_input_tokens", "cached_source_output_tokens"):
             reason = None
             if not complete:
                 reason = "unconfirmed_call"
+            elif unobserved and field in WORKER_CONSUMPTION:
+                reason = "unobserved_worker_cost"
             elif usage["missing_measurements"].get(field):
                 reason = "missing_worker_measurement"
             elif field.startswith("cached_source_"):
@@ -814,11 +818,15 @@ def f_measures(trace, score):
     values["completion"] = evaluation.ratio(trace["completion"]["completed"],
                                             trace["completion"]["applicable"])
     for role, usage in trace["costs"]["roles"].items():
-        for field in ("requests", "input_tokens", "output_tokens", "images", "elapsed_seconds"):
-            value = usage[field]
-            if trace["status"] == "missing" or usage["missing_measurements"].get(field):
-                value = None
-            values[role + "_" + field] = value
+        for field in ("requests", *WORKER_CONSUMPTION, "elapsed_seconds"):
+            key = role + "_" + field
+            # Fresh work shares the verified total. Reuse keeps its own zero charge.
+            if field in WORKER_CONSUMPTION and not trace["reused"]:
+                values[key] = values["trajectory_" + key]
+            elif trace["status"] == "missing" or usage["missing_measurements"].get(field):
+                values[key] = None
+            else:
+                values[key] = usage[field]
     return {k: int(v == YES) if v in (YES, NO) else v for k, v in values.items()}
 
 

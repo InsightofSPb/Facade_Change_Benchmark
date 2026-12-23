@@ -181,7 +181,7 @@ def independent_examples(questions, search, provenance):
 
 def f_specification(contract):
     options = {**DEFAULTS["qwen"], **contract["config"]["models"]["qwen"]}
-    return {**example_set(), "comparison_version": "2026-12-22-rag007-v2",
+    return {**example_set(), "comparison_version": "2026-12-23-rag007-v3",
             "decoding": {key: options[key] for key in (
                 "seed", "do_sample", "enable_thinking", "temperature", "top_p")}}
 

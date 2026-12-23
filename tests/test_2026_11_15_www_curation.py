@@ -1760,6 +1760,7 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
                          [3, 1, 96, 7, 1])
         measures = [f"trajectory_{k}" for k in (*fields, "presented_images", "searches")]
         self.assertEqual([delta[k] for k in measures], [0] * 5)
+        self.assertEqual((delta["qwen_model_calls"], delta["trajectory_qwen_model_calls"]), (3, 0))
         self.assertEqual(group["f_minus_adaptive"]["qwen_requests"]["mean"], 1 / 2)
         self.assertEqual(group["f_minus_adaptive"][measures[0]],
                          {"mean": 0, "paired_buildings": 3})
@@ -1779,6 +1780,8 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             self.assertEqual([delta[k] for k in measures], [1, 0, 32, 3, 0])
             self.assertEqual(delta["correct"], 1)
             self.assertEqual(delta["qwen_requests"], billed)
+            self.assertEqual(delta["qwen_model_calls"], billed)
+            self.assertEqual(delta["trajectory_qwen_model_calls"], 1)
             turns = row["request_comparison"]["turns"]
             self.assertEqual([t["same_reply"] for t in turns], [True, False])
             group = data["summary"]["groups"][0]
@@ -1793,6 +1796,125 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             for field in ("question_id", "condition", "hit_at_k", "verified_delivery",
                           "verified_citation", "citations", "correct", "legitimate_abstention"):
                 self.assertEqual(left[field], right[field])
+
+    def test_f_unobserved_worker_cost(self):
+        from unittest.mock import Mock
+
+        from facade_change.agentic import models
+
+        logs = self.root / "logs"
+
+        class TimeoutF(ExamplePool):
+            in_f = True
+            pending_jina = False
+
+            def call(self, role, payload):
+                if role == "jina" and self.pending_jina:
+                    self.pending_jina = False
+                    return self.timeout(role, payload)
+                if role == "qwen":
+                    messages = payload["messages"]
+                    question = json.loads(messages[1]["content"][0]["text"])
+                    examples = demo.runner.actions._BEGIN in messages[0]["content"][0]["text"]
+                    if "timeline" in question and examples == self.in_f:
+                        qid = question["question_id"]
+                        self.pending_jina = qid == "photo"
+                        if qid == "local" or (qid == "earlier" and len(messages) == 9):
+                            return self.timeout(role, payload)
+                return super().call(role, payload)
+
+            @staticmethod
+            def timeout(role, payload):
+                worker = Mock()
+                worker.request.side_effect = models.WorkerError("timeout", "No usage returned")
+                with models.ModelPool({role: {}}, logs) as pool:
+                    with patch.object(pool, "_activate", return_value=(worker, False)):
+                        reply = pool.call(role, payload)
+                worker.request.assert_called_once()
+                return reply
+
+        class TimeoutAdaptive(TimeoutF):
+            in_f = False
+
+        for pool, arm, other, sign in ((TimeoutF, "adaptive_f", "adaptive", 1),
+                                       (TimeoutAdaptive, "adaptive", "adaptive_f", -1)):
+            with self.subTest(arm=arm):
+                data = self.f_example(self.root / arm, pool, run_status=1)
+                self.assertEqual((len(data["cases"]), len(data["costs"]), len(data["calls"])),
+                                 (12, 12, 29))
+                failed = [r for r in data["cases"] if r["technical_error"]]
+                self.assertEqual(len(failed), 3)
+                for case in failed:
+                    self.assertEqual(case["condition"], arm)
+                    self.assertFalse(case["legitimate_abstention"])
+                    self.assertEqual(case["verified_delivery"], "unknown")
+                rows = {r["question_id"]: r for r in data["f_questions"]}
+                costs = {c["question_id"]: c for c in data["costs"] if c["condition"] == arm}
+                for qid, role, observed, control in (("local", "qwen", 0, 32),
+                                                     ("earlier", "qwen", 64, 96),
+                                                     ("photo", "jina", 0, 32)):
+                    row = rows[qid]
+                    self.assertEqual(costs[qid]["roles"][role]["input_tokens"], observed)
+                    self.assertTrue(costs[qid]["calls"][-1]["usage"]["unobserved_worker_cost"])
+                    self.assertEqual(row[other][role + "_input_tokens"], control)
+                    for field in ("input_tokens", "output_tokens", "model_calls", "images"):
+                        key = role + "_" + field
+                        for name in (key, "trajectory_" + key):
+                            self.assertIsNone(row[arm][name])
+                            self.assertIsNotNone(row[other][name])
+                            self.assertIsNone(row["f_minus_adaptive"][name])
+                        self.assertEqual(row["trajectory_unavailable"][arm]["trajectory_" + key],
+                                         "unobserved_worker_cost")
+                self.assertEqual(rows["earlier"][arm]["trajectory_budget_input_tokens"], 96)
+                self.assertEqual(rows["local"][arm]["trajectory_qwen_cache_hits"], 0)
+                self.assertIsNotNone(rows["photo"][arm]["trajectory_jina_elapsed_seconds"])
+                group = data["summary"]["groups"][0]["f_minus_adaptive"]
+                buildings = {r["physical_building_id"]: r["f_minus_adaptive"]
+                             for r in data["f_buildings"]}
+                for prefix in ("", "trajectory_"):
+                    for key, delta, count in (("qwen_input_tokens", -16, 2),
+                                              ("qwen_output_tokens", -30, 2),
+                                              ("qwen_model_calls", -0.5, 2),
+                                              ("qwen_images", -1, 2),
+                                              ("jina_input_tokens", 0, 3),
+                                              ("qwen_requests", -1 / 6, 3)):
+                        self.assertEqual(group[prefix + key],
+                                         {"mean": sign * delta, "paired_buildings": count})
+                    qwen = prefix + "qwen_input_tokens"
+                    self.assertEqual(buildings["b0"][qwen],
+                                     {"mean": -32 * sign, "paired_questions": 1})
+                    self.assertEqual(buildings["b0"][prefix + "jina_input_tokens"],
+                                     {"mean": 0, "paired_questions": 1})
+                    self.assertEqual(buildings["b1"][qwen],
+                                     {"mean": None, "paired_questions": 0})
+                for key, delta in (("trajectory_presented_images", -1 / 3), ("correct", -0.5)):
+                    self.assertEqual(group[key], {"mean": sign * delta, "paired_buildings": 3})
+
+    def test_f_incomplete_field(self):
+        class MissingOutput(ExamplePool):
+            def call(self, role, payload):
+                reply = super().call(role, payload)
+                marker = demo.runner.actions._BEGIN
+                if role == "qwen" and marker in payload["messages"][0]["content"][0]["text"]:
+                    reply["usage"].pop("output_tokens")
+                    reply["usage"]["incomplete"] = True
+                return reply
+
+        root = self.root / "incomplete"
+        self.inputs(root, records=3, images=2, only=("local",))
+        data = self.f_example(root, MissingOutput, source=root)
+        row, = data["f_questions"]
+        group = data["summary"]["groups"][0]["f_minus_adaptive"]
+        for prefix in ("", "trajectory_"):
+            key = prefix + "qwen_output_tokens"
+            self.assertIsNone(row["adaptive_f"][key])
+            self.assertEqual(row["adaptive"][key], 60)
+            self.assertEqual(group[key], {"mean": None, "paired_buildings": 0})
+            self.assertEqual(row["adaptive_f"][prefix + "qwen_input_tokens"], 32)
+            self.assertEqual(row["adaptive_f"][prefix + "qwen_images"], 2)
+            self.assertEqual(row["adaptive_f"][prefix + "qwen_model_calls"], 1)
+        reasons = row["trajectory_unavailable"]["adaptive_f"]
+        self.assertEqual(reasons["trajectory_qwen_output_tokens"], "missing_worker_measurement")
 
     def test_f_worker_cache_usage(self):
         class Cached(ExamplePool):
@@ -1811,6 +1933,7 @@ class AdaptiveWWWTest(PolicyFixture, unittest.TestCase):
             arm = row["adaptive_f"]
             self.assertEqual(arm["qwen_requests"], new)
             self.assertEqual(arm["trajectory_qwen_requests"], 1)
+            self.assertEqual(arm["qwen_model_calls"], 0)
             self.assertEqual(arm["trajectory_qwen_model_calls"], 0)
             self.assertEqual(arm["trajectory_qwen_cache_hits"], 1)
             self.assertEqual(arm["trajectory_qwen_input_tokens"], 0)
