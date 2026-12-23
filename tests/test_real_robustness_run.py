@@ -1825,6 +1825,369 @@ class BatchPairTests(unittest.TestCase):
         self.assertFalse((out / "summary.json").exists())
         return str(exc.exception)
 
+    def _compress(self, out, batch=None, *extra):
+        from facade_change.methods.msdzip import MSDZipScorer
+
+        args = ["score-compression", "--batch-run",
+                str((batch or self.out) / "run.json"), "--out", str(out)]
+        with patch.object(self.model, "forward_features",
+                          side_effect=AssertionError) as backbone, \
+                patch.object(MSDZipScorer, "__call__",
+                             side_effect=AssertionError) as msd, \
+                patch("torch.hub.load", side_effect=AssertionError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            real_robustness.main([*args, *extra])
+        backbone.assert_not_called()
+        msd.assert_not_called()
+        return read_json(out / "summary.json")
+
+    def _window_table(self, out, summary):
+        path = out / summary["windows"]["path"]
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_c25_saved_windows(self):
+        import lzma
+
+        self._condition_fixture()
+        self._cli(self.out, "--all-conditions")
+        original = tree_hashes(self.out)
+        out = self.root / "coded"
+        summary = self._compress(out)
+        self.assertEqual(original, tree_hashes(self.out))
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(summary["comparisons"]["five_variants"],
+                         "unavailable")
+        self.assertEqual(summary["comparisons"]["reduced_groups"], 20)
+        windows = self._window_table(out, summary)
+        self.assertEqual(len({r["window_id"] for r in windows}), 120)
+        self.assertEqual(sum(r["padded"] for r in windows), 40)
+        self.assertEqual(sum(r["eligible"] for r in windows), 45)
+        self.assertEqual(len(summary["per_pair"]), 20)
+        paired = summary["by_condition"][0]["building_means"]
+        self.assertEqual(paired["mean_delta_bytes"]["count"], 2)
+        self.assertEqual(set(paired["mean_delta_bytes"]["means"]),
+                         set(summary["windows"]["codecs"]))
+        for item in summary["windows"]["codecs"].values():
+            self.assertEqual(item["round_trips"], 165)
+        index = read_json(out / "run.json")["artifact_sha256"]
+        for name, checksum in index.items():
+            self.assertEqual(sha256(out / name), checksum)
+        batch = read_json(self.out / "summary.json")
+        for i, pair in enumerate(batch["pairs"]):
+            plan = read_json(pair["c25"]["path"])
+            group = plan["conditions"]["shift_0"]
+            with np.load(plan["reference"]["path"]) as data:
+                early = data["reference"].astype(np.int16)
+            with np.load(group["source"]["path"]) as data:
+                residual = np.abs(data["source"] - early).astype(np.uint8)
+            with np.load(group["masks"]["path"]) as data:
+                visible = data["support"] & ~data["synthetic_occlusion"]
+            residual[~visible] = 0
+            saved = [r for r in windows if r["grid_id"] == group["grid_id"]]
+            self.assertEqual(len(saved), 6)
+            if i == 0:
+                self.assertEqual(residual[0, 0].tolist(), [255] * 3)
+                self.assertFalse(any(r["padded"] for r in saved))
+            else:
+                self.assertEqual(saved[-1]["xywh"], [32, 16, 27, 29])
+                self.assertEqual(saved[-1]["pad_right"], 5)
+                self.assertEqual(saved[-1]["pad_bottom"], 3)
+            values = np.zeros(visible.shape)
+            counts = np.zeros(visible.shape, np.uint16)
+            for row, expected in zip(saved, group["windows"]):
+                self.assertEqual(row["window_id"], expected["window_id"])
+                x, y, w, h = row["xywh"]
+                area = np.s_[y:y + h, x:x + w]
+                tile = np.zeros((32, 32, 3), np.uint8)
+                tile[:h, :w] = residual[area]
+                raw = tile.tobytes()
+                self.assertEqual(row["input_sha256"],
+                                 hashlib.sha256(raw).hexdigest())
+                self.assertEqual(row["visible_fraction"],
+                                 visible[area].sum() / 1024)
+                frame = lzma.compress(raw, format=lzma.FORMAT_XZ,
+                                      preset=3, check=lzma.CHECK_CRC64)
+                size = row["measurements"]["xz"]["original"]["bytes"]
+                self.assertEqual(len(frame), size)
+                values[area] += 8 * size / 3072
+                counts[area] += visible[area]
+            self.assertEqual(counts.max(), 4)
+            entry = summary["per_pair"][10 * i]
+            with np.load(out / entry["artifact_path"]) as maps:
+                np.testing.assert_array_equal(maps["counts"], counts)
+                self.assertTrue(np.isnan(maps["xz"][~visible]).all())
+                np.testing.assert_allclose(maps["xz"][visible],
+                                           values[visible] / counts[visible])
+                self.assertNotIn("prediction", maps)
+                self.assertNotIn("msdzip_nll", maps)
+                if "zstd_interleaved" in maps:
+                    combined = (maps["b11"] - np.expm1(
+                        -maps["zstd_interleaved"] / 8)) / 2
+                    np.testing.assert_allclose(maps["b11_zstd"], combined)
+        with self.assertRaises(FileExistsError):
+            self._compress(out)
+
+    def test_c25_labels_cannot_change_signals(self):
+        self._condition_fixture()
+        self._cli(self.out, "--all-conditions")
+        first = self.root / "first"
+        a = self._compress(first)
+        for frame in self.frames.values():
+            frame["packed"].fill(1)
+        self._prepare_frames("without-events")
+        updated = self.root / "updated"
+        self._cli(updated, "--all-conditions")
+        second = self.root / "second"
+        b = self._compress(second, updated)
+        self.assertTrue(any(row["metrics"]["b11"]["ap"] is not None
+                            for row in a["per_pair"]))
+        for x, y in zip(a["per_pair"], b["per_pair"]):
+            with np.load(first / x["artifact_path"]) as old, \
+                    np.load(second / y["artifact_path"]) as new:
+                for name in x["metrics"]:
+                    self.assertIsNone(y["metrics"][name]["ap"])
+                    np.testing.assert_array_equal(old[name], new[name])
+        tables = []
+        for directory, summary in ((first, a), (second, b)):
+            table = self._window_table(directory, summary)
+            for row in table:
+                del row["origin"]
+                for item in row["measurements"].values():
+                    for part in ("original", "permuted"):
+                        if part in item:
+                            del item[part]["encode_seconds"]
+                            del item[part]["decode_seconds"]
+            tables.append(table)
+        self.assertEqual(*tables)
+
+    def test_c25_rejects_changed_inputs_before_coding(self):
+        from facade_change.methods import compression
+
+        self._cli(self.out, "--all-conditions")
+        summary = read_json(self.out / "summary.json")
+        pair = summary["pairs"][1]
+        row = summary["per_pair"][-1]
+        child = Path(pair["children"]["layers"]["path"])
+        csv = child / "per_pair.csv"
+        plan = Path(pair["c25"]["path"])
+        marker = self.out / "run.json"
+        original = marker.read_bytes()
+        cases = [
+            ("npz", Path(row["artifact_path"]), "Stale unit or map"),
+            ("absent", Path(row["artifact_path"]), "No such file"),
+            ("unit", Path(row["unit_path"]), "Stale unit or map"),
+            ("document", child / "request.json", "Stale layers request"),
+            ("missing", marker, "Owner index mismatch"),
+            ("conflict", marker, "Owner index mismatch"),
+            ("xywh", plan, "Changed C2.5 windows"),
+            ("grid", plan, "Changed C2.5 windows"),
+        ]
+        for tag, path, reason in cases:
+            with self.subTest(tag=tag):
+                payload = path.read_bytes()
+                record = json.loads(original)
+                index = record["artifact_sha256"]
+                try:
+                    if path == plan:
+                        data = read_json(path)
+                        group = data["conditions"]["shift_0"]
+                        if tag == "xywh":
+                            group["windows"][0]["xywh"][0] += 1
+                        else:
+                            group["grid_id"] = "a" * 64
+                        atomic_json(plan, data)
+                        index[str(path.relative_to(self.out))] = sha256(path)
+                        atomic_json(marker, record)
+                    elif path == marker:
+                        key = str(csv.relative_to(self.out))
+                        if tag == "missing":
+                            del index[key]
+                        else:
+                            index[key] = "0" * 64
+                        atomic_json(marker, record)
+                    elif tag == "absent":
+                        path.unlink()
+                    else:
+                        path.write_bytes(payload + b" ")
+                    frozen = tree_hashes(self.out)
+                    out = self.root / tag
+                    with patch.object(compression, "compression_maps",
+                                      side_effect=AssertionError), \
+                            self.assertRaisesRegex(ValueError, reason) as exc:
+                        self._compress(out)
+                    if path == marker:
+                        self.assertIn(key, str(exc.exception))
+                    self.assertEqual(frozen, tree_hashes(self.out))
+                    self.assertFalse((out / "summary.json").exists())
+                    self.assertEqual(read_json(out / "run.json")["status"],
+                                     "failed")
+                finally:
+                    path.write_bytes(payload)
+                    marker.write_bytes(original)
+
+    def test_c25_recovers_inherited_windows_and_optional_absence(self):
+        from facade_change.methods import compression
+
+        original = runner.score_pair
+
+        def interrupt(path, **kw):
+            if kw["pair_id"] == self.options["pair_ids"][1]:
+                raise KeyboardInterrupt
+            return original(path, **kw)
+
+        with patch.object(runner, "score_pair", interrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self._cli(self.out, "--all-conditions")
+        self.assertEqual(len(read_json(self.out / "run.json")[
+            "artifact_sha256"]), 4)
+        with self.assertRaisesRegex(ValueError, "completed CD-010"):
+            self._compress(self.root / "premature")
+        retry = self.root / "retry"
+        self._cli(retry, "--all-conditions", "--resume-from", str(self.out))
+        borrower = self.root / "borrower"
+        self._cli(borrower, "--all-conditions", "--resume-from", str(retry))
+        original = [tree_hashes(p) for p in (self.out, retry, borrower)]
+        out = self.root / "coded"
+        with patch.object(compression, "_openzl",
+                          side_effect=ImportError("test unavailable")):
+            saved = self._compress(out, borrower, "--msdzip-run",
+                                   str(retry / "run.json"))
+        self.assertFalse(saved["msdzip"]["available"])
+        self.assertIn("reason", saved["msdzip"])
+        self.assertEqual(saved["comparisons"]["c25"], "incomplete")
+        self.assertEqual(saved["comparisons"]["c25a"], "unavailable")
+        self.assertEqual(saved["windows"]["eligible"], 0)
+        self.assertEqual({r["origin"] for r in saved["per_pair"]},
+                         {str(self.out), str(retry)})
+        for row in saved["per_pair"]:
+            self.assertNotIn("b11_openzl", row["variants"])
+            self.assertNotIn("b11_msdzip", row["variants"])
+            self.assertIn("xz", row["metrics"])
+        self.assertEqual(original, [tree_hashes(p) for p in
+                                    (self.out, retry, borrower)])
+
+    def test_c25_rechecks_after_summary_and_fails_bad_stream(self):
+        self._cli(self.out, "--all-conditions")
+        source = read_json(self.out / "summary.json")["pairs"][0]
+        path = Path(source["c25"]["path"])
+        original = path.read_bytes()
+        before = tree_hashes(self.out)
+        for tag in ("input", "map", "table", "summary"):
+            out = self.root / tag
+
+            def damage(file, value):
+                atomic_json(file, value)
+                if file == out / "summary.json":
+                    target = {
+                        "input": path,
+                        "map": out / value["per_pair"][0]["artifact_path"],
+                        "table": out / value["windows"]["path"],
+                        "summary": file,
+                    }[tag]
+                    target.write_bytes(target.read_bytes() + b"x")
+
+            try:
+                with self.subTest(tag=tag), \
+                        patch.object(runner, "atomic_json", damage), \
+                        self.assertRaisesRegex(
+                            ValueError, "Input changed|Changed committed|"
+                            "Invalid committed"):
+                    self._compress(out)
+            finally:
+                path.write_bytes(original)
+            self.assertFalse((out / "summary.json").exists())
+            self.assertEqual(read_json(out / "run.json")["status"], "failed")
+        with patch("facade_change.methods.compression._decode_xz",
+                   return_value=b"bad"), \
+                self.assertRaisesRegex(ValueError, "xz original.*round trip"):
+            self._compress(self.root / "corrupt")
+        self.assertFalse((self.root / "corrupt" / "summary.json").exists())
+        self.assertEqual(tree_hashes(self.out), before)
+
+    def test_c25_only_compatible_saved_msdzip(self):
+        """A procedural NLL record exercises readback without a predictor."""
+        module = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
+        self._cli(self.out, "--all-conditions")
+        batch = read_json(self.out / "experiment_contract.json")
+        source = read_json(self.out / "summary.json")["per_pair"][0]
+        pair = batch["pairs"][0]
+        pid = pair["pair_id"]
+        method = "msdzip_abs"
+        uid = runner.digest([pid, method, "H1", "original"])[:32]
+        root = self.root / "nll"
+        with np.load(source["artifact_path"]) as data:
+            arrays = {k: data[k] for k in ("reference", "source", "support")}
+        raw = np.where(arrays["support"], 4., np.nan).astype(np.float32)
+        arrays.update(scores=-np.expm1(-raw / 8), raw_scores=raw)
+        model = dict(schema_version=1, kind="original_msdzip_h0_frozen",
+                     representation="abs", checkpoint_path="procedural",
+                     checkpoint_sha256="a" * 64, protocol=module.PROTOCOL,
+                     source_commit=module.SOURCE_COMMIT,
+                     source_sha256=module.SOURCE_SHA256)
+        path = f"maps/{uid}.npz"
+        row = dict(pair, unit_id=uid, hypothesis="H1", condition="original",
+                   method=method, variant="current_train", status="completed",
+                   output_kind="score", method_metadata=model,
+                   source_input_unit_id=pair["source_unit_id"],
+                   source_artifact_sha256=pair["artifact_sha256"],
+                   artifact_path=path,
+                   artifact_sha256=atomic_npz(root / path, arrays))
+        contract = dict(
+            methods=[method], pair_ids=[pid], code_sha256={"mock": "b" * 64},
+            manifest_sha256=batch["inputs"][str(
+                self.options["prepared"] / "manifest.json")],
+            selection_sha256=batch["inputs"][str(self.options["selection"])],
+            models={method: dict(expected_metadata=model,
+                                 model_files_sha256={"procedural": "a" * 64})})
+        marker = root / "run.json"
+        atomic_json(marker, dict(schema_version=1, kind="real_robustness_run",
+                                 status="completed", contract=contract))
+        runner._event(root, "started", contract_sha256=runner.digest(contract))
+
+        def attempt(tag):
+            atomic_json(root / f"units/{uid}.json", row)
+            atomic_json(root / "summary.json", dict(
+                status="completed", pair_ids=[pid], results=[row]))
+            return self._compress(self.root / tag, self.out,
+                                  "--msdzip-run", str(marker))
+
+        saved = attempt("compatible")
+        first = saved["per_pair"][0]
+        self.assertIn("b11_msdzip", first["variants"])
+        self.assertNotIn("b11_msdzip", saved["per_pair"][1]["variants"])
+        if all(spec["available"] for spec in saved["codecs"].values()):
+            self.assertEqual(first["comparison"], "full_five")
+            self.assertEqual(saved["comparisons"]["full_groups"], 1)
+        self.assertEqual(saved["comparisons"]["five_variants"], "unavailable")
+        with np.load(self.root / "compatible" / first["artifact_path"]) as m:
+            np.testing.assert_array_equal(m["msdzip_nll"], raw)
+            np.testing.assert_allclose(m["b11_msdzip"],
+                                       (m["b11"] - np.expm1(-raw / 8)) / 2)
+        row["method_metadata"] = dict(model, checkpoint_sha256="d" * 64)
+        invalid = attempt("wrong-model")
+        self.assertFalse(invalid["msdzip"]["available"])
+        reason = invalid["msdzip"]["entries"][first["grid_id"]]["reason"]
+        self.assertIn("checkpoint_sha256", reason)
+        self.assertNotIn("b11_msdzip", invalid["per_pair"][0]["variants"])
+
+    def test_c25_common_populations_weight_buildings_equally(self):
+        rows = []
+        for i, (building, value) in enumerate((("a", 0.), ("a", 1.),
+                                              ("b", 1.))):
+            metrics = {k: dict(ap=value, ap_delta_vs_b11=0., median=None,
+                               median_delta_vs_b11=None,
+                               mean_abs_delta_vs_shift_0=0.)
+                       for k in ("b11", "b11_zstd")}
+            rows.append(dict(pair_id=str(i), condition="shift_1",
+                             variants=list(metrics), building_id=building,
+                             comparison="reduced", metrics=metrics))
+        result, = runner._comparison_groups(rows)
+        self.assertEqual(result["buildings"]["a"]["ap"]["pair_ids"],
+                         ["0", "1"])
+        self.assertEqual(result["building_means"]["ap"]["count"], 2)
+        self.assertEqual(result["building_means"]["ap"]["means"]["b11"], .75)
+        self.assertIsNone(result["building_means"]["median"]["means"])
+
     def test_matrix_distinguishes_archives_even_with_identical_rgb(self):
         self._prepare_equal_archives()
         first, second = self.records[0], self.records[4]

@@ -4,7 +4,10 @@ Tile grid, codec options, stream overhead, and score scale are unchanged.
 """
 from __future__ import annotations
 
+import hashlib
 import lzma
+import platform
+import time
 
 import numpy as np
 
@@ -98,4 +101,261 @@ class ResidualCompressionScorer:
         scores = (-np.expm1(-values / 8)).astype(np.float32)
         scores[~support] = np.nan
         return scores
+
+
+# CD-011 consumes the producer's grid. The legacy stride iterator above has
+# different edge semantics and remains independent of these measurements.
+C25_SIZE = 32
+C25_SEED = 42
+C25_PERMUTATION = (
+    "PCG64 seeded by SHA256(ASCII decimal seed + ':' + window_id) as a "
+    "big-endian integer, permutation(1024), SHA256 of little-endian uint32"
+)
+
+
+def _xz_version():
+    import _lzma
+    import ctypes
+
+    try:
+        version = ctypes.CDLL(getattr(_lzma, "__file__", None))
+        version = version.lzma_version_string
+        version.restype = ctypes.c_char_p
+        return version().decode("ascii")
+    except (OSError, AttributeError):
+        return None
+
+
+def _openzl(streams, spec):
+    """A single independent frame with one or three explicit destinations."""
+    from openzl import ext as zl
+
+    if zl.LIBRARY_VERSION_NUMBER != 300:
+        raise ValueError("Fixed graphs require openzl 0.3.0")
+    spec.update(version="0.3.0", format_version=27, compression_level=3,
+                compressed_checksum=True, content_checksum=True,
+                permissive=False, min_stream_size=1, store_on_expansion=True)
+    compressor = zl.Compressor()
+    for key, value in ((zl.CParam.FormatVersion, 27),
+                       (zl.CParam.CompressionLevel, 3),
+                       (zl.CParam.CompressedChecksum, 1),
+                       (zl.CParam.ContentChecksum, 1),
+                       (zl.CParam.PermissiveCompression, 2),
+                       (zl.CParam.MinStreamSize, 1)):
+        compressor.set_parameter(key, value)
+    terminal = zl.graphs.Zstd(compression_level=3)(compressor)
+    routed = []
+
+    class RGBGraph(zl.FunctionGraph):
+        def function_graph_description(self):
+            return zl.FunctionGraphDescription(
+                name=f"rgb_{streams}", custom_graphs=[terminal],
+                input_type_masks=[zl.TypeMask.Serial] * streams)
+
+        def graph(self, state):
+            for edge in state.edges:
+                routed.append(edge.input.content_size)
+                edge.set_destination(state.custom_graphs[0])
+
+    graph = RGBGraph()
+    compressor.select_starting_graph(compressor.register_function_graph(graph))
+
+    def encode(data):
+        routed.clear()
+        ctx = zl.CCtx()
+        ctx.ref_compressor(compressor)
+        parts = np.frombuffer(data, np.uint8).reshape(streams, -1)
+        frame = ctx.compress([zl.Input(zl.Type.Serial, p) for p in parts])
+        if routed != [len(data) // streams] * streams:
+            raise ValueError(f"OpenZL graph routing mismatch: {routed}")
+        return frame
+
+    def decode(frame):
+        outputs = zl.DCtx().decompress(frame)
+        if len(outputs) != streams:
+            raise ValueError("Unexpected OpenZL stream count")
+        return b"".join(item.content.as_bytes() for item in outputs)
+
+    return encode, decode
+
+
+def _decode_xz(frame):
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    result = decoder.decompress(frame)
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("Expected one complete XZ frame")
+    return result
+
+
+def window_codecs():
+    """Describe requested graphs even when a binding cannot construct them."""
+    specs = {}
+    codecs = {}
+    specs["xz"] = dict(library="Python lzma",
+                       version=platform.python_version(),
+                       liblzma=_xz_version(),
+                       layout="interleaved", format="XZ", preset=3,
+                       check="CRC64", terminal="LZMA2", available=True)
+    codecs["xz"] = (
+        lambda b: lzma.compress(b, format=lzma.FORMAT_XZ, preset=3,
+                                check=lzma.CHECK_CRC64),
+        _decode_xz)
+    for layout in ("interleaved", "planar"):
+        name = "zstd_" + layout
+        spec = specs[name] = dict(library="zstandard", layout=layout,
+                                  level=3, checksum=False, content_size=True,
+                                  dictionary=None, terminal="Zstd")
+        try:
+            import zstandard as zstd
+
+            spec.update(version=zstd.__version__, zstd=list(zstd.ZSTD_VERSION))
+            codecs[name] = (
+                zstd.ZstdCompressor(level=3, write_checksum=False,
+                                    write_content_size=True,
+                                    write_dict_id=False).compress,
+                lambda b: zstd.ZstdDecompressor().decompress(
+                    b, allow_extra_data=False))
+            spec.update(available=True)
+        except (ImportError, OSError, AttributeError, TypeError) as exc:
+            spec.update(available=False, reason=f"{type(exc).__name__}: {exc}")
+    for name, streams in (("openzl_joint", 1), ("openzl_separate", 3)):
+        spec = specs[name] = dict(
+            library="openzl.ext", streams=streams, terminal="Zstd(level=3)",
+            layout="interleaved" if streams == 1 else "planar",
+            graph="FunctionGraph: each serial input -> own Zstd terminal")
+        try:
+            codecs[name] = _openzl(streams, spec)
+            spec.update(available=True)
+        except (ImportError, OSError, AttributeError, ValueError,
+                TypeError, RuntimeError) as exc:
+            spec.update(available=False, reason=f"{type(exc).__name__}: {exc}")
+    return specs, codecs
+
+
+def measure_stream(data, codec):
+    """Count the whole frame, including expansion, after exact decoding."""
+    if len(data) != 3072:
+        raise ValueError("Expected exactly 3072 residual bytes")
+    encode, decode = codec
+    start = time.perf_counter()
+    frame = encode(data)
+    encoded = time.perf_counter()
+    try:
+        restored = decode(frame)
+    except Exception as exc:
+        raise ValueError(f"Frame decoding failed: {exc}") from exc
+    end = time.perf_counter()
+    if not frame or restored != data:
+        raise ValueError("Lossless round trip failed")
+    size = len(frame)
+    return dict(bytes=size, bits_per_rgb_pixel=8 * size / 1024,
+                bits_per_input_byte=8 * size / 3072,
+                input_sha256=hashlib.sha256(data).hexdigest(),
+                frame_sha256=hashlib.sha256(frame).hexdigest(),
+                encode_seconds=encoded - start, decode_seconds=end - encoded,
+                round_trip=True)
+
+
+def permute_rgb(tile, window_id, seed=C25_SEED):
+    key = hashlib.sha256(f"{seed}:{window_id}".encode("ascii")).digest()
+    rng = np.random.Generator(np.random.PCG64(int.from_bytes(key, "big")))
+    order = rng.permutation(1024)
+    identity = hashlib.sha256(order.astype("<u4").tobytes()).hexdigest()
+    return tile.reshape(1024, 3)[order].reshape(tile.shape), identity
+
+
+def _entropy(channel):
+    counts = np.bincount(channel, minlength=256)
+    probabilities = counts[counts > 0] / channel.size
+    return float(-np.sum(probabilities * np.log2(probabilities)))
+
+
+def _window_signals(tile, mask, row, specs, codecs):
+    pixels = tile[mask]
+    reason = None
+    if not len(pixels):
+        reason = "empty_visible_support"
+    elif row["padded"]:
+        reason = "padded"
+    elif len(pixels) != 1024:
+        reason = "partial_visible_support"
+    row.update(input_sha256=hashlib.sha256(tile.tobytes()).hexdigest(),
+               mask_sha256=hashlib.sha256(mask.tobytes()).hexdigest(),
+               visible_pixels=len(pixels), visible_fraction=len(pixels) / 1024,
+               permutation_exclusion=reason, eligible=reason is None,
+               seed=C25_SEED, permutation_sha256=None, measurements={})
+    values = {}
+    samples = {"original": tile}
+    if len(pixels):
+        entropy = [_entropy(channel) for channel in pixels.T]
+        values.update(mean_abs=float(pixels.mean()),
+                      entropy=float(np.mean(entropy)))
+        row["entropy_by_channel"] = entropy
+    if reason is None:
+        samples["permuted"], row["permutation_sha256"] = permute_rgb(
+            tile, row["window_id"])
+    for name in ("mean_abs", "entropy", *specs):
+        result = row["measurements"][name] = dict(
+            representation=specs.get(name, {}).get("layout", "visible_rgb"))
+        if not len(pixels):
+            result.update(status="excluded", reason=reason)
+            continue
+        if name in specs:
+            if name not in codecs:
+                result.update(status="unavailable",
+                              reason=specs[name]["reason"])
+                continue
+            for key, rgb in samples.items():
+                if result["representation"] == "planar":
+                    rgb = rgb.transpose(2, 0, 1)
+                try:
+                    result[key] = measure_stream(rgb.tobytes(), codecs[name])
+                except Exception as exc:
+                    raise ValueError(
+                        f"{row['window_id']} {name} {key}: {exc}") from exc
+            values[name] = result["original"]["bits_per_input_byte"]
+            if reason is None:
+                delta = (result["permuted"]["bytes"]
+                         - result["original"]["bytes"])
+                result.update(delta_bytes=delta,
+                              delta_bits_per_rgb_pixel=8 * delta / 1024)
+        result.update(status="completed", value=values[name])
+    return values
+
+
+def compression_maps(reference, source, visible, windows, specs, codecs, emit):
+    """Aggregate only visible RGB, including valid zero residuals."""
+    residual = rgb_residual(reference, source, "abs")
+    if visible.dtype != bool or visible.shape != residual.shape[:2]:
+        raise ValueError("Expected native boolean visibility")
+    residual[~visible] = 0
+    counts = np.zeros(visible.shape, np.uint16)
+    totals = {k: np.zeros(visible.shape, np.float64)
+              for k in ("mean_abs", "entropy", *codecs)}
+    h, w = visible.shape
+    for window in windows:
+        x, y, width, height = window["xywh"]
+        area = np.s_[y:y + height, x:x + width]
+        tile = np.zeros((C25_SIZE, C25_SIZE, 3), np.uint8)
+        mask = np.zeros(tile.shape[:2], bool)
+        tile[:height, :width] = residual[area]
+        mask[:height, :width] = visible[area]
+        row = dict(window_id=window["window_id"], xywh=window["xywh"],
+                   pad_right=window["pad_right"],
+                   pad_bottom=window["pad_bottom"],
+                   padded=width < C25_SIZE or height < C25_SIZE,
+                   edge=x == 0 or y == 0 or x + width == w or y + height == h)
+        values = _window_signals(tile, mask, row, specs, codecs)
+        emit(row)
+        counts[area] += visible[area]
+        for name, value in values.items():
+            totals[name][area] += value * visible[area]
+    if not np.array_equal(counts > 0, visible):
+        raise ValueError("Incomplete CD-010 window coverage")
+    scores = {}
+    for name, total in totals.items():
+        score = np.full(visible.shape, np.nan, np.float32)
+        np.divide(total, counts, out=score, where=visible)
+        scores[name] = score
+    return scores, counts
 
