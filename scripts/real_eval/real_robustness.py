@@ -60,6 +60,14 @@ def main(argv=None):
                        help='CD-010: десять условий CD-008 и общие окна 32×32 для C2.5')
     batch.add_argument('--resume-from', action='append',
                        help='Предыдущий запуск в другом каталоге')
+    compression = sub.add_parser(
+        'score-compression', allow_abbrev=False,
+        help='CD-011: сжатие RGB-остатков по готовым окнам CD-010')
+    compression.add_argument('--batch-run', required=True,
+                             help='CD-010 run.json')
+    compression.add_argument('--msdzip-run',
+                             help='run.json с картами MSDZip ABS')
+    compression.add_argument('--out', required=True)
     layers = sub.add_parser('compare-layers', help='CPU: сравнение четырёх блоков DINOv2')
     baseline = layers.add_mutually_exclusive_group(required=True)
     baseline.add_argument('--controls-run', help='Выход controls --synthetic, подставные признаки')
@@ -98,6 +106,15 @@ def main(argv=None):
                             fixture_run=args.fixture_run)
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],
                           'pair_id': result['pair']['pair_id'], 'route': result['mode']}))
+    elif args.command == 'score-compression':
+        from scripts.real_eval.robustness_run import score_compression
+
+        result = score_compression(args.out, batch_run=args.batch_run,
+                                   msdzip_run=args.msdzip_run)
+        print(json.dumps(dict(out=str(Path(args.out).resolve()),
+                              status=result['status'],
+                              comparisons=result['comparisons'],
+                              windows=result['windows']['count'])))
     elif args.command == 'score-pairs':
         from scripts.real_eval.robustness_run import score_pairs
         options = {}
