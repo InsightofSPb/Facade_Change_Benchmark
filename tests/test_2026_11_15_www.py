@@ -1,13 +1,19 @@
 """CPU acceptance for public-only WWW inference; scripted models are explicit fixtures."""
+import contextlib
 import copy
+from functools import partial
+import io
 import importlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
 from facade_change.history_features import Fingerprints, digest
 from facade_change.io import read_json, sha256, write_json
@@ -16,6 +22,66 @@ from facade_change.agentic import models
 demo = importlib.import_module("facade_change.agentic.2026-11-15_www_demo")
 runner = importlib.import_module("facade_change.agentic.2026-11-15_www_runner")
 archive = importlib.import_module("facade_change.agentic.2026-11-15_www_archive")
+
+
+class _GridPool(models.ModelPool):
+    """Exercise real keys, cache and resource checks. Replace only worker dispatch."""
+    def _activate(self, role, deadline):
+        assert role == "jina"
+        resource = Path(self.models[role]["source_root"]) / "fixture.bin"
+        self.provenance = {"resources": [{"path": str(resource), "sha256": sha256(resource)}]}
+        return self, 0
+
+    def request(self, request, deadline):
+        extra = {}
+        if "image_paths" in request:
+            image, info = archive._image(request["image_paths"][0], 1000)
+            vector = [float(np.asarray(image)[:, :, 0].mean()), 100.]
+            extra["image_inputs"] = [info]
+        elif request.get("task") == "retrieval.query":
+            vector = [1., 0.]
+        else:
+            vector = [-float(len(request["texts"][0])), 100.]
+        space = {"model": "synthetic", "revision": "red-mean-v1", "representation": "joint_image_text",
+                 "dimensions": 2, "preprocessing": {"native": True}}
+        return {"status": "ok", "vectors": [vector], "provenance": self.provenance,
+                "usage": {"model_calls": 1}, "space": space, **extra}
+
+
+def _grid_fixture(root, seed):
+    questions, package, _ = demo.fixture(root / "fixture")
+    question = {**read_json(questions)["questions"][-1], "question": "Покажи архивное фото"}
+    source = read_json(package)
+    template = source["records"][0]
+    pixels = np.random.default_rng(seed).integers(0, 256, (5, 7, 3), dtype=np.uint8)
+    pixels[:, :, 0] = 0
+    pixels[2:, 3:, 0] = 240
+
+    def asset(name, red=None, compression=6):
+        rgb = pixels.copy()
+        if red is not None:
+            rgb[:, :, 0] = red
+        path = root / (name + ".png")
+        Image.fromarray(rgb).save(path, compress_level=compression)
+        return {**template["assets"][0], "path": path.name, "sha256": sha256(path), "width": 7, "height": 5}
+
+    strong, cover, other = asset("strong"), asset("cover", 120), asset("other", 255)
+    pages = [{**asset("alternate", 120, 0), "page_index": 1}, {**strong, "page_index": 2}]
+    source["records"] = [
+        {**template, "evidence_id": "z-copy", "assets": [asset("copy")]},
+        {**template, "evidence_id": "m-pages", "assets": pages, "record_type": "image_in_document",
+         "parent_evidence_id": "p-doc", "title": "Permitted page"},
+        {**template, "evidence_id": "a-cover", "assets": [cover]},
+        {**template, "evidence_id": "p-doc", "record_type": "document", "assets": [],
+         "access_status": "metadata_only", "observation_date": {
+             "start": None, "end": None, "precision": "mixed_document", "basis": None}},
+    ]
+    (root / "fixture.bin").write_bytes(b"synthetic-resource-A")
+    write_json(root / "settings.json", {"cache_root": str(root / "cache"),
+               "models": {"jina": {"device": "cpu", "source_root": str(root)}}})
+    write_json(root / "package.json", source)
+    archive.import_archive(root / "package.json", root / "archive")
+    return question, source, pixels, other
 
 
 class WWWRunnerTest(unittest.TestCase):
@@ -629,6 +695,334 @@ class WWWRunnerTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "documented date precision"):
                         runner.validate_answer(bad, question, exposed, prepared, None, None, runner.PROTOCOL)
                     self.assertEqual(bad, original)
+
+    def test_archive_local_grid(self):
+        self.grid_example(self.root / "g1")
+
+    def grid_example(self, root):
+        """The runbook calls this same offline acceptance with a persistent fresh root."""
+        spec = {"seed": 8, "synthetic_fixture": True, "models_executed": False,
+                "fixture_sha256": sha256(Path(__file__)),
+                "skipped": {"real_jina": "offline CPU fixture", "retrieval_quality": "deferred to G2"}}
+        journal = archive.new_run(root, spec, "www_archive_grid_fixture")
+        try:
+            with patch.object(models, "_Worker", side_effect=AssertionError("live worker")), \
+                    patch("socket.socket.connect", side_effect=AssertionError("network")), \
+                    patch("socket.getaddrinfo", side_effect=AssertionError("DNS")):
+                result = self._exercise_grid(journal.out, journal.record["config"]["seed"])
+            write_json(journal.out / "summary.json", result)
+            archive.complete_run(journal, "completed", summary=result)
+            return result
+        except BaseException as exc:
+            archive.complete_run(journal, "failed", error=str(exc))
+            raise
+        finally:
+            journal.close()
+
+    def _exercise_grid(self, root, seed):
+        www = importlib.import_module("facade_change.agentic.2026-11-15_www")
+        plan = importlib.import_module("facade_change.agentic.2026-12-18_www_intervention_plan")
+        question, package, pixels, other = _grid_fixture(root, seed)
+        config = www.load_config(root / "settings.json")
+        corpus = root / "archive/corpus.json"
+        build = partial(archive.index_archive, synthetic=True, pool_factory=_GridPool)
+
+        def load(name, settings=config):
+            return archive.ArchiveSearch(root / name / "index.json", settings, Fingerprints(), synthetic=True)
+
+        def index(name, data, grid=(2, 2), settings=config):
+            source = root / (name + ".json")
+            write_json(source, data)
+            return build(source, settings, root / name, image_grid=grid)
+
+        started = time.monotonic()
+        control = build(corpus, {**config, "cache_root": str(root / "control-cache")}, root / "v1")
+        control["wall_seconds"] = time.monotonic() - started
+        control["index_bytes"] = (root / "v1/index.json").stat().st_size
+        original = load("v1")
+        v1_calls = read_json(root / "v1/calls.json")
+        plan.check_index(original, read_json(root / "v1/index.json"), v1_calls)
+        self.assertEqual(len(v1_calls), 8)
+        control["pool_requests"] = len(v1_calls)
+        control["cache_hits"] = sum(c["response"]["cache_hit"] for c in v1_calls)
+        control["worker_requests"] = sum(len(c["response"]["usage"].get("attempts", [])) for c in v1_calls)
+        control["visual_vectors"] = sum("image_paths" in c["request"] for c in v1_calls)
+        control["text_vectors"] = len(v1_calls) - control["visual_vectors"]
+        with self.assertRaisesRegex(ValueError, "image-grid"):
+            original.search_local(question, "red", None, None, 2)
+
+        output = io.StringIO()
+        started = time.monotonic()
+        with patch.object(archive, "index_archive", build), contextlib.redirect_stdout(output):
+            self.assertEqual(www.main(["archive-index", "--corpus", str(corpus),
+                                       "--config", str(root / "settings.json"), "--image-grid", "2", "2",
+                                       "--out", str(root / "grid"), "--quiet"]), 0)
+        summary = json.loads(output.getvalue())
+        summary["wall_seconds"] = time.monotonic() - started
+        raw = read_json(root / "grid/index.json")
+        calls = read_json(root / "grid/calls.json")
+        self.assertEqual((raw["schema_version"], raw["image_grid"]), (2, [2, 2]))
+        for version in (1, 3):
+            invalid = root / f"version-{version}.json"
+            write_json(invalid, {**raw, "schema_version": version})
+            with self.assertRaisesRegex(ValueError, "v1 archive|Unsupported"):
+                archive.ArchiveSearch(invalid, config, Fingerprints(), synthetic=True)
+        self.assertEqual([summary[k] for k in ("image_links", "unique_photos", "duplicate_links",
+                                               "regions", "text_vectors", "visual_vectors",
+                                               "worker_requests", "cache_hits")], [4, 2, 2, 8, 4, 10, 12, 2])
+        self.assertEqual(len(raw["resource_contracts"]), len(calls))
+        self.assertEqual(summary["worker_requests"],
+                         sum(len(c["response"]["usage"].get("attempts", [])) for c in calls))
+        with patch.object(models, "_timed_sha256", wraps=models._timed_sha256) as reads:
+            search = load("grid")
+            self.assertEqual(reads.call_count, 1)
+        with self.assertRaisesRegex(ValueError, "unverified_www_archive_index"):
+            plan.recorded(root / "grid/index.json", Fingerprints(), "www_archive_index")
+        with self.assertRaisesRegex(ValueError, "incomplete_embedding_history"):
+            plan.check_index(search, raw, calls)
+
+        links = {(e["evidence_id"], e["asset_index"]): e for e in raw["entries"] if e["modality"] == "image"}
+        page = links["m-pages", 1]
+        self.assertEqual(page["call_index"], links["z-copy", 0]["call_index"])
+        self.assertEqual(links["m-pages", 0]["call_index"], links["a-cover", 0]["call_index"])
+        self.assertNotEqual(search.records["m-pages"]["assets"][0]["sha256"],
+                            search.records["a-cover"]["assets"][0]["sha256"])
+        full = calls[page["call_index"]]["request"]
+        self.assertEqual(set(full), {"op", "image_paths"})
+        np.testing.assert_array_equal(np.asarray(Image.open(full["image_paths"][0])), pixels)
+        cells = [r for r in raw["regions"] if r["rgb_sha256"] == page["rgb_sha256"]]
+        self.assertEqual([r["bbox_xyxy"] for r in cells],
+                         [[0, 0, 3, 2], [3, 0, 7, 2], [0, 2, 3, 5], [3, 2, 7, 5]])
+        coverage = np.zeros((5, 7), dtype=int)
+        areas = []
+        for cell in cells:
+            request = calls[cell["call_index"]]["request"]
+            x, y, right, bottom = cell["bbox_xyxy"]
+            coverage[y:bottom, x:right] += 1
+            crop = np.asarray(Image.open(request["image_paths"][0]))
+            np.testing.assert_array_equal(crop, pixels[y:bottom, x:right])
+            areas.append(crop.shape[0] * crop.shape[1])
+        self.assertEqual(areas, [6, 8, 9, 12])
+        np.testing.assert_array_equal(coverage, np.ones((5, 7)))
+
+        costs = {}
+        with _GridPool(config["models"], root / "queries") as pool:
+            def query(name, method, image=None, exposed=()):
+                start = time.monotonic()
+                result = method(question, "red", image, pool, 2, exposed)
+                costs[name] = {"elapsed_seconds": time.monotonic() - start,
+                               "requests": len(result["calls"]),
+                               "cache_hits": sum(c["response"]["cache_hit"] for c in result["calls"])}
+                write_json(root / (name + ".json"), result)
+                return result
+
+            before, after = query("before", original.search), query("after", search.search)
+            for field in ("matches", "ranking", "excluded", "ranking_policy"):
+                self.assertEqual(before[field], after[field])
+            self.assertEqual([r["evidence_id"] for r in after["ranking"]],
+                             ["a-cover", "m-pages", "z-copy", "p-doc"])
+            self.assertAlmostEqual(after["ranking"][0]["score"], 120 / np.hypot(120, 100))
+            self.assertEqual(query("both-v1", original.search, root / "cover.png", ["a-cover"])["ranking"],
+                             query("both-grid", search.search, root / "cover.png", ["a-cover"])["ranking"])
+            local = query("local", search.search_local)["matches"]
+            self.assertEqual([(m["rank"], m["evidence_id"], m["asset_index"], m["cell"]) for m in local],
+                             [(1, "m-pages", 1, [1, 1]), (2, "a-cover", 0, [0, 0])])
+            self.assertEqual(local[0]["bbox_xyxy"], [3, 2, 7, 5])
+            self.assertEqual(local[0]["asset"]["page_index"], 2)
+            self.assertEqual(local[0]["parent_evidence_id"], "p-doc")
+            self.assertAlmostEqual(local[0]["score"], 240 / 260)
+            self.assertGreater(local[0]["score"], after["ranking"][0]["score"])
+            reordered = {**package, "records": list(reversed(package["records"]))}
+            index("reordered", reordered)
+            # Import canonicalizes paths. Compare results for the same original files.
+            index("ordered", package)
+            self.assertEqual(query("ordered-query", load("ordered").search_local)["matches"],
+                             query("reordered-query", load("reordered").search_local)["matches"])
+            reasons = self._grid_permissions(package, question, other, index, load, pool)
+            failures = self._grid_failures(root, config, package, raw, cells, index, load)
+            failures["queries"] = self._grid_query_failures(search, question, pool)
+            rebuilt = build(corpus, config, root / "rebuild", image_grid=[2, 2])
+            self.assertEqual((rebuilt["worker_requests"], rebuilt["cache_hits"]), (0, 14))
+            self.assertEqual(sha256(root / "grid/index.json"), sha256(root / "rebuild/index.json"))
+            self.assertEqual(query("recovered", load("rebuild").search_local)["matches"], local)
+            self.assertEqual(query("reloaded", load("grid").search)["ranking"], before["ranking"])
+        return {"status": "completed", "control": control, "grid": summary, "areas": areas,
+                "query_costs": costs, "before": before["ranking"], "after": after["ranking"],
+                "local": local, "exclusions": reasons, "failures": failures, "rebuild": rebuilt,
+                "seed": seed, "models_executed": False}
+
+    def _grid_permissions(self, package, question, other, index, load, pool):
+        copy_row, pages, cover, document = package["records"]
+        unknown = {"start": None, "end": None, "precision": "unknown", "basis": None}
+        date = copy_row["observation_date"]
+        # The first link owns the embedding request, but cannot supply the winning metadata.
+        denied = {**pages, "evidence_id": "00-denied", "title": "Forbidden title",
+                  "assets": [{**pages["assets"][1], "page_index": 99}],
+                  "observation_date": {**date, "start": "2008", "end": "2008"},
+                  "rights": {"statement": "restricted", "url": None}}
+        high = {**copy_row, "assets": [other]}
+        repeated = {**pages, "assets": [*pages["assets"], {**pages["assets"][1], "page_index": 3}]}
+        package = {**package, "records": [copy_row, repeated, cover, document, denied,
+                   {**high, "evidence_id": "other", "building_id": "b2"},
+                   {**high, "evidence_id": "view", "view_id": "different"},
+                   {**high, "evidence_id": "blank", "view_id": None},
+                   {**high, "evidence_id": "unverified", "identity_status": "probable"},
+                   {**high, "evidence_id": "unknown", "observation_date": unknown},
+                   {**high, "evidence_id": "past", "observation_date": {**date, "start": "1900", "end": "1900"}},
+                   {**high, "evidence_id": "blocked", "assets": [], "access_status": "blocked"},
+                   {**high, "evidence_id": "excluded"}]}
+        self.assertEqual(index("policy", package)["unique_photos"], 3)
+        search = load("policy")
+        temporal = {**question, "task": "temporal_change", "task_dates": ["2008", "2010"]}
+        result = search.search_local(temporal, "red", None, pool, 2, exposed=["excluded"])
+        first, second = result["matches"]
+        self.assertEqual([first["evidence_id"], second["evidence_id"]], ["m-pages", "a-cover"])
+        for field in ("title", "observation_date", "rights", "available_at", "availability_basis"):
+            self.assertEqual(first[field], pages[field])
+        self.assertEqual(first["asset"], pages["assets"][1])
+        self.assertEqual(first["asset_index"], 1)
+        self.assertEqual(first["record_sha256"], digest(repeated))
+        self.assertNotIn("Forbidden title", json.dumps(result))
+        reasons = {r["evidence_id"]: r["reason"] for r in result["excluded"]}
+        self.assertEqual(reasons, {
+            "00-denied": "Missing or restricted source rights", "blocked": "access_blocked",
+            "other": "different_building_or_view", "view": "different_building_or_view",
+            "blank": "missing_view", "past": "outside_observation_window", "p-doc": "access_metadata_only",
+            "unknown": "unknown_observation_date", "excluded": "explicit_exclusion",
+            "unverified": "identity_not_verified; not corroboration"})
+        free = search.search_local(question, "red", None, pool, 1, exposed=["excluded", "past"])
+        self.assertEqual(free["matches"][0]["observation_date"], unknown)
+        self.assertGreater(free["matches"][0]["score"], first["score"])
+        for text, reason in (("Do not search the archive", "archive_prohibited"),
+                             ("Without photos", "photos_prohibited"),
+                             ("Find the document", "document_passage_required")):
+            empty = search.search_local({**question, "question": text}, "red", None, None, 1)
+            self.assertEqual((empty["matches"], empty["calls"]), ([], []))
+            self.assertIn({"evidence_id": "m-pages", "reason": reason}, empty["excluded"])
+        with self.assertRaisesRegex(ValueError, "retrospective"):
+            search.search_local({**question, "knowledge_cutoff": "2010"}, "red", None, None, 1)
+        return reasons
+
+    def _grid_query_failures(self, search, question, pool):
+        reply = pool.call("jina", {"op": "embed", "texts": ["red"], "task": "retrieval.query"})
+        failures = []
+        for change, reason in [
+            ({"vectors": [[1., 0., 0.]]}, "dimensions"),
+            ({"vectors": [[0., 0.]]}, "zero vector"),
+            ({"vectors": [[float("nan"), 0.]]}, "finite"),
+            ({"space": {**reply["space"], "revision": "other"}}, "same verified Jina space"),
+            ({"provenance": {"resources": []}}, "resources differ"),
+        ]:
+            with patch.object(pool, "call", return_value={**reply, **change}):
+                for method in (search.search, search.search_local):
+                    with self.assertRaisesRegex(ValueError, reason) as error:
+                        method(question, "red", None, pool, 1)
+                failures.append(str(error.exception))
+        return failures
+
+    def _grid_failures(self, root, config, package, raw, cells, index, load):
+        failures = {}
+        for name, field, value, reason in (
+            ("bounds", "bbox_xyxy", [0, 0, 2, 2], "geometry"),
+            ("vector", "vector", [1., 0.], "vector differs"),
+            ("dimension", "vector", [1., 0., 0.], "vector differs"),
+        ):
+            folder = root / name
+            shutil.copytree(root / "grid", folder)
+            damaged = copy.deepcopy(raw)
+            damaged["regions"][raw["regions"].index(cells[0])][field] = value
+            write_json(folder / "index.json", damaged)
+            # Even updating the candidate file hash cannot change the independent call log.
+            run = read_json(folder / "run.json")
+            run["artifact_sha256"]["index.json"] = sha256(folder / "index.json")
+            write_json(folder / "run.json", run)
+            with self.assertRaisesRegex(ValueError, reason) as error:
+                load(name)
+            failures[name] = str(error.exception)
+
+        tampered = root / "tampered-call"
+        shutil.copytree(root / "grid", tampered)
+        calls = read_json(tampered / "calls.json")
+        calls[0]["response"]["vectors"] = [[1., 0.]]
+        write_json(tampered / "calls.json", calls)
+        with self.assertRaisesRegex(ValueError, "Hash mismatch") as error:
+            load("tampered-call")
+        failures["calls"] = str(error.exception)
+
+        row = package["records"][0]
+        single = {**package, "records": [row]}
+        for name, grid, reason in (("empty", [6, 2], "empty cell"), ("wide", [2, 8], "empty cell"),
+                                   ("zero", [0, 1], "positive"), ("negative", [1, -1], "positive"),
+                                   ("future", [2, 2], "never backdate")):
+            data = single if name != "future" else {**single, "records": [{**row, "available_at": "2027"}]}
+            with self.assertRaisesRegex(ValueError, reason):
+                index(name, data, grid)
+            run = read_json(root / name / "run.json")
+            self.assertEqual(run["status"], "failed")
+            failures[name] = run["error"]
+
+        class WrongDimension(_GridPool):
+            def request(self, request, deadline):
+                reply = super().request(request, deadline)
+                del reply["space"]["dimensions"]
+                if "geometry" in request:
+                    reply["vectors"][0].append(0.)
+                return reply
+
+        failed = root / "wrong-dimension"
+        with self.assertRaisesRegex(ValueError, "dimensions differ"):
+            archive.index_archive(root / "archive/corpus.json", {**config, "cache_root": None}, failed,
+                                  image_grid=[2, 2], synthetic=True, pool_factory=WrongDimension)
+        run = read_json(failed / "run.json")
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(len(read_json(failed / "calls.json")), 3)
+        failures["worker"] = run["error"]
+
+        # Isolate all destructive probes from both control indexes, inputs and cache.
+        private = root / "probe"
+        private.mkdir()
+        resource = private / "fixture.bin"
+        resource.write_bytes(b"synthetic-resource-A")
+        settings = {**config, "cache_root": str(private / "cache"),
+                    "models": {"jina": {"device": "cpu", "source_root": str(private)}}}
+        parent = private / "parent.png"
+        shutil.copyfile(root / "strong.png", parent)
+        record = {**row, "assets": [{**row["assets"][0], "path": "probe/parent.png"}]}
+        data = {**single, "records": [record]}
+        first = index("single", data, settings=settings)
+        self.assertEqual([first[k] for k in ("unique_photos", "regions", "visual_vectors", "text_vectors",
+                                             "worker_requests")], [1, 4, 5, 1, 6])
+        self.assertEqual(index("same", data, settings=settings)["cache_hits"], 6)
+        # 1x4 and 1x5 share an identical first slice. Geometry must still isolate the calls.
+        self.assertEqual(index("four", data, (1, 4), settings)["worker_requests"], 4)
+        self.assertEqual(index("five", data, (1, 5), settings)["worker_requests"], 5)
+        loaded = load("single", settings)
+        with self.assertRaises(FileExistsError):
+            archive.index_archive(root / "single.json", settings, root / "single", image_grid=[2, 2],
+                                  synthetic=True, pool_factory=_GridPool)
+        rgb = np.asarray(Image.open(parent)).copy()
+        rgb[0, 0, 0] += 1
+        Image.fromarray(rgb).save(parent)
+        with self.assertRaisesRegex(ValueError, "Input changed"):
+            loaded.search_local({}, "red", None, None, 2)
+        with self.assertRaisesRegex(ValueError, "Hash mismatch") as error:
+            load("single", settings)
+        failures["parent"] = str(error.exception)
+        record["assets"][0]["sha256"] = sha256(parent)
+        changed = index("different-content", data, settings=settings)
+        self.assertEqual((changed["worker_requests"], changed["cache_hits"]), (5, 1))
+        resource.write_bytes(b"synthetic-resource-B")
+        with self.assertRaisesRegex(ValueError, "resources are missing or changed") as error:
+            load("different-content", settings)
+        failures["resource"] = str(error.exception)
+        self.assertEqual(index("different-model", data, settings=settings)["worker_requests"], 6)
+        load("different-model", settings)
+        crop = read_json(root / "different-model/calls.json")[2]["request"]["image_paths"][0]
+        Image.fromarray(np.zeros((2, 3, 3), np.uint8)).save(crop)
+        with self.assertRaisesRegex(ValueError, "native RGB slice") as error:
+            load("different-model", settings)
+        failures["crop"] = str(error.exception)
+        return failures
 
     def resource_index(self):
         weights, tokenizer = self.root / "weights.bin", self.root / "tokenizer.json"
