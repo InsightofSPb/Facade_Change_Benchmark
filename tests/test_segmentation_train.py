@@ -540,6 +540,95 @@ semantic_worker.main()
                     train(**inputs, out=out)
                 self.assertEqual(record, read_json(out / "run.json"))
 
+    def test_changed_or_missing_winning_val_report_blocks_publication(self):
+        from facade_change.segmentation import evaluate as evaluation, train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        save, finish = training._save_checkpoint, training.finish_record
+        scorer = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
+        failed = {}
+
+        def intervene(folder):
+            path = folder / "best-val.json"
+            winner = read_json(path)
+            other = folder / "val-epoch-002.json"
+            self.assertEqual(winner, read_json(folder / "val-epoch-001.json"))
+            self.assertGreater(winner["primary"]["miou"], read_json(other)["primary"]["miou"])
+            witness.append(sha256(folder / "best.pth"))
+            if change in ("missing", "removed_during_scan"):
+                path.unlink()
+            elif change == "counts":
+                counts = winner["image_records"][0]["counts"][0]
+                counts[0] -= 1
+                counts[2] += 1
+                write_json(path, winner)
+            else:
+                path.write_bytes(other.read_bytes())
+
+        def after_last(path, model, optimizer, epoch, *args, **kwargs):
+            result = save(path, model, optimizer, epoch, *args, **kwargs)
+            if epoch == 2 and path.name == "last.pth" and change in ("epoch", "counts", "missing"):
+                intervene(path.parent)
+            return result
+
+        def inventory_hash(path):
+            if path != out / "best-val.json" or witness:
+                return sha256(path)
+            if change == "removed_during_scan":
+                intervene(out)
+            digest = sha256(path)
+            if change == "changed_after_hash":
+                intervene(out)
+            return digest
+
+        def before_inventory(folder, record, status, *args, **kwargs):
+            if change == "late" and status == "running":
+                self.assertEqual(read_json(folder / "metrics.json"),
+                                 read_json(folder / "best-val.json"))
+                intervene(folder)
+            return finish(folder, record, status, *args, **kwargs)
+
+        for change in ("epoch", "counts", "late", "missing",
+                       "removed_during_scan", "changed_after_hash"):
+            with self.subTest(change=change):
+                out, witness = self.root / change, []
+                with patch.object(training, "_save_checkpoint", after_last), \
+                        patch("facade_change.io.sha256", inventory_hash), \
+                        patch.object(training, "finish_record", before_inventory):
+                    try:
+                        train(**inputs, out=out)
+                    except (ValueError, RuntimeError, FileNotFoundError) as error:
+                        reason = str(error)
+                    else:
+                        reason = None
+                self.assertEqual(witness, [sha256(out / "best.pth")])
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "failed")
+                self.assertRegex(record["error"], r"best-val\.json.*epoch 1\b")
+                self.assertEqual(record["error"], reason)
+                if (out / "summary.json").exists():
+                    self.assertEqual(read_json(out / "summary.json")["status"], "failed")
+                    self.assertEqual(record["artifact_sha256"]["summary.json"],
+                                     sha256(out / "summary.json"))
+                if (out / "metrics.json").exists():
+                    self.assertEqual(read_json(out / "metrics.json"),
+                                     read_json(out / "val-epoch-001.json"))
+                export = self.root / (change + "-export")
+                with self.assertRaisesRegex(ValueError, "completed semantic training"):
+                    evaluation.evaluate_checkpoint(out, export, device="cpu",
+                                                   export_probabilities=True)
+                self.assertFalse(export.exists())
+                with self.assertRaisesRegex(ValueError, "completed semantic training"):
+                    scorer.SemanticDINOScorer(training_run=out)
+                with self.assertRaises(FileExistsError):
+                    train(**inputs, out=out)
+                failed[out] = record
+
+        retry = train(**inputs, out=self.root / "retry")
+        self.assertEqual((retry["status"], retry["best_epoch"]), ("completed_exploratory", 1))
+        for out, record in failed.items():
+            self.assertEqual(read_json(out / "run.json"), record)
+
     def test_selected_epoch_score_and_role_are_checked_on_reload(self):
         inputs = self._tiny_run_inputs()
         save = torch.save
@@ -568,6 +657,23 @@ semantic_worker.main()
                 self.assertEqual(summary["best_epoch"], epoch)
                 history = read_json(out / "history.json")
                 record = read_json(out / "run.json")
+                report_name = f"val-epoch-{epoch:03d}.json"
+                winner = read_json(out / report_name)
+                self.assertEqual(read_json(out / "best-val.json"), winner)
+                self.assertEqual(read_json(out / "metrics.json"), winner)
+                self.assertEqual(read_json(out / "summary.json"), summary)
+                self.assertEqual(summary["metrics"], winner["primary"])
+                self.assertEqual(summary["best_val_miou"], winner["primary"]["miou"])
+                self.assertEqual(history[epoch - 1]["val"], winner["primary"])
+                self.assertEqual(max(history, key=lambda row: row["val_miou"])["epoch"], epoch)
+                tables = ("per_class.csv", "per_group.csv", "per_building.csv",
+                          "per_facade_group.csv")
+                for name in tables:
+                    self.assertEqual((out / name).read_bytes(),
+                                     (out / f"epoch-{epoch:03d}" / "val" / name).read_bytes())
+                for name in (report_name, "best-val.json", "metrics.json", "summary.json",
+                             "history.json", *tables):
+                    self.assertEqual(record["artifact_sha256"][name], sha256(out / name))
                 for name, role, selected in (
                         ("best.pth", "val_facade_miou", epoch),
                         ("last.pth", "unselected_last_epoch", 2),
@@ -584,9 +690,15 @@ semantic_worker.main()
                     if name != "best.pth":
                         with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
                             _checked_run(out, head_checkpoint=out / name)
-                result = evaluate_checkpoint(out, self.root / f"val-{seed}", device="cpu",
+                check = self.root / f"val-{seed}"
+                result = evaluate_checkpoint(out, check, device="cpu",
                                              evaluation_mode="originals", batch_size=2)
-                self.assertEqual(result["splits"]["val"]["miou"], summary["best_val_miou"])
+                self.assertEqual(result["splits"]["val"], winner["primary"])
+                rescored = read_json(check / "val/metrics.json")
+                self.assertEqual(rescored["checkpoint_epoch"], epoch)
+                for key in ("image_records", "per_class", "per_group", "per_building",
+                            "pixel_pooled_secondary"):
+                    self.assertEqual(rescored[key], winner[key])
 
     def test_detached_features_cannot_silently_train_only_the_head(self):
         from tests.test_segmentation_model import TinyDino

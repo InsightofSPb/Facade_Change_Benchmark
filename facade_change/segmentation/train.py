@@ -447,6 +447,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                   else torch.cuda.amp.GradScaler(enabled=amp))
         best, best_epoch, history = -1., 0, []
         selection = {}
+        best_report = destination / "best-val.json"
         best_train_score, best_train_epoch = -1., None
         from .metrics import write_gallery
         for epoch in range(1, epochs + 1):
@@ -512,7 +513,11 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 best, best_epoch = score, epoch
                 _save_checkpoint(destination / "best.pth", model, optimizer, epoch,
                                  config, provenance, score, selection=selection)
-                write_json(destination / "best-val.json", reports["val"])
+                # Bind the complete report before publishing the replaceable file.
+                staged = best_report.with_suffix(".tmp")
+                write_json(staged, reports["val"])
+                selection.update(report=reports["val"], report_sha256=sha256(staged))
+                staged.replace(best_report)
                 write_json(destination / "train-at-best-val.json", {
                     "epoch": epoch, "evaluated": "train" in reports,
                     "report": reports.get("train"), "online_diagnostic": online_report})
@@ -537,9 +542,8 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         if saved["config"] != config or saved["backbone_provenance"] != provenance:
             raise ValueError("Best checkpoint differs from current training run")
         model.restore_layers(saved)
-        # The saved report and gallery already correspond to the exact best VAL
-        # head. Reuse them instead of running another full inference pass.
-        final = read_json(destination / "best-val.json")
+        # Reuse the winning evaluation directly, without another model pass.
+        final = selection["report"]
         write_json(destination / "metrics.json", final)
         write_reports(destination, final)
         shutil.copy2(destination / "best-val" / "gallery.html", destination / "gallery.html")
@@ -565,11 +569,26 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         write_json(destination / "summary.json", summary)
         # Keep the run unavailable until the final artifact inventory itself
         # agrees with the selected write, including any changes after reload.
-        finish_record(destination, record, "running")
-        if record["artifact_sha256"].get("best.pth") != selection["sha256"]:
+        expected = {"best.pth": selection["sha256"],
+                    best_report.name: selection["report_sha256"],
+                    "metrics.json": selection["report_sha256"]}
+        try:
+            finish_record(destination, record, "running")
+            inventory = record["artifact_sha256"]
+            changed = next((name for name, digest in expected.items()
+                            if inventory.get(name) != digest), None)
+            # The report may have changed while the remaining files were hashed.
+            if changed is None and sha256(best_report) != selection["report_sha256"]:
+                changed = best_report.name
+        except FileNotFoundError as error:
+            # A file can disappear between inventory enumeration and hashing.
+            if error.filename != str(best_report):
+                raise
+            changed = best_report.name
+        if changed is not None:
             write_json(destination / "summary.json", dict(summary, status="failed"))
-            raise ValueError("Selected best.pth changed before artifact registration "
-                             f"(VAL epoch {best_epoch}, expected SHA-256 {selection['sha256']})")
+            raise ValueError(f"Selected {changed} changed or missing at artifact registration "
+                             f"(VAL epoch {best_epoch}, expected SHA-256 {expected[changed]})")
         record["status"] = summary["status"]
         write_json(destination / "run.json", record)
         return summary

@@ -401,7 +401,11 @@ TRAIN/VAL, до 12 учебных примеров и четырёх оцено�
 
 Выход `runs/<UTC>-dino-seg/`:
 
-- `summary.json`, `metrics.json`: лучший VAL, числа и границы оценки;
+- `best-val.json` хранит полный отчёт той же эпохи VAL, что и `best.pth`.
+  Из этого отчёта в памяти формируются `metrics.json`, таблицы VAL и
+  `summary.json` → `metrics`. Перед завершением сверяются SHA-256 весов
+  и отчёта. Если `best-val.json` изменён или отсутствует, запуск получает
+  статус `failed`. Для повтора нужен новый каталог.
 - `train-metrics.json`: полная TRAIN оценка независимого `best-train.pth`;
 - `train-at-best-val.json`: TRAIN на эпохе лучшего VAL, если полная оценка была
   запланирована; иначе `evaluated: false`, `report: null` и отдельно онлайн-диагностика;
