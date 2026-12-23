@@ -2818,6 +2818,19 @@ def _producer_config(run, path):
         raise ValueError(f"Changed producer configuration: {path}")
 
 
+def _compression_bytes(path, expected):
+    """Authenticate the same snapshot the decoder will consume."""
+    payload = Path(path).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected:
+        raise ValueError(f"Compression input hash mismatch: {path}")
+    return payload
+
+
+def _compression_npz(path, expected):
+    return np.load(io.BytesIO(_compression_bytes(path, expected)),
+                   allow_pickle=False)
+
+
 def _read_compression_batch(store, fp):
     marker = Path(store.record["config"]["batch_run"])
     root = marker.parent
@@ -2902,13 +2915,34 @@ def _read_compression_batch(store, fp):
             _check_matrix_owner(case, owners, children)
             windows = case["c25"]
             fp.add(windows["path"], windows["sha256"])
-            plans.append(read_json(windows["path"]))
+            plans.append(json.loads(_compression_bytes(
+                windows["path"], windows["sha256"])))
             rows.extend(_matrix_rows(case))
         except (KeyError, TypeError, ValueError, OSError) as exc:
             raise ValueError(f"Invalid CD-010 pair {ids[i]}: {exc}") from exc
     if rows != summary["per_pair"]:
         raise ValueError(f"Changed CD-010 condition rows: {root}")
     return contract, plans, {r["unit_id"]: r for r in rows}
+
+
+def _msdzip_tasks(contract):
+    """Allow partial coverage and distinct H0 and H1 for one condition."""
+    if "tasks" not in contract:
+        raise ValueError("Missing MSDZip tasks")
+    tasks = contract["tasks"]
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("Expected a nonempty list of MSDZip tasks")
+    declared = set()
+    for task in tasks:
+        if (not isinstance(task, list) or len(task) != 2
+                or task[0] not in ("H0", "H1")
+                or not isinstance(task[1], str) or not task[1].strip()):
+            raise ValueError(f"Malformed MSDZip task: {task!r}")
+        key = tuple(task)
+        if key in declared:
+            raise ValueError(f"Duplicate MSDZip task: {key}")
+        declared.add(key)
+    return declared
 
 
 def _msdzip_record(root, row, pair, group, expected):
@@ -2931,9 +2965,10 @@ def _msdzip_record(root, row, pair, group, expected):
     _verify_metadata(expected, row["method_metadata"], method)
     marker = safe_path(root, f"units/{uid}.json")
     path = safe_path(root, required["artifact_path"])
-    if (read_json(marker) != row or sha256(path) != row["artifact_sha256"]):
-        raise ValueError(f"Changed MSDZip marker or map: {uid}")
-    with np.load(path, allow_pickle=False) as arrays:
+    payload = marker.read_bytes()
+    if json.loads(payload) != row:
+        raise ValueError(f"Changed MSDZip marker: {marker}")
+    with _compression_npz(path, row["artifact_sha256"]) as arrays:
         g, nll = arrays["support"], arrays["raw_scores"]
         validate_output(arrays, g, method)
         if (payload_sha256(arrays) != group["input_sha256"]
@@ -2942,7 +2977,8 @@ def _msdzip_record(root, row, pair, group, expected):
                                    rtol=0, atol=1e-6)):
             raise ValueError(f"Incompatible NLL or native support: {path}")
     return dict(path=str(path), sha256=row["artifact_sha256"],
-                unit_path=str(marker), unit_sha256=sha256(marker))
+                unit_path=str(marker),
+                unit_sha256=hashlib.sha256(payload).hexdigest())
 
 
 def _saved_msdzip(marker, batch, plans, fp):
@@ -2955,17 +2991,16 @@ def _saved_msdzip(marker, batch, plans, fp):
     try:
         module = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
         saved = _ConditionInputs()
-        saved.add(marker)
-        saved.add(root / "summary.json")
-        run = read_json(marker)
-        summary = read_json(root / "summary.json")
+        run = json.loads(_compression_bytes(marker, saved.add(marker)))
+        report = root / "summary.json"
+        summary = json.loads(_compression_bytes(report, saved.add(report)))
         contract = run["contract"]
         model = contract["models"]["msdzip_abs"]
         expected = model["expected_metadata"]
         checkpoint = expected["checkpoint_sha256"]
         manifest = str(Path(batch["config"]["prepared"]) / "manifest.json")
-        saved.add(root / "events.jsonl")
-        with (root / "events.jsonl").open(encoding="utf-8") as events:
+        log = root / "events.jsonl"
+        with io.BytesIO(_compression_bytes(log, saved.add(log))) as events:
             starts = [entry["contract_sha256"]
                       for entry in map(json.loads, events)
                       if entry["event_type"] in ("started", "resumed")]
@@ -2993,6 +3028,7 @@ def _saved_msdzip(marker, batch, plans, fp):
                 or model["model_files_sha256"][expected["checkpoint_path"]]
                 != checkpoint):
             raise ValueError("Incompatible MSDZip run, model or preparation")
+        tasks = _msdzip_tasks(contract)
         result.update(checkpoint_sha256=checkpoint,
                       model_identity_sha256=digest(model_identity(expected)),
                       contract_sha256=digest(contract))
@@ -3007,11 +3043,13 @@ def _saved_msdzip(marker, batch, plans, fp):
         return dict(result, reason=f"{type(exc).__name__}: {exc}")
     for pair, plan in zip(batch["pairs"], plans):
         for condition, group in plan["conditions"].items():
-            key = (pair["pair_id"],
-                   "original" if condition == "shift_0" else condition)
+            producer = "original" if condition == "shift_0" else condition
+            key = pair["pair_id"], producer
             if key not in rows:
                 continue
             try:
+                if ("H1", producer) not in tasks:
+                    raise ValueError(f"Undeclared MSDZip task: H1/{producer}")
                 entry = _msdzip_record(root, rows[key], pair, group, expected)
             except errors as exc:
                 entry = dict(reason=f"{type(exc).__name__}: {exc}")
@@ -3206,9 +3244,11 @@ def _compression_condition(store, pair, condition, reference, group, units,
     row = dict(pair_id=pair["pair_id"], building_id=pair["building_id"],
                condition=condition, grid_id=grid, origin=pair["origin"],
                condition_input_sha256=group["input_sha256"])
-    with np.load(group["source"]["path"], allow_pickle=False) as data:
+    with _compression_npz(group["source"]["path"],
+                          group["source"]["sha256"]) as data:
         source = data["source"]
-    with np.load(group["masks"]["path"], allow_pickle=False) as data:
+    with _compression_npz(group["masks"]["path"],
+                          group["masks"]["sha256"]) as data:
         masks = {k: data[k] for k in ("support", "synthetic_occlusion",
                                       "known", "labels", "evaluable")}
     visible = masks["support"] & ~masks["synthetic_occlusion"]
@@ -3224,7 +3264,8 @@ def _compression_condition(store, pair, condition, reference, group, units,
     native, counts = compression_maps(reference, source, visible,
                                       group["windows"], specs, codecs, emit)
     unit = units[group["units"]["block_11"]]
-    with np.load(unit["artifact_path"], allow_pickle=False) as data:
+    with _compression_npz(unit["artifact_path"],
+                          unit["artifact_sha256"]) as data:
         b11 = data["scores"]
         method = data["method_support"]
     native["b11"] = np.where(visible & method, b11, np.nan)
@@ -3232,7 +3273,7 @@ def _compression_condition(store, pair, condition, reference, group, units,
     unavailable = {n: s["reason"] for n, s in specs.items()
                    if not s["available"]}
     if "path" in entry:
-        with np.load(entry["path"], allow_pickle=False) as data:
+        with _compression_npz(entry["path"], entry["sha256"]) as data:
             native["msdzip_nll"] = np.where(visible, data["raw_scores"],
                                             np.nan)
     else:
@@ -3294,7 +3335,8 @@ def _run_compression(store, fp, contract, _x1):
     rows = []
     with table.path.open("xb") as stream:
         for pair, plan in zip(batch["pairs"], plans):
-            with np.load(plan["reference"]["path"], allow_pickle=False) as raw:
+            early = plan["reference"]
+            with _compression_npz(early["path"], early["sha256"]) as raw:
                 reference = raw["reference"]
             clean = {}
             for condition in batch["config"]["conditions"]:

@@ -1834,11 +1834,14 @@ class BatchPairTests(unittest.TestCase):
                           side_effect=AssertionError) as backbone, \
                 patch.object(MSDZipScorer, "__call__",
                              side_effect=AssertionError) as msd, \
-                patch("torch.hub.load", side_effect=AssertionError), \
+                patch("torch.hub.load", side_effect=AssertionError) as hub, \
+                patch("torch.load", side_effect=AssertionError) as load, \
                 contextlib.redirect_stdout(io.StringIO()):
             real_robustness.main([*args, *extra])
         backbone.assert_not_called()
         msd.assert_not_called()
+        hub.assert_not_called()
+        load.assert_not_called()
         return read_json(out / "summary.json")
 
     def _window_table(self, out, summary):
@@ -1857,6 +1860,8 @@ class BatchPairTests(unittest.TestCase):
         self.assertEqual(summary["status"], "completed")
         self.assertEqual(summary["comparisons"]["five_variants"],
                          "unavailable")
+        self.assertEqual(summary["msdzip"]["reason"], "no_msdzip_run")
+        self.assertEqual(summary["comparisons"]["full_groups"], 0)
         self.assertEqual(summary["comparisons"]["reduced_groups"], 20)
         windows = self._window_table(out, summary)
         self.assertEqual(len({r["window_id"] for r in windows}), 120)
@@ -2104,19 +2109,25 @@ class BatchPairTests(unittest.TestCase):
         self.assertFalse((self.root / "corrupt" / "summary.json").exists())
         self.assertEqual(tree_hashes(self.out), before)
 
-    def test_c25_only_compatible_saved_msdzip(self):
-        """A procedural NLL record exercises readback without a predictor."""
+    def _msdzip_fixture(self, tag, tasks, *, condition="original",
+                        wrong_model=False, event="started"):
+        """Issue an independent producer record for a single H1 NLL map."""
         module = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
-        self._cli(self.out, "--all-conditions")
         batch = read_json(self.out / "experiment_contract.json")
-        source = read_json(self.out / "summary.json")["per_pair"][0]
+        case = read_json(self.out / "summary.json")["pairs"][0]
+        plan = read_json(case["c25"]["path"])
+        key = "shift_0" if condition == "original" else condition
+        group = plan["conditions"][key]
         pair = batch["pairs"][0]
         pid = pair["pair_id"]
         method = "msdzip_abs"
-        uid = runner.digest([pid, method, "H1", "original"])[:32]
-        root = self.root / "nll"
-        with np.load(source["artifact_path"]) as data:
-            arrays = {k: data[k] for k in ("reference", "source", "support")}
+        uid = runner.digest([pid, method, "H1", condition])[:32]
+        root = self.root / f"nll-{tag}"
+        with np.load(plan["reference"]["path"]) as data:
+            arrays = dict(reference=data["reference"])
+        with np.load(group["source"]["path"]) as data:
+            arrays.update(source=data["source"], support=data["support"])
+        self.assertEqual(runner.payload_sha256(arrays), group["input_sha256"])
         raw = np.where(arrays["support"], 4., np.nan).astype(np.float32)
         arrays.update(scores=-np.expm1(-raw / 8), raw_scores=raw)
         model = dict(schema_version=1, kind="original_msdzip_h0_frozen",
@@ -2125,9 +2136,10 @@ class BatchPairTests(unittest.TestCase):
                      source_commit=module.SOURCE_COMMIT,
                      source_sha256=module.SOURCE_SHA256)
         path = f"maps/{uid}.npz"
-        row = dict(pair, unit_id=uid, hypothesis="H1", condition="original",
+        row = dict(pair, unit_id=uid, hypothesis="H1", condition=condition,
                    method=method, variant="current_train", status="completed",
                    output_kind="score", method_metadata=model,
+                   input_sha256=group["input_sha256"],
                    source_input_unit_id=pair["source_unit_id"],
                    source_artifact_sha256=pair["artifact_sha256"],
                    artifact_path=path,
@@ -2139,22 +2151,104 @@ class BatchPairTests(unittest.TestCase):
             selection_sha256=batch["inputs"][str(self.options["selection"])],
             models={method: dict(expected_metadata=model,
                                  model_files_sha256={"procedural": "a" * 64})})
+        if tasks is not None:
+            contract["tasks"] = tasks
+        if wrong_model:
+            row["method_metadata"] = dict(model, checkpoint_sha256="d" * 64)
         marker = root / "run.json"
         atomic_json(marker, dict(schema_version=1, kind="real_robustness_run",
                                  status="completed", contract=contract))
-        runner._event(root, "started", contract_sha256=runner.digest(contract))
+        runner._event(root, event, contract_sha256=runner.digest(contract))
+        atomic_json(root / f"units/{uid}.json", row)
+        atomic_json(root / "summary.json", dict(
+            status="completed", pair_ids=[pid], results=[row]))
+        return marker, root / path, raw
 
-        def attempt(tag):
-            atomic_json(root / f"units/{uid}.json", row)
-            atomic_json(root / "summary.json", dict(
-                status="completed", pair_ids=[pid], results=[row]))
-            return self._compress(self.root / tag, self.out,
-                                  "--msdzip-run", str(marker))
+    def test_c25_rejects_transient_scoring_inputs(self):
+        """A replacement confined to one read evades later path checks."""
+        self._condition_fixture()
+        self._cli(self.out, "--all-conditions")
+        marker, nll, _ = self._msdzip_fixture("accepted", [["H1", "original"]])
+        summary = read_json(self.out / "summary.json")
+        windows = summary["pairs"][0]["c25"]
+        plan = read_json(windows["path"])
+        group = plan["conditions"]["shift_1"]
+        b11 = next(r for r in summary["per_pair"]
+                   if r["unit_id"] == group["units"]["block_11"])
+        with np.load(group["masks"]["path"]) as masks:
+            self.assertTrue(masks["support"][5, 5])
+            self.assertFalse(masks["synthetic_occlusion"][5, 5])
+        targets = {
+            "plan": windows["path"],
+            "source": group["source"]["path"],
+            "reference": plan["reference"]["path"],
+            "synthetic_occlusion": group["masks"]["path"],
+            "scores": b11["artifact_path"],
+            "raw_scores": nll,
+        }
+        read = runner._compression_bytes
+        for key, path in targets.items():
+            with self.subTest(key=key):
+                out = self.root / f"transient-{key}"
+                target = Path(path)
+                original = target.read_bytes()
+                expected = sha256(target)
+                if key == "plan":
+                    changed = copy.deepcopy(plan)
+                    first = changed["conditions"]["shift_1"]["windows"][0]
+                    first["window_id"] = "7" * 64
+                    replacement = json.dumps(changed).encode()
+                else:
+                    with np.load(target, allow_pickle=False) as data:
+                        arrays = dict(data)
+                    if key in ("source", "reference"):
+                        arrays[key][5, 5, 0] ^= 255
+                    elif key == "synthetic_occlusion":
+                        arrays[key][5, 5] = True
+                    elif key == "scores":
+                        arrays[key][5, 5] = float(arrays[key][5, 5] < .5)
+                    else:
+                        arrays[key][5, 5] = 6.
+                        arrays["scores"][5, 5] = -np.expm1(-6. / 8)
+                    buffer = io.BytesIO()
+                    np.savez_compressed(buffer, **arrays)
+                    replacement = buffer.getvalue()
+                self.assertNotEqual(hashlib.sha256(replacement).hexdigest(),
+                                    expected)
+                hits = []
 
-        saved = attempt("compatible")
+                def swap(file, checksum):
+                    # Let MSDZip pass optional validation before substitution.
+                    issued = (out / "experiment_contract.json").is_file()
+                    if Path(file) != target or (key != "plan" and not issued):
+                        return read(file, checksum)
+                    hits.append(checksum)
+                    try:
+                        target.write_bytes(replacement)
+                        return read(file, checksum)
+                    finally:
+                        target.write_bytes(original)
+
+                with patch.object(runner, "_compression_bytes", swap), \
+                        self.assertRaisesRegex(ValueError, "hash mismatch"):
+                    self._compress(out, self.out, "--msdzip-run", str(marker))
+                self.assertEqual(hits, [expected])
+                self.assertEqual(sha256(target), expected)
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "failed")
+                self.assertIn(str(target), record["error"])
+                self.assertFalse((out / "summary.json").exists())
+
+    def test_c25_only_compatible_saved_msdzip(self):
+        self._cli(self.out, "--all-conditions")
+        task = ["H1", "original"]
+        marker, _, raw = self._msdzip_fixture("compatible", [task])
+        saved = self._compress(self.root / "compatible", self.out,
+                               "--msdzip-run", str(marker))
         first = saved["per_pair"][0]
-        self.assertIn("b11_msdzip", first["variants"])
-        self.assertNotIn("b11_msdzip", saved["per_pair"][1]["variants"])
+        self.assertEqual(first["condition"], "shift_0")
+        self.assertEqual([r for r in saved["per_pair"]
+                          if "b11_msdzip" in r["variants"]], [first])
         if all(spec["available"] for spec in saved["codecs"].values()):
             self.assertEqual(first["comparison"], "full_five")
             self.assertEqual(saved["comparisons"]["full_groups"], 1)
@@ -2163,12 +2257,42 @@ class BatchPairTests(unittest.TestCase):
             np.testing.assert_array_equal(m["msdzip_nll"], raw)
             np.testing.assert_allclose(m["b11_msdzip"],
                                        (m["b11"] - np.expm1(-raw / 8)) / 2)
-        row["method_metadata"] = dict(model, checkpoint_sha256="d" * 64)
-        invalid = attempt("wrong-model")
-        self.assertFalse(invalid["msdzip"]["available"])
-        reason = invalid["msdzip"]["entries"][first["grid_id"]]["reason"]
-        self.assertIn("checkpoint_sha256", reason)
-        self.assertNotIn("b11_msdzip", invalid["per_pair"][0]["variants"])
+        marker, _, _ = self._msdzip_fixture(
+            "both", [["H0", "exposure"], ["H1", "exposure"]],
+            condition="exposure", event="resumed")
+        both = self._compress(self.root / "both", self.out,
+                              "--msdzip-run", str(marker))
+        self.assertEqual([(r["pair_id"], r["condition"])
+                          for r in both["per_pair"]
+                          if "b11_msdzip" in r["variants"]],
+                         [(first["pair_id"], "exposure")])
+
+        cases = [
+            ("missing", None, "Missing MSDZip tasks"),
+            ("empty", [], "nonempty list"),
+            ("unrelated", [["H1", "exposure"]], "Undeclared"),
+            ("h0", [["H0", "original"]], "Undeclared"),
+            ("malformed", [task, ["H1"]], "Malformed"),
+            ("duplicate", [task, task], "Duplicate"),
+            ("wrong-model", [task], "checkpoint_sha256"),
+        ]
+        for tag, tasks, reason in cases:
+            with self.subTest(tag=tag):
+                marker, _, _ = self._msdzip_fixture(
+                    tag, tasks, wrong_model=tag == "wrong-model")
+                out = self.root / tag
+                invalid = self._compress(out, self.out, "--msdzip-run",
+                                         str(marker))
+                self.assertEqual(invalid["status"], "completed")
+                self.assertFalse(invalid["msdzip"]["available"])
+                self.assertEqual(invalid["comparisons"]["full_groups"], 0)
+                self.assertEqual(invalid["comparisons"]["reduced_groups"], 20)
+                row = invalid["per_pair"][0]
+                self.assertIn(reason, row["unavailable"]["msdzip_nll"])
+                self.assertFalse(any("msdzip" in v for v in row["variants"]))
+                with np.load(out / row["artifact_path"]) as data:
+                    self.assertIn("xz", data)
+                    self.assertFalse(any("msdzip" in k for k in data.files))
 
     def test_c25_common_populations_weight_buildings_equally(self):
         rows = []
