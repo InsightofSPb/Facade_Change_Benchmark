@@ -22,6 +22,7 @@ CORNER, COURT, NEXT = "osm/relation/10", "osm/way/11", "osm/way/12"
 EXAMPLE = commons._example
 review = importlib.import_module("facade_change.2026-12-21_geo_review")
 MEDIA_TIME = "2026-12-21T00:00:00Z"
+LATE_HIT = "2026-12-21T00:00:00.000001Z"
 ORIGINAL = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Synthetic_A.png"
 AGENT = "FacadeTest/1.0 (test@example.invalid)"
 
@@ -66,19 +67,50 @@ def continued_a(*pages):
     return respond
 
 
+def neighbour_search(*pages, partial=False):
+    """Give each search response for NEXT its own receipt time and optional file."""
+    titles = {101: "File:Synthetic A.png", 202: "File:Synthetic B.jpg", 303: "File:Other.jpg"}
+
+    def wrap(transport):
+        now = commons.EXAMPLE_TIME
+
+        def respond(params, key, attempt):
+            nonlocal now
+            if params.get("srsearch") == "First St 3":
+                index = params.get("sroffset", 0)
+                now, number = pages[index]
+                hits = [] if number is None else [
+                    {"pageid": number, "ns": 6, "title": titles[number]}]
+                data = {"query": {"search": hits}}
+                if index + 1 < len(pages):
+                    data["continue"] = {"sroffset": index + 1, "continue": "-||"}
+                elif partial:
+                    data["warnings"] = {"search": "Incomplete results"}
+            elif params.get("pageids") == 303:
+                # First imageinfo arrives after the search continuation.
+                info = {"sha1": "c" * 40, "timestamp": "2020-01-01T00:00:00Z"}
+                data = {"query": {"pages": [{"pageid": 303, "ns": 6, "title": titles[303],
+                                             "imageinfo": [info]}]}}
+            else:
+                return commons.Reply(transport(params, key, attempt).body, now)
+            return commons.Reply(json.dumps(data).encode(), now)
+
+        return respond
+    return wrap
+
+
 def timed_page(kind, stamp):
     """Time a second discovery hit or imageinfo page, then keep that receipt clock."""
+    if kind == "owner":
+        return neighbour_search((stamp, 101))
+
     def wrap(transport):
         now = commons.EXAMPLE_TIME
 
         def respond(params, key, attempt):
             nonlocal now
             body = transport(params, key, attempt).body
-            if kind == "owner" and params.get("srsearch") == "First St 3":
-                now = stamp
-                hit = {"pageid": 101, "ns": 6, "title": "File:Synthetic A.png"}
-                body = json.dumps({"query": {"search": [hit]}}).encode()
-            elif kind == "repeat" and params.get("srsearch") == "Second St 2":
+            if kind == "repeat" and params.get("srsearch") == "Second St 2":
                 if "sroffset" in params:
                     now = stamp
                 else:
@@ -207,11 +239,13 @@ class CommonsTests(unittest.TestCase):
             self.assertEqual(sha256(root / path), checksum)
 
     def into_geo004(self, media, *flags, name=None, error=None):
-        out = self.root / (name or "review-" + media.name)
+        default = "metadata-only" if media is None else "review-" + media.name
+        out = self.root / (name or default)
         args = ["--registry-run", self.parent, "--as-of", self.cutoff,
-                "--commons-run", self.source, "--out", out,
-                "--media-manifest", media / "media.json", "--media-root", media / "media",
-                *flags]
+                "--commons-run", self.source, "--out", out, *flags]
+        if media is not None:
+            args.extend(["--media-manifest", media / "media.json",
+                         "--media-root", media / "media"])
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             if error:
                 with self.assertRaises(SystemExit) as failure:
@@ -227,6 +261,63 @@ class CommonsTests(unittest.TestCase):
                 return out
             review.main(list(map(str, args)))
         self.assert_ledger(out)
+        self.assertEqual(read_json(out / "run.json")["actual_http_requests"], 0)
+        return out
+
+    def mapillary_example(self, *, with_commons=False):
+        buildings = {k: {"complete": True, "observations": []} for k in (CORNER, COURT, NEXT)}
+        buildings[CORNER]["observations"].append({
+            "id": "local-1", "captured_at": "2016-03-01T00:00:00Z",
+            "available_at": "2017-01-01T00:00:00Z"})
+        archive = self.root / "archive.json"
+        write_json(archive, {
+            "schema": "geo-003-archive-v1", "as_of": MEDIA_TIME, "source_sha256": "b" * 64,
+            "registry_sha256": sha256(self.parent / "registry.json"),
+            "snapshot_sha256": sha256(self.parent / "inputs/snapshot.json"),
+            "buildings": buildings})
+        out = self.root / "mapillary"
+        args = ["--registry-run", self.parent, "--as-of", MEDIA_TIME, "--example",
+                "--archive-summary", archive, "--out", out]
+        if with_commons:
+            args.extend(["--commons-run", self.source])
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            review.mp.main(list(map(str, args)))
+        self.assertEqual(read_json(out / "run.json")["actual_http_requests"], 0)
+        return out
+
+    def review_sources(self, name, example, *, approved=True):
+        inputs = (self.parent, self.source, example)
+        before = [hashes(path) for path in inputs]
+        local = self.media(name + "-import")
+        frozen = hashes(local)
+        self.assertEqual(read_json(local / "summary.json")["decision"],
+                         "approved" if approved else "pending")
+        out = self.into_geo004(local, "--mapillary-run", example)
+        if approved:
+            replay = self.media(name + "-replay", "--media-replay", local)
+            self.assertEqual((local / "media.json").read_bytes(),
+                             (replay / "media.json").read_bytes())
+            saved = hashes(replay)
+            again = self.into_geo004(replay, "--mapillary-run", example)
+            for path in ("summary.json", "observations.json", "pairs.json", "review.json"):
+                self.assertEqual((out / path).read_bytes(), (again / path).read_bytes())
+            self.assertEqual(hashes(replay), saved)
+        else:
+            self.media(name + "-replay", "--media-replay", local,
+                       error="Replay requires the same approved review")
+        self.assertEqual(hashes(local), frozen)
+        self.assertEqual([hashes(path) for path in inputs], before)
+        page, = [o for o in read_json(out / "observations.json")
+                 if o["group_id"] == "commons:" + self.selected["candidate_id"]]
+        self.assertEqual(page["registry_ids"], [CORNER] if approved else [CORNER, NEXT])
+        self.assertEqual(page["provenance"]["queries"], self.selected["reasons"])
+        result = read_json(out / "summary.json")
+        self.assertEqual(result["stages"]["approved_media"]["ids"], [CORNER] if approved else [])
+        self.assertEqual(result["stages"]["confirmed"]["count"], 0)
+        self.assertIsNone(result["verified_photo_coverage"])
+        self.assertIsNone(result["verified_wall_coverage"])
+        self.assertEqual(result["comparison"]["commons"]["input_sha256"],
+                         sha256(self.source / "run.json"))
         return out
 
     def with_later_photo(self, media):
@@ -422,6 +513,111 @@ class CommonsTests(unittest.TestCase):
             self.assertIn(reason, read_json(out / "rights.json")["reasons"])
             self.assertEqual(read_json(out / "summary.json")["distinct_dates"], 0)
 
+    def assert_complete_reach(self, source, raw, eligible, union, new):
+        self.assertEqual(source["raw_ids"], raw)
+        self.assertEqual(source["raw_count"], len(raw))
+        self.assertEqual(source["eligible_ids"], eligible)
+        self.assertEqual(source["observed_count"], len(eligible))
+        self.assertEqual(source["fraction"], len(eligible) / 3)
+        self.assertEqual(source["observed_union_ids"], union)
+        self.assertEqual(source["observed_union_count"], len(union))
+        self.assertEqual(source["union_fraction"], len(union) / 3)
+        self.assertEqual(source["new_lower_bound_ids"], new)
+        self.assertEqual(source["new_ids"], new)
+        self.assertEqual(source["new_count"], len(new))
+        self.assertEqual(source["incomplete_ids"], [])
+        self.assertEqual(source["incomplete_count"], 0)
+
+    def test_source_increments_at_commons_receipt_cutoff(self):
+        example = self.mapillary_example()
+        a, ab, abc = [CORNER], [CORNER, COURT], [CORNER, COURT, NEXT]
+        for name, stamp, hit, raw, eligible, added, remaining in (
+                ("control", LATE_HIT, None, ab, ab, [COURT], [NEXT]),
+                ("before", "2026-12-20T23:59:59.999999Z", 101, abc, abc, [COURT, NEXT], []),
+                ("exact", MEDIA_TIME, 101, abc, abc, [COURT, NEXT], []),
+                ("late", LATE_HIT, 101, abc, ab, [COURT], [NEXT])):
+            with self.subTest(name=name):
+                self.freeze(name, transport=neighbour_search((stamp, hit)), capture=True)
+                self.assertEqual(NEXT in self.selected["reasons"], hit is not None)
+                out = self.review_sources(name, example, approved=name in ("control", "late"))
+                summary = read_json(out / "summary.json")
+                self.assertEqual(summary["buildings"], 3)
+                self.assertFalse(summary["counts_are_lower_bounds"])
+                result = summary["comparison"]
+                self.assert_complete_reach(result["archive"], a, a, a, a)
+                self.assert_complete_reach(result["commons"], raw, eligible, eligible, added)
+                self.assert_complete_reach(result["mapillary"], [COURT, NEXT], [COURT, NEXT],
+                                           abc, remaining)
+
+    def test_commons_link_and_availability_must_share_a_page(self):
+        example = self.mapillary_example()
+        before = "2026-12-20T18:59:59.999999-05:00"
+        after = "2026-12-21T03:00:00.000001+03:00"
+        for number in (202, 303):
+            with self.subTest(number=number):
+                name = f"page-{number}"
+                search = neighbour_search((before, number), (after, 101))
+                self.freeze(name, transport=search, capture=True)
+                out = self.review_sources(name, example)
+                other, = [o for o in read_json(out / "observations.json")
+                          if o["group_id"].startswith(f"commons:commons/{number}/")]
+                self.assertIn(NEXT, other["registry_ids"])
+                availability = other["frames"][0]["availability"]
+                self.assertEqual(availability["eligible_by_cutoff"], number == 202)
+                if number == 303:
+                    self.assertEqual(availability["reason"], "first_evidence_after_cutoff")
+                result = read_json(out / "summary.json")["comparison"]
+                self.assertEqual(result["commons"]["raw_ids"], [CORNER, COURT, NEXT])
+                self.assertEqual(result["commons"]["new_ids"],
+                                 [COURT, NEXT] if number == 202 else [COURT])
+                self.assertEqual(result["mapillary"]["new_ids"], [] if number == 202 else [NEXT])
+
+    def test_media_comparison_preserves_frozen_mapillary_baseline(self):
+        self.freeze(transport=neighbour_search((LATE_HIT, 101)), capture=True)
+        example = self.mapillary_example(with_commons=True)
+        original = read_json(example / "summary.json")["comparison"]
+        self.assertEqual(original["commons"]["eligible_ids"], [CORNER, COURT, NEXT])
+        self.assertEqual(original["mapillary"]["new_ids"], [])
+        inputs = (self.parent, self.source, example)
+        before = [hashes(path) for path in inputs]
+        out = self.review_sources("bound", example)
+        result = read_json(out / "summary.json")["comparison"]
+        self.assertEqual(result["commons"]["eligible_ids"], [CORNER, COURT])
+        self.assertEqual(result["mapillary"]["new_ids"], [NEXT])
+        denied = self.media("denied", analysis="denied")
+        frozen = hashes(denied)
+        withheld = self.into_geo004(denied, "--mapillary-run", example)
+        summary = read_json(withheld / "summary.json")
+        self.assertEqual(summary["stages"]["approved_media"]["ids"], [])
+        self.assertEqual(summary["comparison"], result)
+        self.assertEqual(hashes(denied), frozen)
+        metadata = self.into_geo004(None, "--mapillary-run", example)
+        self.assertEqual(read_json(metadata / "summary.json")["comparison"], original)
+        self.assertEqual([hashes(path) for path in inputs], before)
+
+    def test_partial_commons_hit_keeps_increment_bounds(self):
+        self.freeze(transport=neighbour_search((LATE_HIT, 101), partial=True), capture=True)
+        out = self.review_sources("partial", self.mapillary_example())
+        result = read_json(out / "summary.json")
+        self.assertTrue(result["counts_are_lower_bounds"])
+        neighbour, = [b for b in read_json(out / "review.json")["buildings"]
+                      if b["registry_id"] == NEXT]
+        self.assertEqual(neighbour["sources"]["commons"], "partial")
+        source = result["comparison"]["commons"]
+        self.assertEqual(source["raw_ids"], [CORNER, COURT, NEXT])
+        self.assertEqual(source["eligible_ids"], [CORNER, COURT])
+        self.assertEqual(source["incomplete_ids"], [NEXT])
+        self.assertEqual(source["incomplete_count"], 1)
+        self.assertIsNone(source["fraction"])
+        self.assertEqual(source["new_lower_bound_ids"], [COURT])
+        later = result["comparison"]["mapillary"]
+        self.assertEqual(later["observed_union_ids"], [CORNER, COURT, NEXT])
+        self.assertEqual(later["new_lower_bound_ids"], [])
+        for entry in (source, later):
+            self.assertIsNone(entry["union_fraction"])
+            self.assertIsNone(entry["new_ids"])
+            self.assertIsNone(entry["new_count"])
+
     def test_commons_historical_owners_and_conflicts_survive_media_replay(self):
         at = commons.EXAMPLE_TIME
         late = "2026-12-18T05:00:01-05:00"
@@ -524,11 +720,7 @@ class CommonsTests(unittest.TestCase):
     def test_metadata_only_discovery_and_plan_keep_their_scope(self):
         self.freeze(cutoff=commons.EXAMPLE_TIME, capture=True,
                     transport=timed_page("owner", "2026-12-18T10:00:01Z"))
-        out = self.root / "metadata-only"
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            review.main(["--registry-run", str(self.parent), "--commons-run", str(self.source),
-                         "--as-of", self.cutoff, "--out", str(out)])
-        self.assert_ledger(out)
+        out = self.into_geo004(None)
         obs, = [o for o in read_json(out / "observations.json")
                 if o["group_id"] == "commons:" + self.selected["candidate_id"]]
         self.assertEqual(set(obs["provenance"]["queries"]), {CORNER, NEXT})

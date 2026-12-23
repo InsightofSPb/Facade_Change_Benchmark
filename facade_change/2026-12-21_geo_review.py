@@ -88,6 +88,14 @@ def _sources(args, parent, rows, fp):
         if args.media_manifest and sources["commons"]["raw_ids"]:
             candidates, client, _ = commons._frozen_metadata(
                 root, parent, rows, args.as_of, fp, mp._check_files)
+            # File availability and a timely building link must meet on the same page.
+            # Keep Mapillary's original baselines intact for the summary check below.
+            eligible = set()
+            for candidate in candidates:
+                if candidate["availability"]["eligible_by_cutoff"]:
+                    owners, _ = client.at_cutoff(candidate)
+                    eligible.update(owners)
+            sources["commons"] = {**sources["commons"], "eligible_ids": sorted(eligible)}
         else:
             candidates = _read(root / "candidates.json")
         observed.extend(_commons_observations(candidates, hashes["commons"], client))
