@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from datetime import datetime
 import calendar
+import hashlib
 import importlib
 from pathlib import Path
 import shutil
@@ -15,7 +16,8 @@ from PIL import Image
 
 from ..history_features import Fingerprints, _inside, digest
 from ..io import read_json, sha256, write_json
-from .models import JINA_REVISION, ModelPool, _resources_valid
+from .model_worker import _image
+from .models import DEFAULTS, JINA_REVISION, ModelPool, _resources_valid
 from .retrieval import _space, _vector
 from .runner import complete_run, new_run
 from .store import _id, reject_forbidden, temporal_value
@@ -264,55 +266,270 @@ def checked_embedding(response, synthetic=False):
     return _vector(response["vectors"][0]), space
 
 
-def index_archive(corpus_path, config, out, *, text_chars=600, pool_factory=None, synthetic=False, progress=None):
-    if type(text_chars) is not int or not 1 <= text_chars <= 8192:
-        raise ValueError("Record prefix must be 1..8192 characters, recorded before retrieval")
+GRID_VERSION = "native-rgb-uint8-floor-v1"
+GRID_RUN = "www_archive_grid_index"
+
+
+def _rgb_hash(rgb):
+    # A flat byte string alone cannot distinguish two differently shaped photos.
+    value = hashlib.sha256(f"{rgb.dtype}:{rgb.shape}:".encode("ascii"))
+    value.update(rgb.tobytes(order="C"))
+    return value.hexdigest()
+
+
+def _cells(rgb, photo, grid, root, fingerprints, *, create):
+    height, width = rgb.shape[:2]
+    rows, columns = grid
+    for row in range(rows):
+        top, bottom = row * height // rows, (row + 1) * height // rows
+        for column in range(columns):
+            left, right = column * width // columns, (column + 1) * width // columns
+            crop = rgb[top:bottom, left:right]
+            content = _rgb_hash(crop)
+            path = root / (content + ".png")
+            if create and not path.exists():
+                root.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as stream:
+                    Image.fromarray(crop).save(stream, format="PNG")
+            stored, info = _image(path, crop.shape[0] * crop.shape[1])
+            if not np.array_equal(np.asarray(stored), crop):
+                raise ValueError(f"Grid crop differs from native RGB slice: {path}")
+            fingerprints.add(path, info["sha256"])
+            geometry = {"version": GRID_VERSION, "rgb_sha256": photo, "shape_hw": [height, width],
+                        "grid": grid, "cell": [row, column], "bbox_xyxy": [left, top, right, bottom],
+                        "crop_rgb_sha256": content, "crop_sha256": info["sha256"]}
+            yield geometry, {"op": "embed", "image_paths": [str(path)], "geometry": geometry}
+
+
+def _resource_ids(contract):
+    return {(str(Path(item["path"]).resolve()), item["sha256"]) for item in contract}
+
+
+def _check_grid_embedding(vector, space, response, options, synthetic):
+    declared = space.get("dimensions", len(vector))
+    if (space["representation"] != "joint_image_text"
+            or type(declared) is not int or declared != len(vector)
+            or not np.isclose(np.linalg.norm(vector), 1.0)):
+        raise ValueError("Invalid joint Jina vector or declared dimensions")
+    if not synthetic:
+        provenance = response["provenance"]
+        if (provenance["options"] != options or not provenance["resources"]
+                or len(vector) != options["truncate_dim"]
+                or any(space[key] != options[key] for key in (
+                    "revision", "code_revision", "text_config_revision", "text_code_revision"))):
+            raise ValueError("Grid embedding differs from resolved Jina options or resources")
+
+
+def _compose_index(package, spec, fetch, fingerprints, *, create):
+    """Build the same ordered bindings from live calls or an immutable call log."""
+    grid = spec.get("image_grid")
+    root = Path(spec["corpus_path"]).parent
+    if grid is not None:
+        if (not isinstance(grid, (list, tuple)) or len(grid) != 2
+                or any(type(n) is not int or n <= 0 for n in grid)):
+            raise ValueError("Image grid requires positive integer rows and columns")
+        for record in package["records"]:
+            for asset in image_assets(record):
+                if grid[0] > asset["height"] or grid[1] > asset["width"]:
+                    raise ValueError(f"Image grid produces an empty cell for {record['evidence_id']}")
+    entries, regions, contracts = [], [], []
+    decoded, photos = {}, {}
+    space = dimensions = None
+
+    def embed(key, request):
+        nonlocal space, dimensions
+        position = len(contracts)
+        response = fetch(position, key, request)
+        vector, current = checked_embedding(response, spec["synthetic_fixture"])
+        if space is not None and space != current:
+            raise ValueError("Jina space changed within a frozen archive")
+        contract = response.get("provenance", {}).get("resources", [])
+        if grid is not None:
+            _check_grid_embedding(vector, current, response, spec["resolved_jina"], spec["synthetic_fixture"])
+            if dimensions is not None and len(vector) != dimensions:
+                raise ValueError("Embedding dimensions differ inside Jina space")
+            if (contracts and contract != contracts[0]
+                    and _resource_ids(contract) != _resource_ids(contracts[0])):
+                raise ValueError("Jina resources changed within a frozen archive")
+            if "image_paths" in request and ("image_inputs" in response or not spec["synthetic_fixture"]):
+                path = request["image_paths"][0]
+                inputs = response["image_inputs"]
+                if (len(inputs) != 1 or inputs[0]["path"] != path
+                        or inputs[0]["sha256"] != fingerprints.files[path]):
+                    raise ValueError("Jina image input differs from frozen bytes")
+        space, dimensions = current, len(vector)
+        contracts.append(contract)
+        if grid is None:
+            return {"vector": vector}
+        return {"vector": vector, "call_index": position}
+
+    for record in sorted(package["records"], key=lambda r: r["evidence_id"]):
+        key = record["evidence_id"]
+        text, selection = source_excerpt(record, spec["text_chars"])
+        link = {"record_sha256": digest(record), "text_selection": selection}
+        if text:
+            embedding = embed(key, {"op": "embed", "texts": [text]})
+            entries.append({"evidence_id": key, "modality": "text", **embedding, **link})
+        # Use corpus order, including repeated references. Display order is a different contract.
+        for number, asset in enumerate(record["assets"]):
+            if not asset["media_type"].startswith("image/"):
+                continue
+            path = _inside(root, asset["path"])
+            request = {"op": "embed", "image_paths": [str(path)]}
+            if grid is None:
+                entries.append({"evidence_id": key, "modality": "image", **embed(key, request), **link})
+                continue
+            # The package validator has verified every locator, including byte-identical copies.
+            if asset["sha256"] not in decoded:
+                image, info = _image(path, spec["resolved_jina"]["max_image_pixels"], allow_grayscale=True)
+                if info["sha256"] != asset["sha256"]:
+                    raise ValueError(f"Image changed during native decoding: {path}")
+                rgb = np.asarray(image)
+                photo = _rgb_hash(rgb)
+                decoded[asset["sha256"]] = photo
+                if photo not in photos:
+                    photos[photo] = embed(key, request)
+                    cells = _cells(rgb, photo, grid, Path(spec["crop_root"]), fingerprints, create=create)
+                    regions.extend({**geometry, **embed(key, local)} for geometry, local in cells)
+            photo = decoded[asset["sha256"]]
+            entries.append({"evidence_id": key, "modality": "image", **photos[photo], **link,
+                            "asset_index": number, "rgb_sha256": photo})
+
+    index = {"schema_version": 1, "kind": "www_archive_jina_index", "corpus_path": spec["corpus_path"],
+             "corpus_sha256": spec["corpus_sha256"], "space": space, "entries": entries,
+             "text_chars": spec["text_chars"], "jina_options": spec["jina"],
+             "synthetic_fixture": spec["synthetic_fixture"], "resource_contracts": contracts}
+    if grid is not None:
+        index.update(schema_version=2, image_grid=grid, grid_version=GRID_VERSION,
+                     dimensions=dimensions, regions=regions)
+    return index
+
+
+def _grid_counts(index, calls):
+    links = [entry for entry in index["entries"] if entry["modality"] == "image"]
+    photos = len({entry["rgb_sha256"] for entry in links})
+    regions = len(index["regions"])
+    hits = sum(bool(call["response"].get("cache_hit")) for call in calls)
+    return {"image_links": len(links), "unique_photos": photos, "duplicate_links": len(links) - photos,
+            "regions": regions, "text_vectors": len(index["entries"]) - len(links),
+            "whole_vectors": photos, "visual_vectors": photos + regions, "vectors": len(calls),
+            "pool_requests": len(calls), "cache_hits": hits,
+            "worker_requests": sum(1 + call["response"].get("usage", {}).get("retries", 0)
+                                   for call in calls if not call["response"].get("cache_hit"))}
+
+
+def index_archive(corpus_path, config, out, *, text_chars=600, pool_factory=None, synthetic=False,
+                  progress=None, image_grid=None):
+    started = time.monotonic()
     path = Path(corpus_path).expanduser().resolve()
     fingerprints = Fingerprints()
-    fingerprints.add(path)
-    package = validate_package(read_json(path), path.parent, fingerprints)
-    if "jina" not in config["models"]:
-        raise ValueError("Jina adapter must be configured; no lexical fallback")
-    journal = new_run(out, {"corpus_sha256": sha256(path), "jina": config["models"]["jina"],
-                           "text_chars": text_chars, "synthetic_fixture": synthetic}, "www_archive_index", progress)
+
+    def validate_inputs():
+        if type(text_chars) is not int or not 1 <= text_chars <= 8192:
+            raise ValueError("Record prefix must be 1..8192 characters, recorded before retrieval")
+        fingerprints.add(path)
+        data = validate_package(read_json(path), path.parent, fingerprints)
+        if "jina" not in config["models"]:
+            raise ValueError("Jina adapter must be configured; no lexical fallback")
+        return data
+
+    if image_grid is None:
+        package = validate_inputs()
+    spec = {"corpus_sha256": sha256(path) if path.is_file() else None, "jina": config["models"].get("jina"),
+            "text_chars": text_chars, "synthetic_fixture": synthetic}
+    if image_grid is not None:
+        cache = Path(config["cache_root"] or out).expanduser().resolve()
+        spec.update(corpus_path=str(path), image_grid=image_grid, grid_version=GRID_VERSION,
+                    crop_root=str(cache / GRID_VERSION),
+                    resolved_jina={**DEFAULTS["jina"], **(spec["jina"] or {})},
+                    gpu_mode=config["gpu_mode"], worker_timeout=config["worker_timeout"], seed=None,
+                    cache_root=str(cache) if config["cache_root"] else None)
+    journal = new_run(out, spec, GRID_RUN if image_grid is not None else "www_archive_index", progress)
     factory = pool_factory or ModelPool
+    calls = []
     try:
-        entries, calls, space = [], [], None
-        with factory({"jina": config["models"]["jina"]}, journal.out / "workers", gpu_mode=config["gpu_mode"],
+        if image_grid is not None:
+            package = validate_inputs()
+            if fingerprints.files[str(path)] != spec["corpus_sha256"]:
+                raise ValueError("Archive corpus changed during grid preparation")
+        with factory({"jina": spec["jina"]}, journal.out / "workers", gpu_mode=config["gpu_mode"],
                      timeout=config["worker_timeout"], cache_dir=config["cache_root"]) as pool:
             pool.progress = progress
-            for record in sorted(package["records"], key=lambda r: r["evidence_id"]):
-                text, truncation = source_excerpt(record, text_chars)
-                requests = [("text", {"op": "embed", "texts": [text]})] if text else []
-                requests += [("image", {"op": "embed", "image_paths": [str(_inside(path.parent, a["path"]))]})
-                             for a in record["assets"] if a["media_type"].startswith("image/")]
-                for modality, request in requests:
-                    response = pool.call("jina", request)
-                    calls.append({"evidence_id": record["evidence_id"], "request": request, "response": response})
+
+            def fetch(position, key, request):
+                response = pool.call("jina", request)
+                calls.append({"evidence_id": key, "request": request, "response": response})
+                if image_grid is None:
                     write_json(journal.out / "calls.json", calls)
-                    vector, current = checked_embedding(response, synthetic)
-                    if space is not None and space != current:
-                        raise ValueError("Jina space changed within a frozen archive")
-                    space = current
-                    entries.append({"evidence_id": record["evidence_id"], "modality": modality,
-                                    "vector": vector, "record_sha256": digest(record), "text_selection": truncation})
-        index = {"schema_version": 1, "kind": "www_archive_jina_index", "corpus_path": str(path),
-                 "corpus_sha256": sha256(path), "space": space, "entries": entries, "text_chars": text_chars,
-                 "jina_options": config["models"]["jina"], "synthetic_fixture": synthetic,
-                 "resource_contracts": [r["response"].get("provenance", {}).get("resources", []) for r in calls]}
+                return response
+
+            index = _compose_index(package, {**spec, "corpus_path": str(path)}, fetch,
+                                   fingerprints, create=True)
         write_json(journal.out / "index.json", index)
         write_json(journal.out / "calls.json", calls)
         fingerprints.verify()
-        summary = {"status": "completed", "records": len(package["records"]), "vectors": len(entries),
+        summary = {"status": "completed", "records": len(package["records"]), "vectors": len(index["entries"]),
                    "index": str(journal.out / "index.json"), "empty_corpus": not package["records"]}
+        if image_grid is not None:
+            summary.update(_grid_counts(index, calls), elapsed_seconds=time.monotonic() - started,
+                           index_bytes=(journal.out / "index.json").stat().st_size)
         write_json(journal.out / "summary.json", summary)
         complete_run(journal, "completed", summary=summary)
         return summary
     except BaseException as exc:
+        if image_grid is not None and not (journal.out / "calls.json").exists():
+            # Preserve returned calls where possible, including a rejected worker response.
+            try:
+                write_json(journal.out / "calls.json", calls)
+            except (TypeError, ValueError, OSError):
+                pass  # Non-JSON worker output must not hide the original failure.
         complete_run(journal, "failed", error=str(exc))
         raise
     finally:
         journal.close()
+
+
+def _verify_grid(path, index, package, fingerprints):
+    """Re-derive assets, cells and vectors without a worker, cache lookup or writes."""
+    run_path = path.with_name("run.json")
+    fingerprints.add(run_path)
+    run = read_json(run_path)
+    spec = run["config"]
+    if (run["status"] != "completed" or run["kind"] != GRID_RUN
+            or run["config_sha256"] != digest(spec) or spec.get("grid_version") != GRID_VERSION
+            or spec.get("image_grid") is None or spec["resolved_jina"] != {**DEFAULTS["jina"], **spec["jina"]}):
+        raise ValueError("Missing or inconsistent completed grid index journal")
+    hashes = run["artifact_sha256"]
+    if not all(hashes.get(name) for name in ("index.json", "calls.json", "config.json")):
+        raise ValueError("Grid journal lacks required artifact hashes")
+    calls_path = path.with_name("calls.json")
+    fingerprints.add(calls_path, hashes["calls.json"])
+    fingerprints.add(path.with_name("config.json"), hashes["config.json"])
+    if read_json(path.with_name("config.json")) != spec:
+        raise ValueError("Grid configuration differs from journal")
+    calls = read_json(calls_path)
+
+    def replay(position, key, request):
+        if position >= len(calls):
+            raise ValueError("Missing grid embedding call")
+        call = calls[position]
+        if call["evidence_id"] != key or digest(call["request"]) != digest(request):
+            raise ValueError(f"Grid input or geometry mismatch at call {position}")
+        return call["response"]
+
+    expected = _compose_index(package, spec, replay, fingerprints, create=False)
+    if len(calls) != len(expected["resource_contracts"]):
+        raise ValueError("Unexpected extra grid embedding calls")
+    for key in ("entries", "regions"):
+        if len(index[key]) != len(expected[key]):
+            raise ValueError(f"Incorrect number of grid {key}")
+        for position, (saved, original) in enumerate(zip(index[key], expected[key])):
+            if saved["vector"] != original["vector"]:
+                raise ValueError(f"Grid {key}[{position}] vector differs from saved Jina response")
+            if saved != original:
+                raise ValueError(f"Grid {key}[{position}] geometry or source binding mismatch")
+    if digest(index) != digest(expected) or sha256(path) != hashes["index.json"]:
+        raise ValueError("Grid index differs from frozen calls or journal")
 
 
 class ArchiveSearch:
@@ -325,6 +542,17 @@ class ArchiveSearch:
         reject_forbidden(self.index)
         if self.index.get("kind") != "www_archive_jina_index" or self.index.get("synthetic_fixture") != synthetic:
             raise ValueError("Incompatible or synthetic archive index")
+        version = self.index.get("schema_version")
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("Unsupported archive index version")
+        self._grid_inputs = None
+        if version == 1:
+            if ({"regions", "image_grid", "grid_version", "dimensions"} & self.index.keys()
+                    or any("call_index" in entry for entry in self.index["entries"])):
+                raise ValueError("Grid extensions cannot be read as a v1 archive")
+        else:
+            self._grid_inputs = Fingerprints()
+            self._grid_inputs.add(path, fingerprints.files[str(path)])
         if self.index["jina_options"] != config["models"].get("jina"):
             raise ValueError("Archive/query Jina configuration differs; rebuild the index")
         # Deduplicate only this load; keep the saved per-embedding contracts intact.
@@ -343,8 +571,14 @@ class ArchiveSearch:
             checked_embedding({"status": "ok", "vectors": [self.index["entries"][0]["vector"]],
                                "space": self.index["space"]})
         self.root = Path(self.index["corpus_path"]).parent
-        fingerprints.add(self.index["corpus_path"], self.index["corpus_sha256"])
-        self.corpus = validate_package(read_json(self.index["corpus_path"]), self.root, fingerprints)
+        inputs = self._grid_inputs or fingerprints
+        inputs.add(self.index["corpus_path"], self.index["corpus_sha256"])
+        self.corpus = validate_package(read_json(self.index["corpus_path"]), self.root, inputs)
+        if self._grid_inputs:
+            _verify_grid(path, self.index, self.corpus, inputs)
+            for source, expected in inputs.files.items():
+                fingerprints.add(source, expected)
+            self._resources = _resource_ids(resources.values())
         self.records = {r["evidence_id"]: r for r in self.corpus["records"]}
         for entry in self.index["entries"]:
             if entry["record_sha256"] != digest(self.records[entry["evidence_id"]]):
@@ -352,11 +586,20 @@ class ArchiveSearch:
             entry["vector"] = _vector(entry["vector"])
         self.synthetic = synthetic
         self.sha256 = sha256(path)
+        if self._grid_inputs:
+            self._binding = digest([self.index, self.corpus, self.records])
+
+    def _verify_inputs(self):
+        if self._grid_inputs:
+            self._grid_inputs.verify()
+            if self._binding != digest([self.index, self.corpus, self.records]):
+                raise ValueError("Grid index or source changed after verification")
 
     def eligible(self, question):
         if question["task_mode"] != "retrospective" or question["knowledge_cutoff"] != self.corpus["knowledge_cutoff"]:
             raise ValueError("Use a consistently frozen retrospective question/corpus version; no silent backdating")
         allowed, excluded = [], []
+        indexed = {entry["evidence_id"] for entry in self.index["entries"]}
         for row in sorted(self.records.values(), key=lambda r: r["evidence_id"]):
             reason = None
             if row["identity_status"] != "verified":
@@ -365,7 +608,7 @@ class ArchiveSearch:
                 reason = "different_building_or_view"
             elif _date(row["available_at"], "available_at") > _date(question["knowledge_cutoff"], "knowledge_cutoff"):
                 reason = "after_knowledge_cutoff"
-            elif not any(e["evidence_id"] == row["evidence_id"] for e in self.index["entries"]):
+            elif row["evidence_id"] not in indexed:
                 reason = "no_indexable_source_content"
             if reason:
                 excluded.append({"evidence_id": row["evidence_id"], "reason": reason})
@@ -373,10 +616,7 @@ class ArchiveSearch:
                 allowed.append(row["evidence_id"])
         return allowed, excluded
 
-    def search(self, question, query, image_path, pool, limit, exposed=(), on_call=None, deadline=None):
-        allowed, excluded = self.eligible(question)
-        if not allowed:
-            return {"status": "no_matches", "matches": [], "calls": [], "excluded": excluded}
+    def _query(self, query, image_path, pool, on_call=None, deadline=None):
         requests = [{"op": "embed", "texts": [query], "task": "retrieval.query"}]
         if image_path:
             requests.append({"op": "embed", "image_paths": [str(image_path)]})
@@ -393,8 +633,24 @@ class ArchiveSearch:
             vector, space = checked_embedding(response, self.synthetic)
             if space != self.index["space"]:
                 raise ValueError("Query and archive embeddings do not share the same verified Jina space")
+            if self._grid_inputs:
+                options = {**DEFAULTS["jina"], **self.index["jina_options"]}
+                _check_grid_embedding(vector, space, response, options, self.synthetic)
+                if len(vector) != self.index["dimensions"]:
+                    raise ValueError("Query and archive embedding dimensions differ")
+                resources = response.get("provenance", {}).get("resources", [])
+                if _resource_ids(resources) != self._resources:
+                    raise ValueError("Query and archive Jina resources differ")
             vectors.append(vector)
             calls.append({"request": request, "response": response})
+        return vectors, calls
+
+    def search(self, question, query, image_path, pool, limit, exposed=(), on_call=None, deadline=None):
+        self._verify_inputs()
+        allowed, excluded = self.eligible(question)
+        if not allowed:
+            return {"status": "no_matches", "matches": [], "calls": [], "excluded": excluded}
+        vectors, calls = self._query(query, image_path, pool, on_call, deadline)
         scores = {}
         for entry in self.index["entries"]:
             name = entry["evidence_id"]
@@ -408,3 +664,85 @@ class ArchiveSearch:
             {"evidence_id": name, "score": scores[name]} for name in ranked[:limit]], "calls": calls,
             "ranking": [{"evidence_id": name, "score": scores[name]} for name in ranked], "excluded": excluded,
             "ranking_policy": "max cosine across text/image query and record modalities; evidence_id tie-break"}
+
+    def _local_links(self, question, exposed):
+        """Admit sources before considering any shared photo, score or rank."""
+        tools = importlib.import_module(".2026-12-21_www_tools", __package__)
+        allowed, excluded = self.eligible(question)
+        access = tools.policy.permission(question)
+        passage_only = (question["task"] == "archival_qa"
+                        and tools.template.requirement(question, {}) == "document_passage")
+        permitted = set()
+        for key in allowed:
+            row = self.records[key]
+            if key in exposed:
+                reason = "explicit_exclusion"
+            elif not access["archive"] or question.get("question_scope") == "supplied_observations":
+                reason = "archive_prohibited"
+            elif not access["photos"]:
+                reason = "photos_prohibited"
+            elif passage_only:
+                reason = "document_passage_required"
+            elif row["access_status"] != "downloaded":
+                reason = "access_" + row["access_status"]
+            elif not image_assets(row):
+                reason = "no_image_asset"
+            elif not row["view_id"]:
+                reason = "missing_view"
+            elif self.identities.pending(row["building_id"]):
+                reason = "pending_identity"
+            else:
+                reason = tools.source_type(question, row)
+                if not reason:
+                    try:
+                        tools.openable(self, question, key, {key: (question["question_id"], digest(row))})
+                    except ValueError as exc:
+                        reason = str(exc)
+            if reason:
+                excluded.append({"evidence_id": key, "reason": reason})
+            else:
+                permitted.add(key)
+
+        # All aliases have exactly the same cells and scores. Resolve their ties first.
+        parents = {}
+        for entry in self.index["entries"]:
+            if entry["modality"] == "image" and entry["evidence_id"] in permitted:
+                photo = entry["rgb_sha256"]
+                link = (entry["evidence_id"], entry["asset_index"])
+                parents[photo] = min(link, parents.get(photo, link))
+        return parents, excluded
+
+    def search_local(self, question, query, image_path, pool, limit, exposed=()):
+        """Diagnostic retrieval only. Never open a source or expose pixels to an agent."""
+        if not self._grid_inputs:
+            raise ValueError("Local diagnostics require an archive built with --image-grid")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Local diagnostic limit must be a positive integer")
+        self._verify_inputs()
+        parents, excluded = self._local_links(question, exposed)
+        if not parents:
+            return {"status": "no_matches", "matches": [], "calls": [], "excluded": excluded}
+        vectors, calls = self._query(query, image_path, pool)
+        best = {}
+        for region in self.index["regions"]:
+            photo = region["rgb_sha256"]
+            if photo not in parents:
+                continue
+            score = max(float(np.dot(q, region["vector"])) for q in vectors)
+            order = (-score, *parents[photo], *region["cell"])
+            if photo not in best or order < best[photo][0]:
+                best[photo] = order, region
+
+        matches = []
+        for order, region in sorted(best.values(), key=lambda item: item[0])[:limit]:
+            negative, key, number, _, _ = order
+            row = self.records[key]
+            fields = ("evidence_id", "record_type", "parent_evidence_id", "source_page_url", "media_url",
+                      "title", "building_id", "view_id", "observation_date", "available_at",
+                      "availability_basis", "rights", "access_status")
+            matches.append({**{k: row[k] for k in fields}, "record_sha256": digest(row),
+                            "asset_index": number, "asset": row["assets"][number],
+                            "rgb_sha256": region["rgb_sha256"], "cell": region["cell"],
+                            "bbox_xyxy": region["bbox_xyxy"], "rank": len(matches) + 1,
+                            "score": -negative})
+        return {"status": "ok", "matches": copy.deepcopy(matches), "excluded": excluded, "calls": calls}

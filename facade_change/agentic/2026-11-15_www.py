@@ -27,6 +27,8 @@ def parser():
     index.add_argument("--corpus", required=True)
     index.add_argument("--config", required=True)
     index.add_argument("--text-chars", type=int, default=600)
+    index.add_argument("--image-grid", nargs=2, type=int, metavar=("ROWS", "COLUMNS"),
+                       help="Also index native RGB cells for offline diagnostics (rows then columns)")
     run = commands.add_parser("run", help="Execute the public cohort in the selected WWW conditions")
     run.add_argument("--questions", required=True)
     run.add_argument("--config", required=True)
@@ -183,7 +185,7 @@ def main(argv=None):
                 result = module("archive").import_archive(args.package, args.out)
             elif args.action == "archive-index":
                 result = module("archive").index_archive(args.corpus, load_config(args.config), args.out,
-                    text_chars=args.text_chars, progress=progress)
+                    text_chars=args.text_chars, image_grid=args.image_grid, progress=progress)
             elif args.action == "run":
                 result = module("runner").run(args.questions, load_config(args.config), args.out,
                     archive_index=args.archive_index, allow_empty_archive=args.allow_empty_archive, conditions=args.conditions,
