@@ -22,66 +22,8 @@ from facade_change.agentic import models
 demo = importlib.import_module("facade_change.agentic.2026-11-15_www_demo")
 runner = importlib.import_module("facade_change.agentic.2026-11-15_www_runner")
 archive = importlib.import_module("facade_change.agentic.2026-11-15_www_archive")
-
-
-class _GridPool(models.ModelPool):
-    """Exercise real keys, cache and resource checks. Replace only worker dispatch."""
-    def _activate(self, role, deadline):
-        assert role == "jina"
-        resource = Path(self.models[role]["source_root"]) / "fixture.bin"
-        self.provenance = {"resources": [{"path": str(resource), "sha256": sha256(resource)}]}
-        return self, 0
-
-    def request(self, request, deadline):
-        extra = {}
-        if "image_paths" in request:
-            image, info = archive._image(request["image_paths"][0], 1000)
-            vector = [float(np.asarray(image)[:, :, 0].mean()), 100.]
-            extra["image_inputs"] = [info]
-        elif request.get("task") == "retrieval.query":
-            vector = [1., 0.]
-        else:
-            vector = [-float(len(request["texts"][0])), 100.]
-        space = {"model": "synthetic", "revision": "red-mean-v1", "representation": "joint_image_text",
-                 "dimensions": 2, "preprocessing": {"native": True}}
-        return {"status": "ok", "vectors": [vector], "provenance": self.provenance,
-                "usage": {"model_calls": 1}, "space": space, **extra}
-
-
-def _grid_fixture(root, seed):
-    questions, package, _ = demo.fixture(root / "fixture")
-    question = {**read_json(questions)["questions"][-1], "question": "Покажи архивное фото"}
-    source = read_json(package)
-    template = source["records"][0]
-    pixels = np.random.default_rng(seed).integers(0, 256, (5, 7, 3), dtype=np.uint8)
-    pixels[:, :, 0] = 0
-    pixels[2:, 3:, 0] = 240
-
-    def asset(name, red=None, compression=6):
-        rgb = pixels.copy()
-        if red is not None:
-            rgb[:, :, 0] = red
-        path = root / (name + ".png")
-        Image.fromarray(rgb).save(path, compress_level=compression)
-        return {**template["assets"][0], "path": path.name, "sha256": sha256(path), "width": 7, "height": 5}
-
-    strong, cover, other = asset("strong"), asset("cover", 120), asset("other", 255)
-    pages = [{**asset("alternate", 120, 0), "page_index": 1}, {**strong, "page_index": 2}]
-    source["records"] = [
-        {**template, "evidence_id": "z-copy", "assets": [asset("copy")]},
-        {**template, "evidence_id": "m-pages", "assets": pages, "record_type": "image_in_document",
-         "parent_evidence_id": "p-doc", "title": "Permitted page"},
-        {**template, "evidence_id": "a-cover", "assets": [cover]},
-        {**template, "evidence_id": "p-doc", "record_type": "document", "assets": [],
-         "access_status": "metadata_only", "observation_date": {
-             "start": None, "end": None, "precision": "mixed_document", "basis": None}},
-    ]
-    (root / "fixture.bin").write_bytes(b"synthetic-resource-A")
-    write_json(root / "settings.json", {"cache_root": str(root / "cache"),
-               "models": {"jina": {"device": "cpu", "source_root": str(root)}}})
-    write_json(root / "package.json", source)
-    archive.import_archive(root / "package.json", root / "archive")
-    return question, source, pixels, other
+grid_fixture = importlib.import_module("facade_change.agentic.2026-12-25_www_grid_fixture")
+_GridPool, _grid_fixture = grid_fixture.GridPool, grid_fixture.grid_fixture
 
 
 class WWWRunnerTest(unittest.TestCase):
@@ -1265,6 +1207,526 @@ class WWWRunnerTest(unittest.TestCase):
         self.assertTrue(all(r["costs"]["model_calls"] == 0 for r in resumed[:6]))
         with self.assertRaisesRegex(ValueError, "Resume .*changed"):
             self.run_fixture("different-order", conditions=order, resume_from=partial)
+
+
+class GridComparisonTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.grid = importlib.import_module("facade_change.agentic.2026-12-25_www_grid")
+        for guard in (patch("socket.socket.connect"), patch("socket.create_connection"),
+                      patch("socket.getaddrinfo"), patch.object(models, "_Worker")):
+            blocked = guard.start()
+            blocked.side_effect = AssertionError("live worker or network")
+            self.addCleanup(guard.stop)
+            self.addCleanup(blocked.assert_not_called)
+
+    def revise(self, spec, name, **updates):
+        path = self.root / (name + ".json")
+        write_json(path, {**read_json(spec), **updates})
+        write_json(path.with_suffix(".approval.json"), {
+            "spec_sha256": sha256(path), "status": "approved", "reviewer": "procedural-fixture"})
+        return path
+
+    def execute(self, spec, name, pool=grid_fixture.ScriptedPool):
+        base = self.root / name
+        guard = AssertionError("offline stage called a worker")
+        with patch.object(models.ModelPool, "call", side_effect=guard):
+            summary = self.grid.prepare(spec, base / "plan", synthetic=True)
+        self.assertEqual((summary["model_calls"], summary["trajectories"]), (0, 13))
+        link = self.grid.plan.reference(base / "plan/run.json")
+        self.grid.execute(link, base / "execution", pool)
+        with patch.object(models.ModelPool, "call", side_effect=guard):
+            self.grid.readback(self.grid.plan.reference(base / "execution/run.json"), base / "report",
+                               expected_plan=link["sha256"])
+        return self.rows(base)
+
+    @staticmethod
+    def rows(base):
+        rows = read_json(base / "report/results.private.json")
+        return {(r["snapshot"], r["condition"]): r for r in rows}
+
+    def test_equal_budgets_and_oracle(self):
+        www = importlib.import_module("facade_change.agentic.2026-11-15_www")
+        for m in (1, 2):
+            base = self.root / f"m{m}"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(www.main(["grid-compare", "--synthetic", "--shortlist", str(m),
+                                           "--out", str(base), "--quiet"]), 0)
+            rows = self.rows(base)
+            self.assertEqual(len(rows), 13)
+            summary = read_json(base / "report/summary.json")
+            for name in self.grid.SNAPSHOTS:
+                group = [r for (snapshot, _), r in rows.items() if snapshot == name]
+                self.assertEqual(len({r["public_sha256"] for r in group}), 1)
+                if name == "full_removal":
+                    self.assertTrue(all(not r["archive_present"] and not r["eligible"]
+                                        and r["photo_hit"] == "no" and r["useful_region_hit"] == "no"
+                                        and r["abstained"] and r["structured_correct"] for r in group))
+                    for route in self.grid.ROUTES:
+                        counts = summary["conditions"][name]["routes"][route]["photo_recall"]
+                        self.assertEqual((counts["hits"], counts["denominator"]), (0, 0))
+            self.assertFalse(rows["intact", "adaptive_f"]["searched"])
+            f = rows["local_removal", "adaptive_f"]
+            self.assertEqual([s["action"] for s in f["trace"]["actions"]],
+                             ["search_archive", "open_source", "abstain"])
+            self.assertEqual(f["costs"]["repeated_images"], 2)
+            self.assertEqual(f["costs"]["charged"]["budget_images"], 4)
+            self.assertEqual(f["costs"]["charged"]["budget_requests"], 4)
+            expected = {"global": 0, "direct_local": 1, "hierarchical": int(m == 2)}
+            for route, hits in expected.items():
+                group = summary["conditions"]["local_removal"]["routes"][route]
+                for measure in ("photo_recall", "region_recall"):
+                    value = group[measure]
+                    counts = value["hits"], value["denominator"], value["unknown"]
+                    self.assertEqual(counts, (hits, 1, 0))
+            visual = [rows["local_removal", route] for route in expected]
+            self.assertEqual(len({r["calls"][0]["semantic_request_sha256"] for r in visual}), 1)
+            whole, local, hierarchy = visual
+            ranks = whole["photo_rank"], local["photo_rank"], local["useful_rank"]
+            self.assertEqual(ranks, (2, 1, 1))
+            self.assertEqual((whole["trace"]["whole_scored"], local["trace"]["cells_scored"]), (2, 8))
+            best = local["trace"]["selected"][0]
+            self.assertEqual((best["evidence_id"], best["asset_index"], best["asset"]["page_index"],
+                              best["bbox_xyxy"]), ("m-pages", 1, 2, [3, 2, 7, 5]))
+            self.assertEqual(best["asset"]["sha256"], sha256(base / "inputs/strong.png"))
+            self.assertEqual(local["calls"][-1]["delivery"][-1]["sha256"], best["image_sha256"])
+            self.assertIn({"evidence_id": "00-denied", "reason": "Missing or restricted source rights"},
+                          local["trace"]["excluded"])
+            self.assertEqual((local["photo_delivered"], local["detail_delivered"]), ("yes", "yes"))
+            self.assertEqual(local["semantic_support"], "unreviewed")
+            trace = hierarchy["trace"]
+            self.assertEqual((trace["shortlist_size"], trace["cells_scored"]), (m, m * 4))
+            self.assertEqual({h["rgb_sha256"] for h in trace["cells"]}, set(trace["shortlist"]))
+            self.assertEqual(best["rgb_sha256"] in trace["shortlist"], m == 2)
+            self.assertEqual(hierarchy["first_stage_loss"], m == 1)
+            self.assertEqual(hierarchy["first_gap"], "shortlist" if m == 1 else None)
+            self.assertEqual(len({h["rgb_sha256"] for h in trace["whole"]}), 2)
+            oracle = rows["local_removal", "oracle"]
+            self.assertEqual((oracle["photo_hit"], oracle["detail_delivered"], oracle["searched"]),
+                             ("not_applicable", "yes", False))
+            self.assertEqual(oracle["costs"]["roles"]["jina"]["requests"], 0)
+            self.assertNotIn("oracle", summary["conditions"]["local_removal"]["routes"])
+            path = base / "execution/0001"
+            request = read_json(next((path / "oracle/calls").glob("*-qwen.json")))["request"]
+            ordinary = read_json(next((path / "direct_local/calls").glob("*-qwen.json")))["request"]
+            self.assertEqual(request["messages"][2], ordinary["messages"][2])
+            for marker in ("oracle", "useful", "assessment", "present_by", "target", "answer_key",
+                           "equivalent_observation_ids", "Restricted alias", "loc-09"):
+                self.assertNotIn(marker, json.dumps(request, ensure_ascii=False))
+            self.assertEqual(request["messages"][2]["content"][1]["evidence_id"], "m-pages")
+            removed = read_json(base / "inputs/reduced/corpus.json")
+            kept = {r["evidence_id"]: r for r in removed["records"]}
+            self.assertEqual(set(kept), {"a-cover", "m-pages", "p-doc"})
+            self.assertEqual([a["page_index"] for a in kept["m-pages"]["assets"]], [1])
+            for artifact in ("index.json", "calls.json"):
+                saved = (base / "inputs/g1-reduced" / artifact).read_text()
+                for marker in ("cobalt-7615", "z-copy", best["rgb_sha256"], best["image_sha256"]):
+                    self.assertNotIn(marker, saved)
+
+    def copy_case(self, spec):
+        case, = read_json(spec)["cases"]
+        case["target"].update(evidence_id="z-copy", asset_index=0,
+                              sha256=sha256(spec.parent / "copy.png"))
+        return case
+
+    def custom_copy(self, name, *, reencode=False, **updates):
+        """Construct a fresh source package before either of the G1 indexes is built."""
+        original = archive.import_archive
+
+        def build(path, out):
+            package = read_json(path)
+            row = next(r for r in package["records"] if r["evidence_id"] == "z-copy")
+            row.update(updates)
+            if reencode:
+                copy_path = path.with_name("reviewed-copy.png")
+                with Image.open(path.with_name("copy.png")) as photo:
+                    photo.save(copy_path, compress_level=0)
+                row["assets"][0].update(path=copy_path.name, sha256=sha256(copy_path))
+            alternate = path.with_name("alternate-package.json")
+            write_json(alternate, package)
+            return original(alternate, out)
+
+        with patch.object(archive, "import_archive", side_effect=build):
+            return grid_fixture.fixture(self.root / name)
+
+    def test_oracle_reviewed_link(self):
+        spec = grid_fixture.fixture(self.root / "inputs")
+        case = self.copy_case(spec)
+        rows = self.execute(self.revise(spec, "pin-copy", cases=[case]), "copy")
+        root = self.root / "copy"
+        plan = read_json(root / "plan/plan.private.json")
+        supplied = plan["cells"][1]["oracle"]
+        oracle = rows["local_removal", "oracle"]
+        selected, = oracle["trace"]["selected"]
+        self.assertEqual(selected, {**supplied, "display_id": "z-copy"})
+        self.assertEqual((supplied["evidence_id"], supplied["asset_index"]), ("z-copy", 0))
+        self.assertEqual(supplied["asset"]["sha256"], case["target"]["sha256"])
+        self.assertIsNone(supplied["asset"]["page_index"])
+        self.assertEqual(supplied["bbox_xyxy"], [3, 2, 7, 5])
+        ordinary, = rows["local_removal", "direct_local"]["trace"]["selected"]
+        self.assertEqual((ordinary["evidence_id"], ordinary["asset_index"]), ("m-pages", 1))
+        self.assertEqual(ordinary["rgb_sha256"], supplied["rgb_sha256"])
+        self.assertEqual(ordinary["image_sha256"], supplied["image_sha256"])
+        self.assertNotEqual(ordinary["record_sha256"], supplied["record_sha256"])
+        folder = root / "execution/0001/oracle"
+        record = read_json(folder / "exposure.json")["evidence"]["z-copy"]
+        for field in ("view_id", "rights", "observation_date", "record_sha256"):
+            self.assertEqual(record[field], supplied[field])
+        call = read_json(folder / "calls/000-qwen.json")
+        messages = call["request"]["messages"]
+        meta, image = messages[2]["content"]
+        source = json.loads(meta["text"])
+        self.assertEqual((source["source_id"], source["record_type"]), ("z-copy", "image"))
+        self.assertIsNone(source["page_index"])
+        self.assertEqual(source["observation_date"]["start"], "2009")
+        self.assertEqual(image["evidence_id"], "z-copy")
+        receipt = call["response"]["image_inputs"][-1]
+        self.assertEqual((receipt["path"], receipt["sha256"]),
+                         (image["path"], supplied["image_sha256"]))
+        for private in ("oracle", "assessment", "present_by", "target", "useful",
+                        "m-pages", "Permitted page", "equivalent_observation_ids"):
+            self.assertNotIn(private, json.dumps(messages))
+        self.assertEqual(oracle["citations"], ["z-copy"])
+        self.assertTrue(oracle["structured_correct"])
+        self.assertEqual(oracle["costs"]["roles"]["jina"]["requests"], 0)
+        self.assertEqual((oracle["photo_hit"], oracle["detail_delivered"]),
+                         ("not_applicable", "yes"))
+
+    def test_oracle_distinct_capture(self):
+        spec = self.custom_copy("dated", reencode=True, title="Independent copy title",
+                                rights={"statement": "permitted", "url": None},
+                                observation_date={"start": "2007", "end": "2007",
+                                                  "precision": "year", "basis": "copy record"})
+        case = self.copy_case(spec)
+        case["target"]["sha256"] = sha256(spec.parent / "reviewed-copy.png")
+        self.assertNotEqual(case["target"]["sha256"], sha256(spec.parent / "strong.png"))
+        for snapshot in ("intact", "local_removal"):
+            case["answers"][snapshot] = {"assessment": "earliest_presence",
+                                         "earliest_observation_id": "z-copy", "present_by": "2007"}
+        rows = self.execute(self.revise(spec, "dated-key", cases=[case]), "dates")
+        expected = [("oracle", "z-copy", "2007"), ("direct_local", "m-pages", "2009")]
+        for route, key, date in expected:
+            folder = self.root / "dates/execution/0001" / route
+            call = read_json(next((folder / "calls").glob("*-qwen.json")))
+            meta = json.loads(call["request"]["messages"][2]["content"][0]["text"])
+            self.assertEqual((meta["source_id"], meta["observation_date"]["start"]), (key, date))
+            row = rows["local_removal", route]
+            self.assertEqual(row["citations"], [key])
+            self.assertEqual(row["answer"]["date_interval"]["start"], date)
+            self.assertEqual(row["structured_correct"], route == "oracle")
+        selected, = rows["local_removal", "oracle"]["trace"]["selected"]
+        self.assertEqual(selected["rights"]["statement"], "permitted")
+        self.assertEqual(selected["asset"]["sha256"], case["target"]["sha256"])
+
+    def test_oracle_cannot_fall_back_to_another_link(self):
+        variants = [
+            ("excluded", {}),
+            ("denied", {"rights": {"statement": "restricted", "url": None}}),
+            ("absent", {"assets": [], "access_status": "metadata_only"}),
+        ]
+        for name, updates in variants:
+            with self.subTest(name=name):
+                spec = self.custom_copy(name, **updates)
+                case = self.copy_case(spec)
+                if name == "excluded":
+                    case["exclude"] = ["z-copy"]
+                for state in ("intact", "local_removal"):
+                    case["answers"][state]["equivalent_observation_ids"].remove("z-copy")
+                frozen = self.revise(spec, name + "-key", cases=[case])
+                with patch.object(models.ModelPool, "call", side_effect=AssertionError) as call:
+                    reason = "wrong_target" if name == "absent" else "missing_permitted_oracle"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.grid.prepare(frozen, self.root / (name + "-plan"), synthetic=True)
+                    call.assert_not_called()
+
+    def test_f_rights_before_visible_k(self):
+        spec = grid_fixture.fixture(self.root / "inputs", m=2)
+        case, = read_json(spec)["cases"]
+        case["exclude"] = ["a-cover"]
+        rows = self.execute(self.revise(spec, "scope", cases=[case], k=2), "rights")
+        folder = self.root / "rights/execution/0001/adaptive_f"
+        result = read_json(folder / "retrieval-01.json")["result"]
+        self.assertEqual([h["evidence_id"] for h in result["matches"]], ["m-pages", "z-copy"])
+        self.assertAlmostEqual(result["matches"][0]["score"], .7682212795973759)
+        self.assertAlmostEqual(result["matches"][1]["score"], .6353978729595401)
+        self.assertEqual(result["base_ranking"], result["matches"])
+        row = rows["local_removal", "adaptive_f"]
+        self.assertIn("restricted", row["trace"]["f_excluded"]["00-denied"])
+        self.assertNotIn("00-denied", row["citations"])
+        self.assertEqual([s["evidence_id"] for s in row["trace"]["selected"]], ["m-pages"])
+        self.assertEqual(row["trace"]["selected"][0]["asset"]["page_index"], 1)
+        calls = sorted((folder / "calls").glob("*-qwen.json"))
+        self.assertEqual(len(calls), 3)
+        for i, path in enumerate(calls):
+            call = read_json(path)
+            messages = call["request"]["messages"]
+            for marker in ("00-denied", "Restricted alias"):
+                self.assertNotIn(marker, json.dumps(messages))
+            if not i:
+                continue
+            blocks = [json.loads(m["content"][0]["text"]) for m in messages
+                      if m["role"] == "user" and m["content"][0]["text"].startswith("{")]
+            result, = [b for b in blocks if b.get("tool") == "search_archive"]
+            self.assertEqual([(h["rank"], h["evidence_id"], h["title"], h["capture"]["start"])
+                              for h in result["candidates"]],
+                             [(1, "m-pages", "Permitted page", "2009"),
+                              (2, "z-copy", "Explicit synthetic source", "2009")])
+            self.assertNotIn(sha256(spec.parent / "copy.png"),
+                             [image["sha256"] for image in call["response"]["image_inputs"]])
+        self.assertEqual(blocks[-1]["archive_state"]["exposed_archive_evidence_ids"], ["m-pages"])
+        control = read_json(calls[1])["request"]["messages"][-1]["content"][0]["text"]
+        self.assertEqual(json.loads(control)["action_contract"]["open_source"]["evidence_id"],
+                         ["m-pages", "z-copy"])
+        # A permitted ID must not inherit the denied record's metadata in a saved request.
+        result["candidates"][1]["title"] = "Restricted alias"
+        with self.assertRaisesRegex(ValueError, "different_public_f_candidates"):
+            message = {"role": "user", "content": [runner.actions.block(result)]}
+            self.grid.check_candidate_blocks([message], row["trace"])
+
+    def test_readback_rejects_substituted_link_and_denied_candidate(self):
+        spec = grid_fixture.fixture(self.root / "inputs", m=2)
+        case = self.copy_case(spec)
+        case["exclude"] = ["a-cover"]
+        frozen = self.revise(spec, "copy-key", cases=[case], k=2)
+        old_target = read_json(spec)["cases"][0]["target"]
+        oracle = self.grid.oracle_source
+        exclusions = self.grid.f_exclusions
+
+        def substitute(search, target, rejected):
+            return oracle(search, old_target, rejected)
+
+        def unsafe(*args):
+            denied = exclusions(*args)
+            denied.pop("00-denied", None)
+            return denied
+
+        # Produce internally hashed, fresh bad runs. Never modify a frozen manifest or ledger.
+        for method, defect, reason in (
+                ("oracle_source", substitute, "different_oracle_source"),
+                ("f_exclusions", unsafe, "restricted_f_candidate")):
+            with self.subTest(method=method):
+                base = self.root / method
+                with patch.object(self.grid, method, side_effect=defect):
+                    self.grid.prepare(frozen, base / "plan", synthetic=True)
+                    link = self.grid.plan.reference(base / "plan/run.json")
+                    self.grid.execute(link, base / "execution", grid_fixture.ScriptedPool)
+                execution = self.grid.plan.reference(base / "execution/run.json")
+                with patch.object(models.ModelPool, "call", side_effect=AssertionError):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.grid.readback(execution, base / "rejected",
+                                           expected_plan=link["sha256"])
+
+    def test_archival_record_score_with_wrong_page(self):
+        class CitePhoto(grid_fixture.ScriptedPool):
+            def request(self, request, deadline):
+                response = super().request(request, deadline)
+                if request["op"] != "generate":
+                    return response
+                messages = request["messages"]
+                metadata, _ = runner.template.request_blocks(messages)
+                shown = [k for k, item in metadata.items() if item.get("image_exposed")]
+                options = json.loads(messages[-1]["content"][0]["text"])["action_contract"]
+                if shown:
+                    reply = {"type": "final", "decision": "supported",
+                             "answer_text": "Деталь видна.",
+                             "citations": shown[:1], "observation_ids": shown[:1],
+                             "date_interval": None, "boxes": [], "limitations": []}
+                elif "open_source" in options:
+                    reply = {"type": "open_source",
+                             "evidence_id": options["open_source"]["evidence_id"][0]}
+                elif "search_archive" in options:
+                    question = json.loads(messages[1]["content"][0]["text"])["question"]
+                    reply = {"type": "search_archive", "query": question}
+                else:
+                    return response
+                text = json.dumps(reply, ensure_ascii=False)
+                response["text"] = text
+                response["generation"]["actual_output_tokens"] = len(text)
+                response["usage"]["output_tokens"] = len(text)
+                return response
+
+        spec = grid_fixture.fixture(self.root / "inputs")
+        case, = read_json(spec)["cases"]
+        case["exclude"] = ["a-cover"]
+        public = read_json(spec.parent / "questions.json")
+        question, = public["questions"]
+        question.update(task="archival_qa",
+                        question="На архивной фотографии видна красная деталь?")
+        path = self.root / "photo.json"
+        write_json(path, public)
+        answer = {"decision": "supported", "observation_ids": ["m-pages"], "date_interval": None}
+        for name in ("local_removal", "intact"):
+            case["answers"][name] = {"assessment": "archival_fact",
+                                     "acceptable_structured_answers": [answer]}
+        key = self.revise(spec, "photo-key", questions=self.grid.plan.reference(path),
+                          cases=[case])
+        rows = self.execute(key, "photo-run", CitePhoto)
+        f = rows["local_removal", "adaptive_f"]
+        page, = f["trace"]["selected"]
+        self.assertEqual((page["asset"]["page_index"], f["citations"]), (1, ["m-pages"]))
+        self.assertEqual(f["cited_inputs_received"], {"m-pages": "yes"})
+        self.assertTrue(f["structured_correct"])
+        self.assertFalse(f["target_cited"])
+        self.assertEqual((f["photo_delivered"], f["detail_delivered"]), ("no", "no"))
+        self.assertEqual(f["semantic_support"], "unreviewed")
+        oracle, = rows["local_removal", "oracle"]["trace"]["selected"]
+        self.assertEqual(oracle["asset"]["page_index"], 2)
+
+    def test_failed_delivery_and_unresolved_attachment(self):
+        class FailOnPage(grid_fixture.ScriptedPool):
+            def request(self, request, deadline):
+                if request["op"] == "generate":
+                    meta, _ = runner.template.request_blocks(request["messages"])
+                    if meta.get("m-pages", {}).get("page_index") == 2:
+                        raise models.WorkerError("timeout", "scripted timeout before receipt")
+                return super().request(request, deadline)
+
+        spec = grid_fixture.fixture(self.root / "inputs")
+        case, = read_json(spec)["cases"]
+        case["exclude"] = ["a-cover"]
+        rows = self.execute(self.revise(spec, "excluded", cases=[case]), "probe", FailOnPage)
+        f = rows["local_removal", "adaptive_f"]
+        self.assertEqual((f["photo_hit"], f["unresolved_attachments"]), ("unknown", ["m-pages"]))
+        self.assertEqual(f["trace"]["selected"][0]["asset"]["page_index"], 1)
+        self.assertEqual(f["photo_delivered"], "no")
+        for route in ("direct_local", "oracle"):
+            failed = rows["local_removal", route]
+            self.assertEqual((failed["selected"], failed["status"], failed["detail_delivered"]),
+                             (True, "error", "unknown"))
+            self.assertIsNone(failed["structured_correct"])
+            self.assertEqual(failed["first_gap"], "unconfirmed_delivery")
+            self.assertTrue(failed["costs"]["timeout"] and failed["costs"]["incomplete"])
+        summary = read_json(self.root / "probe/report/summary.json")
+        self.assertEqual((summary["rows"], summary["errors"]), (13, 3))
+        self.assertEqual(summary["conditions"]["local_removal"]["routes"]["adaptive_f"]["photo_recall"]
+                         ["unknown"], 1)
+
+    def test_duplicate_links_and_separate_cache(self):
+        path = grid_fixture.fixture(self.root / "inputs", cache_full=True)
+        spec = read_json(path)
+        case, = spec["cases"]
+        q, = read_json(spec["questions"]["path"])["questions"]
+        search = self.grid.open_grid(spec["index"], read_json(spec["config"]["path"]),
+                                     archive.identity.Identities(), Fingerprints(), True)
+        parents, _ = search._local_links(q, [])
+        single, _ = search._local_links(q, ["00-denied", "z-copy"])
+        self.assertEqual(parents, single)
+        self.assertEqual(len(parents), 2)
+        args = (search, parents, [[1., 0.]])
+        with patch.object(np, "dot", wraps=np.dot) as score:
+            first = self.grid.rank(*args, "hierarchical", 1, 1)
+        self.assertEqual(score.call_count, 2 + 4)
+        self.assertFalse(set(first["shortlist"]).intersection(case["useful"]))
+        self.assertEqual(self.grid.rank(*args, "direct_local", 2, 2)["matches"],
+                         self.grid.rank(search, single, [[1., 0.]], "direct_local", 2, 2)["matches"])
+        clean = self.grid.prepare(path, self.root / "plan", synthetic=True)
+        self.assertEqual(clean["model_calls"], 0)
+        cache = self.root / "inputs/removed-cache"
+        shutil.copyfile(next((self.root / "inputs/cache").glob("*.json")), cache / "extra.json")
+        with self.assertRaisesRegex(ValueError, "unrelated_cached_responses"):
+            self.grid.prepare(path, self.root / "stale", synthetic=True)
+
+    def test_slot_cap_and_missing_receipt(self):
+        class NoReceipt(grid_fixture.ScriptedPool):
+            def request(self, request, deadline):
+                response = super().request(request, deadline)
+                if request["op"] == "generate":
+                    response.pop("image_inputs")
+                return response
+
+        spec = grid_fixture.fixture(self.root / "inputs", m=2)
+        rows = self.execute(self.revise(spec, "two", k=2), "cap", NoReceipt)
+        whole = rows["local_removal", "global"]
+        self.assertEqual((whole["photo_hit"], whole["useful_region_hit"]), ("yes", "no"))
+        self.assertEqual((whole["first_gap"], whole["photo_delivered"]), ("not_selected", "no"))
+        direct = rows["local_removal", "direct_local"]
+        self.assertEqual((direct["photo_hit"], direct["target_cited"]), ("yes", True))
+        self.assertEqual((direct["photo_delivered"], direct["cited_after_receipt"]),
+                         ("unknown", "unknown"))
+        self.assertEqual(direct["semantic_support"], "unreviewed")
+
+    def test_retry_charges_crop_again(self):
+        class RetryCrop(grid_fixture.ScriptedPool):
+            def request(self, request, deadline):
+                response = super().request(request, deadline)
+                if request["op"] == "generate" and not getattr(self, "retried", False):
+                    meta, _ = runner.template.request_blocks(request["messages"])
+                    if meta.get("m-pages", {}).get("page_index") == 2:
+                        self.retried = True
+                        response["text"] = "{"
+                        response["usage"]["output_tokens"] = 1
+                        response["generation"]["actual_output_tokens"] = 1
+                return response
+
+        rows = self.execute(grid_fixture.fixture(self.root / "inputs"), "retry", RetryCrop)
+        row = rows["local_removal", "direct_local"]
+        self.assertEqual((row["status"], row["detail_delivered"]), ("completed", "yes"))
+        costs = row["costs"]
+        self.assertEqual([c["role"] for c in row["calls"]], ["jina", "qwen", "qwen"])
+        self.assertEqual((costs["charged"]["budget_images"], costs["displayed_crops"],
+                          costs["repeated_images"]), (4, 2, 2))
+
+    def test_key_only_change_and_reuse(self):
+        spec = grid_fixture.fixture(self.root / "inputs", later=True)
+        first = self.execute(spec, "first")
+        case, = read_json(spec)["cases"]
+        case["answers"]["full_removal"] = {"assessment": "insufficient_evidence"}
+        second = self.execute(self.revise(spec, "new-key", cases=[case]), "second")
+        for key, row in first.items():
+            self.assertEqual(row["answer"], second[key]["answer"])
+            self.assertEqual(row["trace"].get("matches"), second[key]["trace"].get("matches"))
+            self.assertEqual([c["semantic_request_sha256"] for c in row["calls"]],
+                             [c["semantic_request_sha256"] for c in second[key]["calls"]])
+        self.assertTrue(first["full_removal", "global"]["structured_correct"])
+        self.assertFalse(second["full_removal", "global"]["structured_correct"])
+        self.assertEqual(first["full_removal", "global"]["answer"]["date_interval"]["start"], "2015")
+        old = self.grid.plan.reference(self.root / "first/execution/run.json")
+        with self.assertRaisesRegex(ValueError, "incompatible_scoring_plan"):
+            wrong = sha256(self.root / "second/plan/run.json")
+            self.grid.readback(old, self.root / "wrong", expected_plan=wrong)
+        with self.assertRaises(FileExistsError):
+            self.grid.execute(self.grid.plan.reference(self.root / "second/plan/run.json"),
+                              self.root / "first/execution", grid_fixture.ScriptedPool)
+
+    def test_removal_and_plan_binding(self):
+        spec = grid_fixture.fixture(self.root / "inputs")
+        original = read_json(spec)
+        case, = original["cases"]
+        with self.assertRaisesRegex(ValueError, "incomplete_full_removal"):
+            bad = self.revise(spec, "bad", cases=[{**case, "full_index": original["index"]}])
+            self.grid.prepare(bad, self.root / "rejected", synthetic=True)
+        with self.assertRaisesRegex(ValueError, "unknown_useful_cell"):
+            key = next(iter(case["useful"]))
+            bad = self.revise(spec, "wrong-box", cases=[{**case, "useful": {key: [[0, 0, 1, 1]]}}])
+            self.grid.prepare(bad, self.root / "rejected-box", synthetic=True)
+        with self.assertRaisesRegex(ValueError, "different_earliest_interval"):
+            case["answers"]["local_removal"]["present_by"] = "2008"
+            bad = self.revise(spec, "wrong-date", cases=[case])
+            self.grid.prepare(bad, self.root / "rejected-date", synthetic=True)
+        self.grid.prepare(spec, self.root / "plan", synthetic=True)
+        link = self.grid.plan.reference(self.root / "plan/run.json")
+        extra = self.root / "inputs/reduced/assets/unreferenced.png"
+        extra.write_bytes((self.root / "inputs/strong.png").read_bytes())
+        with self.assertRaisesRegex(ValueError, "unaccounted_derived_assets"):
+            self.grid.execute(link, self.root / "leaked", grid_fixture.ScriptedPool)
+        write_json(self.root / "inputs/loc-15.png", {"different": "bytes"})
+        with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            self.grid.execute(link, self.root / "execution", grid_fixture.ScriptedPool)
+
+    def test_physical_building_averaging(self):
+        rows = []
+        for i, building in enumerate(("a", "a", "b", "c")):
+            for route in ("global", "direct_local"):
+                rows.append({"physical": building, "question_id": str(i), "condition": route,
+                             "snapshot": "intact", "public_sha256": str(i), "eligible": True,
+                             "photo_hit": "unknown" if i == 3 else
+                             ("yes" if route == "direct_local" and i < 2 else "no")})
+        paired = self.grid.paired(rows, "global", "direct_local", "photo_hit")
+        self.assertEqual(paired["second_minus_first"], .5)
+        self.assertEqual(paired["missing_ids"], ["3"])
+        self.assertEqual(paired["questions"], 3)
 
 
 if __name__ == "__main__":

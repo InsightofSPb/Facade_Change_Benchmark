@@ -717,7 +717,7 @@ def _expose_archive(search, match, remaining_images, *, shown_hashes=None, photo
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
                protocol, budgets, out, contract_sha, journal, *, oracle=None, search_decision=None,
                paired_e=False, distinct_photos=False, adaptive_scope=None,
-               shared_abstention=False, f_contract=None):
+               shared_abstention=False, f_contract=None, visual=None):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -768,7 +768,14 @@ def _condition(question, condition, prepared, local, common, support_record, sea
     def control():
         if choices:
             schema = response_contract(question, evidence, prepared)
-            return choices.options(evidence, messages, costs, schema)
+            options = choices.options(evidence, messages, costs, schema)
+            if visual is not None:
+                # The controlled ranker already spent its single selection. Only the answer remains.
+                options.update(allowed_action="final",
+                               action_contract={"final": options["action_contract"]["final"]})
+                options["remaining"].update(records=0, rounds=0, actions=0)
+                options["archive_state"]["searches_performed"] = costs["retrieval_rounds"]
+            return options
         archive_ids = [key for key, row in evidence.items() if row["origin"] == "archive"]
         remaining_records = protocol["max_archive_records"] - len(archive_ids)
         available_rounds = (max(0, protocol["max_retrieval_rounds"] - rounds)
@@ -992,7 +999,34 @@ def _condition(question, condition, prepared, local, common, support_record, sea
     result = None
     try:
         persist()
-        if condition == "fixed_retrieval":
+        if visual is not None:
+            if condition != actions.MODE or not paired_e:
+                raise ValueError("Visual controls require the shared adaptive answer and budget checks")
+
+            def dispatch(role, request):
+                response = request_worker(role, request)
+                account(role, request, response)
+                actions.check_limits(costs, budgets, time.monotonic() - started, final=False)
+                return response
+
+            visual.admit()
+            if visual.searching:
+                costs["retrieval_rounds"] = 1
+                costs["pending_retrieval"] = {"query": visual.query}
+                persist(costs_only=True)
+            selected, blocks, tool = visual.present(SimpleNamespace(call=dispatch),
+                                                    started + budgets["max_seconds"])
+            if tool is not None:
+                tools.append(tool)
+                write_json(out / "retrieval-01.json", tool)
+                costs.pop("pending_retrieval", None)
+            if set(selected) & set(evidence):
+                raise ValueError("Visual evidence ID collision")
+            evidence.update(selected)
+            if blocks:
+                messages.append({"role": "user", "content": blocks})
+            persist()
+        elif condition == "fixed_retrieval":
             suffix = " | " + question["building_id"] + " | " + ", ".join(question["task_dates"])
             if len(suffix) >= protocol["max_query_chars"]:
                 raise ValueError("Fixed query cap cannot preserve required identity/dates")
