@@ -20,7 +20,7 @@ stages = importlib.import_module(".2026-12-18_www_interventions", __package__)
 costs = importlib.import_module(".2026-11-16_www_costs", __package__)
 plan, runner, diag = stages.plan, stages.runner, stages.diag
 archive, actions, require = runner.archive, runner.actions, plan.require
-VERSION = "2026-12-25-g2-v1"
+VERSION = "2026-12-25-g2-v2"
 PLAN, EXECUTION, REPORT = "www_grid_plan", "www_grid_execution", "www_grid_report"
 ROUTES = (actions.F, "global", "direct_local", "hierarchical")
 SNAPSHOTS = ("intact", "local_removal", "full_removal")
@@ -73,10 +73,34 @@ def source(search, photo, link, region=None):
     return {"evidence_id": key, "asset_index": number, "asset": asset,
             "record_sha256": digest(row), "parent_evidence_id": row["parent_evidence_id"],
             "source_page_url": row["source_page_url"], "media_url": row["media_url"],
-            "observation_date": row["observation_date"],
+            "observation_date": row["observation_date"], "view_id": row["view_id"],
+            "rights": row["rights"],
             "rgb_sha256": photo, "cell": region["cell"] if region else None,
             "bbox_xyxy": region["bbox_xyxy"] if region else [0, 0, asset["width"], asset["height"]],
             "image_sha256": region["crop_sha256"] if region else asset["sha256"]}
+
+
+def target_photo(search, target):
+    """Check the indexed attachment and its original file independently of any RGB tie."""
+    key, n = target["evidence_id"], target["asset_index"]
+    photos = links(search)
+    require(type(n) is int and (key, n) in photos
+            and search.records[key]["assets"][n]["sha256"] == target["sha256"],
+            "wrong_target_owner")
+    return photos[key, n]
+
+
+def oracle_source(search, target, rejected):
+    # G1 decides admission per record before collapsing equivalent links for ranking.
+    key = target["evidence_id"]
+    require(all(row["evidence_id"] != key for row in rejected), "missing_permitted_oracle_photo")
+    photo = target_photo(search, target)
+    region = next((r for r in search.index["regions"] if r["rgb_sha256"] == photo
+                   and r["bbox_xyxy"] == target["bbox_xyxy"]), None)
+    require(region is not None, "unreviewed_oracle_cell")
+    hit = source(search, photo, (key, target["asset_index"]), region)
+    material(search, hit)
+    return hit
 
 
 def order(hit):
@@ -190,8 +214,11 @@ class Visual:
         tool = None
         if self.route == ORACLE:
             hit = self.supplied
-            require(hit and self.parents.get(hit["rgb_sha256"]) == (
-                hit["evidence_id"], hit["asset_index"]), "oracle_not_permitted")
+            require(hit is not None, "missing_oracle_source")
+            link = hit["evidence_id"], hit["asset_index"]
+            denied = {row["evidence_id"] for row in self.trace["excluded"]}
+            require(link[0] not in denied and links(self.search).get(link) == hit["rgb_sha256"],
+                    "oracle_not_permitted")
             hits = [hit]
         elif not self.searching:
             hits = []
@@ -239,11 +266,9 @@ def open_grid(link, config, identities, fp, synthetic):
 def inspect_family(case, search, full, q, fp):
     """Review is exhaustive over actual bytes. IDs alone cannot confer equivalence."""
     target = case["target"]
-    key, n = target["evidence_id"], target["asset_index"]
+    photo = target_photo(search, target)
     photos = links(search)
-    photo = photos[key, n]
-    require(type(n) is int and search.records[key]["assets"][n]["sha256"] == target["sha256"]
-            and case["physical_building_id"] == search.identities.physical(q["building_id"])
+    require(case["physical_building_id"] == search.identities.physical(q["building_id"])
             and not search.identities.pending(q["building_id"]), "wrong_target_owner")
     useful = case["useful"]
     family = set(useful)
@@ -253,8 +278,6 @@ def inspect_family(case, search, full, q, fp):
         members = [r["bbox_xyxy"] for r in regions if r["rgb_sha256"] == rgb]
         require(isinstance(boxes, list) and all(b in members for b in boxes), "unknown_useful_cell")
     require(target["bbox_xyxy"] in useful[photo], "unreviewed_oracle_cell")
-    cell = next(r for r in regions
-                if r["rgb_sha256"] == photo and r["bbox_xyxy"] == target["bbox_xyxy"])
     removed = {key for key in search.records if key not in full.records}
     hashes = {search.records[key]["assets"][i]["sha256"]
               for (key, i), rgb in photos.items() if rgb in family}
@@ -321,7 +344,7 @@ def inspect_family(case, search, full, q, fp):
     require(not any(date in q["question"] for date in displaced_dates), "removed_date_in_question")
     require(not plan.contains_clue([reduced, actions.example_set()], [*blocked, *hidden]),
             "local_or_demonstration_leak")
-    return reduced, photo, cell, sorted(blocked), sorted(hidden)
+    return reduced, sorted(blocked), sorted(hidden)
 
 
 def check_label(label, q, search, rejected):
@@ -398,7 +421,7 @@ def prepare(path, out, *, synthetic=False):
                     "unknown_exclusion")
             require(original["split"].casefold() != "test", "final_test_out_of_scope")
             full = open_grid(case["full_index"], config, ids, fp, synthetic)
-            reduced, photo, cell, blocked, hidden = inspect_family(case, search, full, original, fp)
+            reduced, blocked, hidden = inspect_family(case, search, full, original, fp)
             for name in SNAPSHOTS:
                 q = original if name == "intact" else reduced
                 active = full if name == "full_removal" else search
@@ -426,10 +449,7 @@ def prepare(path, out, *, synthetic=False):
                                "k": k, "m": m, "slots": slots, "crop_slots": slots, "exclude": excluded}
                 supplied = None
                 if name == "local_removal":
-                    require(photo in parents and case["target"]["evidence_id"] not in
-                            {r["evidence_id"] for r in rejected}, "missing_permitted_oracle_photo")
-                    supplied = source(active, photo, parents[photo], cell)
-                    material(active, supplied)
+                    supplied = oracle_source(active, case["target"], rejected)
                 check_label(case["answers"][name], q, active, rejected)
                 cells.append({"question": plan.reference(question_path), "condition": name,
                               "index": case["full_index"] if name == "full_removal" else spec["index"],
@@ -473,20 +493,38 @@ def load_plan(link, fp):
     for path, expected in manifest["input_sha256"].items():
         fp.add(path, expected)
     spec = plan.bound(manifest["spec"], fp)
-    require(manifest["cases"] == diag.by_question(spec["cases"], "plan") and manifest["code"] == code(),
+    require(manifest["spec"] == run["config"]["spec"] and manifest["code"] == code()
+            and manifest["cases"] == diag.by_question(spec["cases"], "plan"),
             "incompatible_scoring_key")
     # Re-enumerate the removal directories as well as verifying the frozen file hashes.
     for cell in manifest["cells"]:
         if cell["condition"] == "intact":
-            q, search = inputs(cell, fp)
-            case = manifest["cases"][q["question_id"]]
+            case = manifest["cases"][cell["question_id"]]
+            q, search = inputs(cell, fp, case)
             full = open_grid(case["full_index"], cell["public"]["contract"]["config"],
                              search.identities, fp, True)
             inspect_family(case, search, full, q, fp)
     return manifest
 
 
-def inputs(cell, fp):
+def f_exclusions(search, q, public, rejected):
+    """Use G1 photo admission before native F ranking. Documents keep F's passage rules."""
+    denied = {r["evidence_id"]: r["reason"] for r in rejected}
+    if not public["permission"]["archive"] or q.get("question_scope") == "supplied_observations":
+        return denied
+    for key, row in search.records.items():
+        if row["record_type"] != "document" or key in public["exclude"]:
+            continue
+        try:
+            actions.tools.openable(search, q, key, {key: (q["question_id"], digest(row))})
+        except ValueError as exc:
+            denied[key] = str(exc)
+        else:
+            denied.pop(key, None)
+    return denied
+
+
+def inputs(cell, fp, case):
     public = cell["public"]
     contract = public["contract"]
     require(runner.valid_conditions(contract) and contract["synthetic_fixture"], "different_f_policy")
@@ -498,14 +536,23 @@ def inputs(cell, fp):
     require(q["question_id"] == cell["question_id"]
             and cell["question"]["sha256"] == contract["questions_sha256"]
             and search.sha256 == contract["archive_index_sha256"], "changed_public_snapshot")
-    # Keep F's native max over record entries and its own search/open decisions.
-    if public["exclude"]:
-        native = search.search
+    require(public["exclude"] == sorted(set(case["exclude"]).intersection(search.records)),
+            "changed_source_exclusions")
+    _, rejected = search._local_links(q, public["exclude"])
+    require(rejected == cell["excluded"], "different_admission")
+    # Reconstruct the approved Oracle from the spec on both execution and offline readback.
+    expected = (oracle_source(search, case["target"], rejected)
+                if cell["condition"] == "local_removal" else None)
+    require(cell["oracle"] == expected, "different_oracle_source")
 
-        def scoped(*args, exposed=(), **kwargs):
-            return native(*args, exposed=set(exposed).union(public["exclude"]), **kwargs)
+    # Restrict only this G2 search instance, before F spends any candidate slots.
+    denied = f_exclusions(search, q, public, rejected)
+    native = search.search
 
-        search.search = scoped
+    def scoped(*args, exposed=(), **kwargs):
+        return native(*args, exposed=set(exposed).union(denied), **kwargs)
+
+    search.search = scoped
     return q, search
 
 
@@ -554,7 +601,7 @@ def execute(link, out, pool_factory, progress=None):
     with stage(out, EXECUTION, frozen, progress) as (journal, summary):
         roster = []
         for i, cell in enumerate(manifest["cells"]):
-            q, search = inputs(cell, fp)
+            q, search = inputs(cell, fp, manifest["cases"][cell["question_id"]])
             folder = journal.out / f"{i:04d}"
             folder.mkdir()
             prepared = runner._prepare(q, folder, fp, cell["public"]["contract"]["protocol"])
@@ -575,14 +622,22 @@ def execute(link, out, pool_factory, progress=None):
 def native_trace(search, q, public, exposure):
     """F retrieved a record. Only unambiguous permitted photos earn photo credit."""
     parents, rejected = search._local_links(q, public["exclude"])
-    denied = {r["evidence_id"] for r in rejected}
+    denied = f_exclusions(search, q, public, rejected)
     photos = links(search)
     rounds, matches, selected = [], [], []
     for tool in exposure["tools"]:
         result = tool.get("result", {})
         ranked = {r["evidence_id"] for r in result.get("base_ranking", [])}
+        require(not ranked.intersection(denied), "restricted_f_candidate")
+        observation = None
+        if result:
+            native = {**result, "ranking": result["base_ranking"]}
+            filtered, observation = actions.tools.search_archive(
+                search, q, native, tool["arguments"]["limit"])
+            require(filtered == result, "different_f_ranking")
         scored = sum(e["evidence_id"] in ranked for e in search.index["entries"])
         rounds.append({"query": tool["arguments"]["query"], "ranking": result.get("ranking"),
+                       "observation": observation,
                        "records_scored": len(ranked),
                        "entries_scored": scored,
                        "native": result.get("base_ranking"), "excluded": result.get("policy_excluded"),
@@ -596,15 +651,34 @@ def native_trace(search, q, public, exposure):
                             "permitted": key not in denied, "resolved": known,
                             "rgb_sha256": possible[0]["rgb_sha256"] if known else None})
     for key, row in exposure["evidence"].items():
-        if row["origin"] != "archive" or not row["image_path"]:
+        if row["origin"] != "archive":
+            continue
+        require(key not in denied, "restricted_f_source")
+        if not row["image_path"]:
             continue
         record = search.records[key]
         asset = archive.image_assets(record)[0]
         link = (key, record["assets"].index(asset))
         selected.append({**source(search, photos[link], link), "display_id": key})
     return {"attempted": bool(rounds), "rounds": rounds, "eligible": len(parents),
-            "excluded": rejected, "matches": matches, "selected": selected,
+            "excluded": rejected, "f_excluded": denied, "matches": matches, "selected": selected,
             "actions": exposure["adaptive_steps"]}
+
+
+def check_candidate_blocks(messages, trace):
+    """Check all public fields even on rejected attempts and missing final replies."""
+    visible = []
+    for message in messages:
+        if message["role"] != "user":
+            continue
+        for block in message["content"]:
+            text = block.get("text", "").lstrip()
+            if text.startswith("{"):
+                value = json.loads(text)
+                if value.get("tool") == "search_archive":
+                    visible.append(value)
+    expected = [r["observation"] for r in trace["rounds"] if r["observation"]]
+    require(visible == expected[:len(visible)], "different_public_f_candidates")
 
 
 def verify_selected(search, trace):
@@ -649,6 +723,8 @@ def deliveries(folder, result, exposure, search, trace, cell, fp, q, local):
             continue
         final = {}
         messages = request["messages"]
+        if result["condition"] == actions.F:
+            check_candidate_blocks(messages, trace)
         require(request["geometry"] == {"question_id": q["question_id"], "frame": q["frame"],
                                         "www_contract_sha256": digest(contract)}
                 and messages[1]["content"][1:] == runner._photo_blocks(local), "changed_public_request")
@@ -717,20 +793,21 @@ def verify_visual(cell, route, q, search, folder, trace, result, exposure, fp):
     else:
         require(not parents or result["status"] == "error", "missing_visual_ranking")
         hits = []
-    if result["status"] != "error" or trace["selected"]:
+    attempts = [c for c in result["costs"]["calls"] if c["role"] == "qwen"]
+    if result["status"] != "error" or trace["selected"] or attempts:
         records, blocks = display(search, hits)
         shown = {k: v for k, v in exposure["evidence"].items() if v["origin"] == "archive"}
         require(trace["selected"] == [{**hit, "display_id": key} for hit, key in zip(hits, records)]
                 and records == shown, "unexpected_presentation")
-        for entry in result["costs"]["calls"]:
-            if entry["role"] == "qwen" and not entry.get("pending"):
-                saved = runner.qa.read_bound(folder / "calls" / Path(entry["artifact"]).name, fp,
-                                             entry["sha256"])
-                messages = saved["request"]["messages"]
-                require(not blocks or messages[2] == {"role": "user", "content": blocks},
-                        "changed_presentation")
-                options = json.loads(messages[-1]["content"][0]["text"])
-                require(set(options["action_contract"]) == {"final"}, "extra_visual_action")
+        for entry in attempts:
+            path = folder / "calls" / Path(entry["artifact"]).name
+            saved = (entry if entry.get("pending")
+                     else runner.qa.read_bound(path, fp, entry["sha256"]))
+            messages = saved["request"]["messages"]
+            require(not blocks or messages[2] == {"role": "user", "content": blocks},
+                    "changed_presentation")
+            options = json.loads(messages[-1]["content"][0]["text"])
+            require(set(options["action_contract"]) == {"final"}, "extra_visual_action")
 
 
 def score(cell, case, route, trace, result, final, q, search):
@@ -823,6 +900,8 @@ def read_route(base, cell, case, route, q, search, fp):
 
     actions.verify_context(contract, result, folder, read)
     if route == actions.F:
+        for n, tool in enumerate(exposure["tools"], 1):
+            require(read(folder / f"retrieval-{n:02d}.json") == tool, "different_f_tool")
         trace = native_trace(search, q, cell["public"], exposure)
     else:
         trace = read(folder / "ranking.json")
@@ -948,8 +1027,8 @@ def readback(link, out, *, expected_plan=None):
     with stage(out, REPORT, config) as (journal, summary):
         rows = []
         for i, cell in enumerate(manifest["cells"]):
-            q, search = inputs(cell, fp)
-            case = manifest["cases"][q["question_id"]]
+            case = manifest["cases"][cell["question_id"]]
+            q, search = inputs(cell, fp, case)
             for route in routes(cell):
                 rows.append(read_route(root / f"{i:04d}", cell, case, route, q, search, fp))
         require(read_json(root / "roster.json") == [

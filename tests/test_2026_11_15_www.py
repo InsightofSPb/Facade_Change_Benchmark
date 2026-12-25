@@ -1325,6 +1325,255 @@ class GridComparisonTest(unittest.TestCase):
                 for marker in ("cobalt-7615", "z-copy", best["rgb_sha256"], best["image_sha256"]):
                     self.assertNotIn(marker, saved)
 
+    def copy_case(self, spec):
+        case, = read_json(spec)["cases"]
+        case["target"].update(evidence_id="z-copy", asset_index=0,
+                              sha256=sha256(spec.parent / "copy.png"))
+        return case
+
+    def custom_copy(self, name, *, reencode=False, **updates):
+        """Construct a fresh source package before either of the G1 indexes is built."""
+        original = archive.import_archive
+
+        def build(path, out):
+            package = read_json(path)
+            row = next(r for r in package["records"] if r["evidence_id"] == "z-copy")
+            row.update(updates)
+            if reencode:
+                copy_path = path.with_name("reviewed-copy.png")
+                with Image.open(path.with_name("copy.png")) as photo:
+                    photo.save(copy_path, compress_level=0)
+                row["assets"][0].update(path=copy_path.name, sha256=sha256(copy_path))
+            alternate = path.with_name("alternate-package.json")
+            write_json(alternate, package)
+            return original(alternate, out)
+
+        with patch.object(archive, "import_archive", side_effect=build):
+            return grid_fixture.fixture(self.root / name)
+
+    def test_oracle_reviewed_link(self):
+        spec = grid_fixture.fixture(self.root / "inputs")
+        case = self.copy_case(spec)
+        rows = self.execute(self.revise(spec, "pin-copy", cases=[case]), "copy")
+        root = self.root / "copy"
+        plan = read_json(root / "plan/plan.private.json")
+        supplied = plan["cells"][1]["oracle"]
+        oracle = rows["local_removal", "oracle"]
+        selected, = oracle["trace"]["selected"]
+        self.assertEqual(selected, {**supplied, "display_id": "z-copy"})
+        self.assertEqual((supplied["evidence_id"], supplied["asset_index"]), ("z-copy", 0))
+        self.assertEqual(supplied["asset"]["sha256"], case["target"]["sha256"])
+        self.assertIsNone(supplied["asset"]["page_index"])
+        self.assertEqual(supplied["bbox_xyxy"], [3, 2, 7, 5])
+        ordinary, = rows["local_removal", "direct_local"]["trace"]["selected"]
+        self.assertEqual((ordinary["evidence_id"], ordinary["asset_index"]), ("m-pages", 1))
+        self.assertEqual(ordinary["rgb_sha256"], supplied["rgb_sha256"])
+        self.assertEqual(ordinary["image_sha256"], supplied["image_sha256"])
+        self.assertNotEqual(ordinary["record_sha256"], supplied["record_sha256"])
+        folder = root / "execution/0001/oracle"
+        record = read_json(folder / "exposure.json")["evidence"]["z-copy"]
+        for field in ("view_id", "rights", "observation_date", "record_sha256"):
+            self.assertEqual(record[field], supplied[field])
+        call = read_json(folder / "calls/000-qwen.json")
+        messages = call["request"]["messages"]
+        meta, image = messages[2]["content"]
+        source = json.loads(meta["text"])
+        self.assertEqual((source["source_id"], source["record_type"]), ("z-copy", "image"))
+        self.assertIsNone(source["page_index"])
+        self.assertEqual(source["observation_date"]["start"], "2009")
+        self.assertEqual(image["evidence_id"], "z-copy")
+        receipt = call["response"]["image_inputs"][-1]
+        self.assertEqual((receipt["path"], receipt["sha256"]),
+                         (image["path"], supplied["image_sha256"]))
+        for private in ("oracle", "assessment", "present_by", "target", "useful",
+                        "m-pages", "Permitted page", "equivalent_observation_ids"):
+            self.assertNotIn(private, json.dumps(messages))
+        self.assertEqual(oracle["citations"], ["z-copy"])
+        self.assertTrue(oracle["structured_correct"])
+        self.assertEqual(oracle["costs"]["roles"]["jina"]["requests"], 0)
+        self.assertEqual((oracle["photo_hit"], oracle["detail_delivered"]),
+                         ("not_applicable", "yes"))
+
+    def test_oracle_distinct_capture(self):
+        spec = self.custom_copy("dated", reencode=True, title="Independent copy title",
+                                rights={"statement": "permitted", "url": None},
+                                observation_date={"start": "2007", "end": "2007",
+                                                  "precision": "year", "basis": "copy record"})
+        case = self.copy_case(spec)
+        case["target"]["sha256"] = sha256(spec.parent / "reviewed-copy.png")
+        self.assertNotEqual(case["target"]["sha256"], sha256(spec.parent / "strong.png"))
+        for snapshot in ("intact", "local_removal"):
+            case["answers"][snapshot] = {"assessment": "earliest_presence",
+                                         "earliest_observation_id": "z-copy", "present_by": "2007"}
+        rows = self.execute(self.revise(spec, "dated-key", cases=[case]), "dates")
+        expected = [("oracle", "z-copy", "2007"), ("direct_local", "m-pages", "2009")]
+        for route, key, date in expected:
+            folder = self.root / "dates/execution/0001" / route
+            call = read_json(next((folder / "calls").glob("*-qwen.json")))
+            meta = json.loads(call["request"]["messages"][2]["content"][0]["text"])
+            self.assertEqual((meta["source_id"], meta["observation_date"]["start"]), (key, date))
+            row = rows["local_removal", route]
+            self.assertEqual(row["citations"], [key])
+            self.assertEqual(row["answer"]["date_interval"]["start"], date)
+            self.assertEqual(row["structured_correct"], route == "oracle")
+        selected, = rows["local_removal", "oracle"]["trace"]["selected"]
+        self.assertEqual(selected["rights"]["statement"], "permitted")
+        self.assertEqual(selected["asset"]["sha256"], case["target"]["sha256"])
+
+    def test_oracle_cannot_fall_back_to_another_link(self):
+        variants = [
+            ("excluded", {}),
+            ("denied", {"rights": {"statement": "restricted", "url": None}}),
+            ("absent", {"assets": [], "access_status": "metadata_only"}),
+        ]
+        for name, updates in variants:
+            with self.subTest(name=name):
+                spec = self.custom_copy(name, **updates)
+                case = self.copy_case(spec)
+                if name == "excluded":
+                    case["exclude"] = ["z-copy"]
+                for state in ("intact", "local_removal"):
+                    case["answers"][state]["equivalent_observation_ids"].remove("z-copy")
+                frozen = self.revise(spec, name + "-key", cases=[case])
+                with patch.object(models.ModelPool, "call", side_effect=AssertionError) as call:
+                    reason = "wrong_target" if name == "absent" else "missing_permitted_oracle"
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.grid.prepare(frozen, self.root / (name + "-plan"), synthetic=True)
+                    call.assert_not_called()
+
+    def test_f_rights_before_visible_k(self):
+        spec = grid_fixture.fixture(self.root / "inputs", m=2)
+        case, = read_json(spec)["cases"]
+        case["exclude"] = ["a-cover"]
+        rows = self.execute(self.revise(spec, "scope", cases=[case], k=2), "rights")
+        folder = self.root / "rights/execution/0001/adaptive_f"
+        result = read_json(folder / "retrieval-01.json")["result"]
+        self.assertEqual([h["evidence_id"] for h in result["matches"]], ["m-pages", "z-copy"])
+        self.assertAlmostEqual(result["matches"][0]["score"], .7682212795973759)
+        self.assertAlmostEqual(result["matches"][1]["score"], .6353978729595401)
+        self.assertEqual(result["base_ranking"], result["matches"])
+        row = rows["local_removal", "adaptive_f"]
+        self.assertIn("restricted", row["trace"]["f_excluded"]["00-denied"])
+        self.assertNotIn("00-denied", row["citations"])
+        self.assertEqual([s["evidence_id"] for s in row["trace"]["selected"]], ["m-pages"])
+        self.assertEqual(row["trace"]["selected"][0]["asset"]["page_index"], 1)
+        calls = sorted((folder / "calls").glob("*-qwen.json"))
+        self.assertEqual(len(calls), 3)
+        for i, path in enumerate(calls):
+            call = read_json(path)
+            messages = call["request"]["messages"]
+            for marker in ("00-denied", "Restricted alias"):
+                self.assertNotIn(marker, json.dumps(messages))
+            if not i:
+                continue
+            blocks = [json.loads(m["content"][0]["text"]) for m in messages
+                      if m["role"] == "user" and m["content"][0]["text"].startswith("{")]
+            result, = [b for b in blocks if b.get("tool") == "search_archive"]
+            self.assertEqual([(h["rank"], h["evidence_id"], h["title"], h["capture"]["start"])
+                              for h in result["candidates"]],
+                             [(1, "m-pages", "Permitted page", "2009"),
+                              (2, "z-copy", "Explicit synthetic source", "2009")])
+            self.assertNotIn(sha256(spec.parent / "copy.png"),
+                             [image["sha256"] for image in call["response"]["image_inputs"]])
+        self.assertEqual(blocks[-1]["archive_state"]["exposed_archive_evidence_ids"], ["m-pages"])
+        control = read_json(calls[1])["request"]["messages"][-1]["content"][0]["text"]
+        self.assertEqual(json.loads(control)["action_contract"]["open_source"]["evidence_id"],
+                         ["m-pages", "z-copy"])
+        # A permitted ID must not inherit the denied record's metadata in a saved request.
+        result["candidates"][1]["title"] = "Restricted alias"
+        with self.assertRaisesRegex(ValueError, "different_public_f_candidates"):
+            message = {"role": "user", "content": [runner.actions.block(result)]}
+            self.grid.check_candidate_blocks([message], row["trace"])
+
+    def test_readback_rejects_substituted_link_and_denied_candidate(self):
+        spec = grid_fixture.fixture(self.root / "inputs", m=2)
+        case = self.copy_case(spec)
+        case["exclude"] = ["a-cover"]
+        frozen = self.revise(spec, "copy-key", cases=[case], k=2)
+        old_target = read_json(spec)["cases"][0]["target"]
+        oracle = self.grid.oracle_source
+        exclusions = self.grid.f_exclusions
+
+        def substitute(search, target, rejected):
+            return oracle(search, old_target, rejected)
+
+        def unsafe(*args):
+            denied = exclusions(*args)
+            denied.pop("00-denied", None)
+            return denied
+
+        # Produce internally hashed, fresh bad runs. Never modify a frozen manifest or ledger.
+        for method, defect, reason in (
+                ("oracle_source", substitute, "different_oracle_source"),
+                ("f_exclusions", unsafe, "restricted_f_candidate")):
+            with self.subTest(method=method):
+                base = self.root / method
+                with patch.object(self.grid, method, side_effect=defect):
+                    self.grid.prepare(frozen, base / "plan", synthetic=True)
+                    link = self.grid.plan.reference(base / "plan/run.json")
+                    self.grid.execute(link, base / "execution", grid_fixture.ScriptedPool)
+                execution = self.grid.plan.reference(base / "execution/run.json")
+                with patch.object(models.ModelPool, "call", side_effect=AssertionError):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        self.grid.readback(execution, base / "rejected",
+                                           expected_plan=link["sha256"])
+
+    def test_archival_record_score_with_wrong_page(self):
+        class CitePhoto(grid_fixture.ScriptedPool):
+            def request(self, request, deadline):
+                response = super().request(request, deadline)
+                if request["op"] != "generate":
+                    return response
+                messages = request["messages"]
+                metadata, _ = runner.template.request_blocks(messages)
+                shown = [k for k, item in metadata.items() if item.get("image_exposed")]
+                options = json.loads(messages[-1]["content"][0]["text"])["action_contract"]
+                if shown:
+                    reply = {"type": "final", "decision": "supported",
+                             "answer_text": "Деталь видна.",
+                             "citations": shown[:1], "observation_ids": shown[:1],
+                             "date_interval": None, "boxes": [], "limitations": []}
+                elif "open_source" in options:
+                    reply = {"type": "open_source",
+                             "evidence_id": options["open_source"]["evidence_id"][0]}
+                elif "search_archive" in options:
+                    question = json.loads(messages[1]["content"][0]["text"])["question"]
+                    reply = {"type": "search_archive", "query": question}
+                else:
+                    return response
+                text = json.dumps(reply, ensure_ascii=False)
+                response["text"] = text
+                response["generation"]["actual_output_tokens"] = len(text)
+                response["usage"]["output_tokens"] = len(text)
+                return response
+
+        spec = grid_fixture.fixture(self.root / "inputs")
+        case, = read_json(spec)["cases"]
+        case["exclude"] = ["a-cover"]
+        public = read_json(spec.parent / "questions.json")
+        question, = public["questions"]
+        question.update(task="archival_qa",
+                        question="На архивной фотографии видна красная деталь?")
+        path = self.root / "photo.json"
+        write_json(path, public)
+        answer = {"decision": "supported", "observation_ids": ["m-pages"], "date_interval": None}
+        for name in ("local_removal", "intact"):
+            case["answers"][name] = {"assessment": "archival_fact",
+                                     "acceptable_structured_answers": [answer]}
+        key = self.revise(spec, "photo-key", questions=self.grid.plan.reference(path),
+                          cases=[case])
+        rows = self.execute(key, "photo-run", CitePhoto)
+        f = rows["local_removal", "adaptive_f"]
+        page, = f["trace"]["selected"]
+        self.assertEqual((page["asset"]["page_index"], f["citations"]), (1, ["m-pages"]))
+        self.assertEqual(f["cited_inputs_received"], {"m-pages": "yes"})
+        self.assertTrue(f["structured_correct"])
+        self.assertFalse(f["target_cited"])
+        self.assertEqual((f["photo_delivered"], f["detail_delivered"]), ("no", "no"))
+        self.assertEqual(f["semantic_support"], "unreviewed")
+        oracle, = rows["local_removal", "oracle"]["trace"]["selected"]
+        self.assertEqual(oracle["asset"]["page_index"], 2)
+
     def test_failed_delivery_and_unresolved_attachment(self):
         class FailOnPage(grid_fixture.ScriptedPool):
             def request(self, request, deadline):
