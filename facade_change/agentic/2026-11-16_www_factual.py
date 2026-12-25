@@ -15,7 +15,7 @@ from ..history_features import Fingerprints, digest
 from ..io import read_json, sha256, write_json
 from ..visualization import write_static_gallery
 from .report import _copy
-from .runner import complete_run, new_run
+from .runner import new_run
 from .store import reject_forbidden
 
 qa = importlib.import_module(".2026-11-10_questions", __package__)
@@ -167,6 +167,7 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
         "source_contract_sha256": digest(contract), "scope": "saved_costs_only" if costs_only else "unscored_offline_human_audit; no retrospective plan"},
         "www_costs" if costs_only else "www_factual_audit", progress)
     try:
+        runner.identify_trial(journal, contract)
         (journal.out / "assets").mkdir()
         salt = secrets.token_hex(16)
         rows, items, sections, key, cost_rows = [], [], [], [], []
@@ -182,6 +183,12 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
                 folder = root / "questions" / identifier / condition
                 version = contract.get(runner.policy.D, {}).get("version")
                 measured = costs.case_costs(result, folder, read_cost, policy_version=version)
+                if runner.actions.F in contract:
+                    contexts = runner.actions.verify_context(contract, result, folder, read_cost)
+                    for call in measured["calls"]:
+                        name = Path(call["artifact"]).name
+                        if name in contexts:
+                            call["context"] = contexts[name]
                 cost_rows.append({"question_id": identifier, "condition": condition,
                                   "status": result.get("status", "missing"), "costs": measured})
                 if costs_only:
@@ -218,10 +225,10 @@ def audit(run_path, out, *, questions_path=None, candidates_path=None, handoff_p
             "input_sha256": fingerprints.files, "report_path": str(journal.out / ("gallery.html" if costs_only else "factual-review.html"))}
         write_json(journal.out / "summary.json", summary)
         fingerprints.verify()
-        complete_run(journal, "completed", summary=summary)
+        runner.finish_stage(journal, "completed", summary=summary)
         return summary
     except BaseException as exc:
-        complete_run(journal, "failed", error=str(exc))
+        runner.finish_stage(journal, "failed", error=str(exc))
         raise
     finally:
         journal.close()

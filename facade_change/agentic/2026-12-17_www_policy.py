@@ -251,7 +251,7 @@ def prior_v4(contract):
 
 
 _PAIRED_REVISIONS = {
-    # Exact (router, runner) hashes for 7b33aca, 97295eb, 1841792 and 22bcd32.
+    # Exact (router, runner) hashes for 7b33aca, 97295eb, 1841792, 22bcd32, 932f8a6.
     ("4980dcdbfa6eb29c1fea7acd8875ca67a38291bf6da690617abb0f841455b162",
      "9a439f8f5fc4c4bf7629c0b3ec986398665af456166175ea376a89021c049883"): 1,
     ("ea3f5313ec780979729e16f578ea368bcff990338abd057a47289ff17e883897",
@@ -260,6 +260,8 @@ _PAIRED_REVISIONS = {
      "42814ad049562d43ba3068f524ec5a65cf221fd55ec2bb93dd172e3b5090d512"): 3,
     ("eb6d6aeb3a33f646915ebe78771d7cc103fa19c8bc3dbcc8d78f0f1bfcb300b6",
      "42814ad049562d43ba3068f524ec5a65cf221fd55ec2bb93dd172e3b5090d512"): 4,
+    ("c85f00c666e3c07ec40f1284d3006c23389ee524e395ec67a88098aa63c352fc",
+     "c9789b8f7a6bce4baac75a9b615bb335c8d962dcd253ac9e8bce9efa56a34d91"): 5,
 }
 
 
@@ -341,6 +343,7 @@ def read_plan(path, contract, fingerprints):
             or controls.BINDING in artifacts or not config.get("answers_sha256")
             or not config.get("inventory_sha256")
             or config["questions_sha256"] != contract["questions_sha256"]
+            or config.get("adaptive_f") != contract.get("adaptive_f")
             or config["execution_contract_sha256"] != digest(contract)):
         raise ValueError("B+/D requires the matching completed frozen plan")
     return link

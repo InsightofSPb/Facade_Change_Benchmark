@@ -20,14 +20,19 @@ def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
-def case_costs(result, folder, read, *, policy_version=None):
-    """Use call artifacts plus ledger fallbacks, counting technical attempts only once."""
+def case_costs(result, folder, read, *, policy_version=None, trajectory=False):
+    """Charge new work by default. Replay the copied calls only for trajectory analysis."""
     ledger_path = folder / "costs.json"
     ledger = read(ledger_path) if ledger_path.is_file() else result.get("costs", {})
     roles = {role: empty_role() for role in ("qwen", "jina")}
     issues, trace = [], []
     resumed = result.get("resumed_from") or ledger.get("resumed_from")
-    if resumed:
+    if resumed and trajectory:
+        # The original artifact paths identify the calls. Read their bound copies here.
+        ledger = result.get("source_costs", ledger.get("source_costs"))
+        if not isinstance(ledger, dict):
+            raise ValueError("Missing source ledger for a reused trajectory")
+    elif resumed:
         # Copied historical call files are not new worker invocations.
         return {"roles": roles, "retrieval_calls": 0, "retrieval_status_counts": {},
             "elapsed_seconds": ledger.get("elapsed_seconds", 0), "result_cache_hits": ledger.get("cache_hits", 1),

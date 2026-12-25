@@ -70,6 +70,8 @@ def freeze(contract):
 
 def v4_hash(contract, replay):
     revision = policy.paired_revision(contract) if replay else None
+    if revision == 5:
+        return "eaa3d0e763518b349673f086cb800d4a279debf6ff15c9358b9f905675bff4da"
     if revision == 4:
         return "7442213a7e797d7784ac41d44406001526c4064f11678dc44b258541592e51f7"
     if revision == 3:

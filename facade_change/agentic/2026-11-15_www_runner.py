@@ -11,6 +11,7 @@ import re
 import shutil
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -122,7 +123,25 @@ def comparison(contract):
     return "diagnostic" in contract or policy.D in contract
 
 
-def policy_modes(policy_e, adaptive_pair):
+def identify_trial(journal, contract):
+    """RunStore normally uses the repeated directory basename (plan, inference, ...)."""
+    if actions.F in contract:
+        journal.record["run_id"] = f"{journal.out.name}-{uuid4().hex}"
+        write_json(journal.out / "run.json", journal.record)
+
+
+def finish_stage(journal, status, **values):
+    """Keep the assigned ID when the shared finalizer writes the directory basename."""
+    run_id = journal.record["run_id"]
+    complete_run(journal, status, **values)
+    if journal.record["run_id"] != run_id:
+        journal.record["run_id"] = run_id
+        write_json(journal.out / "run.json", journal.record)
+
+
+def policy_modes(policy_e, adaptive_pair, adaptive_f=False):
+    if adaptive_f:
+        return actions.F_MODES
     if adaptive_pair:
         return actions.MODES
     return template.MODES if policy_e else policy.MODES
@@ -132,6 +151,8 @@ def valid_conditions(contract, *, replay=False):
     modes = contract["conditions"]
     if "diagnostic_display" in contract and (
             "diagnostic" not in contract or contract["diagnostic_display"] != DISTINCT_PHOTOS):
+        return False
+    if actions.F in contract and actions.MODE not in contract:
         return False
     reviewed = replay and policy.reviewed_v4(contract)
     if actions.MODE in contract:
@@ -159,7 +180,8 @@ def valid_conditions(contract, *, replay=False):
             return False
     if policy.D in contract:
         rule = contract[policy.D]
-        expected = policy_modes(template.E in contract, actions.MODE in contract)
+        expected = policy_modes(template.E in contract, actions.MODE in contract,
+                                actions.F in contract)
         return ("diagnostic" not in contract and tuple(modes) == expected
                 and bool(contract["archive_index_sha256"]) and isinstance(rule, dict)
                 and policy.matches(contract, replay=replay)
@@ -276,10 +298,10 @@ def _prepare(question, out, fingerprints, protocol):
     return preparation, evidence, common, support_record
 
 
-def freeze_policy(contract, questions, fingerprints):
+def freeze_policy(contract, questions, fingerprints, search=None, *, provenance=()):
     """Verify the public input files and pin D's choices before any worker exists."""
     if actions.MODE in contract["conditions"]:
-        actions.freeze(contract, questions)
+        actions.freeze(contract, questions, search, provenance)
     preparations = (_prepare(q, None, fingerprints, contract["protocol"])[0] for q in questions)
     policy.freeze(contract, questions, preparations)
     if template.E in contract["conditions"]:
@@ -288,7 +310,7 @@ def freeze_policy(contract, questions, fingerprints):
 
 def search_choice(contract, mode, question, prepared):
     """Both D/E arms must match the very same frozen D decision digest."""
-    if mode == actions.MODE:
+    if mode in actions.ADAPTIVE_MODES:
         policy.checked_choice(contract, policy.D, question, prepared)
         return None
     route = policy.D if mode == template.E else mode
@@ -695,7 +717,7 @@ def _expose_archive(search, match, remaining_images, *, shown_hashes=None, photo
 def _condition(question, condition, prepared, local, common, support_record, search, pool, config,
                protocol, budgets, out, contract_sha, journal, *, oracle=None, search_decision=None,
                paired_e=False, distinct_photos=False, adaptive_scope=None,
-               shared_abstention=False):
+               shared_abstention=False, f_contract=None):
     out.mkdir(parents=True)
     (out / "calls").mkdir()
     started = time.monotonic()
@@ -719,7 +741,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                           "свидетельств во всём архиве. Обоснованный отказ допустим."}[question["task"]]}
     initial["task_scope"] = task_scope
     choices = None
-    if condition == actions.MODE:
+    if condition in actions.ADAPTIVE_MODES:
         choices = actions.Choices(question, prepared, local, search, protocol, budgets,
                                   config["models"], scope=adaptive_scope)
         initial["timeline"] = choices.timeline
@@ -732,6 +754,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
     steps = []
     if choices:
         costs.update(budget_requests=0, actions=0, invalid_replies=0)
+    elif f_contract is not None:
+        costs["invalid_replies"] = 0
     if search_decision and search_decision["budget_blocked"]:
         costs["retrieval_blocked"] = "archive_record_limit"
     seen_images, tools = set(), []
@@ -826,6 +850,8 @@ def _condition(question, condition, prepared, local, common, support_record, sea
         return out / "calls" / f"{len(costs['calls']):03d}-{role}.json"
 
     def request_worker(role, request):
+        if role == "qwen" and f_contract is not None:
+            actions.check_prompt(condition, request["messages"])
         if choices:
             request["retry_oom"] = False
             remaining = budgets["max_seconds"] - (time.monotonic() - started)
@@ -868,6 +894,9 @@ def _condition(question, condition, prepared, local, common, support_record, sea
             seen_images.update(images)
         costs["calls"].append({"role": role, "artifact": str(path), "sha256": sha256(path), "usage": usage,
                               "source_usage": response.get("source_usage"), "provenance": response.get("provenance", {})})
+        if role == "qwen" and f_contract is not None:
+            costs["calls"][-1]["context"] = actions.context_cost(
+                condition, request, response, f_contract["synthetic_fixture"])
         persist()
 
     def present(matches, status):
@@ -1013,7 +1042,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                 raise RuntimeError("QA token/image budget exhausted; context was not silently truncated")
             allowance = control()
             messages[0]["content"][0]["text"] = (
-                actions.PROMPT if choices else stage_system(condition, stage))
+                actions.prompt(condition) if choices else stage_system(condition, stage))
             if choices:
                 actions.verify_media(evidence, steps, out)
             messages.append(_text(json.dumps(allowance, ensure_ascii=False)))
@@ -1132,6 +1161,7 @@ def _condition(question, condition, prepared, local, common, support_record, sea
                 invalid += 1
                 if choices:
                     step.update(validation="rejected", error=str(exc))
+                if choices or f_contract is not None:
                     costs["invalid_replies"] = invalid
                 journal.event("agent_validation_error", case_id=question["question_id"], mode=condition,
                               error=str(exc), generation=response.get("generation"), normalizations=parsing["normalizations"])
@@ -1201,7 +1231,7 @@ def execution_contract(path, config, archive_sha, conditions, protocol, budgets,
 def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=False, conditions=CONDITIONS,
         protocol=None, resume_from=None, pool_factory=None, synthetic=False, progress=None, identity_map=None,
         condition_major=False, diagnostic=None, policy_d=None, policy_e=None,
-        distinct_photos=False, adaptive=None):
+        distinct_photos=False, adaptive=None, adaptive_f=None):
     path = Path(questions_path).expanduser().resolve()
     public = public_questions(path)
     if not public["questions"] or not valid_conditions({"conditions": conditions}):
@@ -1210,12 +1240,13 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         if tuple(conditions) != CONDITIONS or not archive_index:
             raise ValueError("Use --diagnostic with a frozen index and without --conditions")
         conditions = controls.MODES
-    plans = [p for p in (policy_d, policy_e, adaptive) if p is not None]
+    plans = [p for p in (policy_d, policy_e, adaptive, adaptive_f) if p is not None]
     manifest = plans[0] if plans else None
     if manifest is not None:
         if len(plans) != 1 or tuple(conditions) != CONDITIONS or not archive_index:
             raise ValueError("Use one policy comparison with a frozen index and no other mode flags")
-        conditions = policy_modes(policy_e is not None, adaptive is not None)
+        conditions = policy_modes(policy_e is not None, adaptive is not None,
+                                  adaptive_f is not None)
     protocol, budgets = protocol_config(config, protocol)
     if "qwen" not in config["models"]:
         raise ValueError("The pinned Qwen answer model is required")
@@ -1236,7 +1267,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
     if diagnostic is not None:
         selected = controls.read_binding(diagnostic, contract, public["questions"], fingerprints)
     if manifest is not None:
-        freeze_policy(contract, public["questions"], fingerprints)
+        freeze_policy(contract, public["questions"], fingerprints, search)
         plan_link = policy.read_plan(manifest, contract, fingerprints)
     if resume_from:
         old = Path(resume_from).expanduser().resolve()
@@ -1257,6 +1288,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
     results, sections = [], []
     (journal.out / "assets").mkdir()
     try:
+        identify_trial(journal, contract)
         write_json(journal.out / "contract.json", contract)
         write_json(journal.out / "questions.json", public)
         if manifest is not None:
@@ -1297,7 +1329,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                     journal.event("mode_started", case_id=question["question_id"], mode=condition)
                     prior = Path(resume_from) / "questions" / question["question_id"] / condition if resume_from else None
                     cached = read_json(prior / "result.json") if prior and (prior / "result.json").is_file() else None
-                    if condition == actions.MODE:
+                    if condition in actions.ADAPTIVE_MODES:
                         scope = policy.checked_choice(contract, policy.D, question, prepared)
                         decision = None
                     else:
@@ -1308,8 +1340,11 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                         if not all(_resources_valid(c.get("provenance", {}).get("resources", [])) for c in source_costs["calls"]):
                             raise ValueError("Resume model resources changed")
                         exposure = read_json(prior / "exposure.json")
-                        if adaptive is not None:
+                        if actions.MODE in contract:
                             policy.verify_access(contract, question, exposure, source_costs)
+                            actions.verify_context(
+                                contract, cached, prior,
+                                lambda path, sha: qa.read_bound(path, fingerprints, sha))
                         if decision and exposure.get("search_decision") != decision:
                             raise ValueError("Resume search decision differs from the frozen plan")
                         exposed = exposure["evidence"]
@@ -1318,7 +1353,7 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                         if condition == template.E:
                             verify_template_answer(question, prepared, exposure, prior, cached,
                                                    raw, answer, fingerprints, contract=contract)
-                        if condition == actions.MODE:
+                        if condition in actions.ADAPTIVE_MODES:
                             actions.verify(contract, question, prepared, search, prior,
                                            exposure, cached, raw, answer, fingerprints)
                         shutil.copytree(prior, destination)
@@ -1333,14 +1368,16 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
                                   if condition == controls.ORACLE else {})
                         if decision:
                             kwargs["search_decision"] = decision
-                        if condition == actions.MODE:
+                        if condition in actions.ADAPTIVE_MODES:
                             kwargs["adaptive_scope"] = scope
                         if condition == template.E:
                             kwargs["shared_abstention"] = actions.shared_abstention(contract)
                         if distinct_photos and condition == controls.PLUS:
                             kwargs["distinct_photos"] = True
-                        if policy_e is not None or adaptive is not None:
+                        if template.E in contract:
                             kwargs["paired_e"] = True
+                        if actions.F in contract:
+                            kwargs["f_contract"] = contract
                         result = _condition(
                             question, condition, prepared, local, common, support_record, search, pool,
                             config, protocol, budgets, destination, digest(contract), journal, **kwargs)
@@ -1392,18 +1429,22 @@ def run(questions_path, config, out, *, archive_index=None, allow_empty_archive=
         if manifest is not None:
             summary["comparison_scope"] = "fixed_plus_vs_policy_d" if policy_e is None else "policy_d_vs_policy_e"
             summary["policy_version"] = policy.VERSION
-            if policy_e is not None or adaptive is not None:
+            if template.E in contract:
                 summary["template_version"] = template.VERSION
-            if adaptive is not None:
+            if actions.MODE in contract:
                 summary.update(comparison_scope="fixed_e_vs_adaptive",
                                adaptive_version=contract[actions.MODE]["version"])
+            if actions.F in contract:
+                summary.update(comparison_scope="adaptive_f_minus_adaptive",
+                               example_version=contract[actions.F]["version"])
         write_json(journal.out / "summary.json", summary)
-        complete_run(journal, summary["status"], summary=summary)
+        finish_stage(journal, summary["status"], summary=summary)
         return summary
     except BaseException as exc:
         write_json(journal.out / "results.json", {"kind": "www_public_answers", "questions_sha256": sha256(path),
             "contract_sha256": digest(contract), "conditions": list(conditions), "results": results})
-        complete_run(journal, "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed", error=str(exc))
+        status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        finish_stage(journal, status, error=str(exc))
         raise
     finally:
         journal.close()
