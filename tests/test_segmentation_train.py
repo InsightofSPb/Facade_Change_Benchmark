@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from facade_change.io import read_json, sha256, write_json
+from facade_change.io import read_json, run_record, sha256, write_json
 
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -235,6 +235,633 @@ class TrainingIntegrationTests(unittest.TestCase):
         self.weights = self.root / "weights.pth"
         torch.save({}, self.weights)
 
+    def _tiny_run_inputs(self):
+        from tests.test_segmentation_model import TinyDino
+
+        torch.manual_seed(42)
+        torch.save(TinyDino().state_dict(), self.weights)
+        (self.source / "hubconf.py").write_text(
+            "from tests.test_segmentation_model import TinyDino\n"
+            "def dinov2_vits14(pretrained):\n"
+            "    assert not pretrained\n"
+            "    return TinyDino()\n")
+        augmentations = self.root / "augmentations"
+        prepare_augmentations(self.dataset, augmentations)
+        return dict(dataset=self.dataset, augmentations=augmentations, device="cpu",
+                    source_root=self.source, checkpoint=self.weights, smoke=True, batch_size=2)
+
+    @staticmethod
+    def _legacy_linear(folder):
+        """Write the same linear tensors in the parent revision's v1 format."""
+        path = folder / "best.pth"
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        saved.update(schema_version=1, kind="frozen_dinov2_semantic_head")
+        del saved["lora_state_dict"]
+        del saved["config"]["architecture"]
+        del saved["backbone_provenance"]["architecture"]
+        del saved["backbone_provenance"]["lora_block_indices"]
+        torch.save(saved, path)
+        write_json(folder / "config.json", saved["config"])
+        record = read_json(folder / "run.json")
+        record.update(config=saved["config"], model=saved["backbone_provenance"])
+        record["config_sha256"] = run_record(record["kind"], saved["config"])["config_sha256"]
+        for name in ("config.json", "best.pth"):
+            record["artifact_sha256"][name] = sha256(folder / name)
+        write_json(folder / "run.json", record)
+
+    def _check_worker_substitution(self, legacy):
+        from scripts.real_eval import semantic_remote, semantic_routes
+
+        index = self.dataset / "dataset.json"
+        write_json(index, dict(read_json(index), crop_stride=32))
+        inputs = self._tiny_run_inputs()
+        active, other = self.root / "active", self.root / "other"
+        train(**inputs, out=active, seed=42, lora_rank=0 if legacy else 8)
+        if legacy:
+            self._legacy_linear(active)
+        train(**inputs, out=other, seed=24, lora_rank=8)
+        expected = sha256(active / "best.pth")
+        self.assertNotEqual(expected, sha256(other / "best.pth"))
+        config = self.root / "2026-12-22-method.json"
+        grid = self.root / "2026-12-22-grid.json"
+        spec = dict(kind="dino_semantic", training_run=str(active), device="cpu",
+                    confidence=.5, crop_size=32, crop_stride=32)
+        write_json(config, dict(segmenters=dict(dino_semantic=spec)))
+        write_json(grid, dict(schema="s2-grid-v1", class_ids=[3, 9, 11], linear_class_ids=[],
+                              connectivity=8, area_edges_px2=[8, 32], seam_width_px=1,
+                              boundary_tolerance_px=1, path_tolerance_px=1))
+        # Intervene only between worker preflight and scorer construction. The
+        # real worker then returns its own metadata, grids and predictions.
+        script = """
+from pathlib import Path
+from scripts.real_eval import semantic_adapters as adapters, semantic_worker
+
+init = adapters._DinoSegmenter.__init__
+
+
+def substitute(self, config, vocabulary):
+    path = Path(config["training_run"])
+    backup, other = path.with_name("backup"), path.with_name("other")
+    path.rename(backup)
+    other.rename(path)
+    try:
+        init(self, config, vocabulary)
+    finally:
+        path.rename(other)
+        backup.rename(path)
+
+
+adapters._DinoSegmenter.__init__ = substitute
+semantic_worker.main()
+"""
+        launch = semantic_remote._worker_launch
+
+        def invoke(phase):
+            def worker(options):
+                exe, root, env, cmd = launch(options)
+                grid_name = "shift" if options.get("s2_offset") else "native"
+                if "s1_assets_sha256" in options and phase == grid_name:
+                    cmd = [str(exe), "-s", "-B", "-u", "-c", script]
+                return exe, root, env, cmd
+
+            out = self.root / phase
+            args = ["s1-compare-batch", "--config", str(config), "--dataset", str(index),
+                    "--split", "val", "--image-ids", "3", "--include-gla-clip",
+                    "--refine-lposs", "2", "--refine-yoloe", "2", "--s2-grid", str(grid),
+                    "--out", str(out)]
+            with patch.object(semantic_remote, "_worker_launch", worker):
+                code = semantic_routes.main(args)
+            batch = read_json(out / "batch.json")
+            self.assertEqual(sha256(active / "best.pth"), expected)
+            self.assertEqual((batch["status"], batch["comparison_complete"]),
+                             ("incomplete", False))
+            if phase in ("native", "shift"):
+                self.assertEqual(code, 1)
+                self.assertFalse(list((out / "cache/objects").glob("*.npz")))
+                self.assertFalse(list((out / "cache/records").glob("*.json")))
+            else:
+                self.assertEqual(code, 2)  # Five methods deliberately unavailable.
+                self.assertEqual(batch["s2"]["errors"], [])
+            frame, = batch["frames"]
+            return frame["methods"]["dino_semantic"], frame["s2"], batch["s2"]["errors"]
+
+        control, clean, _ = invoke("clean")
+        self.assertEqual(control["status"], "completed")
+        self.assertEqual(control["plan"], "S1.0" if legacy else "S1.3")
+        self.assertEqual(clean["shift"]["status"], "completed")
+        controls = [row for row in clean["classes"] if row["grid"] == "control"]
+        self.assertEqual(len(controls), 3)
+        with self.subTest(phase="native"):
+            native, s2, _ = invoke("native")
+            self.assertEqual(native["status"], "failed")
+            self.assertIn("best.pth", native["reason"])
+            self.assertNotIn("cache_key", native)
+            self.assertEqual(s2["classes"], [])
+        with self.subTest(phase="shift"):
+            native, s2, errors = invoke("shift")
+            self.assertEqual(native["status"], "completed")
+            self.assertEqual(native["artifact_sha256"], control["artifact_sha256"])
+            self.assertEqual(s2["shift"]["status"], "failed")
+            self.assertNotIn("cache_key", s2["shift"])
+            error, = errors
+            self.assertIn("best.pth", error["reason"])
+            self.assertEqual(s2["classes"], controls)
+        native, retry, _ = invoke("retry")
+        self.assertEqual(native["artifact_sha256"], control["artifact_sha256"])
+        self.assertEqual(retry["shift"]["artifact_sha256"], clean["shift"]["artifact_sha256"])
+        self.assertEqual(retry["classes"], clean["classes"])
+
+    def test_worker_rejects_same_rank_checkpoint_substitution(self):
+        self._check_worker_substitution(legacy=False)
+
+    def test_worker_rejects_legacy_to_lora_substitution(self):
+        self._check_worker_substitution(legacy=True)
+
+    def test_training_modes_optimizer_exports_and_semantic_adapter(self):
+        from facade_change.segmentation.evaluate import _load_trained_model, evaluate_checkpoint
+        from scripts.real_eval import semantic_adapters as adapters
+        from scripts.real_eval import semantic_routes as routes
+
+        s1 = importlib.import_module("scripts.real_eval.2026-12-16_s1_check")
+        inputs = self._tiny_run_inputs()
+        expected_orders, fingerprints = [], set()
+        adamw, clip = torch.optim.AdamW, torch.nn.utils.clip_grad_norm_
+        original_load = PreparedAugmentations.load
+        with Image.open(self.dataset / "image-3.png") as image:
+            rgb = np.array(image)
+
+        def track_sample(instance, row):
+            if row["split"] == "train":
+                order.append((row["image_id"], row["crop_id"], row["variant"]))
+            return original_load(instance, row)
+
+        for plan, head, rank in (("S1.0", "linear", 0), ("S1.2", "cnn", 0), ("S1.3", "linear", 8)):
+            folder, order = self.root / plan, []
+            with self.subTest(plan=plan), patch.object(PreparedAugmentations, "load", track_sample), \
+                    patch.object(torch.optim, "AdamW", wraps=adamw) as build, \
+                    patch.object(torch.nn.utils, "clip_grad_norm_", wraps=clip) as clipped:
+                summary = train(**inputs, out=folder, head=head, lora_rank=rank)
+                expected_orders.append(order)
+                params = build.call_args.args[0]
+                self.assertEqual(len(params), len(set(map(id, params))))
+                self.assertEqual(len(params), 20 if rank else 6 if head == "cnn" else 4)
+                self.assertTrue(all(p.requires_grad for p in params))
+                self.assertEqual(sum(p.numel() for p in params), summary["trainable_parameters"])
+                self.assertEqual(summary["optimizer_updates"], 6)
+                self.assertEqual(clipped.call_count, 6)
+                for call in clipped.call_args_list:
+                    self.assertEqual(list(map(id, params)), list(map(id, call.args[0])))
+                    self.assertEqual(call.args[1], 1.)
+                self.assertGreater(summary["elapsed_seconds"], 0)
+                self.assertIsNone(summary["peak_cuda_allocated_bytes"])
+                self.assertFalse(summary["test_evaluated"])
+
+                for name in ("best.pth", "last.pth", "best-train.pth"):
+                    saved = torch.load(folder / name, map_location="cpu", weights_only=True)
+                    loaded, _ = _load_trained_model(saved, "cpu")
+                    self.assertEqual(loaded.architecture["lora_rank"], rank)
+                    self.assertEqual(loaded.architecture["head"], head)
+                    self.assertEqual(len(saved["lora_state_dict"]), 4 if rank else 0)
+                    with torch.no_grad():
+                        output = loaded(torch.from_numpy(rgb[:32, :32]).permute(2, 0, 1)[None] / 255.)
+                    if name == "best.pth":
+                        reference = output
+                    else:  # All three checkpoints are from the sole smoke epoch.
+                        torch.testing.assert_close(output, reference, rtol=0, atol=1e-6)
+
+                out = self.root / (plan + "-eval")
+                result = evaluate_checkpoint(folder, out, device="cpu", evaluation_mode="originals",
+                                             export_probabilities=True)
+                self.assertFalse(result["test_evaluated"])
+                self.assertEqual(result["exported_crops"], 2)
+                self.assertEqual(result["splits"]["val"], summary["metrics"])
+                spec = dict(kind=s1.DINO, training_run=str(folder), device="cpu", confidence=.5,
+                            crop_size=32, crop_stride=32)
+                report = s1.inventory({"segmenters": {"probe": spec}}, routes.variants,
+                                      routes.vocabulary_key)
+                origin = report["segmenters"]["probe"]["origin"]
+                self.assertEqual(origin["plan"], plan)
+                self.assertEqual(origin["same_as_s1_1"], plan == "S1.0")
+                adapter = adapters.make_segmenter(spec, [])
+                fingerprints.add(adapters.asset_fingerprint(adapter.metadata["provenance"]))
+                try:
+                    scores = adapter.predict(rgb)["scores"]
+                finally:
+                    adapter.close()
+                for line in (out / "probabilities.jsonl").read_text().splitlines():
+                    row = json.loads(line)
+                    x = row["crop"]["x"]
+                    with np.load(out / row["path"]) as archive:
+                        mask = archive["valid"]
+                        np.testing.assert_allclose(
+                            scores[:, :, x:x+32][:, mask], archive["probabilities"][:, mask],
+                            atol=1e-6, rtol=0)
+        self.assertEqual(len(fingerprints), 3)
+        self.assertGreaterEqual(len(expected_orders[0]), 12)
+        self.assertEqual(expected_orders, [expected_orders[0]] * 3)
+
+    def test_reject_incomplete_or_misdeclared_checkpoint_before_metrics(self):
+        from facade_change.segmentation.evaluate import evaluate_checkpoint
+
+        trained = self.root / "trained"
+        train(**self._tiny_run_inputs(), out=trained, lora_rank=8)
+        checkpoint = trained / "best.pth"
+        data = checkpoint.read_bytes()
+        record = read_json(trained / "run.json")
+        for issue, reason in (("missing_v", "missing .*v.1.weight"), ("permuted", "contract"),
+                              ("wrong_rank", "contract"), ("downgrade", "Legacy v1")):
+            with self.subTest(issue=issue):
+                saved = torch.load(io.BytesIO(data), weights_only=True)
+                if issue == "missing_v":
+                    del saved["lora_state_dict"]["blocks.4.attn.qkv"]["v.1.weight"]
+                elif issue == "permuted":
+                    saved["config"]["category_to_channel"].reverse()
+                elif issue == "wrong_rank":
+                    saved["config"]["architecture"]["lora_rank"] = 0
+                else:
+                    saved.update(schema_version=1, kind="frozen_dinov2_semantic_head")
+                torch.save(saved, checkpoint)
+                # Also refresh the file hash so the inner contract is exercised.
+                record["artifact_sha256"]["best.pth"] = sha256(checkpoint)
+                write_json(trained / "run.json", record)
+                with patch("facade_change.segmentation.evaluate.evaluate") as evaluate, \
+                        self.assertRaisesRegex(ValueError, reason):
+                    evaluate_checkpoint(trained, self.root / issue, device="cpu")
+                evaluate.assert_not_called()
+                self.assertFalse((self.root / issue / "metrics.json").exists())
+
+    def _assert_failed_selection(self, out, inputs, name, epoch, reason):
+        from facade_change.segmentation.evaluate import evaluate_checkpoint
+
+        record = read_json(out / "run.json")
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], reason)
+        self.assertIn(name, reason)
+        self.assertRegex(reason, rf"epoch {epoch}\b")
+        self.assertEqual(read_json(out / "summary.json")["status"], "failed")
+        self.assertEqual(record["artifact_sha256"]["summary.json"], sha256(out / "summary.json"))
+        for mode, export in (("originals", False), ("robustness", True)):
+            destination = out.with_name(out.name + "-" + mode)
+            with self.assertRaisesRegex(ValueError, "completed semantic training"):
+                evaluate_checkpoint(out, destination, device="cpu", evaluation_mode=mode,
+                                    export_probabilities=export)
+            self.assertFalse(destination.exists())
+        scorer = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
+        with self.assertRaisesRegex(ValueError, "completed semantic training"):
+            scorer.SemanticDINOScorer(training_run=out)
+        with self.assertRaises(FileExistsError):
+            train(**inputs, out=out)
+        self.assertEqual(record, read_json(out / "run.json"))
+        return record
+
+    def test_selected_weights_cannot_change_before_reload_or_registration(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        save, finish = training._save_checkpoint, training.finish_record
+
+        def replace_best(path, model, optimizer, epoch, *args, **kwargs):
+            result = save(path, model, optimizer, epoch, *args, **kwargs)
+            if epoch == 2 and path.name == "last.pth":
+                best = path.with_name("best.pth")
+                selected = torch.load(best, map_location="cpu", weights_only=True)
+                last = torch.load(path, map_location="cpu", weights_only=True)
+                self.assertEqual((selected["epoch"], last["epoch"]), (1, 2))
+                if change == "adapters":
+                    selected["lora_state_dict"] = last["lora_state_dict"]
+                    torch.save(selected, best)
+                elif change == "last":
+                    best.write_bytes(path.read_bytes())
+            return result
+
+        def register(folder, record, status, *args, **kwargs):
+            if change == "late" and status != "failed":
+                (folder / "best.pth").write_bytes((folder / "last.pth").read_bytes())
+            return finish(folder, record, status, *args, **kwargs)
+
+        for change in ("adapters", "last", "late"):
+            with self.subTest(change=change):
+                out = self.root / change
+                with patch.object(training, "_save_checkpoint", replace_best), \
+                        patch.object(training, "finish_record", register), \
+                        self.assertRaisesRegex(ValueError, "best.pth") as caught:
+                    train(**inputs, out=out)
+                record = self._assert_failed_selection(out, inputs, "best.pth", 1, str(caught.exception))
+                self.assertEqual(record["artifact_sha256"]["best.pth"], sha256(out / "best.pth"))
+
+    def test_changed_or_missing_winning_val_report_blocks_publication(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        save, finish = training._save_checkpoint, training.finish_record
+        failed = {}
+
+        def intervene(folder):
+            path = folder / "best-val.json"
+            winner = read_json(path)
+            other = folder / "val-epoch-002.json"
+            self.assertEqual(winner, read_json(folder / "val-epoch-001.json"))
+            self.assertGreater(winner["primary"]["miou"], read_json(other)["primary"]["miou"])
+            witness.append(sha256(folder / "best.pth"))
+            if change in ("missing", "removed_during_scan"):
+                path.unlink()
+            elif change == "counts":
+                counts = winner["image_records"][0]["counts"][0]
+                counts[0] -= 1
+                counts[2] += 1
+                write_json(path, winner)
+            else:
+                path.write_bytes(other.read_bytes())
+
+        def after_last(path, model, optimizer, epoch, *args, **kwargs):
+            result = save(path, model, optimizer, epoch, *args, **kwargs)
+            if epoch == 2 and path.name == "last.pth" and change in ("epoch", "counts", "missing"):
+                intervene(path.parent)
+            return result
+
+        def inventory_hash(path):
+            if path != out / "best-val.json" or witness:
+                return sha256(path)
+            if change == "removed_during_scan":
+                intervene(out)
+            digest = sha256(path)
+            if change == "changed_after_hash":
+                intervene(out)
+            return digest
+
+        def before_inventory(folder, record, status, *args, **kwargs):
+            if change == "late" and status == "running":
+                self.assertEqual(read_json(folder / "metrics.json"),
+                                 read_json(folder / "best-val.json"))
+                intervene(folder)
+            return finish(folder, record, status, *args, **kwargs)
+
+        for change in ("epoch", "counts", "late", "missing",
+                       "removed_during_scan", "changed_after_hash"):
+            with self.subTest(change=change):
+                out, witness = self.root / change, []
+                with patch.object(training, "_save_checkpoint", after_last), \
+                        patch("facade_change.io.sha256", inventory_hash), \
+                        patch.object(training, "finish_record", before_inventory):
+                    try:
+                        train(**inputs, out=out)
+                    except (ValueError, RuntimeError, FileNotFoundError) as error:
+                        reason = str(error)
+                    else:
+                        reason = None
+                self.assertEqual(witness, [sha256(out / "best.pth")])
+                record = self._assert_failed_selection(out, inputs, "best-val.json", 1, reason)
+                self.assertRegex(record["error"], r"best-val\.json.*epoch 1\b")
+                if (out / "metrics.json").exists():
+                    self.assertEqual(read_json(out / "metrics.json"),
+                                     read_json(out / "val-epoch-001.json"))
+                failed[out] = record
+
+        retry = train(**inputs, out=self.root / "retry")
+        self.assertEqual((retry["status"], retry["best_epoch"]), ("completed_exploratory", 1))
+        for out, record in failed.items():
+            self.assertEqual(read_json(out / "run.json"), record)
+
+    def test_selected_files_are_rechecked_after_inventory(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8)
+        frozen = {p: sha256(p) for p in self.root.rglob("*") if p.is_file()}
+        other = self.root / "other"
+        train(**inputs, seed=10, out=other)
+        finish = training.finish_record
+
+        def intervene(folder, record, status, *args, **kwargs):
+            finish(folder, record, status, *args, **kwargs)
+            if status != "running":
+                return
+            indexed = read_json(folder / "run.json")
+            self.assertEqual(indexed["status"], "running")
+            self.assertEqual(indexed["artifact_sha256"][name], sha256(path))
+            if name == "best.pth":
+                path.write_bytes((other / name).read_bytes())
+            elif remove:
+                path.unlink()
+            else:
+                report = read_json(path)
+                counts = report["image_records"][0]["counts"][0]
+                self.assertEqual(counts, [147, 81, 285])
+                counts[:] = [146, 81, 286]
+                write_json(path, report)
+            digest = sha256(path) if path.exists() else None
+            self.assertNotEqual(digest, indexed["artifact_sha256"][name])
+            changed.append(digest)
+
+        for seed, epoch, name, remove in (
+                (42, 1, "best.pth", False), (42, 1, "metrics.json", False),
+                (42, 1, "best-val.json", False), (42, 1, "val-epoch-001.json", False),
+                (10, 2, "val-epoch-002.json", True)):
+            with self.subTest(name=name):
+                out, changed = self.root / ("changed-" + name), []
+                path = out / name
+                with patch.object(training, "finish_record", intervene), \
+                        self.assertRaises(ValueError) as caught:
+                    train(**inputs, seed=seed, out=out)
+                self.assertEqual(changed, [sha256(path) if path.exists() else None])
+                record = self._assert_failed_selection(out, dict(inputs, seed=seed), name,
+                                                       epoch, str(caught.exception))
+                self.assertEqual(record["artifact_sha256"].get(name), changed[0])
+
+        retry = train(**inputs, seed=10, out=self.root / "retry")
+        self.assertEqual((retry["status"], retry["best_epoch"]), ("completed_exploratory", 2))
+        self.assertEqual({p: sha256(p) for p in frozen}, frozen)
+
+    def test_selected_file_cannot_change_during_final_reads(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        out = self.root / "during-verification"
+        best = out / "best.pth"
+        changed = []
+
+        def after_read(path):
+            digest = sha256(path)
+            if path == best and not changed:
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "running")
+                self.assertEqual(record["artifact_sha256"][best.name], digest)
+                best.write_bytes((out / "last.pth").read_bytes())
+                changed.append(sha256(best))
+                self.assertNotEqual(changed[0], digest)
+            return digest
+
+        with patch.object(training, "sha256", after_read), self.assertRaises(ValueError) as caught:
+            train(**inputs, out=out)
+        self.assertEqual(changed, [sha256(best)])
+        self._assert_failed_selection(out, inputs, best.name, 1, str(caught.exception))
+
+    def test_winning_epoch_requires_both_selected_and_indexed_bytes(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=10)
+        finish = training.finish_record
+        name = "val-epoch-002.json"
+
+        def intervene(folder, record, status, *args, **kwargs):
+            if status != "running":
+                return finish(folder, record, status, *args, **kwargs)
+            path = folder / name
+            original = path.read_bytes()
+            self.assertEqual(original, (folder / "best-val.json").read_bytes())
+            # The decoded report, including mIoU, is unchanged.
+            path.write_bytes(original + b"\n")
+            finish(folder, record, status, *args, **kwargs)
+            indexed.append(record["artifact_sha256"][name])
+            self.assertEqual(indexed[-1], sha256(path))
+            if restore:
+                path.write_bytes(original)
+
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                out, indexed = self.root / f"restore-{restore}", []
+                with patch.object(training, "finish_record", intervene), \
+                        self.assertRaises(ValueError) as caught:
+                    train(**inputs, out=out)
+                self.assertEqual(len(indexed), 1)
+                self.assertNotEqual(indexed[0], sha256(out / "best-val.json"))
+                self.assertEqual(sha256(out / name) == indexed[0], not restore)
+                self._assert_failed_selection(out, inputs, name, 2, str(caught.exception))
+
+    def test_unreadable_selected_file_cannot_prevent_failure_record(self):
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        out = self.root / "unreadable"
+        path = out / "metrics.json"
+        original_open, blocked = Path.open, []
+
+        def deny_read(target, mode="r", *args, **kwargs):
+            if target == path and "r" in mode:
+                blocked.append(target)
+                raise PermissionError(13, "fixture read denied", str(target))
+            return original_open(target, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", deny_read), self.assertRaises(ValueError) as caught:
+            train(**inputs, out=out)
+        self.assertIn(path, blocked)
+        self.assertEqual(sha256(path), sha256(out / "best-val.json"))
+        record = self._assert_failed_selection(out, inputs, path.name, 1, str(caught.exception))
+        self.assertNotIn(path.name, record["artifact_sha256"])
+
+    def test_selected_epoch_score_and_role_are_checked_on_reload(self):
+        inputs = self._tiny_run_inputs()
+        save = torch.save
+
+        def wrong_metadata(value, path, **kwargs):
+            if path.name == "best.tmp":
+                value = dict(value, **{key: wrong})
+            save(value, path, **kwargs)
+
+        for key, wrong in (("selection_metric", "unselected_last_epoch"),
+                           ("epoch", 2), ("val_miou", .99)):
+            with self.subTest(key=key), patch.object(torch, "save", wrong_metadata), \
+                    self.assertRaisesRegex(ValueError, "best.pth"):
+                train(**inputs, out=self.root / key, lora_rank=8)
+
+    def test_earlier_and_later_val_winners_restore_exact_weights_and_optimizer(self):
+        from facade_change.segmentation.evaluate import (
+            _checked_run, _load_trained_model, evaluate_checkpoint,
+        )
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8)
+        for seed, epoch in ((42, 1), (10, 2)):
+            with self.subTest(seed=seed):
+                out = self.root / str(seed)
+                summary = train(**inputs, out=out, seed=seed)
+                self.assertEqual(summary["best_epoch"], epoch)
+                history = read_json(out / "history.json")
+                record = read_json(out / "run.json")
+                report_name = f"val-epoch-{epoch:03d}.json"
+                winner = read_json(out / report_name)
+                self.assertEqual(read_json(out / "best-val.json"), winner)
+                self.assertEqual(read_json(out / "metrics.json"), winner)
+                self.assertEqual(sha256(out / report_name), sha256(out / "best-val.json"))
+                self.assertEqual(sha256(out / report_name), sha256(out / "metrics.json"))
+                self.assertEqual(read_json(out / "summary.json"), summary)
+                self.assertEqual(summary["metrics"], winner["primary"])
+                self.assertEqual(summary["best_val_miou"], winner["primary"]["miou"])
+                self.assertEqual(history[epoch - 1]["val"], winner["primary"])
+                self.assertEqual(max(history, key=lambda row: row["val_miou"])["epoch"], epoch)
+                tables = ("per_class.csv", "per_group.csv", "per_building.csv",
+                          "per_facade_group.csv")
+                for name in tables:
+                    self.assertEqual((out / name).read_bytes(),
+                                     (out / f"epoch-{epoch:03d}" / "val" / name).read_bytes())
+                for name in (report_name, "best-val.json", "metrics.json", "summary.json",
+                             "history.json", *tables):
+                    self.assertEqual(record["artifact_sha256"][name], sha256(out / name))
+                for name, role, selected in (
+                        ("best.pth", "val_facade_miou", epoch),
+                        ("last.pth", "unselected_last_epoch", 2),
+                        ("best-train.pth", "original_train_facade_miou",
+                         summary["best_train_epoch"])):
+                    self.assertEqual(record["artifact_sha256"][name], sha256(out / name))
+                    saved = torch.load(out / name, map_location="cpu", weights_only=True)
+                    self.assertEqual((saved["selection_metric"], saved["epoch"]), (role, selected))
+                    self.assertEqual(saved["val_miou"], history[selected - 1]["val_miou"])
+                    model, _ = _load_trained_model(saved, "cpu")
+                    adam = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
+                    adam.load_state_dict(saved["optimizer_state_dict"])
+                    torch.testing.assert_close(adam.state_dict(), saved["optimizer_state_dict"])
+                    if name != "best.pth":
+                        with self.assertRaisesRegex(ValueError, "artifact hash mismatch"):
+                            _checked_run(out, head_checkpoint=out / name)
+                check = self.root / f"val-{seed}"
+                result = evaluate_checkpoint(out, check, device="cpu",
+                                             evaluation_mode="originals", batch_size=2)
+                self.assertEqual(result["splits"]["val"], winner["primary"])
+                rescored = read_json(check / "val/metrics.json")
+                self.assertEqual(rescored["checkpoint_epoch"], epoch)
+                for key in ("image_records", "per_class", "per_group", "per_building",
+                            "pixel_pooled_secondary"):
+                    self.assertEqual(rescored[key], winner[key])
+
+    def test_detached_features_cannot_silently_train_only_the_head(self):
+        from tests.test_segmentation_model import TinyDino
+
+        inputs = self._tiny_run_inputs()
+        out = self.root / "detached"
+        detached = torch.no_grad()(TinyDino.get_intermediate_layers)
+        with patch.object(TinyDino, "get_intermediate_layers", detached), \
+                self.assertRaisesRegex(RuntimeError, "Missing gradient"):
+            train(**inputs, out=out, lora_rank=8)
+        record = read_json(out / "run.json")
+        self.assertEqual((record["status"], record["cost"]["optimizer_updates"]), ("failed", 0))
+        self.assertFalse((out / "best.pth").exists())
+
+    def test_failed_run_is_preserved_on_fresh_retry(self):
+        from facade_change.segmentation import train as training
+
+        inputs = self._tiny_run_inputs()
+        failed, retry = self.root / "failed", self.root / "retry"
+        save = training._save_checkpoint
+
+        def fail_best(path, *args, **kwargs):
+            if path.name == "best.pth":
+                raise RuntimeError("simulated write failure")
+            save(path, *args, **kwargs)
+
+        with patch.object(training, "_save_checkpoint", fail_best), \
+                self.assertRaisesRegex(RuntimeError, "write failure"):
+            train(**inputs, out=failed, lora_rank=8)
+        record = read_json(failed / "run.json")
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["cost"]["optimizer_updates"], 6)
+        self.assertIn("last.pth", record["artifact_sha256"])
+        with self.assertRaises(FileExistsError):
+            train(**inputs, out=failed, lora_rank=8)
+        train(**inputs, out=retry, lora_rank=8)
+        self.assertEqual(record, read_json(failed / "run.json"))
+        self.assertEqual(record["config_sha256"], read_json(retry / "run.json")["config_sha256"])
+        for name, digest in record["artifact_sha256"].items():
+            self.assertEqual(sha256(failed / name), digest)
+        for key in ("head_state_dict", "lora_state_dict", "optimizer_state_dict"):
+            torch.testing.assert_close(*(torch.load(run / "last.pth", weights_only=True)[key]
+                                         for run in (failed, retry)))
+
     def test_real_optimization_best_reload_reports_and_test_isolation(self):
         loaded_models, initial_heads, initial_backbones, read_paths = [], [], [], []
         # Unknown-address singleton photographs stay in TRAIN. Their metrics
@@ -250,8 +877,8 @@ class TrainingIntegrationTests(unittest.TestCase):
                 row.update(building_id=None, view_id=None)
         (self.dataset / "crops.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-        def load_fixture(source, checkpoint, num_classes, device, trust):
-            model = FrozenDinoSegmenter(TinyBackbone(), num_classes).to(device)
+        def load_fixture(source, checkpoint, num_classes, device, trust, **options):
+            model = FrozenDinoSegmenter(TinyBackbone(), num_classes, **options).to(device)
             loaded_models.append(model)
             initial_heads.append({key: value.clone() for key, value in model.head.state_dict().items()})
             initial_backbones.append({key: value.clone() for key, value in model.backbone.state_dict().items()})
@@ -375,8 +1002,8 @@ class TrainingIntegrationTests(unittest.TestCase):
         prepare_augmentations(self.dataset, augmentations)
         calls, reports, heads = [], {"train": 0, "val": 0}, {}
 
-        def fixture(source, checkpoint, classes, device, trust):
-            model = FrozenDinoSegmenter(TinyBackbone(), classes).to(device)
+        def fixture(source, checkpoint, classes, device, trust, **options):
+            model = FrozenDinoSegmenter(TinyBackbone(), classes, **options).to(device)
             model.register_forward_hook(lambda module, args, output: calls.append(module.training))
             return model, {"fixture": "cadence", "backbone_frozen": True}
 
@@ -433,22 +1060,22 @@ class TrainingIntegrationTests(unittest.TestCase):
         from facade_change.methods.dinov2 import _source_provenance
         from facade_change.segmentation.evaluate import evaluate_checkpoint
 
-        def fixture(source, checkpoint, num_classes, device, trust):
+        def fixture(source, checkpoint, trust):
             # Recreate identical frozen weights on each load; only saved head changes.
             with torch.random.fork_rng():
                 torch.manual_seed(93)
-                model = FrozenDinoSegmenter(TinyBackbone(), num_classes).to(device)
+                model = TinyBackbone()
             return model, {"sources": _source_provenance(source),
                            "checkpoint": {"sha256": sha256(checkpoint)}, "backbone_frozen": True}
 
         augmentations = self.root / "robustness-augmentations"
         prepare_augmentations(self.dataset, augmentations)
         trained = self.root / "robustness-training"
-        with patch("facade_change.segmentation.train.load_model", side_effect=fixture):
+        with patch("facade_change.methods.dinov2._load_dino", side_effect=fixture):
             train(self.dataset, trained, augmentations=augmentations, source_root=self.source,
                   checkpoint=self.weights, device="cpu", epochs=1, batch_size=2)
         out = self.root / "robustness-report"
-        with patch("facade_change.segmentation.evaluate.load_model", side_effect=fixture), \
+        with patch("facade_change.methods.dinov2._load_dino", side_effect=fixture), \
                 patch.object(segmentation_data.PreparedData, "load_image",
                              side_effect=AssertionError("evaluator must reuse cached originals")):
             result = evaluate_checkpoint(trained, out, device="cpu", batch_size=2,
@@ -532,17 +1159,17 @@ class TrainingIntegrationTests(unittest.TestCase):
             segmentation_data.PreparedData(self.dataset, splits=("test",))
 
         calls = []
-        def fixture(source, checkpoint, num_classes, device, trust):
+        def fixture(source, checkpoint, trust):
             with torch.random.fork_rng():
                 torch.manual_seed(93)
-                model = FrozenDinoSegmenter(TinyBackbone(), num_classes).to(device)
-            model.register_forward_hook(lambda module, args, output: calls.append(len(args[0])))
+                model = TinyBackbone()
+            model.project.register_forward_hook(lambda module, args, output: calls.append(len(args[0])))
             return model, {"sources": _source_provenance(source),
                            "checkpoint": {"sha256": sha256(checkpoint)}, "backbone_frozen": True}
 
         augmentations, trained = self.root / "original-augmentations", self.root / "original-training"
         prepare_augmentations(self.dataset, augmentations)
-        with patch("facade_change.segmentation.train.load_model", side_effect=fixture):
+        with patch("facade_change.methods.dinov2._load_dino", side_effect=fixture):
             train(self.dataset, trained, augmentations=augmentations, source_root=self.source,
                   checkpoint=self.weights, device="cpu", epochs=1, batch_size=2)
         original_load = segmentation_data.PreparedData.load_image
@@ -553,7 +1180,7 @@ class TrainingIntegrationTests(unittest.TestCase):
             return original_load(reader, image_id)
 
         calls.clear()
-        with patch("facade_change.segmentation.evaluate.load_model", side_effect=fixture), \
+        with patch("facade_change.methods.dinov2._load_dino", side_effect=fixture), \
                 patch.object(segmentation_data.PreparedData, "load_image", side_effect=test_only, autospec=True):
             result = evaluate_checkpoint(trained, self.root / "original-report", device="cpu", batch_size=2,
                                          evaluation_mode="originals", splits=["test", "val", "train"])
@@ -588,7 +1215,7 @@ class TrainingIntegrationTests(unittest.TestCase):
         self.assertEqual(read_json(out / "config.json")["head_sha256"], sha256(trained / "best.pth"))
 
         # Originals with its default VAL-only scope must not open TEST.
-        with patch("facade_change.segmentation.evaluate.load_model", side_effect=fixture), \
+        with patch("facade_change.methods.dinov2._load_dino", side_effect=fixture), \
                 patch.object(segmentation_data.PreparedData, "load_image",
                              side_effect=AssertionError("VAL original cache only")):
             result = evaluate_checkpoint(trained, self.root / "original-val-only", device="cpu",
@@ -637,7 +1264,7 @@ class RobustnessTransformTests(unittest.TestCase):
                      "--checkpoint": "weights.pth", "--trust-checkpoint": None,
                      "--epochs": "20", "--learning-rate": "0.001", "--seed": "42",
                      "--cutmix-prob": "0.25", "--cutout-prob": "0.125",
-                     "--train-eval-fraction": "0.2"}
+                     "--train-eval-fraction": "0.2", "--head": "linear", "--lora-rank": "0"}
         with patch("facade_change.segmentation.evaluate.evaluate_checkpoint",
                    return_value={"out": "report"}) as evaluate:
             for option, value in forbidden.items():

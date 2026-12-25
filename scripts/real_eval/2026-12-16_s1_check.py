@@ -11,6 +11,7 @@ import numpy as np
 
 from facade_change.io import finish_record, new_directory, run_record
 from facade_change.methods.dinov2 import _source_provenance
+from facade_change.segmentation import HEAD_DESCRIPTIONS, saved_recipe
 from facade_change.segmentation.data import PreparedData, rasterize_annotations
 from facade_change.segmentation.metrics import aggregate_metrics
 from facade_change.semantic_training import audit_semantic_leakage
@@ -48,15 +49,15 @@ SCORES = {
 PLAN = (
     (0, 'Current single-frame head', DINO, 'fixed', 'Identity needs the original training run'),
     (1, 'DINOv2 linear', DINO, 'fixed', 'Frozen ViT-S/14, last four maps, BN + 1x1, sigmoid'),
-    (2, 'DINOv2 CNN', None, 'fixed', 'No separate convolutional decoder'),
-    (3, 'DINOv2 LoRA', None, 'fixed', 'No LoRA adapter or recipe'),
+    (2, 'DINOv2 CNN', DINO, 'fixed', 'Frozen ViT-S/14 with the trained CNN head'),
+    (3, 'DINOv2 LoRA', DINO, 'fixed', 'Linear probe with trained Q/V adapters'),
     (4, 'MaskCLIP', 'stock_maskclip', 'text', 'Stock cosine scores, vocabulary competition'),
     (4, 'Legacy MaskCLIP', 'finetuned_maskclip', 'fixed', 'Legacy vocabulary, CUDA, no LPOSS graph'),
     (5, 'LPOSS', 'stock_lposs', 'text', 'Stock graph propagation requires local CLIP and DINO'),
     (6, 'Adapted LPOSS component', None, 'fixed', 'Legacy MaskCLIP alone cannot verify LPOSS adaptation'),
     (7, 'SAM3', 'sam3', 'text', 'Independent text queries, instance score times mask probability'),
-    (8, 'RNS + SAM 2.1', None, 'few_shot', 'Only patch RNS via s1-compare-batch --rns-support'),
-    (8, 'RNS + SAM3', None, 'few_shot', 'No SAM3 replacement in RNS'),
+    (8, 'RNS + SAM 2.1', None, 'few_shot', 's1-compare-batch --rns-support, variant sam21'),
+    (8, 'RNS + SAM3', None, 'few_shot', 's1-compare-batch --rns-support, project variant sam3'),
     (9, 'YOLOE → SAM3', 'yoloe', 'predicted_box', 's1-compare --refine-yoloe only'),
     (10, 'Multiple heads', None, 'fixed', 'Multiple channels of a linear head are not separate heads'),
     (11, 'LPOSS → SAM3', None, 'predicted_component', 's1-compare --refine-lposs only'),
@@ -99,9 +100,12 @@ def _dino_origin(checked, confidence):
             or model['sources']['python_tree_sha256'] != source
             or model['num_classes'] != len(categories)):
         raise ValueError('DINO backbone, source or channel count differs from training')
+    recipe = saved_recipe(config)
     if (model.get('backbone') != 'dinov2_vits14' or model.get('backbone_frozen') is not True
-            or model.get('head') != 'BatchNorm2d + Conv2d(kernel_size=1)'):
-        raise ValueError('Unverified DINOv2 linear head in training_run')
+            or model.get('architecture') != config.get('architecture')
+            or model.get('head') != HEAD_DESCRIPTIONS[recipe['head']]):
+        raise ValueError('Unverified DINOv2 architecture in training_run')
+    plan = 'S1.3' if recipe['lora_rank'] else 'S1.2' if recipe['head'] == 'cnn' else 'S1.0'
     # Never open the prepared dataset to guess crop defaults.
     spatial = {key: cfg.get(key) for key in ('crop_size', 'crop_stride')}
     size, stride = spatial['crop_size'], spatial['crop_stride']
@@ -109,9 +113,11 @@ def _dino_origin(checked, confidence):
             size and stride and stride > size):
         raise ValueError('Invalid crop_size/crop_stride')
     same = None
-    if size and stride and all(model.get(k) for k in DINO_PROCESSING):
+    if plan != 'S1.0':
+        same = False
+    elif size and stride and all(model.get(k) for k in DINO_PROCESSING):
         same = confidence == .5 and all(model[k] == v for k, v in DINO_PROCESSING.items())
-    return dict(training_status=run['status'], model=model, categories=categories,
+    return dict(training_status=run['status'], model=model, plan=plan, categories=categories,
                 category_to_channel=mapping, ontology_sha256=digest([categories, mapping]),
                 class_names=[c['name'] for c in categories], **spatial,
                 spatial_protocol='edge-padded RGB crops; midpoint ownership; native logits then sigmoid',
@@ -274,6 +280,10 @@ def inventory(config, variants, vocabulary_key):
     for number, method, kind, prompt, limitation in PLAN:
         matches = {k: v for k, v in checks.items()
                    if kind and v['kind'] == kind and 'alias_of' not in v}
+        if kind == DINO:
+            slot = 'S1.0' if number == 1 else f'S1.{number}'
+            matches = {k: v for k, v in matches.items()
+                       if v.get('origin', {}).get('plan', 'S1.0') == slot}
         registered = kind in adapters.KINDS
         default = dict(status='registered' if registered else 'not_implemented',
                        reason='No segmenter configured' if registered else limitation)
@@ -788,7 +798,7 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
             spec.setdefault('device', config.get('device', 'cpu' if kind == DINO else 'cuda:0'))
             if kind == DINO:
                 if spec.get('confidence', .5) != .5:
-                    raise ValueError('S1.0 requires dino_semantic.confidence=0.5. '
+                    raise ValueError('DINO comparison requires dino_semantic.confidence=0.5. '
                                      'Remove the override or set it to 0.5')
                 declared = spec.get('current_manifest')
                 manifest_sha = dataset['sha256']['manifest']
@@ -804,6 +814,7 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
                 if checked['files']['current_manifest']['sha256'] != manifest_sha:
                     raise ValueError('current_manifest changed since frame selection')
                 origin = check['origin']
+                check['plan'] = origin['plan']
                 for key, expected in DINO_PROCESSING.items():
                     if origin['model'].get(key) != expected:
                         raise ValueError(f'Unverified training preprocessing: {key}')
@@ -1055,6 +1066,20 @@ def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False, 
                 raise ValueError('DINO worker audit conflicts with the bound training origin '
                                  'and selected manifest')
         origin = check['origin']
+        checkpoint = metadata.get('head_checkpoint')
+        actual = checkpoint.get('sha256') if isinstance(checkpoint, dict) else None
+        expected = checked['files']['best.pth']['sha256']
+        if actual != expected:
+            raise ValueError('DINO worker best.pth SHA-256 differs from preflight: '
+                             f'expected {expected}, got {actual}')
+        declared = origin['model']
+        recipe = saved_recipe(declared)
+        loaded = metadata.get('backbone_provenance')
+        if (metadata.get('architecture') != recipe or not isinstance(loaded, dict)
+                or loaded.get('architecture') != recipe
+                or loaded.get('head', declared['head']) != declared['head']
+                or loaded.get('lora_block_indices', []) != declared.get('lora_block_indices', [])):
+            raise ValueError('DINO worker architecture differs from training declaration')
         for field in ('categories', 'category_to_channel', 'crop_size', 'crop_stride'):
             if metadata[field] != origin[field]:
                 raise ValueError(f'Worker {field} differs from training declaration')
@@ -1106,9 +1131,11 @@ def _native_spec(check, run):
 def _save_native(check, arrays, metadata, cache, run, refinement=None):
     spec = _native_spec(check, run)
     if check['kind'] == 'rns':
-        spec.update(schema='S1-008', code_rns=check['code'], head=check['head'],
+        details = metadata['method_metadata']
+        spec.update(schema='S1-010', code_rns=check['code'], head=check['head'],
                     processing=check['spatial_protocol'], support=check['candidates'],
-                    selected=metadata['method_metadata']['selected'])
+                    selected=details['selected'], geometry=details['geometry'],
+                    proposals=details['proposals'])
     if check['kind'] == GLA:
         verified = metadata['method_metadata']
         spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],

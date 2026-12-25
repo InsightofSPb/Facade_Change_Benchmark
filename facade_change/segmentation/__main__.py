@@ -32,6 +32,10 @@ def main(argv=None):
                         help="Full original TRAIN evaluation every ceil(epochs*fraction) epochs and at the end; default 0.2 (4,8,12,16,20 for 20 epochs). VAL and online TRAIN metrics run every epoch")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--head", choices=("linear", "cnn"), default="linear",
+                        help="Training head on the final four DINO maps (default: linear)")
+    parser.add_argument("--lora-rank", type=int, default=0,
+                        help="Q/V LoRA rank for the linear head (0 disables it, S1.3 uses 8)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cutmix-prob", type=float, help="Preparation only; default 0.25")
     parser.add_argument("--cutout-prob", type=float, help="Preparation only; default 0.125")
@@ -79,8 +83,9 @@ def main(argv=None):
         if prepare_only:
             if arguments["smoke"] or arguments["augmentations"]:
                 parser.error("--prepare-only creates a complete snapshot; do not combine with --smoke/--augmentations")
-            if any(value.split("=", 1)[0] == "--train-eval-fraction" for value in argv):
-                parser.error("--train-eval-fraction applies to training only")
+            for value in argv:
+                if value.split("=", 1)[0] in {"--train-eval-fraction", "--head", "--lora-rank"}:
+                    parser.error(f"{value} applies to training only")
             from .prepared import prepare_augmentations
             result = prepare_augmentations(arguments["dataset"], arguments["out"], seed=arguments["seed"],
                                            cutmix_prob=.25 if cutmix is None else cutmix,

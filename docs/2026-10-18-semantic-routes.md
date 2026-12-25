@@ -140,9 +140,10 @@ python -s -B -m scripts.real_eval.semantic_routes s1-compare-batch \
 независимо. Без флага S1 не запускает процесс RNS. Здесь используется
 [код авторов](https://github.com/TilemahosAravanis/Retrieve-and-Segment/tree/f5adb7ec2a02368a314f8c38a1664e932839fdd3)
 с `configs/clip.yaml` и `configs/maskclip.yaml`. Вариант для фасадов
-использует ViT-B/16, `laion2b_s34b_b88k`, текст и патчи
+использует ViT-B/16, `laion2b_s34b_b88k`, текст и по умолчанию патчи
 (`mask_proposal_strategy: "None"`). В опубликованном сравнении OpenCLIP
 авторы также используют SAM 2.1. Переносить их оценки на этот режим нельзя.
+S1-010 ниже добавляет два варианта с автоматическими областями.
 
 ### Опоры и каналы
 
@@ -192,22 +193,27 @@ RGB и карты опор под порядковыми номерами, их 
 авторов нужны PyYAML и packaging в интерпретаторе worker. Экспортируйте
 `RNS_CONTRACT_ROOT` с абсолютным путём к локальному checkout указанной
 ревизии. Без этой переменной пропускаются проверки вызовов авторов
-и однопиксельной опоры. Веса и GPU для тестов не нужны.
+и однопиксельной опоры. Для проверки настоящего генератора из `sam2/`
+нужны также совместимые CPU Torch и torchvision, Hydra и OmegaConf.
+Веса и GPU для тестов не нужны.
 
 ```bash
-env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+unshare -Urn env RNS_CONTRACT_ROOT="$RNS_CONTRACT_ROOT" CUDA_VISIBLE_DEVICES="" \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONPATH="$PWD:$PWD/tests" \
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python -s -B -m unittest -v tests.test_semantic_adapters.RNSTests
 ```
 
 На двух процедурных целях ожидаются 12 неизменных контролей и два
-результата RNS. При отказе одной цели остаётся 13 результатов. Тест
-с checkout наблюдает реальные вызовы отбора и усреднения признаков,
-классовых векторов, скользящих окон, поиска, RNS и линейного слоя.
-Использованы синтетические признаки и токены, подстановки для зависимостей,
-CUDA и FAISS, отключены обратный проход и изменения весов. Остальные
-проверки используют имитацию внешнего API с известными ответами. Эти
-проверки не устанавливают качество модели и совместимость реальных весов.
+результата RNS. При отказе одной цели остаётся 13 результатов.
+Прямой вызов авторов в отдельном процессе начинается с процедурных RGB и
+карт TRAIN. Сравниваются отбор, банк, признаки, соседи, входы и веса
+линейного слоя, 700 вызовов с backward и AdamW, прогноз и argmax.
+Использованы синтетические признаки, токены и маски, подстановки CUDA,
+FAISS, конфигурации и части импортов. В отдельной проверке генератор
+SAM 2.1 выполняет разбиение точек, преобразования, фильтрацию и NMS
+с подставным предиктором. Пропуск этой проверки или checkout укажите
+явно. Качество модели и совместимость весов проверяются отдельно.
 
 ### Подготовка дома после отдельного разрешения
 
@@ -238,6 +244,7 @@ CUDA и FAISS, отключены обратный проход и измене�
 ```json
 {
   "kind": "rns",
+  "variant": "patch",
   "worker_python": "/private/rns-env/bin/python",
   "worker_timeout": 1800,
   "device": "cuda:0",
@@ -255,11 +262,95 @@ CUDA и FAISS, отключены обратный проход и измене�
 }
 ```
 
+### S1-010 · Патчи и автоматические области
+
+Сравнение меняет единицу запроса к одному банку признаков. Один вызов
+`s1-compare-batch --rns-support` использует один `segmenters.rns.variant`.
+Порядок каналов, текст, B=1, K=4, пул TRAIN, исходный RGB, Resize, split,
+маска валидности и шесть контролей одинаковы. Бюджет B=5 здесь не реализован.
+Сравните фактические ID и порядок опор в `rns.selected`, число уникальных
+снимков в `selected_images` и по классам в `selected_counts`. Во всех вариантах
+seed Python, NumPy, Torch и отбора опор равен 100 для каждой цели.
+Построение SAM и генерация масок сохраняют и восстанавливают состояние
+генераторов. Каждая цель получает новый линейный классификатор.
+
+Для каждого варианта сделайте отдельную копию общего конфига S1-006
+с объектом RNS выше. Обновите **только поля внутри** `segmenters.rns`
+соответствующим JSON ниже. Сверьте локальные файлы и SHA-256 с утверждённой
+описью. Удалите заполнители до запуска.
+
+**patch.json** — контроль S1-008. Отсутствующий `variant` также выбирает
+патчи. Для него не нужны SAM, дополнительные веса или их конфигурации.
+
+```json
+{"variant": "patch"}
+```
+
+**sam21.json** — конструктор CLIP_OVSS из закреплённого checkout RNS.
+Используются его пакет `sam2` и `sam2/configs/sam2.1_hiera_l.yaml`
+с SHA-256 `1dbd6cb6dfebeaf588c7006ee222c6efbfa9049a7ad472a3cdfb2f5d919e8107`.
+Worker направляет относительные пути конструктора к этому YAML и локальным
+весам. В памяти выставляются `backbones=["CLIP","SAM"]` и
+`mask_proposal_strategy="SAM"`. Редактировать checkout не нужно.
+
+```json
+{
+  "variant": "sam21",
+  "sam_checkpoint": "/private/weights/sam2.1_hiera_large.pt",
+  "sam_sha256": "<approved SHA-256 of SAM 2.1 Hiera-L>"
+}
+```
+
+Генератор получает RGB HWC после Resize и ImageToTensorV2, float32 в [0,1]
+без дополнения. Вызовы `_process_batch` проверяются по всем центрам ячеек
+сетки 32×32 в координатах (x,y) этого изображения. Два пакета по 512 точек,
+`pred_iou_thresh=0.4`, `stability_score_thresh=0.4`,
+`multimask_output=False`, `apply_postprocessing=False`.
+
+**sam3.json** — расширение проекта. Используется отдельный checkout
+[facebookresearch/sam3](https://github.com/facebookresearch/sam3/tree/8a0d491a3db545df8ef4a72893a01dbb5de8a33d)
+на `8a0d491a3db545df8ef4a72893a01dbb5de8a33d` с совместимыми пакетами,
+полными локальными весами detector и tracker и локальным BPE.
+`build_sam3_image_model` получает `load_from_HF=False` и
+`enable_inst_interactivity=True`. Через `Sam3Processor.set_image` подаётся
+тот же изменённый в размере RGB как PIL uint8. Для `predict_inst` каждая
+из 1 024 точек задаёт независимый запрос с положительной меткой, по 32
+запроса за вызов. Получаем одну карту логитов на точку. Оставляем IoU > 0,4
+и стабильность ≥ 0,4 (отношение площадей выше +1 и −1), строим маску при
+логите > 0 и применяем NMS прямоугольников при 0,7. Эти пороги относятся
+только к предложениям. Текстовые запросы SAM3 в этом варианте отсутствуют.
+Без интерактивного API или локальных ресурсов вариант останавливается.
+
+```json
+{
+  "variant": "sam3",
+  "sam3_root": "/private/facebookresearch/sam3",
+  "sam_checkpoint": "/private/weights/sam3.pt",
+  "sam_sha256": "<approved SHA-256 of SAM3 detector and tracker>",
+  "sam3_bpe": "/private/facebookresearch/sam3/sam3/assets/bpe_simple_vocab_16e6.txt.gz",
+  "sam3_bpe_sha256": "<approved SHA-256 of SAM3 BPE>"
+}
+```
+
+Оба источника используют `core.rns.propose_masks` и `inference(rescale=True)`
+авторов. Временный изолированный каталог исключает чтение чужого
+`SAM_Masks/.../00001.npy`. Запись позиционного кэша отключена. От меньших
+масок к большим пиксели перезаписываются, затем ID уплотняются. Незанятые
+пиксели составляют отдельную область, если они есть. Пустой список даёт
+одну область. Нулевой ID при полном покрытии может обозначать обычную
+маску. Дополнение до кратности 16 имеет значение −1 и исключается из
+весов усреднения признаков. При более чем 256 областях расчёт останавливается
+из-за uint8 в авторском коде. Сокращения числа областей вручную нет.
+
 ### Один кадр дома после отдельного разрешения
 
-Задайте в окружении утверждённые абсолютные пути `S1_CONFIG`, `S1_DATASET`
-(файл `dataset.json`), `S1_TRAIN_SUPPORT`, `S1_RUNS` и реальный проверенный
-`S1_VAL_ID`. В `CUDA_VISIBLE_DEVICES` укажите одну согласованную карту.
+Вместо путей и ID 2 подставьте утверждённые значения. В
+`CUDA_VISIBLE_DEVICES` укажите одну согласованную карту. Начните с
+`variant=patch`. Для `sam21` и `sam3` повторите проверку и запуск отдельно,
+с теми же входами и новым каталогом. Проверьте SHA ревизий и чистоту
+checkout, доступность интерпретатора из конфигурации и одного устройства
+GPU FAISS. Для SAM3 используйте отдельный каталог исходников, указанный
+в `sam3_root`. Для SAM 2.1 требуется пакет `sam2` из checkout RNS.
 Из корня проекта сначала проверьте процессы и свободную память, затем
 пул и ресурсы RNS без загрузки модели. При нехватке памяти остановитесь.
 Чужие процессы сохраняйте.
@@ -267,7 +358,19 @@ CUDA и FAISS, отключены обратный проход и измене�
 ```bash
 set -eu
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+variant=patch
+export S1_CONFIG="/private/s1/$variant.json"
+export S1_DATASET=/private/s1/dataset
+export S1_TRAIN_SUPPORT=/private/s1/support.json
+export S1_RUNS=/private/runs
+export S1_VAL_ID=2
 nvidia-smi
+git -C /private/Retrieve-and-Segment status --short --branch
+git -C /private/Retrieve-and-Segment rev-parse HEAD
+if [ "$variant" = sam3 ]; then
+  git -C /private/facebookresearch/sam3 status --short --branch
+  git -C /private/facebookresearch/sam3 rev-parse HEAD
+fi
 python -s -B - <<'PY'
 import importlib
 import json
@@ -280,6 +383,9 @@ from scripts.real_eval.robustness_common import sha256
 
 s1 = importlib.import_module("scripts.real_eval.2026-12-16_s1_check")
 cfg = strict_json_decoder().decode(Path(os.environ["S1_CONFIG"]).read_text(encoding="utf-8"))
+spec = cfg["segmenters"]["rns"]
+if spec.get("variant", "patch") != Path(os.environ["S1_CONFIG"]).stem:
+    raise SystemExit("Wrong RNS variant")
 data = PreparedData(os.environ["S1_DATASET"], splits=("train", "val"))
 key = s1._selected_id(data, "val", os.environ["S1_VAL_ID"])
 head = s1._project_head(cfg["vocabularies"]["domain"], data.categories)
@@ -292,13 +398,16 @@ if check["status"] != "resources_checked":
 PY
 ```
 
-Проверьте `preflight.sources.rns`, `preflight.files`, порядок каналов
-и кандидатов. На том же компьютере с теми же переменными выполните один
+Проверьте `preflight.sources.rns`, `preflight.files`, `spatial_protocol`,
+порядок каналов и кандидатов. В `preflight.sources.rns` проверьте версии,
+GPU и `faiss_gpus`, для масок дополнительно проверьте `sources.sam2` или
+`sources.sam3`. При расхождении ресурсов, недостатке свободной VRAM или
+пересечении с VAL остановитесь. На том же компьютере с теми же переменными выполните один
 запуск в новом каталоге. При необходимости передайте ранее согласованную
 `--valid-mask` для оценки.
 
 ```bash
-out="$S1_RUNS/$(date -u +%F)-rns-val-$(date -u +%H%M%S)"
+out="$S1_RUNS/$(date -u +%F-%H%M%S)-s1-$variant"
 test ! -e "$out"
 python -s -B -m scripts.real_eval.semantic_routes s1-compare-batch \
   --config "$S1_CONFIG" --dataset "$S1_DATASET" \
@@ -309,7 +418,7 @@ python -s -B -m scripts.real_eval.semantic_routes s1-compare-batch \
 Ожидаются семь результатов. В `batch.json` откройте
 `frames[0].methods.rns`, затем файл `unit` относительно каталога кадра
 и его `cache_artifact`. В поле `rns` значения `selected_counts` следуют
-порядку `class_ids`. В NPZ массив `extra__neighbors` имеет форму
+порядку `class_ids`. Для патчей в NPZ массив `extra__neighbors` имеет форму
 `(patch_h * patch_w, 4)`, патчи идут по строкам сетки `patch_hw`.
 Для индекса `i` и C каналов смотрите `selected[i // C].image_id`
 и `class_ids[i % C]`. Пропуски в банке сохраняют свои места.
@@ -318,6 +427,22 @@ python -s -B -m scripts.real_eval.semantic_routes s1-compare-batch \
 В процедурном тесте ряды первого патча `[4, 2, 5, 0]` дают пары
 (TRAIN, COCO) `[(89, 42), (88, 17), (89, 17), (88, 57)]`.
 Фактические количества равны `[1, 1, 2]` для `[57, 42, 17]`.
+
+Для автоматических масок сверяйте четыре отдельные величины в `rns`:
+
+| Поле | Что оно измеряет |
+|---|---|
+| `proposals.points`, `proposals.batches` | Запросы в `extra__points` до преобразования координат предиктором |
+| `patch_hw` | Сетка признаков OpenCLIP после дополнения |
+| `proposals.raw_masks` | Число булевых масок `extra__masks` в порядке генератора |
+| `proposals.regions` | Число итоговых ID в `extra__region_map` и строк в `extra__neighbors`, по четыре столбца |
+
+Обе карты используют `geometry.resized_hw`. Полные вероятности `scores`,
+`extra__argmax`, `covered` и `predictions` остаются на исходной сетке.
+В `cache/records/<cache_key>.json` сверяйте вариант, геометрию,
+происхождение и SHA-256 массивов с NPZ. При нарушении целостности
+сохраните весь каталог и повторяйте только в новом. Для масок
+`seconds.generate` входит в `seconds.propose_and_pool`.
 
 В `seconds` отдельно показаны проверка и построение опоры, создание
 и заполнение индекса внутри поиска, сам поиск, подгонка и финальный

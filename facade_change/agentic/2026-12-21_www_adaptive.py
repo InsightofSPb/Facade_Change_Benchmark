@@ -6,21 +6,36 @@ import importlib
 import json
 from pathlib import Path
 import re
+import unicodedata
 
 from ..history_features import digest
 from ..io import sha256
+from .models import DEFAULTS
 from .store import reject_forbidden
 
 tools = importlib.import_module(".2026-12-21_www_tools", __package__)
 template = tools.template
 MODE = "adaptive"
 MODES = (template.E, MODE)
+F = "adaptive_f"
+ADAPTIVE_MODES = (MODE, F)
+F_MODES = (template.E, *ADAPTIVE_MODES)
 VERSION = "2026-12-22-r1.4-v5"
 V4 = "2026-12-21-r1.4-v4"
 V3 = "2026-12-21-r1.4-v3"
 V2 = "2026-12-21-r1.4-v2"
 V1 = "2026-12-21-r1.4-v1"
 _PAIRED_READERS = ("2026-11-15_www_evaluation.py", "2026-12-16_www_diagnose.py")
+_V5_SOURCES = {
+    "2026-12-21_www_adaptive.py":
+        "50c86cec539f1b657c1f801d208f7437456be7dc2f4dd7542e3ccfff99eb3257",
+    "2026-12-21_www_tools.py":
+        "3b3831b36fd22addb85e4d328b0898d00aca2836fd135d5d4e624e12d5edf64e",
+    "2026-11-15_www_evaluation.py":
+        "dcdd5ccce797cdadaff32644c64bb3224a05e2c43811b31d279c95b8c2d7bcdc",
+    "2026-12-16_www_diagnose.py":
+        "6be9e8530be1fd3ff1e2fbeb6a1d3cc687f4e9f3972aec0454b9b84ad28cbf38",
+}
 _V4_SOURCES = {
     "2026-12-21_www_adaptive.py":
         "2127394bfc96ed4b60c05367f9ce0cc2a88febb91135de82dcc682d55bbeca4b",
@@ -60,6 +75,132 @@ PROMPT = """Ответь по-русски на исходный вопрос о
 У архивного фото собственная сетка observation_native. Заголовок не подтверждает видимую деталь."""
 
 
+# These are authored text fixtures. The two fingerprints describe fictional data.
+_CAPTION = "Полукруглый козырёк"
+_PIXELS = "На фото над входом виден полукруглый козырёк."
+_SOURCE = "fx7-sail-photo"
+_CANDIDATE = {"evidence_id": _SOURCE, "rank": 1, "record_type": "image",
+              "view_id": "fx7-sail-west", "available_at": "1997", "title": _CAPTION,
+              "capture": {"start": "1996", "end": "1996", "precision": "year"}}
+EXAMPLES = (
+    {"question_id": "fx7-lime-q", "building_id": "fx7-lime",
+     "question": "На каком из показанных снимков впервые виден ромб на фронтоне?",
+     "observations": [{"observation_id": "fx7-lime-a", "date": "1981", "описание": "Без ромба"},
+                      {"observation_id": "fx7-lime-b", "date": "1984", "описание": "Виден ромб"}],
+     "steps": [{"type": "final", "decision": "earliest_presence",
+                "answer_text": "Ромб виден на снимке 1984 года.", "boxes": [], "limitations": [],
+                "observation_ids": ["fx7-lime-b"], "citations": ["fx7-lime-b"],
+                "date_interval": {"start": "1984", "end": "1984",
+                                  "precision": "year", "uncertain": True}}]},
+    {"question_id": "fx7-sail-q", "building_id": "fx7-sail",
+     "question": "Какой формы козырёк на архивном фото западного входа?",
+     "steps": [{"type": "search_archive", "query": "западный вход козырёк"},
+               {"tool": "search_archive", "status": "ok", "candidates": [_CANDIDATE]},
+               {"type": "open_source", "evidence_id": _SOURCE},
+               {"tool": "open_source", "source_id": _SOURCE, "status": "selected",
+                "record_sha256": digest(_CANDIDATE), "image_sha256": digest(_PIXELS),
+                "text_selection": {"policy": "natural record prefix; no chunking",
+                                   "original_characters": len(_CAPTION),
+                                   "used_characters": len(_CAPTION), "truncated": False}},
+               {"описание показанных пикселей": _PIXELS},
+               {"type": "final", "decision": "supported", "answer_text": "Полукруглой.",
+                "citations": [_SOURCE], "observation_ids": [], "date_interval": None,
+                "boxes": [], "limitations": []}]},
+    {"question_id": "fx7-reef-q", "building_id": "fx7-reef",
+     "question": "Когда по архивным актам заменили флюгер?",
+     "steps": [{"type": "search_archive", "query": "акт замены флюгера"},
+               {"tool": "search_archive", "status": "no_matches", "candidates": []},
+               {"type": "final", "decision": "insufficient_data",
+                "answer_text": "Дата замены неизвестна.", "citations": [], "observation_ids": [],
+                "date_interval": None, "boxes": [],
+                "limitations": ["Поиск не вернул доступного акта о замене флюгера."]}]},
+)
+_BEGIN = "<примеры-fx7>"
+_END = "</примеры-fx7>"
+_F_DIGEST = "071b330f46b0964e32e923941ec59ed9d6a9947bfa1773cd62b9c5855089a53d"
+
+
+def example_set():
+    """Bind the exact serialized examples and their order, independently of a saved plan."""
+    if not isinstance(EXAMPLES, tuple) or len(EXAMPLES) != 3:
+        raise ValueError("Expected the three frozen Adaptive F examples")
+    reject_forbidden(EXAMPLES)
+    texts = [json.dumps(item, ensure_ascii=False, separators=(",", ":")) for item in EXAMPLES]
+    rendered = "\n" + _BEGIN + "\nВымышленные примеры. Их ID недоступны в задаче.\n"
+    rendered += "\n".join(texts) + "\n" + _END
+    if "private_" in rendered.casefold() or digest(rendered) != _F_DIGEST:
+        raise ValueError("Changed or malformed Adaptive F examples")
+    return {"version": "2026-12-22-rag007-v1", "provenance": "authored_synthetic_text_only",
+            "examples": [{"id": item["question_id"], "text": text, "sha256": digest(text)}
+                         for item, text in zip(EXAMPLES, texts)],
+            "block": rendered, "block_sha256": digest(rendered),
+            "prompt_sha256": digest(PROMPT + rendered)}
+
+
+def _normalized(text):
+    text = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+    return "".join(c for c in text if c.isalnum())
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def independent_examples(questions, search, provenance):
+    """Check identities across all records, including excluded hits, aliases and known copies."""
+    frozen = example_set()
+    # The generator deliberately shares templates across independent tracks.
+    if not questions or any(not _normalized(q["question"]) for q in questions):
+        raise ValueError("Empty cohort or normalized question")
+    if len({q["question_id"] for q in questions}) != len(questions):
+        raise ValueError("Duplicate cohort question ID")
+    ids = {s for s in _strings(EXAMPLES) if s.startswith("fx7-")}
+    identities = {digest(_CANDIDATE), digest(_PIXELS)}
+    for example in EXAMPLES:
+        identities.update((example["question"], digest(example["question"])))
+    identities.update([_CAPTION, _PIXELS, _BEGIN, _END, frozen["block_sha256"],
+                       *(item["sha256"] for item in frozen["examples"])])
+    protected = {_normalized(s) for s in identities}
+    reserved = [_normalized(s) for s in ids]
+    # No review decisions, stratum membership or target answers participate.
+    for source in (questions, search.records, search.identities.groups, provenance):
+        for value in _strings(source):
+            normalized = _normalized(value)
+            if (normalized in protected or any(key in normalized for key in reserved)
+                    or _BEGIN in value or _END in value):
+                raise ValueError("Adaptive F question, source or copy collision")
+
+
+def f_specification(contract):
+    options = {**DEFAULTS["qwen"], **contract["config"]["models"]["qwen"]}
+    return {**example_set(), "comparison_version": "2026-12-23-rag007-v3",
+            "decoding": {key: options[key] for key in (
+                "seed", "do_sample", "enable_thinking", "temperature", "top_p")}}
+
+
+def prompt(mode):
+    return PROMPT + example_set()["block"] if mode == F else PROMPT
+
+
+def check_prompt(mode, messages):
+    reject_forbidden(messages)
+    expected = int(mode == F)
+    if mode in ADAPTIVE_MODES:
+        check(messages[0] == {"role": "system", "content": [
+            {"type": "text", "text": prompt(mode)}]})
+    for marker in (_BEGIN, _END):
+        check(sum(b.get("text", "").count(marker) for m in messages
+                  for b in m["content"]) == expected)
+
+
 def specification():
     return {"version": VERSION, "tools": tools.VERSION, "prompt_sha256": digest(PROMPT),
             "requirement_version": tools.policy.REQUIREMENT_VERSION,
@@ -70,14 +211,18 @@ def specification():
             "terminal": ["answer", "abstain"], "checks": template.VERSION}
 
 
-def source_hashes():
+def source_hashes(*, examples=False):
     directory = Path(__file__).parent
+    readers = ("2026-11-16_www_factual.py", "2026-11-16_www_costs.py") if examples else ()
     return {name: sha256(directory / name) for name in (
         Path(__file__).name, Path(tools.__file__).name, "evaluation.py", "../history_features.py",
-        *_PAIRED_READERS)}
+        *_PAIRED_READERS, *readers)}
 
 
-def freeze(contract, questions):
+def freeze(contract, questions, search=None, provenance=()):
+    if F in contract["conditions"]:
+        independent_examples(questions, search, provenance)
+        contract[F] = f_specification(contract)
     qwen = contract["config"]["models"]["qwen"]
     for key, option in (("max_input_tokens", "max_input_tokens"),
                         ("max_output_tokens", "max_new_tokens"), ("max_images", "max_images")):
@@ -86,11 +231,11 @@ def freeze(contract, questions):
     contract[MODE] = {**specification(), "permission_version": tools.policy.PERMISSION_VERSION,
                       "permissions": {q["question_id"]: tools.policy.permission(q)
                                       for q in questions}}
-    contract["implementation_sha256"].update(source_hashes())
+    contract["implementation_sha256"].update(source_hashes(examples=F in contract))
 
 
 def shared_abstention(contract):
-    """Only the current E/Adaptive pair shares the terminal refusal contract."""
+    """Both v5 comparisons share the terminal refusal contract."""
     return contract.get(MODE, {}).get("version") == VERSION
 
 
@@ -100,13 +245,19 @@ def legacy(contract):
 
 def matches(contract, *, replay=False):
     paired = contract.get(MODE)
-    if tuple(contract["conditions"]) != MODES or not isinstance(paired, dict):
+    modes = F_MODES if F in contract else MODES
+    if F in contract and contract[F] != f_specification(contract):
         return False
-    expected, sources = specification(), source_hashes()
+    if tuple(contract["conditions"]) != modes or not isinstance(paired, dict):
+        return False
+    expected, sources = specification(), source_hashes(examples=F in contract)
     revision = tools.policy.paired_revision(contract)
     if revision is not None:
-        if not replay:
+        if not replay or F in contract:
             return False
+    if revision == 5:
+        sources.update(_V5_SOURCES)
+    elif revision is not None:
         # The v1–v4 contracts predate explicit binding of the offline readers.
         for reader in _PAIRED_READERS:
             if reader in contract["implementation_sha256"]:
@@ -295,6 +446,75 @@ class Choices:
         return tools.region_result(self.question, self.local, action, folder, replay=replay)
 
 
+def context_cost(mode, request, response, synthetic):
+    """Describe a Qwen presentation. Only the existing usage ledger charges tokens."""
+    check_prompt(mode, request["messages"])
+    usage = response.get("usage", {})
+    source = (response.get("source_usage") or {}) if response.get("cache_hit") else usage
+    processing = response.get("processing") or {}
+    overflow = re.search(r"Input has (\d+) tokens, exceeds max_input_tokens",
+                         str(response.get("error", "")))
+    full = processing.get("input_tokens", source.get("input_tokens")) or None
+    if overflow:
+        full = int(overflow[1])
+    examples = example_set()["block"] if mode == F else ""
+    counter = "scripted" if synthetic else "worker"
+    if synthetic and processing.get("counter") == "scripted_length":
+        counter = "scripted_length"
+    tokens = processing.get("example_tokens") if mode == F else 0
+    if mode == F and counter == "scripted":
+        tokens = None
+    latency = usage.get("elapsed_seconds")
+    missing = {}
+    if full is None:
+        missing["context_tokens"] = "no_tokenized_input_reported"
+    if tokens is None:
+        missing["example_tokens"] = ("fixed_scripted_usage" if synthetic
+                                     else "no_separate_worker_counter")
+    if latency is None:
+        missing["latency_seconds"] = "no_elapsed_time_reported"
+    if full is None and "truncated" not in processing:
+        missing["truncated"] = "no_tokenized_input_reported"
+    error = str(response.get("error", "")).casefold()
+    budget_failure = None
+    if (full is not None and full > request["max_input_tokens"]) or "max_input_tokens" in error:
+        budget_failure = "input_tokens"
+    elif source.get("output_tokens", 0) > request["max_new_tokens"]:
+        budget_failure = "output_tokens"
+    elif "timeout" in error or "deadline" in error:
+        budget_failure = "time"
+    truncated = None if "truncated" in missing else processing.get("truncated", False)
+    return {"example_count": 3 if examples else 0, "example_tokens": tokens,
+            "example_utf8_bytes": len(examples.encode()), "counter": counter,
+            "context_tokens": full, "max_input_tokens": request["max_input_tokens"],
+            "latency_seconds": latency, "unavailable": missing,
+            "truncated": truncated, "budget_failure": budget_failure,
+            "generation_limit": (response.get("generation") or {}).get("reached_max_new_tokens"),
+            "context_overflow": full > request["max_input_tokens"] if full is not None else None}
+
+
+def verify_context(contract, result, folder, read):
+    """Check every attempt, including rejected replies and service failures."""
+    contexts = {}
+    if F not in contract:
+        return contexts
+    ledger = result.get("source_costs", result["costs"])
+    for entry in ledger.get("calls", []):
+        if entry["role"] != "qwen":
+            continue
+        path = folder / "calls" / Path(entry["artifact"]).name
+        if entry.get("pending"):
+            contexts[path.name] = context_cost(result["condition"], entry["request"], {},
+                                               contract["synthetic_fixture"])
+            continue
+        call = read(path, entry["sha256"])
+        expected = context_cost(result["condition"], call["request"], call["response"],
+                                contract["synthetic_fixture"])
+        check(call["role"] == "qwen" and entry.get("context") == expected)
+        contexts[path.name] = expected
+    return contexts
+
+
 def charge(costs, request, response):
     """Budget dispatched attempts, including repeated images and cached request sizes."""
     usage = response.get("usage", {})
@@ -394,7 +614,7 @@ def verify(contract, question, prepared, search, folder, exposure, result, raw, 
         check(step["step"] == number and step["parent_step"] == number - 1
               and step["call_index"] == index and step["call_sha256"] == entry["sha256"]
               and messages == history[:cursor + 1] and len(messages) == cursor + 1
-              and messages[0]["content"][0]["text"] == PROMPT)
+              and messages[0]["content"][0]["text"] == prompt(result["condition"]))
         schema = runner.response_contract(question, evidence, prepared)
         allowed = choices.options(evidence, messages[:-1], measured, schema)
         remaining = allowed["remaining"]

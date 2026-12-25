@@ -8,6 +8,7 @@ import os
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from functools import partial
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from facade_change.segmentation import model_recipe
 from facade_change.segmentation.data import PreparedData
 from facade_change.segmentation.metrics import aggregate_metrics, confusion_counts
 from scripts.real_eval import semantic_adapters as adapters
@@ -1177,6 +1179,9 @@ class FrameComparisonTests(unittest.TestCase):
                 expected = read_json(current).get('categories')
             scorer._category_mapping(training, expected)
             metadata['checkpoint_origin_audit'] = scorer._training_origin(training, current)
+            recipe = model_recipe()
+            metadata.update(head_checkpoint=metadata['provenance']['files']['best.pth'],
+                            architecture=recipe, backbone_provenance=dict(architecture=recipe))
             metadata.update(categories=training['categories'], crop_size=config['crop_size'],
                             crop_stride=config['crop_stride'],
                             category_to_channel=training['category_to_channel'])
@@ -1931,6 +1936,55 @@ adapters.yoloe._class_tensor = lambda array, device: array
     def checkpoint_audit(out, unit):
         record = read_json(out / 'cache/records' / (unit['cache_key'] + '.json'))
         return record['metadata']['method_metadata']['checkpoint_origin_audit']
+
+    def test_adapted_dino_identity_and_stale_worker(self):
+        from facade_change.segmentation import HEAD_DESCRIPTIONS
+
+        folder = self.root / 'training'
+        record = read_json(folder / 'run.json')
+        keys = set()
+
+        def predict(pool, config, vocabulary, rgb):
+            result = self.predict(pool, config, vocabulary, rgb)
+            if config['kind'] == s1.DINO:
+                result['metadata']['architecture'] = recipe
+                result['metadata']['backbone_provenance']['architecture'] = recipe
+            return result
+
+        for plan, head, rank in [('S1.0', 'linear', 0), ('S1.2', 'cnn', 0), ('S1.3', 'linear', 8)]:
+            recipe = model_recipe(head, rank)
+            record['model'].update(architecture=recipe, head=HEAD_DESCRIPTIONS[head])
+            record['config']['architecture'] = recipe
+            atomic_json(folder / 'config.json', record['config'])
+            record['artifact_sha256']['config.json'] = sha256(folder / 'config.json')
+            atomic_json(folder / 'run.json', record)
+            run, _ = self.compare(plan, predict=predict)
+            unit = read_json(self.root / plan / 'units' / (run['units'][0] + '.json'))
+            self.assertEqual((unit['plan'], unit['confidence']), (plan, .5))
+            keys.add(unit['cache_key'])
+        self.assertEqual(len(keys), 3)
+        # The legacy worker supplies no evidence of the requested LoRA adapters.
+        bad, _ = self.compare('stale', code=1)
+        self.assertEqual((bad['status'], bad['records']), ('incomplete', 2))
+        self.assertIn('architecture', bad['reason'][s1.DINO])
+
+    def test_legacy_worker_must_match_checkpoint_and_loaded_architecture(self):
+        def predict(pool, config, vocabulary, rgb):
+            result = self.predict(pool, config, vocabulary, rgb)
+            if config['kind'] == s1.DINO:
+                result['metadata'][field] = value
+            return result
+
+        lora = model_recipe(lora_rank=8)
+        for field, value in [('architecture', lora),
+                             ('backbone_provenance', dict(architecture=lora)),
+                             ('head_checkpoint', dict(sha256='0' * 64)), ('head_checkpoint', {})]:
+            with self.subTest(field=field, value=value):
+                name = f'conflict-{len(self.calls)}'
+                run, _ = self.compare(name, predict=predict, code=1)
+                self.assertEqual((run['status'], run['records']), ('incomplete', 2))
+                self.assertIn('best.pth' if field == 'head_checkpoint' else 'architecture',
+                              run['reason'][s1.DINO])
 
     def test_checkpoint_audit_uses_selected_manifest(self):
         self.bind_training_image()
@@ -3542,9 +3596,12 @@ class Frozen(torch.nn.Module):
 
 def init(self, training_run, current_manifest, crop_size, crop_stride, **options):
     training = read_json(Path(training_run) / 'config.json')
+    recipe = dino.saved_recipe(training)
     self.model, self.device, self.batch_size = Frozen().eval(), 'cpu', 2
     self.crop_size, self.crop_stride = crop_size, crop_stride
     self.metadata = dict(num_classes=2, categories=training['categories'],
+                         head_checkpoint=dino.file_provenance(Path(training_run) / 'best.pth'),
+                         architecture=recipe, backbone_provenance=dict(architecture=recipe),
                          category_to_channel=training['category_to_channel'],
                          checkpoint_origin_audit=dino._training_origin(training, current_manifest),
                          crop_size=crop_size, crop_stride=crop_stride)
@@ -4049,10 +4106,26 @@ worker.main()
         self.assertEqual((owners >= 0).sum(), 1043 * 1425)
 
 
-def _rns_pinned(bridge, root, torch):
-    """Load the actual pinned Python call chain. No optimizer updates or pretrained model."""
+def _rns_masks(image):
+    height, width = image.shape[:2]
+    # Two tiny proposals vanish, two others overlap. The lower band stays unassigned.
+    red = image[3 * height // 8, 9 * width // 14, 0]
+    cut = width // 2 + int(round(float(red) * 255)) % 7
+    masks = np.zeros((4, height, width), bool)
+    masks[0, :height // 2, :cut] = True
+    masks[1, :2, :2] = True
+    masks[2, :3 * height // 4, cut - 3:] = True
+    masks[3, :2, -2:] = True
+    return [dict(segmentation=mask, area=int(mask.sum())) for mask in masks]
+
+
+def _rns_dependencies(torch, mode):
+    """Identical external substitutes in two fresh interpreters. Keep backward and AdamW."""
     from types import ModuleType
     import yaml
+
+    # Initialize torch's lazy optimizer imports before substituting optional packages.
+    import torch._dynamo
 
     def stub(name, **values):
         module = ModuleType(name)
@@ -4062,6 +4135,7 @@ def _rns_pinned(bridge, root, torch):
 
     class Config(dict):
         __getattr__ = dict.__getitem__
+        __setattr__ = dict.__setitem__
 
         @staticmethod
         def load(path):
@@ -4081,21 +4155,90 @@ def _rns_pinned(bridge, root, torch):
     transforms = stub('torchvision.transforms', Normalize=lambda *args: torch.nn.Identity())
     stub('torchvision', transforms=transforms)
 
+    class Generator:
+        def __init__(self, model, **settings):
+            assert settings == dict(points_per_side=32, points_per_batch=512,
+                                    pred_iou_thresh=.4, stability_score_thresh=.4,
+                                    multimask_output=False)
+
+        def _process_batch(self, points):
+            assert len(points) == 512
+
+        def generate(self, image):
+            assert image.dtype == np.float32 and 0 <= image.min() <= image.max() <= 1
+            h, w = image.shape[:2]
+            grid = np.array([((x + .5) * w / 32, (y + .5) * h / 32)
+                             for y in range(32) for x in range(32)])
+            self._process_batch(grid[:512])
+            self._process_batch(grid[512:])
+            return [] if mode == 'pinned-empty' else _rns_masks(image)
+
+    def build_sam2(config, weights, *, device, apply_postprocessing):
+        assert config.endswith('sam2.1_hiera_l.yaml') and device == 'cuda'
+        assert weights.endswith('sam2.1_hiera_large.pt') and not apply_postprocessing
+        return object()
+
+    stub('sam2')
+    stub('sam2.build_sam', build_sam2=build_sam2)
+    stub('sam2.automatic_mask_generator', SAM2AutomaticMaskGenerator=Generator)
+
+    class Interactive(torch.nn.Module):
+        inst_interactive_predictor = True
+
+        def predict_inst(self, state, *, point_coords, point_labels, multimask_output,
+                         return_logits, normalize_coords):
+            assert not multimask_output and return_logits and normalize_coords
+            assert point_coords.shape == (32, 1, 2) and point_labels.shape == (32, 1)
+            assert np.all(point_labels == 1)
+            image = state['image']
+            logits = np.full((32, 1, *image.shape[:2]), -3., np.float32)
+            scores = np.zeros((32, 1), np.float32)
+            if point_coords[0, 0, 1] == image.shape[0] / 64:
+                for i, row in enumerate(_rns_masks(image)):
+                    logits[i, 0, row['segmentation']] = 3
+                    scores[i] = .9 - .1 * i
+            return logits, scores, None
+
+    def build_sam3_image_model(**kwargs):
+        assert kwargs == dict(bpe_path='bpe.gz', checkpoint_path='sam3.pt',
+                              enable_inst_interactivity=True, load_from_HF=False,
+                              device='cuda', eval_mode=True)
+        torch.rand(100)  # Must not alter the subsequent classifier initialization.
+        model = Interactive()
+        builder._load_checkpoint(model, kwargs['checkpoint_path'])
+        return model
+
+    class Processor:
+        def __init__(self, model, device):
+            assert device == 'cuda'
+
+        def set_image(self, image):
+            assert image.mode == 'RGB' and np.asarray(image).dtype == np.uint8
+            return dict(image=np.asarray(image) / np.float32(255))
+
+    builder = stub('sam3.model_builder', build_sam3_image_model=build_sam3_image_model,
+                   _load_checkpoint=lambda model, path: model.load_state_dict({}))
+    stub('sam3.model.sam3_image_processor', Sam3Processor=Processor)
+    stub('sam3.model.sam3_image', Sam3Image=Interactive)
+    stub('torchvision.ops', nms=lambda boxes, scores, threshold: torch.argsort(-scores))
+
     class OpenClip(torch.nn.Module):
         def __init__(self):
             super().__init__()
             self.visual = SimpleNamespace(
-                proj=torch.ones(768, 512), positional_embedding=torch.ones(197, 768),
+                proj=torch.eye(768, 512), positional_embedding=torch.ones(197, 768),
                 transformer=SimpleNamespace(resblocks=[torch.nn.Identity()] * 2))
 
         def encode_text(self, tokens):
-            return torch.ones(len(tokens), 512)
+            return (torch.arange(512)[None] + tokens).remainder(11).float() + 1
 
     def weights(name, pretrained):
-        assert name == 'ViT-B-16' and Path(pretrained).read_bytes() == b'fixture only'
+        assert name == 'ViT-B-16'
+        if pretrained != 'laion2b_s34b_b88k':
+            assert Path(pretrained).read_bytes() == b'fixture only'
         return OpenClip(), None
 
-    stub('open_clip', get_tokenizer=lambda name: lambda text: torch.ones(1, 1),
+    stub('open_clip', get_tokenizer=lambda name: lambda text: torch.tensor([[len(text)]]),
          create_model_from_pretrained=weights)
 
     class Index:
@@ -4104,16 +4247,16 @@ def _rns_pinned(bridge, root, torch):
 
         def add(self, values):
             assert values.shape == (6, 512)
+            self.rows = torch.where(torch.isfinite(values).all(1))[0]
+            self.bank = values[self.rows]
 
         def search(self, query, k):
             assert k == 4
-            return torch.ones(len(query), 4), torch.tensor([[4, 2, 5, 0]]).repeat(len(query), 1)
+            scores, indices = torch.topk(query @ self.bank.T, k)
+            return scores, self.rows[indices]
 
     stub('faiss', StandardGpuResources=object, GpuIndexFlatIP=Index,
          contrib=stub('faiss.contrib', torch_utils=stub('faiss.contrib.torch_utils')))
-    api, _ = bridge._imports(root, bridge._checkout(root))
-    api.cfg = Config.load('configs/clip.yaml')
-    api.torch = torch
     original_to = torch.Tensor.to
 
     def to(tensor, *args, **kwargs):
@@ -4123,13 +4266,19 @@ def _rns_pinned(bridge, root, torch):
 
     torch.Tensor.to = to
     torch.Tensor.cuda = lambda tensor, *args, **kwargs: tensor
-    torch.Tensor.backward = lambda tensor: None
-    torch.optim.AdamW = lambda *a, **kw: SimpleNamespace(zero_grad=lambda: None,
-                                                        step=lambda: None)
+    torch.cuda.synchronize = lambda: None
+    return Config
+
+
+def _observe_rns(api, torch, path):
+    """Read the tensors at the authors' call sites on each side of the comparison."""
+    observed = {}
+    fits = []
 
     def features(model, rgb):
-        h, w = rgb.shape[-2:]
-        return torch.ones(1, 768, h // 16, w // 16), None
+        # Nonconstant patch features make transposes, padding and pooling observable.
+        pooled = torch.nn.functional.avg_pool2d(rgb, 16)
+        return pooled.repeat(1, 256, 1, 1) + .05, None
 
     api.mask.MaskClip.extract_feat = features
     calls = set()
@@ -4143,6 +4292,22 @@ def _rns_pinned(bridge, root, torch):
     def profile(frame, event, arg):
         if event == 'call' and frame.f_code in watch:
             calls.add(frame.f_code)
+        if event == 'call' and frame.f_code is api.linear.linear_layer.forward.__code__:
+            layer, inputs = frame.f_locals['self'], frame.f_locals['X']
+            fits.append(layer.training)
+            if len(fits) == 1 or not layer.training:
+                key = 'fit' if layer.training else 'predict'
+                observed[key] = inputs.detach().numpy().copy()
+                observed[key + '_weights'] = layer.output_layer.detach().numpy().copy()
+        if event == 'return' and frame.f_code is api.core.retrieve_similar_feats.__code__:
+            observed['neighbors'] = arg[1].numpy()
+            observed['queries'] = frame.f_locals['query_feats'].numpy()
+        if event == 'call' and frame.f_code is api.core.propose_masks.__code__:
+            observed['patches'] = frame.f_locals['vlm_features'].numpy()
+        if event == 'return' and frame.f_code is api.core.propose_masks.__code__ and arg:
+            observed['regions'] = arg[1].numpy()
+        if event == 'call' and frame.f_code is api.clip.CLIP_OVSS.forward.__code__:
+            observed.setdefault('patches', frame.f_locals['vlm_features'].numpy())
 
     inference = api.test.inference
 
@@ -4152,11 +4317,104 @@ def _rns_pinned(bridge, root, torch):
         finally:
             sys.setprofile(None)
         assert calls == watch, [code.co_name for code in watch - calls]
+        model = args[0]
+        assert not any(p.requires_grad for p in model.parameters())
+        assert model.class_names == ['other surface', 'wall defect', 'element']
+        assert fits == [True] * 700 + [False]
+        assert not np.array_equal(observed['fit_weights'], observed['predict_weights'])
+        np.savez(path, **observed, calls=fits, selected=model.support_images.img_infos,
+                 bank=model.support_vlm_feats.numpy(), scores=result[0].detach().numpy(),
+                 argmax=result[0].argmax(0).numpy(), image=args[1].numpy())
         return result
 
     api.test.inference = observe
     sys.setprofile(profile)
+
+
+def _rns_pinned(bridge, root, torch, path, options, mode):
+    config = _rns_dependencies(torch, mode)
+    api, _ = bridge._imports(root, bridge._checkout(root))
+    api.cfg = config.load('configs/clip.yaml')
+    api.torch = torch
+    variant = options.get('variant', 'patch')
+    if variant != 'patch':
+        api.builder = sys.modules['sam2.build_sam']
+        api.builder.compose = lambda config_name: config.load(root / 'sam2' / config_name)
+        package = 'sam2' if variant == 'sam21' else 'sam3'
+        sources = {package: dict(root=str(root), files=[])}
+        bridge._proposal_api(api, options, dict(sources=sources))
+    _observe_rns(api, torch, path)
     return api
+
+
+def _direct_rns(folder, variant, mode):
+    """Independent author entry points, raw arrays and transforms, no bridge or worker."""
+    import random
+    import torch
+
+    root = Path(os.environ['RNS_CONTRACT_ROOT']).resolve()
+    sys.path.insert(0, str(root))
+    os.chdir(root)
+    config = _rns_dependencies(torch, mode)
+    import main_eval
+    from core import rns
+    from core.TTA_models import Linear
+    from datasets.transforms.transforms import ImageToTensorV2
+    from mmseg_utils.apis import test
+    from mmseg_utils.datasets.pipelines.transforms import Resize
+    from models.clip_ovss import clip_ovss
+    from models.maskclip import maskclip
+
+    cfg = config.load('configs/clip.yaml')
+    mask = config.load('configs/maskclip.yaml').model
+    assert mask.clip_model == 'ViT-B-16' and mask.decode_head.pretrained == 'laion2b_s34b_b88k'
+    assert cfg.model.backbones == ['CLIP'] and cfg.method.mask_proposal_strategy == 'None'
+    assert cfg.method.use_text and cfg.method.epochs == 700
+    assert (cfg.support.images_per_class, cfg.support.support_seed, cfg.support.k) == (1, 100, 4)
+    if variant != 'patch':
+        cfg.model.backbones = ['CLIP', 'SAM']
+        cfg.method.mask_proposal_strategy = 'SAM'
+    api = SimpleNamespace(main=main_eval, core=rns, linear=Linear, test=test,
+                          clip=clip_ovss, mask=maskclip)
+    _observe_rns(api, torch, folder / 'direct.npz')
+    raw = np.load(folder / 'raw.npz', allow_pickle=False)
+
+    class Train:
+        reduce_zero_label = False
+        img_infos = [0, 1, 2]
+        CLASSES = ['other surface', 'wall defect', 'element']
+
+        def __len__(self):
+            return len(self.img_infos)
+
+        def __getitem__(self, index):
+            slot = self.img_infos[index]
+            sample = dict(img=raw[f'rgb_{slot}'], gt_semantic_seg=raw[f'labels_{slot}'],
+                          scale=(2048, 448), seg_fields=['gt_semantic_seg'])
+            loaded = ImageToTensorV2(['img'])(Resize(keep_ratio=True)(sample))
+            meta = SimpleNamespace(data={'img_info': {'filename': str(slot)}})
+            return dict(img=[loaded['img']], gt_semantic_seg=[loaded['gt_semantic_seg']],
+                        img_metas=[meta])
+
+    random.seed(100)
+    np.random.seed(100)
+    torch.manual_seed(100)
+    main_eval.build_seg_dataset = lambda *args, **kwargs: Train()
+    model = main_eval.build_model(cfg.model, class_names=Train.CLASSES, dataset_key='facade')
+    model.device = 'cuda'
+    model.apply_found = False
+    model.cuda().eval().requires_grad_(False)
+    main_eval.create_support_set(cfg, 'facade', model)
+    rgb = raw['target']
+    resized = Resize(keep_ratio=True)(dict(img=rgb, scale=(2048, 448), seg_fields=[]))
+    image = ImageToTensorV2(['img'])(resized)['img'][None]
+    meta = SimpleNamespace(data=[[dict(img_shape=resized['img_shape'], ori_shape=rgb.shape)]])
+    with tempfile.TemporaryDirectory() as scratch:
+        os.chdir(scratch)
+        try:
+            test.inference(model, image, meta, rescale=True)
+        finally:
+            os.chdir(folder)
 
 
 def _rns_fixture():
@@ -4180,8 +4438,9 @@ def _rns_fixture():
         torch.cuda.synchronize = lambda: None
         assert len(config['support']) == 3
         assert all(set(s) == {'rgb_sha256', 'map_sha256'} for s in config['support'])
-        if mode == 'pinned':
-            return _rns_pinned(bridge, Path(os.environ['RNS_CONTRACT_ROOT']).resolve(), torch)
+        if mode.startswith('pinned'):
+            return _rns_pinned(bridge, Path(os.environ['RNS_CONTRACT_ROOT']).resolve(), torch,
+                               path.parent / 'worker.npz', config, mode)
         api = SimpleNamespace(torch=torch)
         api.cfg = SimpleNamespace(support=SimpleNamespace(scales=[[2048, 448]]),
                                   test=SimpleNamespace(scales=[[2048, 448]]), model='clip')
@@ -4415,12 +4674,169 @@ class RNSTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
     def test_pinned_upstream_calls(self):
-        arrays, trace = self.request('pinned')
+        self.compare_authors()
+
+    def use_sam21(self):
+        self.mode.write_text('pinned')
+        self.spec.update(variant='sam21', sam_checkpoint='sam2.1_hiera_large.pt',
+                         sam_sha256='0' * 64)
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_sam3_point_extension_with_substituted_predictor(self):
+        self.spec.update(variant='sam3', sam_checkpoint='sam3.pt', sam_sha256='0' * 64,
+                         sam3_root=str(self.root), sam3_bpe='bpe.gz', sam3_bpe_sha256='1' * 64)
+        arrays, trace = self.compare_authors()
+        self.assertEqual(trace['proposals']['batches'], [32] * 32)
+        self.assertEqual(arrays['extra__neighbors'].shape, (3, 4))
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_real_sam21_generator_points_without_weights(self):
+        """Use upstream batching, transforms, filters, RLE and NMS. Stub the predictor."""
+        import torch
+
+        root = Path(os.environ['RNS_CONTRACT_ROOT']).resolve()
+        bridge = importlib.import_module('scripts.real_eval.2026-12-21_rns_worker')
+        bridge._checkout(root)
+        cfg = dict(variant='sam21', sam_checkpoint=str(self.mode), sam_sha256=sha256(self.mode))
+        checked = dict(files={}, sources={})
+        bridge._proposal_assets(cfg, checked, root)
+        with patch.object(sys, 'path', [str(root), *sys.path]):
+            try:
+                from omegaconf import OmegaConf
+                from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+            except ImportError as error:
+                self.skipTest(f'Optional SAM2 generator dependencies: {error}')
+            api = SimpleNamespace(torch=torch, cfg=OmegaConf.load(root / 'configs/clip.yaml'))
+            bridge._proposal_api(api, cfg, checked)
+        generator = SAM2AutomaticMaskGenerator(
+            model=SimpleNamespace(image_size=64, device='cpu'), points_per_side=32,
+            points_per_batch=512, pred_iou_thresh=.4, stability_score_thresh=.4,
+            multimask_output=False)
+        calls = []
+
+        def predict(points, labels, *, multimask_output, return_logits):
+            self.assertTrue(return_logits and not multimask_output and labels.eq(1).all())
+            calls.append(points[:, 0].numpy())
+            logits = torch.full((512, 1, 40, 72), -3.)
+            logits[0, :, 4:25, 5:31] = 3.
+            scores = torch.zeros((512, 1))
+            scores[0] = .9
+            return logits, scores, logits[:, :, :2, :2]
+
+        image = np.arange(40 * 72 * 3, dtype=np.uint8).reshape(40, 72, 3) / np.float32(255)
+        model = SimpleNamespace(mask_generator=generator)
+        trace = bridge.Trace(SimpleNamespace(torch=torch, core=SimpleNamespace(faiss=None)),
+                             model, [3, 5], s1.rns.recipe('sam21'))
+        trace.rgb, trace.generate = image, generator.generate
+        with patch.object(generator.predictor, '_predict', predict), \
+                patch.object(generator.predictor, 'set_image') as receive, \
+                patch.object(torch.cuda, 'synchronize'):
+            masks = trace._generate(image)
+        receive.assert_called_once()
+        np.testing.assert_array_equal(receive.call_args.args[0], image)
+        self.assertEqual([len(points) for points in calls], [512, 512])
+        expected = [[2 * x + 1, 2 * y + 1] for y in range(32) for x in range(32)]
+        np.testing.assert_allclose(np.concatenate(calls), expected, atol=1e-5, rtol=0)
+        self.assertEqual((len(masks), masks[0]['area']), (1, 21 * 26))
+        print('SAM2 real generator', trace.proposals, 'image xy first/last',
+              trace.arrays['points'][[0, -1]].tolist())
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_pinned_regions_and_empty_proposals(self):
+        self.use_sam21()
+        for mode, count, regions in (('pinned', 4, 3), ('pinned-empty', 0, 1)):
+            with self.subTest(mode=mode):
+                # Each direct call also gets a fresh cache directory.
+                with patch.object(s1.rns, 'evidence', wraps=s1.rns.evidence) as verify:
+                    arrays, trace = self.compare_authors(mode)
+                info = trace['proposals']
+                self.assertEqual((info['points'], info['batches']), (1024, [512, 512]))
+                self.assertEqual((info['raw_masks'], info['regions']), (count, regions))
+                self.assertEqual(arrays['extra__masks'].shape, (count, 448, 806))
+                self.assertEqual(arrays['extra__neighbors'].shape, (regions, 4))
+                self.assertEqual(np.unique(arrays['extra__region_map']).tolist(),
+                                 list(range(regions)))
+                self.assertEqual(trace['geometry']['resized_hw'], [448, 806])
+                if count:
+                    self.assertGreater(info['unassigned_pixels'], 0)
+                    self.assertEqual(arrays['extra__region_map'][0, 0], 1)
+                    self.assertEqual(arrays['extra__region_map'][0, -1], 2)
+                    check, _, meta, rgb_hash = verify.call_args.args
+                    for field in ('region_map', 'masks', 'points', 'neighbors'):
+                        with self.subTest(field=field), self.assertRaises(ValueError):
+                            name = 'extra__' + field
+                            altered = dict(arrays)
+                            altered[name] = np.zeros_like(arrays[name])
+                            s1.rns.evidence(check, altered, meta, rgb_hash)
+
+    def test_region_relabel_full_coverage_and_overflow(self):
+        masks = np.zeros((3, 4, 8), bool)
+        masks[0, :, :4] = True
+        masks[1, 0, 0] = True
+        masks[2, :, 4:] = True
+        regions, uncovered = s1.rns.region_map(masks)
+        self.assertEqual(uncovered, 0)
+        np.testing.assert_array_equal(regions, masks[2].astype(int))
+        with self.assertRaisesRegex(ValueError, 'uint8 pooling'):
+            s1.rns.region_map(np.eye(257, dtype=bool).reshape(257, 1, 257))
+
+    def compare_authors(self, mode='pinned'):
+        # Prepare the direct input from the original procedural COCO, independently of
+        # Support, worker archives and predictions. The reference runs first.
+        data = PreparedData(self.root / 'dataset.json', splits=('train',))
+        raw = dict(target=np.arange(135, dtype=np.uint8).reshape(5, 9, 3))
+        ids = [88, 89, 92]
+        classes = [57, 42, 17]
+        for i, key in enumerate(ids):
+            rgb, bits, opaque = data.load_image(key)
+            labels = np.full(bits.shape, 255, np.uint8)
+            for j, category in enumerate(classes):
+                if key in self.candidates[category]:
+                    labels[opaque & (bits == 1 << data.category_to_channel[category])] = j
+            raw[f'rgb_{i}'], raw[f'labels_{i}'] = rgb, labels
+        np.savez(self.root / 'raw.npz', **raw)
+        variant = self.spec.get('variant', 'patch')
+        script = ('from tests.test_semantic_adapters import _direct_rns, Path, sys; '
+                  '_direct_rns(Path(sys.argv[1]), *sys.argv[2:])')
+        subprocess.run([sys.executable, '-s', '-B', '-c', script, str(self.root), variant, mode],
+                       check=True)
+        arrays, trace = self.request(mode)
+        with np.load(self.root / 'direct.npz', allow_pickle=False) as ref, \
+                np.load(self.root / 'worker.npz', allow_pickle=False) as actual:
+            self.assertEqual(set(actual), set(ref))
+            errors = {}
+            for key in ref:
+                expected, value = ref[key], actual[key]
+                np.testing.assert_array_equal(expected, value, err_msg=key)
+                valid = np.isfinite(expected)
+                errors[key] = float(np.max(np.abs(expected[valid].astype(float) - value[valid])))
+            self.assertEqual([ids[i] for i in ref['selected']],
+                             [s['image_id'] for s in trace['selected']])
+            self.assertEqual(list(ref['patches'].shape), [1, 512, 28, 51])
+            fitted = np.unique(ref['neighbors'])
+            np.testing.assert_array_equal(ref['fit'][:len(fitted)], ref['bank'][fitted])
+            np.testing.assert_array_equal(ref['neighbors'], arrays['extra__neighbors'])
+            np.testing.assert_array_equal(ref['argmax'], arrays['extra__argmax'])
+            np.testing.assert_array_equal(ref['scores'], arrays['scores'])
+            if variant != 'patch':
+                np.testing.assert_array_equal(ref['regions'], arrays['extra__region_map'])
+            print('RNS direct', variant, mode, json.dumps(errors), 'argmax disagreements',
+                  np.count_nonzero(ref['argmax'] != arrays['extra__argmax']),
+                  'max sum error', abs(arrays['scores'].sum(0) - 1).max(), json.dumps(trace))
+        self.assertEqual(trace['class_ids'], classes)
+        scores = arrays['scores']
+        self.assertEqual(scores.dtype, np.float32)
+        self.assertTrue(np.isfinite(scores).all() and scores.min() >= 0 and scores.max() <= 1)
+        np.testing.assert_allclose(scores.sum(0), 1., atol=1e-6, rtol=0)
+        self.assertEqual(arrays['covered'].sum(), 45)
+        for channel, mask in enumerate(arrays['predictions']):
+            np.testing.assert_array_equal(mask, scores.argmax(0) == channel)
         self.assertEqual(arrays['scores'].shape, (3, 5, 9))
         self.assertEqual(trace['patch_hw'], [28, 51])
         self.assertEqual(trace['fit_rows'], [0, 2, 4, 5])
         self.assertEqual(trace['selected_counts'], [1, 1, 2])
         self.assertEqual(trace['steps'], 700)
+        return arrays, trace
 
     def test_native_geometry_and_invalid_outputs(self):
         arrays, trace = self.request('good')
@@ -4439,6 +4855,7 @@ class RNSTests(unittest.TestCase):
             self.request('vanish')
 
     def test_ancestor_in_unused_tail_rejected_before_preflight(self):
+        self.use_sam21()
         row = self.case.images[-1]  # Third candidate, absent from the selected bank.
         parent = self.visual._ancestor(row, self.case.fixture.rgb)
         self.assertNotEqual(sha256(parent), sha256(self.root / 'frame.png'))
@@ -4451,6 +4868,64 @@ class RNSTests(unittest.TestCase):
         reuse.assert_not_called()
         self.assertIn('overlaps VAL 2 on decoded RGB', run['reason'])
         self.assertEqual(run['records'], 0)
+        print('RNS unselected overlap', run['status'], run['records'], run['reason'])
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_region_order_switch_and_damaged_masks(self):
+        self.use_sam21()
+
+        def by_id(batch):
+            self.assertEqual(batch['records'], 14)
+            self.assertFalse(batch['counts']['reused'])
+            return {row['image_id']: self.case.units(Path(row['run_path']).parent)
+                    for row in batch['frames']}
+
+        first = by_id(self.invoke('first', ids=['2', '7']))
+        reverse = by_id(self.invoke('reverse', ids=['7', '2']))
+        self.assertEqual(self.launches.count('init'), 4)
+        self.spec['variant'] = 'patch'
+        patch_run = by_id(self.invoke('patch', ids=['7', '2'], resume='reverse'))
+        self.assertEqual(self.launches.count('init'), 6)
+        self.assertNotEqual(first[2]['rns']['rns']['proposals']['masks_sha256'],
+                            first[7]['rns']['rns']['proposals']['masks_sha256'])
+        for key in (2, 7):
+            region = first[key]['rns']
+            self.assertNotEqual(region['cache_key'], patch_run[key]['rns']['cache_key'])
+            self.assertEqual(region['rns']['selected'], patch_run[key]['rns']['rns']['selected'])
+            for name in [*s1.BATCH_METHODS, 'rns']:
+                for field in ('cache_key', 'artifact_sha256'):
+                    self.assertEqual(first[key][name][field], reverse[key][name][field])
+                    if name != 'rns':
+                        self.assertEqual(first[key][name][field], patch_run[key][name][field])
+            print('RNS order', key, region['cache_key'],
+                  region['rns']['proposals']['masks_sha256'])
+
+        self.use_sam21()
+        archive = Path(first[2]['rns']['cache_artifact'])
+        with np.load(archive, allow_pickle=False) as saved:
+            values = dict(saved)
+        values['extra__masks'][0, 0, 0] ^= True
+        np.savez(archive, **values)
+        damaged = self.case.file_hashes(self.root / 'first')
+        bad = self.invoke('damaged', ids=['2', '7'], resume='first', code=1)
+        self.assertIn('Artifact SHA-256 mismatch', bad['frames'][0]['reason']['integrity'])
+        self.assertEqual(bad['counts']['reused'], 1)
+        self.assertFalse(bad['frames'][0]['methods']['rns']['reused'])
+        failed = self.case.file_hashes(self.root / 'damaged')
+        retry = self.invoke('retry', ids=['2', '7'])
+        self.assertEqual(retry['records'], 14)
+        self.assertEqual(self.case.file_hashes(self.root / 'first'), damaged)
+        self.assertEqual(self.case.file_hashes(self.root / 'damaged'), failed)
+        print('RNS damaged', bad['status'], bad['records'], bad['counts'],
+              'retry', retry['status'], retry['records'])
+
+    @unittest.skipUnless(os.environ.get('RNS_CONTRACT_ROOT'), 'Optional pinned RNS checkout')
+    def test_first_labels_restore_masks_without_inference(self):
+        self.use_sam21()
+        after = self._check_first_labels()
+        self.assertEqual(after['records'], 7)
+        print('RNS first labels', after['grid']['known_pixels'], 'reused',
+              after['methods']['rns']['reused'], 'inits', self.launches.count('init'))
 
     def test_partial_worker_failure_keeps_matched_frames(self):
         self.mode.write_text('one-fails')
@@ -4504,6 +4979,8 @@ class RNSTests(unittest.TestCase):
         self.spec['worker_python'] = sys.executable
         self.mode.write_text('changed-pin')
         blocked('wrong', 'wrong RNS revision', code=1)
+        self.spec['variant'] = 'sam3'
+        blocked('sam3-absent', 'sam3 requires local sam_checkpoint')
         self.candidates[57] = []
         self.freeze()
         blocked('missing', 'COCO IDs [57]')
