@@ -3,6 +3,8 @@ import importlib
 import io
 import json
 import shutil
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -748,3 +750,294 @@ class ReviewTests(unittest.TestCase):
                            "reviews": [dict(item, review_context_sha256="bad")]})
         self.collect("invalid-binding", *self.flags, *cd, "--reviews", proof,
                      error="Invalid review_context_sha256")
+
+
+def make_exchange_control(root):
+    """Only for make_control's procedural media. Never infer real grants from a file."""
+    root = Path(root)
+    doc = make_control(root)
+    grants = [{"image_id": row["image_id"], "analysis": "approved", "display": "unknown",
+               "decided_at": CUTOFF, "reviewer": "fixture", "evidence": "Synthetic CPU control"}
+              for row in doc["observations"]]
+    write_json(root / "permissions.json", {
+        "schema": "geo-007-permissions-v1", "media_sha256": sha256(root / "media.json"),
+        "decisions": grants})
+
+
+class ExchangeTests(unittest.TestCase):
+    def setUp(self):
+        self.t = upstream.MapillaryTests()
+        self.t.setUp()
+        self.addCleanup(self.t.doCleanups)
+        self.root = self.t.root
+        self.src = self.root / "control"
+        with redirect_stdout(io.StringIO()):
+            make_exchange_control(self.src)
+        self.module = importlib.import_module("facade_change.2026-12-25_geo_exchange")
+        self.manifest = self.src / "media.json"
+        self.permissions = self.src / "permissions.json"
+        self.media = read_json(self.manifest)
+        self.grants = read_json(self.permissions)
+
+    def save(self, rows, grants):
+        write_json(self.manifest, dict(self.media, observations=rows))
+        write_json(self.permissions, dict(self.grants, media_sha256=sha256(self.manifest),
+                                          decisions=grants))
+
+    def exchange(self, name, *flags, image="local:early", registry=None, error=None):
+        out = self.root / name
+        args = ["--registry-run", registry or self.src / "registry",
+                "--media-root", self.src / "media",
+                "--media-manifest", self.manifest, "--permissions", self.permissions,
+                "--as-of", CUTOFF, "--image-id", image, *flags, "--out", out]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+            if error:
+                with self.assertRaises(SystemExit) as exc:
+                    self.module.main(list(map(str, args)))
+                self.assertEqual(exc.exception.code, 1)
+                self.assertRegex(err.getvalue(), error)
+                self.assertFalse((out / "geo/pairs.json").exists())
+            else:
+                self.module.main(list(map(str, args)))
+        run = read_json(out / "run.json")
+        last = json.loads((out / "events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(run["status"], "failed" if error else "completed")
+        self.assertEqual(last["event_type"], run["status"])
+        self.assertEqual(run["actual_http_requests"], 0)
+        for path, checksum in run["artifact_sha256"].items():
+            self.assertEqual(sha256(out / path), checksum)
+        return out
+
+    def test_native_frame_and_cd_round_trip(self):
+        before = upstream.hashes(self.src)
+        prep = self.exchange("prep", "--procedural")
+        pairs = prep / "geo/pairs.json"
+        pair, = read_json(pairs)["pairs"]
+        self.assertEqual([pair[r]["image_id"] for r in ("reference", "source")],
+                         ["local:early", "local:late"])
+        self.assertEqual((pair["registry_id"], pair["wall_candidate_id"]), (B, "wall-a"))
+        binding = read_json(prep / "frame.json")
+        self.assertEqual(binding["image_id"], "local:early")
+        self.assertIsNone(binding["split"])
+        self.assertIsNone(binding["building_id"])
+        self.assertEqual(binding["available_at"], EARLY)
+        self.assertEqual(binding["sha256"], sha256(self.src / "media/early.png"))
+        self.assertEqual(binding["known_pixels"], 0)
+        self.assertEqual(binding["shape"], [192, 256, 3])
+        with np.load(prep / "frame.npz", allow_pickle=False) as data:
+            self.assertFalse(data["valid"].any())
+            self.assertEqual(self.module.s1.hash_array(data["rgb"]), binding["rgb_sha256"])
+        self.assertEqual(binding["category_to_channel"],
+                         [{"category_id": 17, "channel": 0}, {"category_id": 42, "channel": 1}])
+        with np.load(prep / "prediction.npz", allow_pickle=False) as data:
+            self.assertEqual(data["scores"].shape, (2, 192, 256))
+        cd = self.root / "cd"
+        subprocess.run([sys.executable, "-s", "-B", "-m", "facade_change", "batch",
+                        "--geo-pairs", pairs, "--media-root", self.src / "media",
+                        "--methods", "sift", "--device", "cpu", "--limit", "0", "--out", cd],
+                       check=True, stdout=subprocess.PIPE)
+        manifest, result = cd / "run.json", cd / "registration.json"
+        flags = ["--prepared", prep, "--cd-manifest", manifest, "--cd-results", result,
+                 "--cd-sha256", sha256(manifest), sha256(result)]
+        frozen = upstream.hashes(prep), upstream.hashes(cd)
+        checked = self.exchange("checked", *flags)
+        self.assertEqual(pairs.read_bytes(), (checked / "geo/pairs.json").read_bytes())
+        review_row, = read_json(checked / "geo/review.json")["pairs"]
+        self.assertEqual((review_row["side"], review_row["segment"]), ("courtyard", [0, 0, 0]))
+        self.assertEqual(review_row["decision"], "pending")
+        row, = review_row["methods"]
+        self.assertTrue(row["quality_passed"])
+        self.assertEqual((row["overlap_pixels"], row["reference_pixels"]), (48070, 49152))
+        transform = np.asarray(row["source_to_reference"])
+        self.assertLess(np.linalg.norm(transform[:2, 2] - [-3, -2]), .05)
+        summary = read_json(checked / "summary.json")
+        self.assertTrue(summary["cd_ready"])
+        self.assertEqual(summary["stages"]["confirmed"]["count"], 0)
+        self.assertEqual(summary["stages"]["registered"]["ids"], [B])
+        self.assertEqual(summary["inspect"], [B])
+        self.assertEqual(summary["needs_another_image"], [])
+        self.assertIsNone(summary["verified_wall_coverage"])
+        self.assertEqual(summary["prediction_sha256"], sha256(prep / "prediction.npz"))
+        counts = read_json(checked / "audit.json")["counts"]
+        self.assertEqual(counts, dict(discovered=1, eligible_media=1, independent_dates=1,
+                                      paired=1, assessed=1, pending=1, confirmed=0, rejected=0))
+        for i in (-2, -1):
+            stale = flags.copy()
+            stale[i] = "0" * 64
+            self.exchange(f"wrong-{i}", *stale, error="Hash mismatch")
+        damaged = shutil.copytree(cd, self.root / "damaged")
+        doc = read_json(result)
+        doc["results"][0]["source_to_reference"][0][2] = 3
+        write_json(damaged / result.name, doc)
+        changed = ["--prepared", prep, "--cd-manifest", damaged / manifest.name,
+                   "--cd-results", damaged / result.name, "--cd-sha256"]
+        self.exchange("changed", *changed, *flags[-2:], error="Hash mismatch")
+        # Even a new pair of matching file hashes cannot reverse the child transform.
+        index = read_json(manifest)
+        checksum = sha256(damaged / result.name)
+        index["registration_sha256"] = index["artifact_sha256"][result.name] = checksum
+        write_json(damaged / manifest.name, index)
+        self.exchange("reversed", *changed, sha256(damaged / manifest.name), checksum,
+                      error="CD projection mismatch")
+        self.exchange("retry", *flags)
+        self.assertEqual(frozen, (upstream.hashes(prep), upstream.hashes(cd)))
+        self.assertEqual(before, upstream.hashes(self.src))
+
+    def test_single_frame_permissions_and_one_pass(self):
+        early, late = self.media["observations"][:2]
+        first, second = self.grants["decisions"][:2]
+        future = dict(first, decided_at="2026-12-21T00:00:00.000001Z", display="approved")
+        # No pixel file is available. Even hashing it before checking rights would fail.
+        for mode, decisions, reason in (
+                ("missing", [], "missing_permission"),
+                ("late", [future], "permission_after_cutoff"),
+                ("denied", [dict(first, analysis="denied", display="approved")], "analysis_denied"),
+                ("unknown", [dict(first, analysis="unknown", display="approved")],
+                 "analysis_unknown")):
+            with self.subTest(mode=mode), patch.object(self.module.s1, "state") as predict:
+                self.save([dict(early, path="absent.png")], decisions)
+                out = self.exchange(mode, "--procedural")
+                predict.assert_not_called()
+                self.assertIsNone(read_json(out / "frame.json"))
+                self.assertFalse((out / "prediction.npz").exists())
+                self.assertEqual(read_json(out / "geo/pairs.json")["pairs"], [])
+                permission = read_json(out / "audit.json")["permissions"]["local:early"]
+                self.assertEqual(permission["reason"], reason)
+        # Later evidence must not displace a timely independent decision.
+        self.save([early], [dict(future, analysis="denied"), first])
+        out = self.exchange("single", "--procedural")
+        summary = read_json(out / "summary.json")
+        self.assertTrue(summary["s1_frame"])
+        self.assertFalse(summary["cd_ready"])
+        self.assertEqual(summary["needs_another_image"], [B])
+        self.assertEqual(summary["pairs"], 0)
+        self.assertEqual(read_json(out / "frame.json")["permission"]["display"], "unknown")
+        self.save([early, dict(late, path="absent.png")],
+                  [first, dict(second, display="approved", decided_at=AFTER)])
+        withheld = self.exchange("withheld", "--procedural")
+        self.assertTrue(read_json(withheld / "summary.json")["s1_frame"])
+        self.assertEqual(read_json(withheld / "geo/pairs.json")["pairs"], [])
+        self.save([early, dict(late, group_id=early["group_id"])], [first, second])
+        one = self.exchange("same-pass", "--procedural")
+        summary = read_json(one / "summary.json")
+        self.assertEqual((summary["independent_dates"], summary["pairs"]), (0, 0))
+
+    def test_rgb_prediction_and_region_integrity(self):
+        from tests.test_2026_12_18_geo_commons import reindex
+
+        row, grant = self.media["observations"][0], self.grants["decisions"][0]
+        self.save([dict(row, sha256="0" * 64)], [grant])
+        self.exchange("bad-rgb", "--procedural", error="Hash mismatch")
+        self.save([row], [grant])
+        first = self.exchange("first", "--procedural")
+        before = upstream.hashes(first)
+        repeat = self.exchange("repeat", "--procedural")
+        self.assertEqual(sha256(first / "prediction.npz"), sha256(repeat / "prediction.npz"))
+        with np.load(first / "prediction.npz", allow_pickle=False) as arrays:
+            wrong = dict(arrays, scores=arrays["scores"][:, :-1])
+        broken = self.root / "wrong-grid"
+        checksum = self.module.atomic_npz(broken / "prediction.npz", wrong)
+        with self.assertRaisesRegex(ValueError, "native-grid"):
+            self.module._prediction(broken, read_json(first / "frame.json"), checksum,
+                                    self.module.s1.synthetic_config(), review.Fingerprints())
+        copy = shutil.copytree(first, self.root / "copy")
+        with (copy / "prediction.npz").open("ab") as stream:
+            stream.write(b"changed")
+        self.exchange("bad-prediction", "--prepared", copy, error="Hash mismatch")
+        for key, value in (("rgb_sha256", "0" * 64), ("category_to_channel", [
+                {"category_id": 17, "channel": 1}, {"category_id": 42, "channel": 0}])):
+            altered = shutil.copytree(first, self.root / key)
+            frame = read_json(altered / "frame.json")
+            frame[key] = value
+            reindex(altered, "frame.json", frame)
+            self.exchange("bad-" + key, "--prepared", altered, error="Changed frame or region")
+        self.save([dict(row, segment=[0, 0, 1])], [grant])
+        other = self.exchange("other", "--procedural")
+        self.assertEqual(read_json(first / "frame.json")["rgb_sha256"],
+                         read_json(other / "frame.json")["rgb_sha256"])
+        self.exchange("bad-region", "--prepared", first, error="Changed frame or region")
+        with self.assertRaisesRegex(ValueError, "prediction binding"):
+            self.module._prediction(other, read_json(first / "frame.json"),
+                                     sha256(other / "prediction.npz"),
+                                     self.module.s1.synthetic_config(), review.Fingerprints())
+        self.save([row], [grant])
+        self.exchange("retry", "--prepared", first)
+        self.assertEqual(upstream.hashes(first), before)
+
+    def test_stale_review_remains_pending(self):
+        prep = self.exchange("prep", "--procedural")
+        pair, = read_json(prep / "geo/pairs.json")["pairs"]
+        stale = {"pair_id": "p1", "review_context_sha256": "0" * 64,
+                 "reference_sha256": pair["reference"]["sha256"],
+                 "source_sha256": pair["source"]["sha256"],
+                 "building": "confirmed", "wall": "confirmed", "common_region": "confirmed",
+                 "reviewer": "fixture", "basis": "old view", "independent": True, "region": "pier"}
+        proof = self.root / "stale.json"
+        write_json(proof, dict(schema="geo-004-reviews-v1", reviews=[stale],
+                               pairs_sha256=sha256(prep / "geo/pairs.json")))
+        checked = self.exchange("checked", "--prepared", prep, "--reviews", proof)
+        item, = read_json(checked / "geo/review.json")["pairs"]
+        self.assertEqual((item["decision"], item["reason"]), ("pending", "review_context_mismatch"))
+        self.assertTrue(all(item[k] == "pending" for k in review.AXES))
+
+    def test_existing_split_and_preflight(self):
+        frozen = self.src / "registry/inputs"
+        buildings = read_json(frozen / "buildings.geojson")
+        target, = [f for f in buildings["features"] if f["properties"]["osm_id"] == 11]
+        target["properties"]["project_link"] = dict(
+            building_id="house-b", metadata_status="reviewed", reviewer="fixture",
+            match_basis="footprint_review", evidence="Synthetic block B")
+        # A separate synthetic registry with an existing assignment. Never edit make_control.
+        self.src = self.root / "linked"
+        self.src.mkdir()
+        shutil.copytree(self.root / "control/media", self.src / "media")
+        paths = {k: self.src / name for k, name in (("buildings", "buildings.geojson"),
+                 ("split", "split.json"), ("snapshot", "snapshot.json"))}
+        paths["area"] = frozen / "area.geojson"
+        write_json(paths["buildings"], buildings)
+        write_json(paths["split"], dict(mode="reviewed", development_only=False,
+                                        building_assignments={"house-b": "val"}))
+        write_json(paths["snapshot"], dict(
+            read_json(frozen / "snapshot.json"), buildings_sha256=sha256(paths["buildings"]),
+            split_sha256=sha256(paths["split"])))
+        registry = self.src / "registry"
+        with redirect_stdout(io.StringIO()):
+            review.geo.run(registry, paths)
+        self.media.update(registry_sha256=sha256(registry / "registry.json"),
+                          snapshot_sha256=sha256(registry / "inputs/snapshot.json"))
+        self.manifest, self.permissions = self.src / "media.json", self.src / "permissions.json"
+        self.save(self.media["observations"][:2], self.grants["decisions"][:2])
+        ontology = self.root / "ontology.json"
+        write_json(ontology, self.module.s1.synthetic_config())
+        with patch.object(self.module.s1, "state") as predict:
+            out = self.exchange("preflight", "--ontology", ontology)
+            predict.assert_not_called()
+        data = self.module.s1.PreparedData(out / "dataset", splits=("val",))
+        self.assertEqual(data.image_ids("val"), ["local:early"])
+        self.assertEqual(data.images["local:early"]["building_id"], "house-b")
+        rgb, packed, _ = data.load_image("local:early")
+        self.assertFalse(packed.any())
+        self.assertEqual(self.module.s1.hash_array(rgb),
+                         read_json(out / "frame.json")["rgb_sha256"])
+        self.assertFalse((out / "prediction.npz").exists())
+        self.assertTrue(read_json(out / "summary.json")["cd_ready"])
+
+    def test_mapillary_local_receipt_is_one_native_frame(self):
+        fixture = upstream.MapillaryMediaTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with patch.object(upstream.media.http.client, "HTTPSConnection") as http:
+            self.src = fixture.collect("local")
+            self.manifest = self.src / "media.json"
+            self.permissions = self.root / "mapillary.json"
+            write_json(self.permissions, dict(self.grants, media_sha256=sha256(self.manifest),
+                       decisions=[dict(self.grants["decisions"][0], image_id="mapillary:201")]))
+            out = self.exchange("mapillary", "--procedural", "--mapillary-run", fixture.source,
+                                registry=fixture.registry, image="mapillary:201")
+            http.assert_not_called()
+        frame = read_json(out / "frame.json")
+        self.assertEqual(frame["shape"], [18, 32, 3])
+        self.assertEqual(frame["source_ref"], sha256(fixture.source / "run.json"))
+        self.assertEqual(frame["sha256"], sha256(fixture.photo))
+        self.assertEqual((frame["registry_id"], frame["side"]), (C, "street"))
+        self.assertEqual(read_json(out / "summary.json")["needs_another_image"], [C])
