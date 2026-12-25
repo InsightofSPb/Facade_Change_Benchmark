@@ -1,6 +1,7 @@
 # Реальные пары: просмотр и тест устойчивости к освещению
 
-Для сравнения девяти карт в десяти условиях см. [CD-008](#cd-008).
+Для пакета из десяти условий и общих окон C2.5 см. [CD-010](#cd-010).
+Для сравнения девяти карт в десяти условиях на одной паре см. [CD-008](#cd-008).
 Для девяти карт на каждую пару см. [CD-007](#cd-007).
 Для точечной головы см. [CD-006](#cd-006), для взвешенной суммы
 см. [CD-005](#cd-005), для среднего четырёх карт
@@ -956,6 +957,187 @@ p95 и p99 по линейной интерполяции. Действует
 входного блока исключает комбинации. Статусы `failed` и
 `completed_with_failures` требуют проверки причины и нового каталога
 для следующей попытки. В этом режиме CLI возвращает ненулевой код.
+
+<a id="cd-010"></a>
+## CD-010 · Пакетная проверка устойчивости и окна C2.5
+
+`score-pairs --all-conditions` запускает для каждой проверенной пары VAL/PREVIOUS
+цепочку CD-002 и CD-008 из одного набора входов. Без флага действует прежний
+формат CD-007 с девятью картами на пару. Режим входит в контракт продолжения.
+
+До расчёта первой пары проверяется вся выборка. Разным переходам нужны
+отдельные исходные архивы RGB-DIFF и отдельные подготовленные файлы.
+Для выбранных пар раннер сравнивает пути после раскрытия символьных
+ссылок и проверяет, не указывают ли разные пути на один файл через
+жёсткие ссылки. Отдельные файлы с одинаковым содержимым допустимы.
+Размер `crop_xywh` должен соответствовать исходной сетке, а для тайла
+`real-…-x…-y…` начало кропа должно совпадать с координатами в имени.
+
+На исходной сетке раннего кадра применяем к позднему RGB каждое из десяти
+условий `CONTROL_SPECS` независимо. Сдвиги +x на 0/1/2/4/8 пикселей используют
+`G₀ ∩ shift(G₀)`. Остальные условия включают экспозицию ×0,75, диагональную
+тень, окклюзию, размытие и JPEG. Повторного совмещения нет. GT остаётся на
+месте. RGB-DIFF и SSIM для `shift_0` берём из CD-002. Одно извлечение на условие
+даёт блоки 2/5/8/11, их среднее, фиксированную взвешенную сумму и голову 4→2→1.
+Проверка блока 11 требует той же непустой G у обоих результатов, NaN вне G
+и максимальную абсолютную ошибку на G не выше `1e-6`.
+
+### Проверка на CPU
+
+В корне проекта на двух процедурных парах с seed 42 и подменённым загрузчиком
+проверяются 180 карт против двух одиночных цепочек, 18 карт без флага, окна,
+сбой второй пары и продолжение. Числа этой проверки характеризуют только код.
+
+```bash
+env CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 PYTHONPATH="$PWD:$PWD/tests" \
+  python -s -B -m unittest -v \
+  tests.test_real_robustness_run.BatchPairTests.test_all_conditions_batch_parity_and_resume \
+  tests.test_real_robustness_run.BatchPairTests.test_two_mocked_chains_match_all_nine_maps \
+  tests.test_real_robustness_run.LayerRunTests.test_all_conditions_mocked_local_no_cutoffs \
+  tests.test_real_robustness_run.BatchPairTests.test_parity_error_on_second_pair_then_resume_only_that_pair
+```
+
+### Две домашние пары после отдельного разрешения
+
+В Cloud реальные данные и веса не запускали. Сохраните начатые на `932f8a6`
+сравнения на своей ревизии. Для нового запуска используйте проверенную ревизию
+CD-010, завершённую подготовку с доступными source run и snapshot, одобренные
+исходники и checkpoint ViT-S/14. Замените пути и оба ID. Соблюдайте порядок
+в `reviewed_selection.json`. Каталог `/private/runs` должен существовать и быть
+закрытым. В Bash из корня проекта выполните
+
+```bash
+(
+  set -eu
+  src=/private/val
+  dst=$(mktemp -d "/private/runs/$(date +%F)-cd-010-XXXXXXXX")
+  printf '%s\n' "$dst"
+  python -s -B -m scripts.real_eval.real_robustness score-pairs \
+    --prepared "$src/prepared" --selection "$src/reviewed_selection.json" \
+    --pair-ids VAL_PAIR_A VAL_PAIR_B --source-root /private/sources/dinov2 \
+    --checkpoint-path /private/weights/dinov2_vits14_pretrain.pth \
+    --layer-weights 0.125 0.125 0.25 0.5 --layer-head diagnostic \
+    --all-conditions --out "$dst/batch"
+)
+```
+
+Проверьте `run.json`, `request.json`, `experiment_contract.json`, `events.jsonl`
+и `summary.json`. Для двух полных пар ожидаются `completed`, `mode=local`,
+`substitute=false`, 180 строк, 20 извлечений и 40 проходов. Сверьте фактический
+загрузчик, SHA-256 исходников, весов, входов и дочерних запусков. При расхождении
+или появлении порогов остановите интерпретацию. Синтетическая калибровка,
+бинарные прогнозы, TEST и X1 исключены.
+
+- `pairs` содержит все запрошенные переходы, `children`, хеши, причины, паритет,
+  `origin` и `reused`. Строки `per_pair` и `per_pair.csv` имеют ключ
+  `(pair_id, condition, variant)`. Вложенные значения CSV записаны в JSON.
+- В `matched.by_condition` сопоставьте `requested` с `pair_count` и `pair_ids`
+  полных девяток. Сначала усредняйте пары внутри здания, а затем здания
+  с равными весами. Число зданий с определённой метрикой указано отдельно.
+- Естественная видимость неизвестна. Из G исключайте внесённую окклюзию,
+  для оценки по меткам дополнительно исключайте неизвестные пиксели.
+  Поля `geometric_loss_vs_shift_0` и `valid_loss_vs_shift_0` показывают
+  потери геометрической и оцениваемой областей относительно чистого входа. Пробелы метода
+  учитываются отдельно в `lost_geometric_pixels` и `lost_valid_pixels`.
+- `mean_abs_delta_vs_shift_0` измеряет чувствительность карты на общей G без
+  внесённой окклюзии независимо от GT. Разности AP и медианы на стабильных
+  пикселях считаются на общей оцениваемой части. В каждом элементе
+  `matched.by_condition` поле `paired_ids` перечисляет пары для каждой из
+  трёх метрик изменения. Нужны полные девятки и в `shift_0`, и в текущем
+  условии, а также определённое значение метрики у всех девяти вариантов.
+  Отсутствие положительных пикселей исключает пару из расчёта разности AP.
+  При отсутствии стабильных пикселей не определена разность медиан.
+  Состав `pair_ids` текущего условия и потери площади считаются отдельно.
+  Без истинных событий нельзя делать вывод о точности обнаружения.
+- `work` учитывает только новые извлечения и проходы, включая неудачные попытки
+  с записанным паритетом. `cost` содержит секунды и пиковую RSS процесса в байтах.
+
+При локальной ошибке второй пары CLI возвращает 1, `completed_with_failures`
+сохраняет первую пару и её 90 строк. Для продолжения повторите команду с теми же
+входами, добавив `--resume-from /путь/к/предыдущему/batch` и новым `--out`.
+Оставьте предыдущие каталоги на месте. До зачёта первой пары и повторного
+расчёта проверяются все сохранённые успешные пары. Хеши окон и всех
+артефактов из дочерних индексов сверяются с индексом `run.json` пакета,
+который создал пару (`origin`). Проверка охватывает карты, маркеры `units`
+и документы, включая отдельный `per_pair.csv` запуска `layers`.
+Заимствованные файлы остаются в исходном каталоге. У прерванного пакета
+в индексе могут быть только четыре верхнеуровневых документа. Сами окна
+и дочерние результаты всё равно проверяются, как и все имеющиеся записи
+для них. Исправная первая пара не требует новых вызовов, второй нужны
+20 проходов. Причину исключения смотрите в `pairs[].reason` и журналах детей.
+
+Перед завершением пакет сверяет `per_pair.csv` и `summary.json` с результатами
+расчёта и повторно проверяет ссылки и общие входы. Расхождение при публикации
+даёт `failed` и ненулевой код выхода. Путь указан в `run.json`. Уже записанная
+сводка остаётся для диагностики как `YYYY-MM-DD-failed-summary.json`.
+Такой запуск нельзя использовать для продолжения. При изменении контракта
+начните независимый запуск.
+
+### Чтение окна без модели
+
+`pairs[].c25` указывает на файл `windows/YYYY-MM-DD-<pair_id>.json` в исходном
+запуске. Ранний RGB берётся из RGB-DIFF чистой пары, поздний — из RGB-DIFF
+условия. Все девять методов используют одну сетку и те же байты uint8.
+Общие маски находятся в NPZ блока 2, `method_support` — в NPZ каждого метода.
+Хеш массива относится к байтам в порядке C. `units` связывает варианты
+с `unit_id`. Восстанавливайте RGB по ссылкам из описания окон.
+
+`grid_id` — SHA-256 компактного JSON от `[pair_id, condition, crop_xywh,
+[height, width], window_grid]` с сортировкой ключей и кодировкой UTF-8.
+Окна 32×32 с шагом 16 заканчиваются на первом покрытии края. `xywh`
+содержит границы до дополнения нулями справа и снизу. Доля `valid_fraction`
+равна числу пикселей G вне внесённой окклюзии, делённому на 1024. Цвет 0
+допустим. На сетке 48×64 получится шесть окон без дополнения. Для проверки
+первого окна укажите полный путь к каталогу завершённого пакета.
+
+```bash
+read -r -p 'Каталог batch: ' batch
+python -s -B - "${batch:?}" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+
+def verified(link):
+    path = Path(link["path"])
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == link["sha256"], path
+    return path
+
+
+root = Path(sys.argv[1])
+run = json.loads((root / "run.json").read_bytes())
+assert run["status"] == "completed" and run["config"]["all_conditions"]
+summary = verified(dict(path=root / "summary.json", sha256=run["artifact_sha256"]["summary.json"]))
+index = json.loads(summary.read_bytes())
+pair = index["pairs"][0]
+plan = json.loads(verified(pair["c25"]).read_bytes())
+case = plan["conditions"]["shift_0"]
+key = json.dumps([case["grid_id"], 0, 0], separators=(",", ":"))
+uid = hashlib.sha256(key.encode()).hexdigest()[:32]
+window, = (w for w in case["windows"] if w["window_id"] == uid)
+x, y, width, height = window["xywh"]
+region = np.s_[y:y + height, x:x + width]
+pad = ((0, window["pad_bottom"]), (0, window["pad_right"]))
+with np.load(verified(case["masks"]), allow_pickle=False) as data:
+    valid = np.pad((data["support"] & ~data["synthetic_occlusion"])[region], pad)
+assert valid.shape == (32, 32) and valid.mean() == window["valid_fraction"]
+tiles = []
+for link in (plan["reference"], case["source"]):
+    with np.load(verified(link), allow_pickle=False) as data:
+        rgb = data[link["key"]]
+    assert rgb.dtype == np.uint8 and hashlib.sha256(rgb.tobytes()).hexdigest() == link["array_sha256"]
+    tiles.append(np.pad(rgb[region], pad + ((0, 0),)))
+delta = np.abs(tiles[1].astype(np.int16) - tiles[0])
+print(uid, valid.sum(), delta[valid].max() if valid.any() else None)
+print(index["work"], index["cost"])
+PY
+```
+
+При переходе 0 → 255 модуль знаковой разности равен 255. Сравнение кодеков
+и отдельные блоки MSDZip в этот запуск не входят.
 
 <a id="cd-002"></a>
 ## CD-002 · Одна проверенная пара на CPU
