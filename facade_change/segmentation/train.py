@@ -326,6 +326,39 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
                          selection_metric="val_facade_miou")
 
 
+def _register_selection(out, record, selection):
+    """Keep the run unavailable until the inventory and the files match the winner."""
+    epoch = selection["epoch"]
+    report_hash = selection["report_sha256"]
+    expected = {"best.pth": selection["sha256"], "best-val.json": report_hash,
+                "metrics.json": report_hash, f"val-epoch-{epoch:03d}.json": report_hash}
+
+    def file_version(path):
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    name = None
+    try:
+        finish_record(out, record, "running")
+        indexed = read_json(out / "run.json").get("artifact_sha256", {})
+        versions = {}
+        for name, digest in expected.items():
+            # A file hashed early in the scan may have changed before it ended.
+            path = out / name
+            versions[name] = file_version(path)
+            if (indexed.get(name) != digest or record["artifact_sha256"].get(name) != digest
+                    or sha256(path) != digest):
+                raise ValueError(f"Selected {name} changed or missing at artifact registration "
+                                 f"(VAL epoch {epoch}, expected SHA-256 {digest})")
+        # Also catch replacement or in-place edits during the four fresh reads.
+        for name, version in versions.items():
+            if file_version(out / name) != version:
+                raise ValueError(f"Selected {name} changed during verification (VAL epoch {epoch})")
+    except OSError as error:
+        source = name or error.filename or "training artifacts"
+        raise ValueError(f"Cannot register {source} (VAL epoch {epoch}): {error}") from error
+
+
 def _training_cost(device, started, updates):
     try:
         import resource
@@ -425,6 +458,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
     write_json(destination / "run.json", record)
     write_json(destination / "config.json", config)
     started, updates = time.monotonic(), 0
+    summary = None
     try:
         print(f"TRAIN: {len(train_ids)} фото, {len(samples)} сохранённых примеров/эпоха; "
               f"VAL: {len(val_ids)} фото; классов: {len(data.categories)}; TEST не оценивается.", flush=True)
@@ -534,13 +568,18 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 print(f"Сохранён best-train.pth: TRAIN mIoU={train_score:.2%}, эпоха {epoch}", flush=True)
             scheduler.step()
             print(f"Эпоха {epoch}: лучший VAL mIoU={best:.2%} (эпоха {best_epoch})", flush=True)
-        snapshot, _ = checkpoint_snapshot(destination / "best.pth", selection["sha256"])
+        summary = {"status": "completed_smoke" if smoke else "completed_exploratory",
+                   "out": str(destination), "best_epoch": best_epoch, "best_val_miou": best}
+        try:
+            snapshot, _ = checkpoint_snapshot(destination / "best.pth", selection["sha256"])
+        except (OSError, ValueError) as error:
+            raise ValueError(f"Cannot verify best.pth (VAL epoch {best_epoch}): {error}") from error
         saved = torch.load(snapshot, map_location="cpu", weights_only=True)
         for key in ("epoch", "selection_metric", "val_miou"):
             if saved.get(key) != selection[key]:
-                raise ValueError(f"Selected best.pth differs from the VAL winner in {key}")
+                raise ValueError(f"Selected best.pth differs in {key} (VAL epoch {best_epoch})")
         if saved["config"] != config or saved["backbone_provenance"] != provenance:
-            raise ValueError("Best checkpoint differs from current training run")
+            raise ValueError(f"Selected best.pth differs from current training run (VAL epoch {best_epoch})")
         model.restore_layers(saved)
         # Reuse the winning evaluation directly, without another model pass.
         final = selection["report"]
@@ -552,8 +591,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         if train_best is not None:
             write_json(destination / "train-metrics.json", train_best)
             write_reports(destination / "train", train_best)
-        summary = {"status": "completed_smoke" if smoke else "completed_exploratory", "out": str(destination),
-                   "best_epoch": best_epoch, "best_val_miou": best, "metrics": final["primary"],
+        summary = {**summary, "metrics": final["primary"],
                    "best_train_epoch": best_train_epoch,
                    "best_train_miou": best_train_score if best_train_epoch is not None else None,
                    "train_metrics": train_best["primary"] if train_best is not None else None,
@@ -567,32 +605,23 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         record["cost"] = _training_cost(device, started, updates)
         summary.update(trainable_parameters=record["trainable_parameters"], **record["cost"])
         write_json(destination / "summary.json", summary)
-        # Keep the run unavailable until the final artifact inventory itself
-        # agrees with the selected write, including any changes after reload.
-        expected = {"best.pth": selection["sha256"],
-                    best_report.name: selection["report_sha256"],
-                    "metrics.json": selection["report_sha256"]}
-        try:
-            finish_record(destination, record, "running")
-            inventory = record["artifact_sha256"]
-            changed = next((name for name, digest in expected.items()
-                            if inventory.get(name) != digest), None)
-            # The report may have changed while the remaining files were hashed.
-            if changed is None and sha256(best_report) != selection["report_sha256"]:
-                changed = best_report.name
-        except FileNotFoundError as error:
-            # A file can disappear between inventory enumeration and hashing.
-            if error.filename != str(best_report):
-                raise
-            changed = best_report.name
-        if changed is not None:
-            write_json(destination / "summary.json", dict(summary, status="failed"))
-            raise ValueError(f"Selected {changed} changed or missing at artifact registration "
-                             f"(VAL epoch {best_epoch}, expected SHA-256 {expected[changed]})")
+        _register_selection(destination, record, selection)
         record["status"] = summary["status"]
         write_json(destination / "run.json", record)
         return summary
     except BaseException as error:
         record["cost"] = _training_cost(device, started, updates)
-        finish_record(destination, record, "interrupted" if isinstance(error, KeyboardInterrupt) else "failed", str(error))
+        status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+        if summary is not None:
+            write_json(destination / "summary.json", dict(summary, status=status))
+        try:
+            finish_record(destination, record, status, str(error))
+        except OSError:
+            if summary is None:
+                raise
+            # A persistently unreadable file also prevents indexing the failed run.
+            # Retain only the verified failure summary, never a stale inventory.
+            record.update(status=status, error=str(error),
+                          artifact_sha256={"summary.json": sha256(destination / "summary.json")})
+            write_json(destination / "run.json", record)
         raise

@@ -490,8 +490,32 @@ semantic_worker.main()
                 evaluate.assert_not_called()
                 self.assertFalse((self.root / issue / "metrics.json").exists())
 
+    def _assert_failed_selection(self, out, inputs, name, epoch, reason):
+        from facade_change.segmentation.evaluate import evaluate_checkpoint
+
+        record = read_json(out / "run.json")
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(record["error"], reason)
+        self.assertIn(name, reason)
+        self.assertRegex(reason, rf"epoch {epoch}\b")
+        self.assertEqual(read_json(out / "summary.json")["status"], "failed")
+        self.assertEqual(record["artifact_sha256"]["summary.json"], sha256(out / "summary.json"))
+        for mode, export in (("originals", False), ("robustness", True)):
+            destination = out.with_name(out.name + "-" + mode)
+            with self.assertRaisesRegex(ValueError, "completed semantic training"):
+                evaluate_checkpoint(out, destination, device="cpu", evaluation_mode=mode,
+                                    export_probabilities=export)
+            self.assertFalse(destination.exists())
+        scorer = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
+        with self.assertRaisesRegex(ValueError, "completed semantic training"):
+            scorer.SemanticDINOScorer(training_run=out)
+        with self.assertRaises(FileExistsError):
+            train(**inputs, out=out)
+        self.assertEqual(record, read_json(out / "run.json"))
+        return record
+
     def test_selected_weights_cannot_change_before_reload_or_registration(self):
-        from facade_change.segmentation import evaluate as evaluation, train as training
+        from facade_change.segmentation import train as training
 
         inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
         save, finish = training._save_checkpoint, training.finish_record
@@ -520,32 +544,16 @@ semantic_worker.main()
                 out = self.root / change
                 with patch.object(training, "_save_checkpoint", replace_best), \
                         patch.object(training, "finish_record", register), \
-                        self.assertRaisesRegex(ValueError, "best.pth"):
+                        self.assertRaisesRegex(ValueError, "best.pth") as caught:
                     train(**inputs, out=out)
-                record = read_json(out / "run.json")
-                self.assertEqual(record["status"], "failed")
-                self.assertIn("best.pth", record["error"])
-                if change == "late":
-                    self.assertEqual(read_json(out / "summary.json")["status"], "failed")
+                record = self._assert_failed_selection(out, inputs, "best.pth", 1, str(caught.exception))
                 self.assertEqual(record["artifact_sha256"]["best.pth"], sha256(out / "best.pth"))
-                export = out.with_name(change + "-export")
-                with self.assertRaisesRegex(ValueError, "completed semantic training"):
-                    evaluation.evaluate_checkpoint(out, export, device="cpu",
-                                                   export_probabilities=True)
-                self.assertFalse(export.exists())
-                scorer = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
-                with self.assertRaisesRegex(ValueError, "completed semantic training"):
-                    scorer.SemanticDINOScorer(training_run=out)
-                with self.assertRaises(FileExistsError):
-                    train(**inputs, out=out)
-                self.assertEqual(record, read_json(out / "run.json"))
 
     def test_changed_or_missing_winning_val_report_blocks_publication(self):
-        from facade_change.segmentation import evaluate as evaluation, train as training
+        from facade_change.segmentation import train as training
 
         inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
         save, finish = training._save_checkpoint, training.finish_record
-        scorer = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
         failed = {}
 
         def intervene(folder):
@@ -602,32 +610,141 @@ semantic_worker.main()
                     else:
                         reason = None
                 self.assertEqual(witness, [sha256(out / "best.pth")])
-                record = read_json(out / "run.json")
-                self.assertEqual(record["status"], "failed")
+                record = self._assert_failed_selection(out, inputs, "best-val.json", 1, reason)
                 self.assertRegex(record["error"], r"best-val\.json.*epoch 1\b")
-                self.assertEqual(record["error"], reason)
-                if (out / "summary.json").exists():
-                    self.assertEqual(read_json(out / "summary.json")["status"], "failed")
-                    self.assertEqual(record["artifact_sha256"]["summary.json"],
-                                     sha256(out / "summary.json"))
                 if (out / "metrics.json").exists():
                     self.assertEqual(read_json(out / "metrics.json"),
                                      read_json(out / "val-epoch-001.json"))
-                export = self.root / (change + "-export")
-                with self.assertRaisesRegex(ValueError, "completed semantic training"):
-                    evaluation.evaluate_checkpoint(out, export, device="cpu",
-                                                   export_probabilities=True)
-                self.assertFalse(export.exists())
-                with self.assertRaisesRegex(ValueError, "completed semantic training"):
-                    scorer.SemanticDINOScorer(training_run=out)
-                with self.assertRaises(FileExistsError):
-                    train(**inputs, out=out)
                 failed[out] = record
 
         retry = train(**inputs, out=self.root / "retry")
         self.assertEqual((retry["status"], retry["best_epoch"]), ("completed_exploratory", 1))
         for out, record in failed.items():
             self.assertEqual(read_json(out / "run.json"), record)
+
+    def test_selected_files_are_rechecked_after_inventory(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8)
+        frozen = {p: sha256(p) for p in self.root.rglob("*") if p.is_file()}
+        other = self.root / "other"
+        train(**inputs, seed=10, out=other)
+        finish = training.finish_record
+
+        def intervene(folder, record, status, *args, **kwargs):
+            finish(folder, record, status, *args, **kwargs)
+            if status != "running":
+                return
+            indexed = read_json(folder / "run.json")
+            self.assertEqual(indexed["status"], "running")
+            self.assertEqual(indexed["artifact_sha256"][name], sha256(path))
+            if name == "best.pth":
+                path.write_bytes((other / name).read_bytes())
+            elif remove:
+                path.unlink()
+            else:
+                report = read_json(path)
+                counts = report["image_records"][0]["counts"][0]
+                self.assertEqual(counts, [147, 81, 285])
+                counts[:] = [146, 81, 286]
+                write_json(path, report)
+            digest = sha256(path) if path.exists() else None
+            self.assertNotEqual(digest, indexed["artifact_sha256"][name])
+            changed.append(digest)
+
+        for seed, epoch, name, remove in (
+                (42, 1, "best.pth", False), (42, 1, "metrics.json", False),
+                (42, 1, "best-val.json", False), (42, 1, "val-epoch-001.json", False),
+                (10, 2, "val-epoch-002.json", True)):
+            with self.subTest(name=name):
+                out, changed = self.root / ("changed-" + name), []
+                path = out / name
+                with patch.object(training, "finish_record", intervene), \
+                        self.assertRaises(ValueError) as caught:
+                    train(**inputs, seed=seed, out=out)
+                self.assertEqual(changed, [sha256(path) if path.exists() else None])
+                record = self._assert_failed_selection(out, dict(inputs, seed=seed), name,
+                                                       epoch, str(caught.exception))
+                self.assertEqual(record["artifact_sha256"].get(name), changed[0])
+
+        retry = train(**inputs, seed=10, out=self.root / "retry")
+        self.assertEqual((retry["status"], retry["best_epoch"]), ("completed_exploratory", 2))
+        self.assertEqual({p: sha256(p) for p in frozen}, frozen)
+
+    def test_selected_file_cannot_change_during_final_reads(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        out = self.root / "during-verification"
+        best = out / "best.pth"
+        changed = []
+
+        def after_read(path):
+            digest = sha256(path)
+            if path == best and not changed:
+                record = read_json(out / "run.json")
+                self.assertEqual(record["status"], "running")
+                self.assertEqual(record["artifact_sha256"][best.name], digest)
+                best.write_bytes((out / "last.pth").read_bytes())
+                changed.append(sha256(best))
+                self.assertNotEqual(changed[0], digest)
+            return digest
+
+        with patch.object(training, "sha256", after_read), self.assertRaises(ValueError) as caught:
+            train(**inputs, out=out)
+        self.assertEqual(changed, [sha256(best)])
+        self._assert_failed_selection(out, inputs, best.name, 1, str(caught.exception))
+
+    def test_winning_epoch_requires_both_selected_and_indexed_bytes(self):
+        from facade_change.segmentation import train as training
+
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=10)
+        finish = training.finish_record
+        name = "val-epoch-002.json"
+
+        def intervene(folder, record, status, *args, **kwargs):
+            if status != "running":
+                return finish(folder, record, status, *args, **kwargs)
+            path = folder / name
+            original = path.read_bytes()
+            self.assertEqual(original, (folder / "best-val.json").read_bytes())
+            # The decoded report, including mIoU, is unchanged.
+            path.write_bytes(original + b"\n")
+            finish(folder, record, status, *args, **kwargs)
+            indexed.append(record["artifact_sha256"][name])
+            self.assertEqual(indexed[-1], sha256(path))
+            if restore:
+                path.write_bytes(original)
+
+        for restore in (False, True):
+            with self.subTest(restore=restore):
+                out, indexed = self.root / f"restore-{restore}", []
+                with patch.object(training, "finish_record", intervene), \
+                        self.assertRaises(ValueError) as caught:
+                    train(**inputs, out=out)
+                self.assertEqual(len(indexed), 1)
+                self.assertNotEqual(indexed[0], sha256(out / "best-val.json"))
+                self.assertEqual(sha256(out / name) == indexed[0], not restore)
+                self._assert_failed_selection(out, inputs, name, 2, str(caught.exception))
+
+    def test_unreadable_selected_file_cannot_prevent_failure_record(self):
+        inputs = dict(self._tiny_run_inputs(), smoke=False, epochs=2, lora_rank=8, seed=42)
+        out = self.root / "unreadable"
+        path = out / "metrics.json"
+        original_open, blocked = Path.open, []
+
+        def deny_read(target, mode="r", *args, **kwargs):
+            if target == path and "r" in mode:
+                blocked.append(target)
+                raise PermissionError(13, "fixture read denied", str(target))
+            return original_open(target, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", deny_read), self.assertRaises(ValueError) as caught:
+            train(**inputs, out=out)
+        self.assertIn(path, blocked)
+        self.assertEqual(sha256(path), sha256(out / "best-val.json"))
+        record = self._assert_failed_selection(out, inputs, path.name, 1, str(caught.exception))
+        self.assertNotIn(path.name, record["artifact_sha256"])
 
     def test_selected_epoch_score_and_role_are_checked_on_reload(self):
         inputs = self._tiny_run_inputs()
@@ -661,6 +778,8 @@ semantic_worker.main()
                 winner = read_json(out / report_name)
                 self.assertEqual(read_json(out / "best-val.json"), winner)
                 self.assertEqual(read_json(out / "metrics.json"), winner)
+                self.assertEqual(sha256(out / report_name), sha256(out / "best-val.json"))
+                self.assertEqual(sha256(out / report_name), sha256(out / "metrics.json"))
                 self.assertEqual(read_json(out / "summary.json"), summary)
                 self.assertEqual(summary["metrics"], winner["primary"])
                 self.assertEqual(summary["best_val_miou"], winner["primary"]["miou"])
