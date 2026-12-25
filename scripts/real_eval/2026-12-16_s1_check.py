@@ -56,8 +56,8 @@ PLAN = (
     (5, 'LPOSS', 'stock_lposs', 'text', 'Stock graph propagation requires local CLIP and DINO'),
     (6, 'Adapted LPOSS component', None, 'fixed', 'Legacy MaskCLIP alone cannot verify LPOSS adaptation'),
     (7, 'SAM3', 'sam3', 'text', 'Independent text queries, instance score times mask probability'),
-    (8, 'RNS + SAM 2.1', None, 'few_shot', 'Only patch RNS via s1-compare-batch --rns-support'),
-    (8, 'RNS + SAM3', None, 'few_shot', 'No SAM3 replacement in RNS'),
+    (8, 'RNS + SAM 2.1', None, 'few_shot', 's1-compare-batch --rns-support, variant sam21'),
+    (8, 'RNS + SAM3', None, 'few_shot', 's1-compare-batch --rns-support, project variant sam3'),
     (9, 'YOLOE → SAM3', 'yoloe', 'predicted_box', 's1-compare --refine-yoloe only'),
     (10, 'Multiple heads', None, 'fixed', 'Multiple channels of a linear head are not separate heads'),
     (11, 'LPOSS → SAM3', None, 'predicted_component', 's1-compare --refine-lposs only'),
@@ -1131,9 +1131,11 @@ def _native_spec(check, run):
 def _save_native(check, arrays, metadata, cache, run, refinement=None):
     spec = _native_spec(check, run)
     if check['kind'] == 'rns':
-        spec.update(schema='S1-008', code_rns=check['code'], head=check['head'],
+        details = metadata['method_metadata']
+        spec.update(schema='S1-010', code_rns=check['code'], head=check['head'],
                     processing=check['spatial_protocol'], support=check['candidates'],
-                    selected=metadata['method_metadata']['selected'])
+                    selected=details['selected'], geometry=details['geometry'],
+                    proposals=details['proposals'])
     if check['kind'] == GLA:
         verified = metadata['method_metadata']
         spec.update(schema='S1-005', head=check['head'], processing=check['spatial_protocol'],

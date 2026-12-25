@@ -1,7 +1,7 @@
 """Worker-only bridge to the pinned, unmodified Retrieve and Segment checkout."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import importlib
 import importlib.metadata
 import os
@@ -10,6 +10,7 @@ import random
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -25,6 +26,12 @@ rns = importlib.import_module('.2026-12-21_rns', __package__)
 PACKAGES = ('core', 'datasets', 'helpers', 'mmcv_utils', 'mmseg_utils', 'models', 'segmentation')
 # digest({relative_path: sha256(file)}) of main_eval, both configs and all Python in PACKAGES.
 SOURCE = 'c15d18b587d9400b71ae6c76e041f618ee94c3547e005cc67799776bc48b65be'
+SAM_SOURCES = {
+    'sam2': '27b5c34d172b5f3beef1b2371085abc64eefc53674572a6484251b812f48f47c',
+    'sam3': '365aed6ca5a1ccd728a22119f6ed4e3bd1ae2304bd43645481e61523d90d9f2f',
+}
+HIERA_CONFIG = 'configs/sam2.1_hiera_l.yaml'
+HIERA_SHA256 = '1dbd6cb6dfebeaf588c7006ee222c6efbfa9049a7ad472a3cdfb2f5d919e8107'
 
 
 class IntegrityError(ValueError):
@@ -59,6 +66,83 @@ def _asset(path, expected):
     if expected != actual:
         raise IntegrityError(f'Digest mismatch for {path.name}')
     return dict(path=str(path), sha256=actual)
+
+
+def _proposal_assets(cfg, checked, root):
+    variant = cfg.get('variant', 'patch')
+    if variant == 'patch':
+        return
+    files = checked['files']
+    files['sam'] = _asset(cfg['sam_checkpoint'], cfg['sam_sha256'])
+    cfg['sam_checkpoint'] = files['sam']['path']
+    if variant == 'sam21':
+        package, revision = 'sam2', rns.REVISION
+        files['sam_config'] = _asset(root / package / HIERA_CONFIG, HIERA_SHA256)
+    else:
+        package, revision = 'sam3', rns.SAM3_REVISION
+        root = Path(cfg['sam3_root']).expanduser().resolve(strict=True)
+        if subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'],
+                                   text=True).strip() != revision:
+            raise IntegrityError(f'Expected SAM3 revision {revision}')
+        cfg['sam3_root'] = str(root)
+        files['sam3_bpe'] = _asset(cfg['sam3_bpe'], cfg['sam3_bpe_sha256'])
+        cfg['sam3_bpe'] = files['sam3_bpe']['path']
+    paths = sorted((root / package).rglob('*.py'))
+    if not paths:
+        raise FileNotFoundError(f'Missing {package} source in {root}')
+    hashes = {p.relative_to(root).as_posix(): sha256(p) for p in paths}
+    if any(p.resolve() != p for p in paths) or digest(hashes) != SAM_SOURCES[package]:
+        raise IntegrityError(f'{package} source differs from pinned revision')
+    checked['sources'][package] = dict(
+        root=str(root), revision=revision, sha256=digest(hashes),
+        files=[dict(path=k, sha256=v) for k, v in hashes.items()])
+
+
+@contextmanager
+def _isolate_sam(torch):
+    # Importing SAM3 also enables TF32 on Ampere. Preserve the patch control's math.
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    matmul = torch.backends.cuda.matmul
+    cudnn = torch.backends.cudnn
+    precision = matmul.allow_tf32, cudnn.allow_tf32
+    with torch.random.fork_rng():
+        try:
+            yield
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            matmul.allow_tf32, cudnn.allow_tf32 = precision
+
+
+def _proposal_api(api, cfg, checked):
+    protocol = rns.recipe(cfg.get('variant', 'patch'))
+    api.cfg.model.backbones = protocol['backbones']
+    api.cfg.method.mask_proposal_strategy = protocol['proposals']
+    if protocol['variant'] == 'patch':
+        return
+    with _isolate_sam(api.torch):
+        if protocol['variant'] == 'sam21':
+            package = 'sam2'
+            api.builder = importlib.import_module('sam2.build_sam')
+            api.amg = importlib.import_module('sam2.automatic_mask_generator')
+            if api.builder.compose(config_name=HIERA_CONFIG).model._target_ != (
+                    'sam2.modeling.sam2_base.SAM2Base'):
+                raise IntegrityError('Unexpected Hiera-L model configuration')
+        else:
+            package = 'sam3'
+            sys.path.insert(0, cfg['sam3_root'])
+            api.builder = importlib.import_module('sam3.model_builder')
+            from sam3.model.sam3_image_processor import Sam3Processor
+            from sam3.model.sam3_image import Sam3Image
+            api.processor = Sam3Processor
+            if not callable(getattr(Sam3Image, 'predict_inst', None)):
+                raise ValueError('Local SAM3 lacks point-based predict_inst')
+    source = checked['sources'][package]
+    allowed = {Path(source['root']) / item['path'] for item in source['files']}
+    for name, module in list(sys.modules.items()):
+        if name.split('.')[0] == package and getattr(module, '__file__', None):
+            if Path(module.__file__).resolve() not in allowed:
+                raise IntegrityError(f'Unexpected proposal package import {name}')
 
 
 def _imports(root, files):
@@ -105,6 +189,7 @@ def _runtime(cfg, checked):
     assets = checked['files']
     assets['clip'] = _asset(cfg['clip_checkpoint'], cfg['clip_sha256'])
     cfg['clip_checkpoint'] = assets['clip']['path']
+    _proposal_assets(cfg, checked, root)
 
     import cv2
     import faiss
@@ -144,6 +229,7 @@ def _runtime(cfg, checked):
             or api.cfg.method.epochs != rns.RECIPE['steps']
             or not api.cfg.method.use_text or list(api.cfg.model.backbones) != ['CLIP']):
         raise IntegrityError('Expected OpenCLIP ViT-B/16 patch configuration')
+    _proposal_api(api, cfg, checked)
     sources['parameters'] = OmegaConf.to_container(api.cfg, resolve=True)
     return api
 
@@ -175,22 +261,120 @@ def _bind(module, name, value):
         setattr(module, name, original)
 
 
-def _model(api, checkpoint, labels):
+@contextmanager
+def _local_sam21(api, checkpoint):
+    """Keep CLIP_OVSS's constructor, changing only its relative asset locations."""
+    build, generator = api.builder.build_sam2, api.amg.SAM2AutomaticMaskGenerator
+
+    def local(config, weights, *, device, apply_postprocessing):
+        if (config != './sam2.1_hiera_l.yaml' or weights != './checkpoints/sam2.1_hiera_large.pt'
+                or device != 'cuda' or apply_postprocessing is not False):
+            raise IntegrityError('Unexpected upstream SAM 2.1 construction')
+        with _isolate_sam(api.torch):
+            return build(HIERA_CONFIG, checkpoint, device=device, apply_postprocessing=False)
+
+    def automatic(model, **kwargs):
+        protocol = rns.recipe('sam21')
+        keys = ('points_per_side', 'points_per_batch', 'pred_iou_thresh',
+                'stability_score_thresh', 'multimask_output')
+        if kwargs != {key: protocol[key] for key in keys}:
+            raise IntegrityError('Unexpected SAM 2.1 generator settings')
+        with _isolate_sam(api.torch):
+            return generator(model=model, **kwargs)
+
+    with _bind(api.builder, 'build_sam2', local), \
+            _bind(api.amg, 'SAM2AutomaticMaskGenerator', automatic):
+        yield
+
+
+class Sam3Proposals:
+    """Project extension: one independent positive point per interactive SAM3 query."""
+
+    def __init__(self, api, config):
+        self.torch = api.torch
+        self.protocol = rns.recipe('sam3')
+        # The package loader only prints missing keys. Require both detector and
+        # tracker weights so a text-only checkpoint cannot silently supply random masks.
+        load = api.builder._load_checkpoint
+
+        def checked(model, path):
+            def complete(module, keys):
+                if keys.missing_keys:
+                    raise IntegrityError(f'Incomplete SAM3 checkpoint: {keys.missing_keys[:5]}')
+
+            with model.register_load_state_dict_post_hook(complete):
+                load(model, path)
+
+        with _bind(api.builder, '_load_checkpoint', checked):
+            self.model = api.builder.build_sam3_image_model(
+                bpe_path=config['sam3_bpe'], checkpoint_path=config['sam_checkpoint'],
+                enable_inst_interactivity=True, load_from_HF=False, device='cuda',
+                eval_mode=True).requires_grad_(False)
+        if self.model.inst_interactive_predictor is None:
+            raise IntegrityError('SAM3 interactive predictor unavailable')
+        self.processor = api.processor(self.model, device='cuda')
+
+    def _process_batch(self, points, state):
+        return self.model.predict_inst(
+            state, point_coords=points[:, None, :], point_labels=np.ones((len(points), 1), int),
+            multimask_output=False, return_logits=True, normalize_coords=True)
+
+    def generate(self, image):
+        from PIL import Image
+        from torchvision.ops import nms
+
+        height, width = image.shape[:2]
+        points = rns.point_grid(height, width)
+        batch = self.protocol['points_per_batch']
+        proposals, boxes, scores = [], [], []
+        # Sam3Processor reads width/height from PIL. An HWC ndarray is read as CHW.
+        rgb = Image.fromarray(np.rint(image * 255).astype(np.uint8))
+        with self.torch.inference_mode():
+            state = self.processor.set_image(rgb)
+            for offset in range(0, len(points), batch):
+                logits, iou, _ = self._process_batch(points[offset:offset + batch], state)
+                if (logits.shape != (batch, 1, height, width) or iou.shape != (batch, 1)
+                        or not np.isfinite(logits).all() or not np.isfinite(iou).all()):
+                    raise ValueError('Invalid SAM3 point prediction')
+                for values, score in zip(logits[:, 0], iou[:, 0]):
+                    if score <= self.protocol['pred_iou_thresh']:
+                        continue
+                    high, low = (values > 1).sum(), (values > -1).sum()
+                    if not low or high / low < self.protocol['stability_score_thresh']:
+                        continue
+                    mask = values > 0
+                    y, x = np.nonzero(mask)
+                    boxes.append([x.min(), y.min(), x.max() + 1, y.max() + 1])
+                    scores.append(float(score))
+                    proposals.append(dict(segmentation=mask, area=int(mask.sum())))
+        if not proposals:
+            return []
+        keep = nms(self.torch.tensor(boxes, dtype=self.torch.float32),
+                   self.torch.tensor(scores), self.protocol['box_nms_thresh'])
+        return [proposals[i] for i in keep.tolist()]
+
+
+def _model(api, config, labels):
     load = api.mask.create_model_from_pretrained
+    variant = config.get('variant', 'patch')
 
     def local(model, *, pretrained):
         if model != rns.RECIPE['model'] or pretrained != rns.RECIPE['pretrained']:
             raise IntegrityError('Unexpected OpenCLIP request')
-        return load(model, pretrained=checkpoint)
+        return load(model, pretrained=config['clip_checkpoint'])
 
     # Both MaskClipHead and MaskClip call the same loader. Keep their template tag intact.
-    with _bind(api.mask, 'create_model_from_pretrained', local):
+    sam = _local_sam21(api, config['sam_checkpoint']) if variant == 'sam21' else nullcontext()
+    with _bind(api.mask, 'create_model_from_pretrained', local), sam:
         model = api.main.build_model(api.cfg.model, class_names=labels, dataset_key='facade')
     if (not isinstance(model, api.clip.CLIP_OVSS)
             or not isinstance(model.clip_backbone, api.mask.MaskClip)):
         raise IntegrityError('Expected upstream CLIP_OVSS and MaskClip')
     model.device = 'cuda'
     model.apply_found = False
+    if variant == 'sam3':
+        with _isolate_sam(api.torch):
+            model.mask_generator = Sam3Proposals(api, config)
     return model.cuda().eval().requires_grad_(False)
 
 
@@ -249,8 +433,11 @@ class Dataset:
 class Trace:
     """Time the actual GPU index and observe classifier inputs, without replacing either."""
 
-    def __init__(self, api, model, patch_hw):
+    def __init__(self, api, model, patch_hw, protocol):
         self.api, self.model, self.patch_hw = api, model, patch_hw
+        self.protocol = protocol
+        self.queries = int(np.prod(patch_hw)) if protocol['variant'] == 'patch' else None
+        self.proposals, self.arrays = None, {}
         self.faiss = api.core.faiss
         self.neighbors = self.fit_rows = self.fit_samples = None
         self.steps = 0
@@ -272,13 +459,80 @@ class Trace:
         self.index.add(bank)
         self.seconds['index'] = self.clock() - self.index_start
 
+    def _generate(self, image):
+        if (image.dtype != np.float32 or not np.array_equal(image, self.rgb)
+                or image.min() < 0 or image.max() > 1):
+            raise IntegrityError('Generator input differs from the resized RGB')
+        generator = self.model.mask_generator
+        process = generator._process_batch
+        batches = []
+
+        def observe(points, *args, **kwargs):
+            batches.append(points.copy())
+            return process(points, *args, **kwargs)
+
+        started = self.clock()
+        with _isolate_sam(self.api.torch), _bind(generator, '_process_batch', observe):
+            proposals = self.generate(image)
+        self.seconds['generate'] = self.clock() - started
+        hw = image.shape[:2]
+        size = self.protocol['points_per_batch']
+        if [len(b) for b in batches] != [size] * (1024 // size):
+            raise IntegrityError('Unexpected RNS automatic point batches')
+        points = np.concatenate(batches)
+        if (points.shape != (1024, 2)
+                or not np.allclose(points, rns.point_grid(*hw), rtol=0, atol=1e-5)):
+            raise IntegrityError('Unexpected RNS base-layer point coordinates')
+        masks = np.empty((len(proposals), *hw), bool)
+        for index, proposal in enumerate(proposals):
+            mask = proposal['segmentation']
+            if mask.dtype != bool or mask.shape != hw or proposal['area'] != mask.sum():
+                raise ValueError('Invalid RNS automatic mask or area')
+            masks[index] = mask
+        self.expected, unassigned = rns.region_map(masks)
+        self.arrays.update(masks=masks, points=points)
+        self.proposals = dict(points=len(points), batches=[len(b) for b in batches],
+                              raw_masks=len(masks), unassigned_pixels=unassigned,
+                              masks_sha256=hash_array(masks), points_sha256=hash_array(points))
+        return proposals
+
+    def _propose(self, model, image, features):
+        if list(features.shape[-2:]) != self.patch_hw or min(image.shape[-2:]) <= 1:
+            raise ValueError('Unsupported RNS mask or feature geometry')
+        started = self.clock()
+        self.generate = model.mask_generator.generate
+        # The pinned routine otherwise reads SAM_Masks/clip/facade/00001.npy
+        # and saves pickled dictionaries. Give it a private empty cwd and discard
+        # the positional save. Only numeric, content-bound arrays leave the worker.
+        previous = Path.cwd()
+        numeric = SimpleNamespace(zeros=np.zeros, unique=np.unique, save=lambda *a, **kw: None)
+        with TemporaryDirectory() as scratch, _bind(self.api.core, 'np', numeric), \
+                _bind(model.mask_generator, 'generate', self._generate):
+            try:
+                os.chdir(scratch)
+                pooled, regions = self.api.core.propose_masks(model, image, features)
+            finally:
+                os.chdir(previous)
+        region_map = regions.detach().cpu().numpy()
+        if (self.proposals is None or not np.array_equal(region_map, self.expected)
+                or pooled.shape != (1, features.shape[1], int(region_map.max()) + 1)
+                or not self.api.torch.isfinite(pooled).all()):
+            raise IntegrityError('Unexpected RNS region pooling or remapping')
+        self.queries = pooled.shape[-1]
+        self.arrays['region_map'] = region_map
+        self.proposals.update(regions=self.queries, region_map_sha256=hash_array(region_map))
+        self.seconds['propose_and_pool'] = self.clock() - started
+        return pooled, regions
+
     def search(self, features, k):
+        if self.queries is None or len(features) != self.queries:
+            raise IntegrityError('RNS retrieval does not match actual query count')
         started = self.clock()
         similarities, indices = self.index.search(features, k)
         self.seconds['search'] = self.clock() - started
         del self.index
         rows = indices.detach().cpu().numpy()
-        if (rows.dtype.kind not in 'iu' or rows.shape != (int(np.prod(self.patch_hw)), k)
+        if (rows.dtype.kind not in 'iu' or rows.shape != (self.queries, k)
                 or k != rns.RECIPE['k'] or not rows.size or np.any(rows < 0)
                 or np.any(rows >= len(self.model.support_vlm_feats))
                 or np.any(np.diff(np.sort(rows, axis=1), axis=1) == 0)
@@ -318,7 +572,9 @@ class Trace:
 
     def infer(self, image, meta):
         core = self.api.core
-        with _bind(core, 'faiss', self), _bind(core, 'linear_layer', self.classifier):
+        proposal = (_bind(self.api.test, 'propose_masks', self._propose)
+                    if self.protocol['variant'] != 'patch' else nullcontext())
+        with _bind(core, 'faiss', self), _bind(core, 'linear_layer', self.classifier), proposal:
             output = self.api.test.inference(self.model, image, meta, rescale=True)
         if self.steps != rns.RECIPE['steps'] or self.seconds['fit'] is None:
             raise IntegrityError('Upstream did not fit and evaluate a fresh 700-step classifier')
@@ -349,20 +605,24 @@ class Segmenter:
         api, torch = self.api, self.api.torch
         if self.model is not None or torch.is_inference_mode_enabled():
             raise RuntimeError('Each RNS target requires a fresh worker with gradients')
-        seed = rns.RECIPE['seed']
-        random.seed(seed)
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+        protocol = rns.recipe(self.config.get('variant', 'patch'))
+        random.seed(protocol['seeds']['python'])
+        np.random.seed(protocol['seeds']['numpy'])
+        torch.manual_seed(protocol['seeds']['torch'])
         started = perf_counter()
         data = Dataset(api, archive, self.config['support'], self.labels)
         data.validate(self.vocabulary)
         validation_seconds = perf_counter() - started
-        self.model = model = _model(api, self.config['clip_checkpoint'], self.labels)
+        self.model = model = _model(api, self.config, self.labels)
         sample = _convert(api, rgb, api.cfg.test.scales)
         image = sample['img'].unsqueeze(0).cuda()
         meta = SimpleNamespace(data=[[dict(img_shape=sample['img_shape'], ori_shape=rgb.shape)]])
         grid = [(n + 15) // 16 for n in image.shape[-2:]]
-        trace = Trace(api, model, grid)
+        pixels = sample['img'].permute(1, 2, 0).numpy()
+        geometry = dict(native_hw=list(rgb.shape[:2]), resized_hw=list(pixels.shape[:2]),
+                        order='RGB', dtype=str(pixels.dtype), minimum=float(pixels.min()),
+                        maximum=float(pixels.max()), resized_sha256=hash_array(pixels))
+        trace = Trace(api, model, grid, protocol)
         started = trace.clock()
         with _bind(api.main, 'build_seg_dataset', data.build):
             try:
@@ -379,12 +639,14 @@ class Segmenter:
                 or presence.tolist() != [[j in row['channels'] for j in range(len(self.labels))]
                                           for row in selected]):
             raise IntegrityError('RNS support bank does not match selected TRAIN labels')
+        trace.rgb = pixels
         scores, winner = trace.infer(image, meta)
         return dict(scores=scores, score_kind=rns.SCORE,
                     class_names=[v['name'] for v in self.vocabulary],
                     extra_arrays=dict(argmax=winner, neighbors=trace.neighbors,
-                                      fit_rows=trace.fit_rows),
+                                      fit_rows=trace.fit_rows, **trace.arrays),
                     metadata=dict(rgb_sha256=hash_array(rgb), support=data.support,
+                                  protocol=protocol, geometry=geometry, proposals=trace.proposals,
                                   selected=selected, patch_hw=grid, steps=trace.steps,
                                   fit_samples=trace.fit_samples, seconds=trace.seconds))
 

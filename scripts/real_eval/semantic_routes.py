@@ -1177,7 +1177,7 @@ def main(argv=None):
     batch.add_argument('--yoloe-visual-support', metavar='PATH', action='append',
                        help='Добавить сравнение YOLOE с 1 и 5 примерами TRAIN на кадрах VAL')
     batch.add_argument('--rns-support', metavar='PATH', action='append',
-                       help='RNS OpenCLIP по патчам с замороженным пулом TRAIN для VAL')
+                       help='RNS OpenCLIP с пулом TRAIN для VAL (variant: patch, sam21, sam3)')
     for name in ('smoke', 'run'):
         child = sub.add_parser(name)
         child.add_argument('--config', required=True)
