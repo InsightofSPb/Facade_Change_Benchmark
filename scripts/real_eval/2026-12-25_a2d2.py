@@ -152,13 +152,42 @@ def _histogram(mask):
     return {f"#{code:06X}": int(count) for code, count in zip(codes, counts)}
 
 
-def _inventory(groups, root, inputs, out):
+def _check_input(path, out, label):
+    if path.is_relative_to(out):
+        raise ValueError(f"Output/input conflict: {label} at {path} within {out}")
+
+
+def _file_id(path):
+    info = path.stat()
+    return (info.st_dev, info.st_ino) if info.st_ino else path
+
+
+def _media_paths(rows, root, out):
+    """Reserve all originals and crops before reading PNGs or writing the overlay."""
+    paths = {}
+    for row in rows:
+        frame = row["frame_id"]
+        for role in ("rgb", "mask"):
+            path = safe_path(root, _text(row, role))
+            _check_input(path, out, f"{frame} {role}")
+            paths[frame, role] = path
+
+    # Resolve output conflicts even for paths that do not yet exist. Only then
+    # compare file identities, including hard links, without comparing mask pixels.
+    owners = {}
+    for (frame, role), path in paths.items():
+        other, previous, alias = owners.setdefault(_file_id(path), (frame, role, path))
+        if previous != role:
+            raise ValueError(f"RGB/mask role conflict: {other} {previous} at {alias} "
+                             f"and {frame} {role} at {path}")
+    return paths
+
+
+def _inventory(groups, media, inputs, out):
     seen, masks, inventory = {}, {}, []
 
     def read(row):
-        paths = [safe_path(root, _text(row, key)) for key in ("rgb", "mask")]
-        if paths[0] == paths[1]:
-            raise ValueError("RGB and mask must be separate files")
+        paths = [media[row["frame_id"], role] for role in ("rgb", "mask")]
         hashes = [inputs.add(p, row.get(key)) for p, key in zip(paths, ("rgb_sha256", "mask_sha256"))]
         rgb, mask = map(_image, paths)
         if rgb.shape != mask.shape:
@@ -169,7 +198,7 @@ def _inventory(groups, root, inputs, out):
         if key in seen:
             raise ValueError(f"Duplicate RGB pixels: {seen[key]} and {row['frame_id']}")
         seen[key] = row["frame_id"]
-        if masks.setdefault(paths[1], row["split"]) != row["split"]:
+        if masks.setdefault(_file_id(paths[1]), row["split"]) != row["split"]:
             raise ValueError(f"Mask path reused across splits: {paths[1]}")
         inventory.append(dict(row, rgb_sha256=hashes[0], mask_sha256=hashes[1],
                               rgb_pixels_sha256=pixels, shape_hw=list(rgb.shape[:2]),
@@ -227,13 +256,16 @@ def audit(mapping, trips, out, pair=None):
     record["input_sha256"] = inputs.files
     write_json(out / "run.json", record)
     try:
+        _check_input(mapping, out, "mapping")
+        _check_input(trips, out, "trips")
         table, manifest = _read(mapping, inputs), _read(trips, inputs)
         labels, groups = _mapping(table), _frames(manifest)
         if pair is not None:
             if len(manifest["frames"]) != 1 or [Path(p).expanduser().resolve() for p in pair] != [
                     safe_path(trips.parent, _text(groups[0][0], key)) for key in ("rgb", "mask")]:
                 raise ValueError("Single pair must match exactly one original in the trip list")
-        rows = _inventory(groups, trips.parent, inputs, out)
+        media = _media_paths(manifest["frames"], trips.parent, out)
+        rows = _inventory(groups, media, inputs, out)
         splits = {}
         for split in sorted({row["split"] for row in rows}):
             selected = [row for row in rows if row["split"] == split]

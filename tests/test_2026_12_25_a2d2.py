@@ -1,5 +1,6 @@
 """X2.0 audit contracts. All PNGs, label IDs and trip assignments are synthetic."""
 import importlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -54,11 +55,13 @@ class A2D2AuditTests(unittest.TestCase):
     def run_audit(self):
         return audit.audit(self.mapping, self.trips, self.out)
 
-    def cli(self):
+    def cli(self, *, single=True, out=None):
+        pair = []
+        if single:
+            pair = ["--pair", str(self.root / "frame.png"), str(self.root / "labels.png")]
         return subprocess.run(
             [sys.executable, "-s", "-B", "-m", audit.__name__, "--mapping", str(self.mapping),
-             "--trips", str(self.trips), "--pair", str(self.root / "frame.png"),
-             str(self.root / "labels.png"), "--out", str(self.out)],
+             "--trips", str(self.trips), *pair, "--out", str(out or self.out)],
             capture_output=True, text=True, timeout=30)
 
     def test_native_pair_explicit_merge_and_provenance(self):
@@ -109,6 +112,116 @@ class A2D2AuditTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("Single pair", result.stderr)
         self.assertEqual(len(read_json(self.out / "run.json")["input_sha256"]), 2)
+
+    def check_trip_run(self, frames, out, expected_code):
+        write_json(self.trips, dict(split_source="Fixture v1", frames=frames))
+        before = {str(p): sha256(p) for p in self.root.iterdir() if p.is_file()}
+        result = self.cli(single=False, out=out)
+        self.assertEqual(result.returncode, expected_code, result.stderr)
+        self.assertEqual({p: sha256(p) for p in before}, before)
+        record = read_json(out / "run.json")
+        if expected_code == 1:
+            self.assertEqual(record["status"], "failed")
+            self.assertIn(record["error"], result.stderr)
+            self.assertEqual(list(out.iterdir()), [out / "run.json"])
+            metadata = {str(p): before[str(p)] for p in (self.mapping, self.trips)}
+            self.assertEqual(record["input_sha256"], metadata)
+        else:
+            self.assertEqual(record["status"], "completed")
+            self.assertEqual(record["input_sha256"], before)
+        return record
+
+    def test_two_trip_role_and_output_conflicts_then_clean_retry(self):
+        Image.fromarray(255 - self.rgb).save(self.root / "val.png")
+        # Identical labels in independent mask files are valid across splits.
+        Image.fromarray(self.mask).save(self.root / "val-mask.png")
+        val = dict(self.first, trip_id="T2", frame_id="T2-F1", split="val", mask="val-mask.png")
+        for reverse in (False, True):
+            frames = [val, self.first] if reverse else [self.first, val]
+            failures = {}
+            out = self.root / f"overlay-{reverse}"
+            cases = [
+                (self.root / f"role-{reverse}", "labels.png",
+                 ("role conflict", "T1-F1 mask", "T2-F1 rgb", "labels.png")),
+                (out, f"{out.name}/overlay.png",
+                 ("Output/input conflict", "T2-F1 rgb", "overlay.png")),
+            ]
+            for dest, rgb, errors in cases:
+                with self.subTest(reverse=reverse, rgb=rgb):
+                    val["rgb"] = rgb
+                    failed = self.check_trip_run(frames, dest, 1)
+                    for part in errors:
+                        self.assertIn(part, failed["error"])
+                    failures[dest] = failed
+            with self.subTest(reverse=reverse, rgb="val.png"):
+                val["rgb"] = "val.png"
+                retry = self.root / f"clean-{reverse}"
+                self.check_trip_run(frames, retry, 0)
+                summary = read_json(retry / "summary.json")
+                self.assertEqual(summary["overlay_frame_id"], frames[0]["frame_id"])
+                for split in ("train", "val"):
+                    counts = summary["splits"][split]
+                    totals = counts["trips"], counts["frames"], counts["pixels"]
+                    self.assertEqual(totals, (1, 1, 8))
+                    self.assertEqual({c["target"]: c["pixels"] for c in counts["classes"]},
+                                     {"Car": 6, "Background": 2})
+                for path, failed in failures.items():
+                    self.assertEqual(read_json(path / "run.json"), failed)
+
+    def test_same_frame_rgb_and_mask_symlink(self):
+        (self.root / "alias.png").symlink_to("labels.png")
+        self.first["rgb"] = "alias.png"
+        self.rows()
+        with self.assertRaisesRegex(ValueError, "role conflict.*T1-F1 rgb.*T1-F1 mask"):
+            self.run_audit()
+
+    def test_mask_hard_link_cannot_cross_splits(self):
+        Image.fromarray(255 - self.rgb).save(self.root / "val.png")
+        os.link(self.root / "labels.png", self.root / "alias.png")
+        self.rows(dict(self.first, trip_id="T2", frame_id="T2-F1", split="val",
+                       rgb="val.png", mask="alias.png"))
+        with self.assertRaisesRegex(ValueError, "Mask path reused across splits"):
+            self.run_audit()
+
+    def test_crop_mask_hard_link_cannot_be_a_camera(self):
+        Image.fromarray(self.rgb[:, :2]).save(self.root / "crop.png")
+        Image.fromarray(self.mask[:, :2]).save(self.root / "crop-mask.png")
+        Image.fromarray(self.mask[:, :2]).save(self.root / "val-mask.png")
+        os.link(self.root / "crop-mask.png", self.root / "alias.png")
+        crop = dict(self.first, frame_id="crop", parent_id="T1-F1", crop_xywh=[0, 0, 2, 2],
+                    rgb="crop.png", mask="crop-mask.png")
+        val = dict(self.first, trip_id="T2", frame_id="T2-F1", split="val",
+                   rgb="alias.png", mask="val-mask.png")
+        self.rows(crop, val)
+        with self.assertRaisesRegex(ValueError, "role conflict") as error:
+            self.run_audit()
+        for part in ("crop mask", "crop-mask.png", "T2-F1 rgb", "alias.png"):
+            self.assertIn(part, str(error.exception))
+        self.assertFalse((self.out / "overlay.png").exists())
+
+    def test_crop_mask_under_output_symlink_and_output_itself(self):
+        (self.root / "alias").symlink_to(self.out, target_is_directory=True)
+        self.rows(dict(self.first, frame_id="crop", parent_id="T1-F1", crop_xywh=[0, 0, 2, 2],
+                       mask="alias/nested/labels.png"))
+        with self.assertRaisesRegex(ValueError, "Output/input conflict.*crop mask"):
+            self.run_audit()
+        self.assertFalse((self.out / "overlay.png").exists())
+        self.first["rgb"] = "fresh"
+        self.rows()
+        with self.assertRaisesRegex(ValueError, "Output/input conflict.*T1-F1 rgb"):
+            audit.audit(self.mapping, self.trips, self.root / "fresh")
+
+    def test_metadata_cannot_come_from_output(self):
+        for key in ("mapping", "trips"):
+            dest = self.root / key
+            with self.subTest(key=key):
+                paths = dict(mapping=self.mapping, trips=self.trips, out=dest)
+                paths[key] = dest / "run.json"
+                with self.assertRaisesRegex(ValueError, "Output/input conflict"):
+                    audit.audit(**paths)
+                record = read_json(dest / "run.json")
+                self.assertEqual(record["status"], "failed")
+                self.assertNotIn(str(dest / "run.json"), record["input_sha256"])
 
     def test_stale_pair_digest_fails_closed(self):
         self.first["mask_sha256"] = sha256(self.root / "frame.png")
