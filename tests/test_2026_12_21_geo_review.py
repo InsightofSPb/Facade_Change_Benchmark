@@ -1022,17 +1022,188 @@ class ExchangeTests(unittest.TestCase):
         self.assertFalse((out / "prediction.npz").exists())
         self.assertTrue(read_json(out / "summary.json")["cd_ready"])
 
-    def test_mapillary_local_receipt_is_one_native_frame(self):
+    def mapillary_fixture(self):
         fixture = upstream.MapillaryMediaTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def mapillary_input(self, root, analysis="approved"):
+        self.src = root
+        self.manifest = root / "media.json"
+        self.permissions = self.root / (root.name + "-" + analysis + ".json")
+        if self.permissions.exists():
+            return
+        display = "approved" if analysis == "denied" else "unknown"
+        decisions = [dict(self.grants["decisions"][0], image_id=row["image_id"],
+                          analysis=analysis, display=display)
+                     for row in read_json(self.manifest)["observations"]]
+        write_json(self.permissions, dict(self.grants, media_sha256=sha256(self.manifest),
+                                          decisions=decisions))
+
+    def test_mapillary_receipt_cutoff_and_readback(self):
+        fixture = self.mapillary_fixture()
+        stamps = ("2026-12-20T23:59:59.999999Z", CUTOFF, "2026-12-21T00:00:00.000001Z")
+        runs = [fixture.collect(f"import-{i}", item=dict(
+            fixture.item, receipt=dict(fixture.item["receipt"], received_at=stamp)))
+            for i, stamp in enumerate(stamps)]
+        original = upstream.hashes(fixture.root)
+        self.assertEqual(sha256(runs[0] / "media.json"), sha256(runs[1] / "media.json"))
+        common = dict(image="mapillary:201", registry=fixture.registry)
+        flags = ["--mapillary-run", fixture.source]
+        self.mapillary_input(runs[0])
+        missing = self.exchange("no-receipt", "--procedural", *flags, **common)
+        self.assertFalse(read_json(missing / "summary.json")["s1_frame"])
+        reason = read_json(missing / "audit.json")["permissions"]["mapillary:201"]["reason"]
+        self.assertEqual(reason, "missing_mapillary_receipt")
+
+        prepared, bindings = [], []
+        for i, root in enumerate(runs[:2]):
+            self.mapillary_input(root)
+            evidence = ["--mapillary-receipt", root, fixture.root / f"import-{i}-review.json"]
+            out = self.exchange(f"prep-{i}", "--procedural", *flags, *evidence, **common)
+            prepared.append(out)
+            frame = read_json(out / "frame.json")
+            proof = read_json(root / "provenance.json")
+            self.assertEqual(frame["available_at"], upstream.m.EXAMPLE_TIME)
+            self.assertEqual(frame["metadata_available_at"], proof["metadata_available_at"])
+            self.assertEqual(frame["file_received_at"], stamps[i])
+            self.assertEqual(frame["permission"]["decided_at"], CUTOFF)
+            entry = read_json(out / "audit.json")["mapillary_receipts"]["mapillary:201"]
+            self.assertEqual(entry["file_received_at"], proof["receipt"]["received_at"])
+            self.assertEqual(entry["media_run_sha256"], sha256(root / "run.json"))
+            self.assertEqual(entry["receipt_sha256"], review.digest(proof["receipt"]))
+            with np.load(out / "prediction.npz", allow_pickle=False) as data:
+                bindings.append(data["binding"].tobytes())
+                self.assertEqual(bindings[-1].hex(), review.digest(frame))
+        self.assertNotEqual(*bindings)
+        for i, root in enumerate(runs[:2]):
+            self.mapillary_input(root)
+            evidence = ["--mapillary-receipt", root, fixture.root / f"import-{i}-review.json"]
+            self.exchange(f"cross-{i}", "--prepared", prepared[1 - i], *flags, *evidence,
+                          error="Changed frame or region", **common)
+            retry = self.exchange(f"retry-{i}", "--prepared", prepared[i], *flags,
+                                  *evidence, **common)
+            self.assertEqual(read_json(retry / "frame.json")["file_received_at"], stamps[i])
+        self.mapillary_input(runs[2])
+        self.assertEqual(read_json(self.manifest)["observations"], [])
+        self.assertIn("file_after_cutoff", read_json(self.src / "summary.json")["reasons"])
+        late = self.exchange("late", "--procedural", *flags, "--mapillary-receipt", runs[2],
+                             fixture.root / "import-2-review.json", **common)
+        self.assertEqual(read_json(late / "summary.json")["reason"], "no_approved_media")
+        self.assertIsNone(read_json(late / "frame.json"))
+        self.assertFalse((late / "prediction.npz").exists())
+        self.assertEqual(read_json(late / "geo/pairs.json")["pairs"], [])
+        self.assertEqual(upstream.hashes(fixture.root), original)
+
+    def test_mapillary_receipt_evidence_and_permissions(self):
+        from tests.test_2026_12_18_geo_commons import reindex
+
+        fixture = self.mapillary_fixture()
+        local = fixture.collect("file")
+        replay = fixture.collect("replay", "--media-replay", local)
+        original = upstream.hashes(fixture.root)
+        decision = fixture.root / "file-review.json"
+        flags = ["--procedural", "--mapillary-run", fixture.source, "--mapillary-receipt"]
+        common = dict(image="mapillary:201", registry=fixture.registry)
+        self.mapillary_input(local, "denied")
+        with patch.object(upstream.media, "run") as verify:
+            out = self.exchange("denied", *flags, local, decision, **common)
+            verify.assert_not_called()
+        permission = read_json(out / "audit.json")["permissions"]["mapillary:201"]
+        self.assertEqual((permission["display"], permission["reason"]),
+                         ("approved", "analysis_denied"))
+        self.assertFalse((out / "prediction.npz").exists())
+
+        self.mapillary_input(local)
+        self.exchange("wrong-run", *flags, replay, decision, error="producer mismatch", **common)
+        self.exchange("conflict", *flags, local, decision, "--mapillary-receipt", local, decision,
+                      error="conflicting Mapillary receipt", **common)
+        for field, value in (("received_at", "2026-12-20T23:59:59Z"),
+                             ("image_id", "mapillary:202"), ("representation", "thumb_256_url"),
+                             ("sha256", "0" * 64)):
+            # Keep the artifact index and artifact_saved event valid on a disposable copy.
+            copy = shutil.copytree(local, self.root / ("copy-" + field))
+            proof = read_json(copy / "provenance.json")
+            proof["receipt"][field] = value
+            reindex(copy, "provenance.json", proof)
+            self.mapillary_input(copy)
+            self.exchange("bad-" + field, *flags, copy, decision,
+                          error="receipt|file_mismatch", **common)
+        changed = shutil.copytree(local, self.root / "changed")
+        record = read_json(changed / "run.json")
+        record["input_sha256"]["mapillary"] = "0" * 64
+        write_json(changed / "run.json", record)
+        self.mapillary_input(changed)
+        self.exchange("bad-source", *flags, changed, decision,
+                      error="replay_contract_mismatch", **common)
+        events = shutil.copytree(local, self.root / "events")
+        log = events / "events.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        verified, = [e for e in rows if e["event_type"] == "file_verified"]
+        verified["received_at"] = upstream.m.EXAMPLE_TIME
+        log.write_text("".join(json.dumps(e) + "\n" for e in rows))
+        record = read_json(events / "run.json")
+        record["artifact_sha256"]["events.jsonl"] = sha256(log)
+        write_json(events / "run.json", record)
+        self.mapillary_input(events)
+        self.exchange("bad-event", *flags, events, decision,
+                      error="invalid_replay_receipt_event", **common)
+
+        self.mapillary_input(replay)
+        out = self.exchange("fresh", *flags, replay, decision, **common)
+        entry = read_json(out / "audit.json")["mapillary_receipts"]["mapillary:201"]
+        self.assertEqual(entry["file_received_at"], CUTOFF)
+        self.assertEqual(entry["replayed_at"], read_json(replay / "run.json")["replayed_at"])
+        self.assertEqual(upstream.hashes(fixture.root), original)
+
+    def test_mapillary_receipt_for_other_cd_role(self):
+        fixture = self.mapillary_fixture()
+        first = fixture.collect("first")
+        second = fixture.collect("second", item=dict(fixture.item, receipt=dict(
+            fixture.item["receipt"], received_at="2026-12-20T23:59:59.999999Z")))
+        original = upstream.hashes(fixture.root)
+        combined = self.root / "combined"
+        shutil.copytree(first / "media", combined / "media")
+        shutil.copyfile(self.src / "media/early.png", combined / "media/early.png")
+        local = dict(self.media["observations"][0], registry_id=C, side="street")
+        doc = read_json(first / "media.json")
+        doc["observations"].append(local)
+        write_json(combined / "media.json", doc)
+        self.mapillary_input(combined)
+        before = upstream.hashes(combined)
+        common = dict(registry=fixture.registry)
+        flags = ["--mapillary-run", fixture.source]
+        solo = self.exchange("only-local", "--procedural", *flags, **common)
+        self.assertTrue(read_json(solo / "summary.json")["s1_frame"])
+        self.assertEqual(read_json(solo / "geo/pairs.json")["pairs"], [])
+
+        flags.append("--mapillary-receipt")
+        out = self.exchange("both", "--procedural", *flags, first,
+                            fixture.root / "first-review.json", **common)
+        pair, = read_json(out / "geo/pairs.json")["pairs"]
+        self.assertEqual(pair["reference"]["image_id"], "local:early")
+        self.assertEqual(pair["source"]["image_id"], "mapillary:201")
+        self.assertEqual(pair["source"]["available_at"], upstream.m.EXAMPLE_TIME)
+        self.assertEqual(set(pair["source"]), set(review.FRAME))
+        frame = read_json(out / "frame.json")
+        self.assertEqual(frame["image_id"], "local:early")
+        self.assertNotIn("file_received_at", frame)
+        receipts = read_json(out / "audit.json")["mapillary_receipts"]
+        self.assertEqual(receipts["mapillary:201"]["file_received_at"], CUTOFF)
+        self.assertEqual(frame["mapillary_receipts"], receipts)
+        self.exchange("cross-role", "--prepared", out, *flags, second,
+                      fixture.root / "second-review.json", error="Changed frame or region",
+                      **common)
+        self.assertEqual(before, upstream.hashes(combined))
+        self.assertEqual(original, upstream.hashes(fixture.root))
+
+    def test_mapillary_local_receipt_is_one_native_frame(self):
+        fixture = self.mapillary_fixture()
         with patch.object(upstream.media.http.client, "HTTPSConnection") as http:
-            self.src = fixture.collect("local")
-            self.manifest = self.src / "media.json"
-            self.permissions = self.root / "mapillary.json"
-            write_json(self.permissions, dict(self.grants, media_sha256=sha256(self.manifest),
-                       decisions=[dict(self.grants["decisions"][0], image_id="mapillary:201")]))
+            self.mapillary_input(fixture.collect("local"))
             out = self.exchange("mapillary", "--procedural", "--mapillary-run", fixture.source,
+                                "--mapillary-receipt", self.src, fixture.root / "local-review.json",
                                 registry=fixture.registry, image="mapillary:201")
             http.assert_not_called()
         frame = read_json(out / "frame.json")

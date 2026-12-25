@@ -71,8 +71,64 @@ def _authorized(args, registry, inputs):
         rights[image] = dict(registry_id=key, analysis=entry.get("analysis", "unknown"),
                              display=entry.get("display", "unknown"), reason=reason,
                              decided_at=entry.get("decided_at"), evidence_sha256=digest(entry))
-    require(args.image_id in rights, "Unknown requested image")
+    empty_export = not rights and args.mapillary_run and args.image_id.startswith("mapillary:")
+    require(args.image_id in rights or empty_export, "Unknown requested image")
     return dict(doc, observations=selected), rights
+
+
+def _mapillary_receipts(args, manifest, rights, inputs, fp, scratch):
+    """Verify only analysis-authorized rows, before GEO-004 opens the media root."""
+    expected = {r["image_id"]: r for r in manifest["observations"]
+                if r["image_id"].startswith("mapillary:")}
+    if not expected:
+        return {}
+    receipts = {}
+    for i, (directory, decision) in enumerate(args.mapillary_receipt):
+        root, path = Path(directory), Path(decision)
+        image = read(path)["image_id"]
+        require(image in rights and image.startswith("mapillary:") and image not in receipts,
+                "Unknown or conflicting Mapillary receipt")
+        if image not in expected:
+            continue
+        # An individual export has an unambiguous producer even when two media.json
+        # files have identical bytes. A combined manifest carries each original row.
+        if len(rights) == 1:
+            require(args.media_manifest == root / "media.json"
+                    and args.media_root == root / "media", "Mapillary producer mismatch")
+        row = expected[image]
+        export = dict(manifest, observations=[row])
+        require(digest(read(root / "media.json")) == digest(export),
+                "Mapillary media binding mismatch")
+        run_hash = fp.add(root / "run.json")
+        inputs[image + "/run"] = run_hash
+        inputs[image + "/review"] = fp.add(path)
+
+        # GEO-006 checks the original decision, source, ledger, indexed bytes and
+        # file_verified event, then reproduces the approved artifacts offline.
+        media = importlib.import_module(".2026-12-23_geo_mapillary_media", __package__)
+        replay = scratch / f"{scratch.name}-receipt-{i}"
+        media.run(argparse.Namespace(
+            registry_run=args.registry_run, mapillary_run=args.mapillary_run, as_of=args.as_of,
+            media_review=path, media_replay=root, media_file=None, out=replay))
+        require(read(replay / "run.json")["replay_run_sha256"] == run_hash
+                and digest(read(replay / "media.json")) == digest(export),
+                "Mapillary replay mismatch")
+        proof = read(replay / "provenance.json")
+        receipt = proof["receipt"]
+        require(review.instant(receipt["received_at"]) <= review.instant(args.as_of),
+                "Mapillary file after cutoff")
+        receipts[image] = dict(
+            image_id=image, source_ref=proof["source_ref"], representation=proof["representation"],
+            captured_at=proof["captured_at"], metadata_available_at=proof["metadata_available_at"],
+            file_received_at=receipt["received_at"], file_sha256=receipt["sha256"],
+            receipt_sha256=digest(receipt), media_run_sha256=run_hash, as_of=args.as_of,
+            replayed_at=read(root / "run.json").get("replayed_at"))
+
+    for image in expected.keys() - receipts.keys():
+        rights[image]["reason"] = "missing_mapillary_receipt"
+    manifest["observations"] = [r for r in manifest["observations"]
+                                if not rights[r["image_id"]]["reason"]]
+    return receipts
 
 
 class _UnassignedFrame:
@@ -254,6 +310,7 @@ def _process(args, journal, folder):
     inputs = {k: fp.add(getattr(args, k)) for k in ("media_manifest", "permissions")}
     journal.record.update(parent=parent, input_sha256=inputs)
     manifest, rights = _authorized(args, registry, inputs)
+    receipts = _mapillary_receipts(args, manifest, rights, inputs, fp, folder.parent)
     gated = args.out / "authorized.json"
     review.mp._save(journal, fp, gated.name, manifest)
     if args.cd_manifest:
@@ -269,6 +326,13 @@ def _process(args, journal, folder):
         folder, review.KIND, ("observations.json", "review.json", "pairs.json", "summary.json"), fp)
     summary = dict(record["summary"])
     observed, report = read(folder / "observations.json"), read(folder / "review.json")
+    if not rights:
+        # A late GEO-006 import can legitimately export an empty manifest.
+        require(any(f["image_id"] == args.image_id for o in observed for f in o["frames"]),
+                "Unknown requested image")
+        summary["reason"] = "no_approved_media"
+    elif rights[args.image_id]["reason"]:
+        summary["reason"] = rights[args.image_id]["reason"]
     inputs["geo_run"] = fp.add(folder / "run.json")
     audit = _audit(registry, observed, report, summary, rights)
     sources = (__file__, review.__file__, s1.__file__, cd.__file__)
@@ -282,6 +346,20 @@ def _process(args, journal, folder):
         inputs["ontology"] = fp.add(args.ontology)
         ontology = read(args.ontology)
     frame, native = _frame(args, registry, observed, rights, ontology, fp)
+    if receipts:
+        audit["mapillary_receipts"] = receipts
+        # Bind the selected S1 image and both CD roles, including a non-S1 thumbnail.
+        used = {f["image_id"] for o in observed for f in o["frames"] if f.get("pair_ids")}
+        used.add(args.image_id)
+        active = {image: receipts[image] for image in receipts if image in used}
+        if active:
+            binding["mapillary_receipts"] = active
+        if frame and active:
+            frame["mapillary_receipts"] = active
+            if args.image_id in receipts:
+                evidence = receipts[args.image_id]
+                frame["metadata_available_at"] = evidence["metadata_available_at"]
+                frame["file_received_at"] = evidence["file_received_at"]
     prediction = None
     original = folder / "pairs.json"
     if args.prepared:
@@ -371,10 +449,15 @@ def main(argv=None):
                  "cd-manifest", "cd-results", "prepared", "ontology"):
         parser.add_argument("--" + name, type=Path)
     parser.add_argument("--image-id", required=True)
+    parser.add_argument("--mapillary-receipt", nargs=2, action="append", default=[],
+                        metavar=("GEO006_RUN", "MEDIA_REVIEW"),
+                        help="Checked GEO-006 export and original review, once per image")
     parser.add_argument("--as-of", required=True)
     parser.add_argument("--procedural", action="store_true", help="Run the synthetic S1 control")
     parser.add_argument("--cd-sha256", nargs=2, metavar=("RUN", "REGISTRATION"))
     args = parser.parse_args(argv)
+    if args.mapillary_receipt and not args.mapillary_run:
+        parser.error("--mapillary-receipt requires --mapillary-run")
     if not (args.ontology or args.procedural or args.prepared):
         parser.error("Supply --ontology for preflight, --procedural or --prepared")
     if args.procedural and (args.prepared or args.ontology):
@@ -387,8 +470,11 @@ def main(argv=None):
         for k, value in vars(args).items():
             if isinstance(value, Path):
                 setattr(args, k, value.expanduser().resolve())
+        args.mapillary_receipt = [[str(Path(p).expanduser().resolve()) for p in pair]
+                                  for pair in args.mapillary_receipt]
         roots = [args.registry_run, args.media_root, args.prepared, args.commons_run,
                  args.mapillary_run, args.cd_manifest and args.cd_manifest.parent]
+        roots.extend(Path(root) for root, _ in args.mapillary_receipt)
         if args.out.exists() or any(p and args.out.is_relative_to(p) for p in roots):
             parser.error("Choose a fresh output directory outside inputs")
         with redirect_stdout(sys.stderr):
