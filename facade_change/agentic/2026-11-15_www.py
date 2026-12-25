@@ -168,7 +168,15 @@ def parser():
     source.add_argument("--readback", help="Offline analysis of one execution run.json")
     interventions.add_argument("--plan-only", action="store_true", help="Explicit default for --spec")
     interventions.add_argument("--approve-plan-sha256", help="Independently approved plan run.json digest")
-    for command in (imp, index, run, demo, inventory, batch, handoff, public, review,
+    grid = commands.add_parser("grid-compare", help="G2 matched photo and region retrieval controls")
+    source = grid.add_mutually_exclusive_group(required=True)
+    source.add_argument("--synthetic", action="store_true", help="Run the scripted offline G1 fixture")
+    source.add_argument("--spec", help="Approved private specification for zero-call planning")
+    source.add_argument("--readback", help="Verify and score a frozen synthetic execution run.json")
+    grid.add_argument("--plan-only", action="store_true", help="Required with --spec")
+    grid.add_argument("--shortlist", type=int, help="Synthetic budget M (default 1)")
+    grid.add_argument("--expect-plan-sha256", help="Require this plan run.json digest during readback")
+    for command in (imp, index, run, demo, inventory, batch, handoff, public, review, grid,
                     package, plan, score, pending, audit, costs, diagnose, interventions):
         command.add_argument("--out", required=True)
         command.add_argument("--quiet", action="store_true")
@@ -245,6 +253,9 @@ def main(argv=None):
             elif args.action == "diagnose":
                 diagnostic = importlib.import_module(".2026-12-16_www_diagnose", __package__)
                 result = diagnostic.diagnose(args.run, args.out, plan=args.plan, metrics=args.metrics)
+            elif args.action == "grid-compare":
+                workflow = importlib.import_module(".2026-12-25_www_grid", __package__)
+                result = workflow.command(args, progress)
             elif args.action == "interventions":
                 workflow = importlib.import_module(".2026-12-18_www_interventions", __package__)
                 result = workflow.command(args, progress)
