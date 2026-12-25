@@ -1,5 +1,6 @@
 """Residual representation and actual codec-score contracts, independent of GT."""
 import builtins
+import hashlib
 import importlib.util
 import json
 import lzma
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from facade_change.methods import compression as c25
 from facade_change.scorers import make_scorer, rgb_residual, score_change, scorer_metadata
 
 
@@ -163,6 +165,118 @@ class ZstdScorerTests(unittest.TestCase):
         with patch("builtins.__import__", side_effect=unavailable):
             with self.assertRaisesRegex(RuntimeError, "pip install zstandard"):
                 make_scorer("zstd_abs")
+
+
+class FrozenWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.tile = np.random.default_rng(42).integers(
+            0, 256, (32, 32, 3), dtype=np.uint8)
+        self.specs, self.codecs = c25.window_codecs()
+        self.window = dict(window_id="test", xywh=[0, 0, 32, 32],
+                           pad_right=0, pad_bottom=0)
+
+    def measure(self, tile, mask):
+        rows = []
+        maps, counts = c25.compression_maps(
+            np.zeros_like(tile), tile, mask, [self.window],
+            self.specs, self.codecs, rows.append)
+        return maps, counts, rows[0]
+
+    def test_exact_denominators_expansion_and_corruption(self):
+        sample = self.tile.tobytes()
+        fixed = (lambda b: b"f" * 384, lambda frame: sample)
+        result = c25.measure_stream(sample, fixed)
+        self.assertEqual(result["bits_per_input_byte"], 1)
+        self.assertEqual(result["bits_per_rgb_pixel"], 3)
+        actual = c25.measure_stream(sample, self.codecs["xz"])
+        self.assertGreater(actual["bits_per_input_byte"], 8)
+        for name, (encode, decode) in self.codecs.items():
+            with self.subTest(codec=name):
+                stream = encode(sample)
+                self.assertEqual(decode(stream), sample)
+                for bad in (stream[:-8], stream + b"extra"):
+                    with self.assertRaisesRegex(ValueError, "decoding failed"):
+                        c25.measure_stream(sample, (lambda b: bad, decode))
+        with self.assertRaisesRegex(ValueError, "round trip"):
+            c25.measure_stream(sample, (lzma.compress, lambda frame: b"bad"))
+
+    @unittest.skipUnless(importlib.util.find_spec("openzl"),
+                         "Optional OpenZL unavailable")
+    def test_openzl_real_graphs(self):
+        if not self.specs["openzl_joint"]["available"]:
+            self.skipTest(self.specs["openzl_joint"]["reason"])
+        from openzl import ext
+
+        for name, n in (("openzl_joint", 1), ("openzl_separate", 3)):
+            self.assertIn(name, self.codecs, self.specs[name])
+            encode, _ = self.codecs[name]
+            frame = encode(self.tile.tobytes())
+            decoded = ext.DCtx().decompress(frame)
+            self.assertEqual(len(decoded), n)
+            self.assertEqual([o.content_size for o in decoded],
+                             [3072 // n] * n)
+            data = b"".join(o.content.as_bytes() for o in decoded)
+            self.assertEqual(data, self.tile.tobytes())
+
+    def test_triples_one_order_for_every_representation(self):
+        mask = np.ones((32, 32), bool)
+        _, _, row = self.measure(self.tile, mask)
+        _, _, again = self.measure(self.tile, mask)
+        permuted, identity = c25.permute_rgb(self.tile, "test")
+        self.assertEqual(identity, row["permutation_sha256"])
+        self.assertEqual(identity, again["permutation_sha256"])
+        self.assertFalse(np.array_equal(permuted, self.tile))
+        self.assertEqual(sorted(map(tuple, self.tile.reshape(-1, 3))),
+                         sorted(map(tuple, permuted.reshape(-1, 3))))
+        self.assertEqual(permuted.mean(), self.tile.mean())
+        for a, b in zip(self.tile.T, permuted.T):
+            np.testing.assert_array_equal(np.bincount(a.ravel()),
+                                          np.bincount(b.ravel()))
+            self.assertEqual(c25._entropy(a.ravel()), c25._entropy(b.ravel()))
+        for name in self.codecs:
+            item = row["measurements"][name]
+            other = again["measurements"][name]
+            for key, rgb in (("original", self.tile), ("permuted", permuted)):
+                if name in ("zstd_planar", "openzl_separate"):
+                    rgb = rgb.transpose(2, 0, 1)
+                self.assertEqual(item[key]["input_sha256"],
+                                 hashlib.sha256(rgb.tobytes()).hexdigest())
+                self.assertEqual(item[key]["frame_sha256"],
+                                 other[key]["frame_sha256"])
+            delta = item["permuted"]["bytes"] - item["original"]["bytes"]
+            self.assertEqual(item["delta_bytes"], delta)
+            self.assertEqual(item["delta_bits_per_rgb_pixel"],
+                             8 * delta / 1024)
+
+    def test_empty_partial_and_zero_are_distinct(self):
+        mask = np.zeros((32, 32), bool)
+        zero = np.zeros_like(self.tile)
+        maps, counts, row = self.measure(zero, mask)
+        self.assertEqual(row["permutation_exclusion"], "empty_visible_support")
+        self.assertTrue(all(np.isnan(v).all() for v in maps.values()))
+        self.assertFalse(counts.any())
+        self.assertEqual(row["measurements"]["xz"]["status"], "excluded")
+        mask[0, 0] = True
+        maps, counts, single = self.measure(zero, mask)
+        self.assertEqual(single["input_sha256"], row["input_sha256"])
+        self.assertNotEqual(single["mask_sha256"], row["mask_sha256"])
+        self.assertEqual(single["permutation_exclusion"],
+                         "partial_visible_support")
+        self.assertEqual(single["visible_fraction"], 1 / 1024)
+        self.assertEqual(maps["mean_abs"][0, 0], 0)
+        self.assertEqual(maps["entropy"][0, 0], 0)
+        self.assertGreater(maps["xz"][0, 0], 0)
+        np.testing.assert_array_equal(counts, mask)
+
+    def test_unavailable_never_becomes_a_zero_score(self):
+        with patch.object(c25, "_openzl", side_effect=ImportError("absent")):
+            self.specs, self.codecs = c25.window_codecs()
+        maps, _, row = self.measure(self.tile, np.ones((32, 32), bool))
+        for name in ("openzl_joint", "openzl_separate"):
+            self.assertNotIn(name, maps)
+            self.assertEqual(row["measurements"][name]["status"],
+                             "unavailable")
+            self.assertIn("absent", row["measurements"][name]["reason"])
 
 
 if __name__ == "__main__":

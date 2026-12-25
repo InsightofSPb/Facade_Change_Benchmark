@@ -731,6 +731,15 @@ def _cpu_run(out_path, config, kind, operation):
                    "real_gt_metrics.py", "robustness_run.py", "robustness_prepare.py",
                    "real_gt_calibration.py", Path(x1.__file__).name)
         sources = {name: sha256(Path(__file__).with_name(name)) for name in scripts}
+        if kind == _COMPRESSION_KIND:
+            from facade_change.methods import compression
+
+            package = Path(compression.__file__).parents[1]
+            for name in ("methods/compression.py", "methods/base.py",
+                         "history_features.py", "io.py",
+                         "2026-10-04_msdzip_h0.py",
+                         Path(temporal.__file__).name):
+                sources[name] = sha256(package / name)
         store.record["code_sha256"] = sources
         atomic_json(out / "run.json", store.record)
         contract = dict(config=config, code_sha256=sources, inputs=fp.files)
@@ -741,7 +750,7 @@ def _cpu_run(out_path, config, kind, operation):
         # A batch owns no top-level units. Publish only the children whose
         # accepted hashes still match, never a new recursive snapshot of them.
         artifacts = _finish_pairs(store, summary) if kind == _BATCH_KIND else {}
-        if full and kind != _BATCH_KIND:
+        if full and kind not in (_BATCH_KIND, _COMPRESSION_KIND):
             artifacts = _condition_files(store)
             _check_condition_rows(store, summary)
         incomplete = bool(summary.get("reason"))
@@ -749,7 +758,7 @@ def _cpu_run(out_path, config, kind, operation):
         cost = dict(scope=mode, elapsed_seconds=time.perf_counter() - started,
                     process_peak_rss_bytes=_peak_rss_bytes())
         summary.update(status=status, run_id=store.record["run_id"], cost=cost)
-        if full and kind == _BATCH_KIND:
+        if full and kind in (_BATCH_KIND, _COMPRESSION_KIND):
             artifacts.update(_publish_matrix(store, summary, fp))
         else:
             atomic_json(out / "summary.json", summary)
@@ -1240,14 +1249,16 @@ def _save_layer_unit(store, record, arrays):
 def _condition_files(store):
     """Only files accepted at save time may be joined or published in the index."""
     expected = store.condition_hashes
+    task = "CD-011" if store.record["kind"] == _COMPRESSION_KIND else "CD-008"
     present = {str(p.relative_to(store.out)) for folder in ("units", "maps")
                for p in (store.out / folder).rglob("*") if p.is_file()}
     changed = present.symmetric_difference(k for k in expected if k.startswith(("units/", "maps/")))
     if changed:
-        raise ValueError(f"Missing or unexpected CD-008 artifact: {sorted(changed)[0]}")
+        raise ValueError(f"Missing or unexpected {task} artifact: "
+                         f"{sorted(changed)[0]}")
     for name, checksum in expected.items():
         if sha256(safe_path(store.out, name)) != checksum:
-            raise ValueError(f"Changed committed CD-008 artifact: {name}")
+            raise ValueError(f"Changed committed {task} artifact: {name}")
     return expected.copy()
 
 
@@ -1639,6 +1650,7 @@ def _save_layer(store, scorer, row, spec, arrays, frozen, summary):
 
 _BATCH_WEIGHTS = (.125, .125, .25, .5)
 _BATCH_KIND = "real_robustness_pairs"
+_COMPRESSION_KIND = "real_robustness_compression"
 
 
 def _separate_batch_output(out, path):
@@ -1736,6 +1748,16 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
     for path in (root, source, Path(manifest["source_run"]).resolve(),
                  Path(manifest["snapshot"]).resolve()):
         _separate_batch_output(out, path)
+    config = _batch_config(root, selection, pair_ids, source, checkpoint,
+                           weighted, all_conditions)
+    history = (_batch_history(out, previous, config)
+               if previous is not None else None)
+    return _cpu_run(out, config, _BATCH_KIND,
+                    partial(_run_pairs, history=history))
+
+
+def _batch_config(root, selection, pair_ids, source, checkpoint, weighted,
+                  all_conditions):
     config = dict(task="CD-007", mode="local", device="cpu", prepared=str(root),
                   selection=str(selection), pair_ids=list(pair_ids), source_root=str(source),
                   checkpoint_path=str(checkpoint), indices=list(_MEAN_BLOCKS), parity_atol=1e-6,
@@ -1747,8 +1769,7 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
                       conditions=[s["id"] for s in CONTROL_SPECS], condition_specs=CONTROL_SPECS,
                       window_grid=dict(size=32, stride=16, padding="bottom_right_zero",
                                        valid="geometric support minus introduced occlusion"))
-    history = _batch_history(out, previous, config) if previous is not None else None
-    return _cpu_run(out, config, _BATCH_KIND, partial(_run_pairs, history=history))
+    return config
 
 
 def _check_batch_sequences(requests):
@@ -1896,13 +1917,13 @@ def _batch_inputs(config, fp):
     return requests
 
 
-def _child_snapshot(root, owner, expected, store, inputs, returned):
+def _child_snapshot(root, owner, expected, producer, inputs, returned):
     """Verify the child on disk before accepting its maps or starting the next owner."""
     run = read_json(root / "run.json")
     contract = read_json(root / "experiment_contract.json")
     summary = read_json(root / "summary.json")
     config = run["config"]
-    env = store.record["environment"].copy()
+    env = producer["environment"].copy()
     if owner == "pair":
         env.pop("torch_version")
         env.pop("torch_cpu_capability")
@@ -1911,7 +1932,7 @@ def _child_snapshot(root, owner, expected, store, inputs, returned):
             or run["status"] not in ("completed", "completed_with_failures")
             or summary["mode"] != "local" or config["mode"] != "local"
             or run["environment"] != env or contract["inputs"] != inputs
-            or run["code_sha256"] != store.record["code_sha256"]
+            or run["code_sha256"] != producer["code_sha256"]
             or contract["code_sha256"] != run["code_sha256"]
             or contract["config"] != config or read_json(root / "request.json") != config
             or any(config.get(k) != v for k, v in expected.items())
@@ -2257,16 +2278,24 @@ def _batch_matrix(case, config, layers, run, contract, summary, inputs, reuse):
     case.update(c25=dict(path=str(path), sha256=hashlib.sha256(payload).hexdigest()), maps=table)
 
 
-def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
+def _batch_chain(store, case, model, frozen_inputs, *, reuse=False,
+                 producer=None):
     """Use the same validation on newly produced and previously completed children."""
     from facade_change.history_features import Fingerprints
     from .robustness_prepare import reviewed_pair
 
-    cfg = store.record["config"]
+    record = store.record if producer is None else producer
+    cfg = record["config"]
     full = cfg.get("all_conditions")
     pair_id = case["pair_id"]
     fp = _ConditionInputs() if full else Fingerprints()
-    meta, inputs = reviewed_pair(cfg["prepared"], cfg["selection"], pair_id, fp)
+    if producer is None:
+        meta, inputs = reviewed_pair(cfg["prepared"], cfg["selection"],
+                                     pair_id, fp)
+    else:
+        if not reuse or not full:
+            raise ValueError("Frozen inputs require CD-010 readback")
+        meta, inputs = _frozen_pair(cfg, case, frozen_inputs, fp)
     if (any(meta[k] != case[k] for k in meta) or payload_sha256(inputs) != case["input_sha256"]
             or any(frozen_inputs[p] != h for p, h in fp.files.items())):
         raise ValueError("Pair changed after batch preflight")
@@ -2311,9 +2340,14 @@ def _batch_chain(store, case, model, frozen_inputs, *, reuse=False):
                 expected.update(task="CD-008", all_conditions=True, shared_rgb=True,
                                 conditions=cfg["conditions"],
                                 condition_specs=cfg["condition_specs"])
-                _batch_inputs(dict(cfg, pair_ids=[pair_id]), fp)
-            fp.add(cfg["checkpoint_path"], model["checkpoint"]["sha256"])
-        run, contract, summary = _child_snapshot(path, role, expected, store, fp.files, returned)
+                if producer is None:
+                    _batch_inputs(dict(cfg, pair_ids=[pair_id]), fp)
+            if producer is None:
+                fp.add(cfg["checkpoint_path"], model["checkpoint"]["sha256"])
+            else:
+                _frozen_layer_inputs(path, case, frozen_inputs, fp, cfg)
+        run, contract, summary = _child_snapshot(
+            path, role, expected, record, fp.files, returned)
         rows = summary["per_pair"]
         if role == "pair":
             baseline = summary
@@ -2385,7 +2419,7 @@ def _batch_work(pairs):
                 separate_map_seconds=seconds)
 
 
-def _verified_child_artifacts(child):
+def _verified_child_artifacts(child, files=None):
     """The accepted run digest binds its artifact list, including every marker and map."""
     from facade_change.history_features import Fingerprints
 
@@ -2399,7 +2433,8 @@ def _verified_child_artifacts(child):
     if hashlib.sha256(payload).hexdigest() != child["sha256"]["run.json"]:
         raise ValueError(f"Hash mismatch: {record}")
     artifacts = json.loads(payload)["artifact_sha256"]
-    files = Fingerprints()
+    if files is None:
+        files = Fingerprints()
     for name, expected in child["sha256"].items():
         if name != "run.json":
             files.add(safe_path(root, name), expected)
@@ -2476,16 +2511,22 @@ def _finish_matrix(store, index):
 
 def _write_matrix_csv(store, rows):
     """Bind the header, row order and cells to the bytes actually saved."""
+    path = store.out / "per_pair.csv"
+    checksum = _check_matrix_csv(path, rows, write=True)
+    store.condition_hashes[path.name] = checksum
+
+
+def _check_matrix_csv(path, rows, *, write=False):
     from .robustness_report import write_csv
 
-    path = store.out / "per_pair.csv"
     table = [{k: json.dumps(v, ensure_ascii=False)
               if isinstance(v, (dict, list)) else v for k, v in row.items()}
              for row in rows]
     columns = list(dict.fromkeys(k for r in table for k in r)) or ["status"]
     expected = [[str(r[k]) if r.get(k) is not None else "" for k in columns]
                 for r in table]
-    write_csv(path, table)
+    if write:
+        write_csv(path, table)
     payload = path.read_bytes()
     try:
         stream = io.StringIO(payload.decode("utf-8"), newline="")
@@ -2494,7 +2535,7 @@ def _write_matrix_csv(store, rows):
             raise ValueError("header or rows differ from the issued table")
     except (csv.Error, ValueError) as exc:
         raise ValueError(f"Invalid batch table {path}: {exc}") from exc
-    store.condition_hashes[path.name] = hashlib.sha256(payload).hexdigest()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _publish_matrix(store, summary, fp):
@@ -2505,6 +2546,9 @@ def _publish_matrix(store, summary, fp):
     try:
         atomic_json(path, copy.deepcopy(summary))
         _bind_condition_json(store, path.name, summary)
+        if store.record["kind"] == _COMPRESSION_KIND:
+            fp.verify()
+            return _condition_files(store)
         for pair in summary["pairs"]:
             if "c25" in pair:
                 _check_windows(pair)
@@ -2713,3 +2757,637 @@ def _run_pairs(store, fp, contract, _x1, *, history):
                 name: sha256(store.out / name) for name in files}
         raise
     return index
+
+
+# CD-011. Rebuild the CD-010 chain with its producer's recorded inputs.
+# Reading the saved RGB unit replaces access to preparation and model files.
+def _frozen_pair(cfg, case, inputs, fp):
+    from facade_change.methods.base import validate_rgb_inputs
+
+    pid = case["pair_id"]
+    transition = [case["sequence_id"], case["frame"]]
+    if (case["domain"] != "real" or case["split"] != "val"
+            or case["mode"] != "previous" or case["target"] != "step_event"
+            or type(case["frame"]) is not int or case["frame"] < 1
+            or pid != "pair-" + digest(transition)[:24]
+            or case["reference_year"] >= case["source_year"]
+            or str(case["reference_image_id"]) == str(case["source_image_id"])
+            or not all(case[k] for k in ("building_id", "view_id",
+                                         "source_unit_id"))):
+        raise ValueError(f"Invalid VAL/PREVIOUS observation: {pid}")
+    prepared = Path(cfg["prepared"])
+    artifact = safe_path(prepared, case["prepared_artifact"])
+    for path in (prepared / "manifest.json", cfg["selection"], artifact):
+        fp.files[str(path)] = inputs[str(path)]
+    if fp.files[str(artifact)] != case["artifact_sha256"]:
+        raise ValueError(f"Wrong preparation binding: {pid}")
+    meta = {k: case[k] for k in (
+        "domain", "split", "building_id", "sequence_id", "frame", "mode",
+        "target", "pair_id", "source_unit_id", "artifact_sha256",
+        "label_source", "boundary_tolerance")}
+    origin = Path(case["origin"])
+    uid = digest(["local", pid, "rgb_diff"])[:32]
+    path = safe_path(origin,
+                     f"children/{origin.name}-{pid}-rgb/maps/{uid}.npz")
+    with np.load(path, allow_pickle=False) as raw:
+        keys = ("reference", "source", "support", "labels",
+                "reference_bits", "source_bits")
+        arrays = {k: raw[k] for k in keys}
+    _check_matrix_crop(case, arrays["support"].shape)
+    validate_rgb_inputs(arrays["reference"], arrays["source"],
+                        arrays["support"])
+    return meta, arrays
+
+
+def _frozen_layer_inputs(root, case, inputs, fp, cfg):
+    declared = read_json(root / "experiment_contract.json")["inputs"]
+    extra = {k: v for k, v in declared.items() if k not in fp.files}
+    if (any(k not in inputs or inputs[k] != v for k, v in extra.items())
+            or cfg["checkpoint_path"] not in extra
+            or case["source_sha256"] not in extra.values()):
+        raise ValueError(f"Inconsistent frozen inputs: {root}")
+    fp.files.update(extra)
+
+
+def _producer_config(run, path):
+    encoded = json.dumps(run["config"], sort_keys=True, ensure_ascii=False,
+                         allow_nan=False).encode()
+    if (run["schema_version"] != 1 or run["run_id"] != path.name
+            or hashlib.sha256(encoded).hexdigest() != run["config_sha256"]
+            or read_json(path / "request.json") != run["config"]):
+        raise ValueError(f"Changed producer configuration: {path}")
+
+
+def _compression_bytes(path, expected):
+    """Authenticate the same snapshot the decoder will consume."""
+    payload = Path(path).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != expected:
+        raise ValueError(f"Compression input hash mismatch: {path}")
+    return payload
+
+
+def _compression_npz(path, expected):
+    return np.load(io.BytesIO(_compression_bytes(path, expected)),
+                   allow_pickle=False)
+
+
+def _read_compression_batch(store, fp):
+    marker = Path(store.record["config"]["batch_run"])
+    root = marker.parent
+    fp.add(marker)
+    run = read_json(marker)
+    cfg = run["config"]
+    if (run["kind"] != _BATCH_KIND or run["status"] != "completed"
+            or cfg.get("task") != "CD-010" or not cfg.get("all_conditions")):
+        raise ValueError(f"Expected completed CD-010 --all-conditions: "
+                         f"{marker}")
+    ids = cfg["pair_ids"]
+    expected = _batch_config(
+        cfg["prepared"], cfg["selection"], ids, cfg["source_root"],
+        cfg["checkpoint_path"], _weighted_spec(_BATCH_WEIGHTS), True)
+    if not ids or len(ids) != len(set(ids)) or digest(cfg) != digest(expected):
+        raise ValueError(f"Incompatible CD-010 configuration: {marker}")
+    _, history, owners = _batch_history(store.out, root, cfg)
+    for path, checksum in history.items():
+        fp.add(path, checksum)
+    contract = read_json(root / "experiment_contract.json")
+    inputs, model = contract["inputs"], contract["model"]
+    codes = run["code_sha256"]
+    pairs = contract["pairs"]
+    hashes = [*codes.values(), *inputs.values(),
+              model["sources"]["python_tree_sha256"]]
+    if (contract["config"] != cfg or contract["code_sha256"] != codes
+            or "robustness_run.py" not in codes
+            or any(not re.fullmatch("[0-9a-f]{64}", v) for v in hashes)
+            or model["checkpoint"]["path"] != cfg["checkpoint_path"]
+            or model["sources"]["path"] != cfg["source_root"]
+            or model["checkpoint"]["sha256"] != inputs[cfg["checkpoint_path"]]
+            or [p["pair_id"] for p in pairs] != ids
+            or len({p["source_unit_id"] for p in pairs}) != len(ids)
+            or len({p["prepared_artifact"] for p in pairs}) != len(ids)):
+        raise ValueError(f"Invalid CD-010 experiment contract: {root}")
+    _check_batch_sequences(pairs)
+    transitions = {(str(p["reference_image_id"]), str(p["source_image_id"]),
+                    tuple(p["crop_xywh"] or ())) for p in pairs}
+    if len(transitions) != len(ids):
+        raise ValueError(f"Duplicate source transitions: {root}")
+    summaries = {}
+    for origin in owners:
+        record = read_json(origin / "run.json")
+        _producer_config(record, origin)
+        saved = summaries[origin] = read_json(origin / "summary.json")
+        if (record["environment"] != run["environment"]
+                or record["code_sha256"] != codes
+                or read_json(origin / "experiment_contract.json") != contract
+                or saved["mode"] != "local" or saved["substitute"] is not False
+                or saved["scope"] != "all_conditions"
+                or saved["window_grid"] != cfg["window_grid"]
+                or saved["condition_specs"] != cfg["condition_specs"]
+                or saved["variants"] != _batch_names(cfg)):
+            raise ValueError(f"Inconsistent CD-010 history: {origin}")
+        _check_matrix_csv(origin / "per_pair.csv", saved["per_pair"])
+
+    summary = summaries[root]
+    rows = []
+    plans = []
+    for i, (request, saved) in enumerate(zip(pairs, summary["pairs"])):
+        case = dict(request, origin=saved["origin"], reused=saved["reused"],
+                    reason=None, children={}, maps={}, extractions=[],
+                    parity=[])
+        origin = Path(case["origin"])
+        try:
+            _batch_chain(store, case, model, inputs, reuse=True, producer=run)
+            verified = dict(case, unit_ids=list(case["maps"]))
+            del verified["maps"]
+            owner = summaries[origin]
+            if (verified != saved or dict(verified, reused=False)
+                    != owner["pairs"][i]):
+                raise ValueError("Changed pair, origin or C2.5 binding")
+            children = {}
+            for role, child in case["children"].items():
+                path = Path(child["path"])
+                fp.add(path / "run.json", child["sha256"]["run.json"])
+                _producer_config(read_json(path / "run.json"), path)
+                artifacts = _verified_child_artifacts(child, fp)
+                if role == "layers" and "per_pair.csv" not in artifacts:
+                    raise ValueError(f"Missing index: {path / 'per_pair.csv'}")
+                children[path] = artifacts
+            _check_matrix_owner(case, owners, children)
+            windows = case["c25"]
+            fp.add(windows["path"], windows["sha256"])
+            plans.append(json.loads(_compression_bytes(
+                windows["path"], windows["sha256"])))
+            rows.extend(_matrix_rows(case))
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise ValueError(f"Invalid CD-010 pair {ids[i]}: {exc}") from exc
+    if rows != summary["per_pair"]:
+        raise ValueError(f"Changed CD-010 condition rows: {root}")
+    return contract, plans, {r["unit_id"]: r for r in rows}
+
+
+def _msdzip_tasks(contract):
+    """Allow partial coverage and distinct H0 and H1 for one condition."""
+    if "tasks" not in contract:
+        raise ValueError("Missing MSDZip tasks")
+    tasks = contract["tasks"]
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("Expected a nonempty list of MSDZip tasks")
+    declared = set()
+    for task in tasks:
+        if (not isinstance(task, list) or len(task) != 2
+                or task[0] not in ("H0", "H1")
+                or not isinstance(task[1], str) or not task[1].strip()):
+            raise ValueError(f"Malformed MSDZip task: {task!r}")
+        key = tuple(task)
+        if key in declared:
+            raise ValueError(f"Duplicate MSDZip task: {key}")
+        declared.add(key)
+    return declared
+
+
+def _msdzip_record(root, row, pair, group, expected):
+    """Match only saved H1 ABS evidence on the exact same RGB and support."""
+    method = "msdzip_abs"
+    pid = pair["pair_id"]
+    condition = row["condition"]
+    uid = digest([pid, method, "H1", condition])[:32]
+    required = dict(unit_id=uid, pair_id=pid, status="completed",
+                    method=method, variant="current_train", hypothesis="H1",
+                    source_input_unit_id=pair["source_unit_id"],
+                    source_artifact_sha256=pair["artifact_sha256"],
+                    input_sha256=group["input_sha256"], output_kind="score",
+                    artifact_path=f"maps/{uid}.npz")
+    keys = ("sequence_id", "frame", "domain", "split", "mode", "target",
+            "building_id")
+    if (any(row.get(k) != v for k, v in required.items())
+            or any(row[k] != pair[k] for k in keys)):
+        raise ValueError(f"Wrong observation or condition for {uid}")
+    _verify_metadata(expected, row["method_metadata"], method)
+    marker = safe_path(root, f"units/{uid}.json")
+    path = safe_path(root, required["artifact_path"])
+    payload = marker.read_bytes()
+    if json.loads(payload) != row:
+        raise ValueError(f"Changed MSDZip marker: {marker}")
+    with _compression_npz(path, row["artifact_sha256"]) as arrays:
+        g, nll = arrays["support"], arrays["raw_scores"]
+        validate_output(arrays, g, method)
+        if (payload_sha256(arrays) != group["input_sha256"]
+                or not np.isnan(nll[~g]).all() or np.any(nll[g] < 0)
+                or not np.allclose(arrays["scores"][g], -np.expm1(-nll[g] / 8),
+                                   rtol=0, atol=1e-6)):
+            raise ValueError(f"Incompatible NLL or native support: {path}")
+    return dict(path=str(path), sha256=row["artifact_sha256"],
+                unit_path=str(marker),
+                unit_sha256=hashlib.sha256(payload).hexdigest())
+
+
+def _saved_msdzip(marker, batch, plans, fp):
+    result = dict(available=False, entries={}, units="NLL bits/input byte")
+    if not marker:
+        return dict(result, reason="no_msdzip_run")
+    errors = (ValueError, KeyError, OSError, EOFError, TypeError, IndexError,
+              AttributeError)
+    root = Path(marker).parent
+    try:
+        module = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
+        saved = _ConditionInputs()
+        run = json.loads(_compression_bytes(marker, saved.add(marker)))
+        report = root / "summary.json"
+        summary = json.loads(_compression_bytes(report, saved.add(report)))
+        contract = run["contract"]
+        model = contract["models"]["msdzip_abs"]
+        expected = model["expected_metadata"]
+        checkpoint = expected["checkpoint_sha256"]
+        manifest = str(Path(batch["config"]["prepared"]) / "manifest.json")
+        log = root / "events.jsonl"
+        with io.BytesIO(_compression_bytes(log, saved.add(log))) as events:
+            starts = [entry["contract_sha256"]
+                      for entry in map(json.loads, events)
+                      if entry["event_type"] in ("started", "resumed")]
+        if (Path(marker).name != "run.json" or run["schema_version"] != 1
+                or not starts or set(starts) != {digest(contract)}
+                or run["kind"] != "real_robustness_run"
+                or run["status"] not in ("completed",
+                                         "completed_with_failures")
+                or summary["status"] != run["status"]
+                or "msdzip_abs" not in contract["methods"]
+                or contract["pair_ids"] != summary["pair_ids"]
+                or contract["manifest_sha256"] != batch["inputs"][manifest]
+                or contract["selection_sha256"] != batch["inputs"][
+                    batch["config"]["selection"]]
+                or not contract["code_sha256"]
+                or any(not re.fullmatch("[0-9a-f]{64}", h)
+                       for h in contract["code_sha256"].values())
+                or expected["schema_version"] != 1
+                or expected["kind"] != "original_msdzip_h0_frozen"
+                or expected["representation"] != "abs"
+                or expected["source_sha256"] != module.SOURCE_SHA256
+                or expected["source_commit"] != module.SOURCE_COMMIT
+                or expected["protocol"] != module.PROTOCOL
+                or not re.fullmatch("[0-9a-f]{64}", checkpoint)
+                or model["model_files_sha256"][expected["checkpoint_path"]]
+                != checkpoint):
+            raise ValueError("Incompatible MSDZip run, model or preparation")
+        tasks = _msdzip_tasks(contract)
+        result.update(checkpoint_sha256=checkpoint,
+                      model_identity_sha256=digest(model_identity(expected)),
+                      contract_sha256=digest(contract))
+        rows = {}
+        for row in summary["results"]:
+            if row["method"] == "msdzip_abs" and row["hypothesis"] == "H1":
+                key = row["pair_id"], row["condition"]
+                if key in rows or key[0] not in contract["pair_ids"]:
+                    raise ValueError(f"Ambiguous MSDZip observation: {key}")
+                rows[key] = row
+    except errors as exc:
+        return dict(result, reason=f"{type(exc).__name__}: {exc}")
+    for pair, plan in zip(batch["pairs"], plans):
+        for condition, group in plan["conditions"].items():
+            producer = "original" if condition == "shift_0" else condition
+            key = pair["pair_id"], producer
+            if key not in rows:
+                continue
+            try:
+                if ("H1", producer) not in tasks:
+                    raise ValueError(f"Undeclared MSDZip task: H1/{producer}")
+                entry = _msdzip_record(root, rows[key], pair, group, expected)
+            except errors as exc:
+                entry = dict(reason=f"{type(exc).__name__}: {exc}")
+            else:
+                saved.add(entry["path"], entry["sha256"])
+                saved.add(entry["unit_path"], entry["unit_sha256"])
+                result["available"] = True
+            result["entries"][group["grid_id"]] = entry
+    if result["available"]:
+        for path, checksum in saved.files.items():
+            fp.add(path, checksum)
+    else:
+        result["reason"] = "no_compatible_msdzip_units"
+    return result
+
+
+_FUSIONS = {
+    "b11": ("b11",),
+    "b11_zstd": ("b11", "zstd_interleaved"),
+    "b11_openzl": ("b11", "openzl_separate"),
+    "b11_msdzip": ("b11", "msdzip_nll"),
+    "b11_msdzip_openzl": ("b11", "msdzip_nll", "openzl_separate"),
+}
+
+
+def _compression_protocol():
+    from facade_change.methods.compression import C25_PERMUTATION, C25_SEED
+
+    return dict(
+        seed=C25_SEED, permutation=C25_PERMUTATION,
+        residual="abs(int16(late)-int16(early)), uint8, invisible bytes zero",
+        aggregation="mean of covering windows at visible pixels",
+        orientation="higher = more change evidence",
+        units=dict(mean_abs="uint8 intensity", entropy="mean channel bits",
+                   codecs="8*frame_bytes/3072", msdzip_nll="NLL bits/byte"),
+        primary_zstd="zstd_interleaved", primary_openzl="openzl_separate",
+        scale="native B11, mean_abs/255, entropy/8, 1-exp(-bits_per_byte/8) "
+              "for measured lengths and NLL as in the frozen scorers, "
+              "same scales for diagnostics and equal-weight fusion",
+        fusion={k: dict(inputs=list(v), weights=[1 / len(v)] * len(v))
+                for k, v in _FUSIONS.items()},
+        population="separate by condition and available fusion membership, "
+                   "common visible finite pixels, known labels only for AP "
+                   "and stable diagnostics, equal building means",
+        undefined="null AP without positives, null median without stable "
+                  "pixels, unavailable signals excluded for the entire group",
+        resources="perf_counter seconds per codec call including framing, "
+                  "run cost wall seconds and process high-water RSS bytes")
+
+
+def _comparison_scores(native):
+    """Preserve raw measurements. Compare components on fixed scales."""
+    scores = {}
+    for name, value in native.items():
+        if name == "b11":
+            scores[name] = value
+        elif name in ("mean_abs", "entropy"):
+            scores[name] = value / (255 if name == "mean_abs" else 8)
+        else:
+            scores[name] = -np.expm1(-value / 8)
+    for name, keys in _FUSIONS.items():
+        if len(keys) > 1 and all(k in scores for k in keys):
+            scores[name] = np.mean([scores[k] for k in keys], axis=0)
+    return scores
+
+
+def _compression_metrics(scores, common, masks, clean):
+    from .robustness_report import batch_map_metrics
+
+    known = common & masks["known"]
+    labels = np.where(known, masks["labels"], 255)
+    paired = common.copy()
+    for name in scores:
+        if name in clean:
+            paired &= np.isfinite(clean[name])
+    metrics = {}
+    for name, score in scores.items():
+        result = batch_map_metrics(dict(
+            scores=score, support=common, method_support=common,
+            labels=labels, evaluable=known))
+        stable = result["stable_scores"]
+        delta = None
+        if name in clean and paired.any():
+            differences = np.abs(score[paired] - clean[name][paired])
+            delta = float(differences.mean(dtype=np.float64))
+        metrics[name] = dict(
+            ap=result["average_precision"],
+            ap_reason=(result.get("average_precision_reason")
+                       or result.get("reason")),
+            stable=stable, median=stable["median"] if stable else None,
+            mean_abs_delta_vs_shift_0=delta,
+            supported_pixels=int(np.isfinite(score).sum()))
+    for item in metrics.values():
+        for key in ("ap", "median"):
+            value = item[key]
+            item[key + "_delta_vs_b11"] = (
+                None if value is None else value - metrics["b11"][key])
+    return metrics, known, int(paired.sum())
+
+
+def _comparison_groups(rows):
+    """Do not mix different available components or weight by crop count."""
+    from collections import defaultdict
+
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["condition"], tuple(row["variants"])].append(row)
+    result = []
+    for (condition, variants), group in groups.items():
+        buildings = defaultdict(list)
+        for row in group:
+            buildings[row["building_id"]].append(row)
+        fields = {k: "metrics" for k in (
+            "ap", "ap_delta_vs_b11", "median", "median_delta_vs_b11",
+            "mean_abs_delta_vs_shift_0")}
+        if group[0].get("c25a"):
+            fields["mean_delta_bytes"] = "c25a"
+        by_building = {}
+        for building, pairs in buildings.items():
+            stats = {}
+            for field, source in fields.items():
+                names = group[0][source]
+                eligible = [p for p in pairs if all(
+                    p[source][name][field] is not None for name in names)]
+                means = {k: float(np.mean([p[source][k][field]
+                                           for p in eligible]))
+                         for k in names} if eligible else None
+                stats[field] = dict(pair_ids=[p["pair_id"] for p in eligible],
+                                    count=len(eligible), means=means)
+            by_building[building] = stats
+        aggregate = {}
+        for field, source in fields.items():
+            names = group[0][source]
+            included = {k: v[field]["means"] for k, v in by_building.items()
+                        if v[field]["count"]}
+            means = {k: float(np.mean([m[k] for m in included.values()]))
+                     for k in names} if included else None
+            aggregate[field] = dict(building_ids=list(included),
+                                    count=len(included), means=means)
+        result.append(dict(condition=condition, variants=list(variants),
+                           comparison=group[0]["comparison"],
+                           pair_ids=[p["pair_id"] for p in group],
+                           count=len(group), buildings=by_building,
+                           building_means=aggregate))
+    return result
+
+
+class _WindowTable:
+    """Stream the table and hash the issued bytes, not a later snapshot."""
+
+    def __init__(self, path):
+        self.path = path
+        self.digest = hashlib.sha256()
+        self.stats = dict(path=path.name, count=0, padded=0, eligible=0,
+                          empty=0, exclusions={}, codecs={})
+
+    def write(self, stream, record):
+        payload = (json.dumps(record, allow_nan=False) + "\n").encode()
+        self.digest.update(payload)
+        stream.write(payload)
+        stats = self.stats
+        stats["count"] += 1
+        stats["eligible"] += int(record["eligible"])
+        stats["padded"] += int(record["padded"])
+        stats["empty"] += int(not record["visible_pixels"])
+        reason = record["permutation_exclusion"]
+        if reason:
+            excluded = stats["exclusions"]
+            excluded[reason] = excluded.get(reason, 0) + 1
+        for name, item in record["measurements"].items():
+            if "original" not in item:
+                continue
+            total = stats["codecs"].setdefault(name, dict(
+                original_bytes=0, eligible_original_bytes=0, permuted_bytes=0,
+                encode_seconds=0., decode_seconds=0., round_trips=0))
+            total["original_bytes"] += item["original"]["bytes"]
+            if "permuted" in item:
+                total["eligible_original_bytes"] += item["original"]["bytes"]
+                total["permuted_bytes"] += item["permuted"]["bytes"]
+            for key in ("original", "permuted"):
+                if key in item:
+                    total["round_trips"] += 1
+                    for field in ("encode_seconds", "decode_seconds"):
+                        total[field] += item[key][field]
+
+
+def _compression_condition(store, pair, condition, reference, group, units,
+                           msd, clean, specs, codecs, write):
+    from facade_change.methods.compression import compression_maps
+
+    grid = group["grid_id"]
+    row = dict(pair_id=pair["pair_id"], building_id=pair["building_id"],
+               condition=condition, grid_id=grid, origin=pair["origin"],
+               condition_input_sha256=group["input_sha256"])
+    with _compression_npz(group["source"]["path"],
+                          group["source"]["sha256"]) as data:
+        source = data["source"]
+    with _compression_npz(group["masks"]["path"],
+                          group["masks"]["sha256"]) as data:
+        masks = {k: data[k] for k in ("support", "synthetic_occlusion",
+                                      "known", "labels", "evaluable")}
+    visible = masks["support"] & ~masks["synthetic_occlusion"]
+    deltas = {name: [] for name in codecs}
+
+    def emit(window):
+        write(dict(row, **window))
+        for name in codecs:
+            if window["eligible"]:
+                item = window["measurements"][name]
+                deltas[name].append(item["delta_bytes"])
+
+    native, counts = compression_maps(reference, source, visible,
+                                      group["windows"], specs, codecs, emit)
+    unit = units[group["units"]["block_11"]]
+    with _compression_npz(unit["artifact_path"],
+                          unit["artifact_sha256"]) as data:
+        b11 = data["scores"]
+        method = data["method_support"]
+    native["b11"] = np.where(visible & method, b11, np.nan)
+    entry = msd["entries"].get(grid, {})
+    unavailable = {n: s["reason"] for n, s in specs.items()
+                   if not s["available"]}
+    if "path" in entry:
+        with _compression_npz(entry["path"], entry["sha256"]) as data:
+            native["msdzip_nll"] = np.where(visible, data["raw_scores"],
+                                            np.nan)
+    else:
+        unavailable["msdzip_nll"] = entry.get(
+            "reason", msd.get("reason", "condition_not_saved"))
+    scores = _comparison_scores(native)
+    variants = [name for name in _FUSIONS if name in scores]
+    common = visible.copy()
+    for score in scores.values():
+        common &= np.isfinite(score)
+    if condition == "shift_0":
+        clean.update(scores)
+    metrics, evaluation, paired = _compression_metrics(
+        scores, common, masks, clean)
+    arrays = dict(masks, visible=visible, counts=counts, common=common,
+                  evaluation=evaluation, b11_native=b11, b11_support=method,
+                  **native)
+    arrays.update({k: scores[k] for k in variants})
+    date = store.record["started_utc"][:10]
+    name = f"maps/{date}-{grid}.npz"
+    path = store.out / name
+    checksum = atomic_npz(path, arrays)
+    with np.load(path, allow_pickle=False) as saved:
+        if set(saved.files) != set(arrays) or any(
+                saved[k].dtype != v.dtype
+                or not np.array_equal(saved[k], v, equal_nan=True)
+                for k, v in arrays.items()):
+            raise ValueError(f"Wrong saved compression map: {path}")
+    store.condition_hashes[name] = checksum
+    row.update(
+        artifact_path=name, artifact_sha256=checksum, variants=variants,
+        comparison="full_five" if len(variants) == 5 else "reduced",
+        unavailable=unavailable, metrics=metrics,
+        geometric_pixels=int(masks["support"].sum()),
+        occluded_pixels=int(masks["synthetic_occlusion"].sum()),
+        visible_pixels=int(visible.sum()),
+        covered_pixels=int((counts > 0).sum()),
+        common_pixels=int(common.sum()),
+        evaluation_pixels=int(evaluation.sum()),
+        coverage=float(common.mean()), paired_clean_pixels=paired,
+        c25a={k: dict(count=len(v), mean_delta_bytes=float(np.mean(v))
+                      if v else None) for k, v in deltas.items()})
+    return row
+
+
+def _run_compression(store, fp, contract, _x1):
+    from facade_change.methods.compression import window_codecs
+
+    batch, plans, units = _read_compression_batch(store, fp)
+    msd = _saved_msdzip(contract["config"]["msdzip_run"], batch, plans, fp)
+    specs, codecs = window_codecs()
+    contract.update(producer=batch, codecs=specs, msdzip=msd,
+                    comparison=_compression_protocol())
+    store.contract(contract)
+    _bind_condition_json(store, "experiment_contract.json", contract)
+    fp.verify()
+    date = store.record["started_utc"][:10]
+    table = _WindowTable(store.out / f"{date}-windows.jsonl")
+    rows = []
+    with table.path.open("xb") as stream:
+        for pair, plan in zip(batch["pairs"], plans):
+            early = plan["reference"]
+            with _compression_npz(early["path"], early["sha256"]) as raw:
+                reference = raw["reference"]
+            clean = {}
+            for condition in batch["config"]["conditions"]:
+                group = plan["conditions"][condition]
+                source = units[group["units"]["rgb_diff"]]
+                case = dict(pair, origin=source["origin"])
+                rows.append(_compression_condition(
+                    store, case, condition, reference, group, units, msd,
+                    clean, specs, codecs, partial(table.write, stream)))
+    store.condition_hashes[table.path.name] = table.digest.hexdigest()
+    _write_matrix_csv(store, rows)
+    missing = {k: v["reason"] for k, v in specs.items() if not v["available"]}
+    full = sum(r["comparison"] == "full_five" for r in rows)
+    windows = table.stats
+    comparisons = dict(
+        c25="incomplete" if missing or windows["empty"] else "completed",
+        c25a=("unavailable" if not windows["eligible"] else
+              "incomplete" if missing else "completed"),
+        five_variants="completed" if full == len(rows) else "unavailable",
+        full_groups=full, reduced_groups=len(rows) - full, unavailable=missing)
+    return dict(scope="frozen_cd010", comparisons=comparisons, codecs=specs,
+                msdzip=msd, windows=windows, per_pair=rows,
+                by_condition=_comparison_groups(rows),
+                threshold_reason="no_authorised_frozen_threshold")
+
+
+def score_compression(out_path, *, batch_run, msdzip_run=None):
+    """Read completed CD-010 artifacts without opening model weights."""
+    out = Path(out_path).expanduser().resolve()
+    marker = Path(batch_run).expanduser().resolve()
+    if marker.name != "run.json" or not marker.is_file():
+        raise ValueError(f"Expected the CD-010 run.json file: {marker}")
+    # Keep output creation outside every generation, including borrowers.
+    seen = set()
+    current = marker.parent
+    while current not in seen:
+        seen.add(current)
+        _separate_batch_output(out, current)
+        summary = current / "summary.json"
+        if not summary.is_file():
+            break
+        link = read_json(summary).get("resume_from")
+        if not isinstance(link, dict) or not isinstance(link.get("path"), str):
+            break
+        current = Path(link["path"]).resolve()
+    if msdzip_run is not None:
+        optional = Path(msdzip_run).expanduser().resolve()
+        if optional.is_file():
+            _separate_batch_output(out, optional.parent)
+        msdzip_run = str(optional)
+    config = dict(task="CD-011", mode="local", device="cpu",
+                  batch_run=str(marker), msdzip_run=msdzip_run,
+                  all_conditions=True)
+    return _cpu_run(out, config, _COMPRESSION_KIND, _run_compression)
