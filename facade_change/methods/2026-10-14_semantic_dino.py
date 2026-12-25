@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from ..io import read_json, sha256
+from ..segmentation import saved_recipe
 from .base import file_provenance, integer_option, mask_scores, validate_rgb_inputs
 
 
@@ -149,8 +150,7 @@ class SemanticDINOScorer:
                  backbone_checkpoint=None, head_checkpoint=None, allow_source_change=False):
         if not training_run:
             raise ValueError("semantic_dino requires training_run with completed best.pth provenance")
-        from ..segmentation.evaluate import _checked_run
-        from ..segmentation.model import load_model
+        from ..segmentation.evaluate import _checked_run, _load_trained_model
         from ..segmentation.train import gpu_preflight
 
         self.device = str(device)
@@ -185,26 +185,22 @@ class SemanticDINOScorer:
         if not geometry:
             origin["warnings"].append("Training crop geometry unavailable; recorded adapter crop geometry is used")
         gpu = gpu_preflight(self.device)
-        source = source_root if source_root is not None else config["source_root"]
-        backbone = backbone_checkpoint if backbone_checkpoint is not None else config["checkpoint"]
-        model, provenance = load_model(source, backbone, len(categories),
-                                       self.device, config.get("trust_checkpoint", False))
+        model, provenance = _load_trained_model(
+            saved, self.device, source_root=source_root, backbone_checkpoint=backbone_checkpoint,
+            allow_source_change=allow_source_change)
         old_source = saved["backbone_provenance"]["sources"]["python_tree_sha256"]
         current_source = provenance["sources"]["python_tree_sha256"]
-        if (provenance["checkpoint"]["sha256"] != saved["backbone_provenance"]["checkpoint"]["sha256"]
-                or (not allow_source_change and current_source != old_source)):
-            raise ValueError("Loaded semantic backbone/source fingerprint differs from training")
         source_compatibility = dict(training_python_tree_sha256=old_source,
             current_python_tree_sha256=current_source, matches_training=current_source == old_source,
             allow_source_change=allow_source_change)
-        model.head.load_state_dict(saved["head_state_dict"], strict=True)
-        self.model = model.eval().requires_grad_(False)
+        self.model = model.requires_grad_(False)
         self.raw_scores = self.native_prediction = None
         self.auxiliary_arrays = {}
         self.metadata = {
-            "method": "semantic_dino", "implementation_version": "2026-10-14-v1", "output_kind": "score",
+            "method": "semantic_dino", "implementation_version": "2026-12-22-v2", "output_kind": "score",
+            "architecture": saved_recipe(config),
             "training_run": str(root), "training_status": record["status"],
-            "head_checkpoint": file_provenance(head_checkpoint if head_checkpoint is not None else root / "best.pth"),
+            "head_checkpoint": saved["head_checkpoint"],
             "checkpoint_epoch": saved["epoch"],
             "checkpoint_selection": "previously saved best VAL head; no retraining or reselection",
             "categories": categories, "category_to_channel": mapping, "num_classes": len(categories),

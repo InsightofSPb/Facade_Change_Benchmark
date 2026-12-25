@@ -92,7 +92,7 @@ class SemanticCheckpointRelocationTests(unittest.TestCase):
         write_json(self.root / "run.json", {
             "kind": "dino_semantic_training", "status": "completed_smoke", "config": self.config, "model": model,
             "artifact_sha256": {name: sha256(self.root / name) for name in ("config.json", "summary.json", "best.pth")}})
-        self.load = Mock(side_effect=lambda path, **kwargs: read_json(path))
+        self.load = Mock(side_effect=lambda stream, **kwargs: json.load(stream))
         stubs = {"torch": SimpleNamespace(load=self.load),
                  "facade_change.segmentation.model": SimpleNamespace(load_model=None),
                  "facade_change.segmentation.train": SimpleNamespace(evaluate=None, gpu_preflight=None, ownership_masks=None)}
@@ -111,11 +111,17 @@ class SemanticCheckpointRelocationTests(unittest.TestCase):
         return {"source_root": target / "source", "backbone_checkpoint": target / "backbone.pth",
                 "head_checkpoint": target / "head.pth"}
 
+    def assert_restricted_load(self, path):
+        self.load.assert_called_once()
+        args, kwargs = self.load.call_args
+        self.assertEqual(kwargs, dict(map_location="cpu", weights_only=True))
+        self.assertEqual(args[0].getvalue(), path.read_bytes())
+
     def test_default_paths_and_restricted_head_loading_are_preserved(self):
         _, _, config, saved = self.module._checked_run(self.root)
         self.assertEqual(config, self.config)
         self.assertEqual(saved["epoch"], 3)
-        self.load.assert_called_once_with(self.root / "best.pth", map_location="cpu", weights_only=True)
+        self.assert_restricted_load(self.root / "best.pth")
 
     def test_identical_copies_work_without_original_weight_paths(self):
         options = self.relocate()
@@ -127,7 +133,7 @@ class SemanticCheckpointRelocationTests(unittest.TestCase):
         self.assertEqual(config, self.config)
         self.assertEqual(saved["config"], self.config)
         self.assertEqual(before, {name: sha256(self.root / name) for name in before})
-        self.load.assert_called_once_with(options["head_checkpoint"], map_location="cpu", weights_only=True)
+        self.assert_restricted_load(options["head_checkpoint"])
 
     def test_changed_backbone_and_source_are_rejected_before_deserialization(self):
         options = self.relocate()
@@ -157,7 +163,7 @@ class SemanticCheckpointRelocationTests(unittest.TestCase):
         _, _, config, saved = self.module._checked_run(self.root, **options, allow_source_change=True)
         self.assertEqual(config, self.config)
         self.assertEqual(saved["config"], self.config)
-        self.load.assert_called_once_with(options["head_checkpoint"], map_location="cpu", weights_only=True)
+        self.assert_restricted_load(options["head_checkpoint"])
 
     def test_source_opt_in_keeps_backbone_and_head_hash_checks(self):
         options = self.relocate()
@@ -351,6 +357,40 @@ class FrozenSemanticDINOTests(unittest.TestCase):
     def scorer(self, **options):
         with patch("facade_change.segmentation.model.load_model", return_value=(self.model, self.provenance)):
             return semantic.SemanticDINOScorer(training_run=self.root, **options)
+
+    def test_restricted_load_and_report_use_the_verified_snapshot(self):
+        import torch
+
+        path = self.root / "best.pth"
+        original, digest = path.read_bytes(), sha256(path)
+        bias = self.model.head[1].bias.detach().clone()
+        other = dict(self.saved, head_state_dict=dict(self.saved["head_state_dict"]))
+        other["head_state_dict"]["1.bias"] = bias + 5
+        load = torch.load
+
+        def replace_during_load(source, **kwargs):
+            self.assertEqual(kwargs, dict(weights_only=True, map_location="cpu"))
+            torch.save(other, path)
+            try:
+                return load(source, **kwargs)
+            finally:
+                path.write_bytes(original)
+
+        with patch.object(torch, "load", replace_during_load):
+            scorer = self.scorer()
+        torch.testing.assert_close(scorer.model.head[1].bias, bias)
+        self.assertEqual(scorer.metadata["head_checkpoint"]["sha256"], digest)
+
+    def test_metadata_does_not_reopen_checkpoint_after_loading(self):
+        def change_path(*args):
+            (self.root / "best.pth").write_bytes(b"later replacement")
+            return self.model, self.provenance
+
+        path = self.root / "best.pth"
+        expected = semantic.file_provenance(path)
+        with patch("facade_change.segmentation.model.load_model", change_path):
+            scorer = semantic.SemanticDINOScorer(training_run=self.root)
+        self.assertEqual(scorer.metadata["head_checkpoint"], expected)
 
     def test_real_torch_head_sigmoid_signs_native_grid_and_independent_uncertainty(self):
         scorer = self.scorer(export_probabilities=True, current_manifest=self.manifest, batch_size=2)
