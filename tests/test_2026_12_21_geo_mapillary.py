@@ -12,9 +12,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from PIL import Image
+
 from facade_change.io import read_json, sha256, write_json
 
 m = importlib.import_module("facade_change.2026-12-21_geo_mapillary")
+media = importlib.import_module("facade_change.2026-12-23_geo_mapillary_media")
 A, B, C = "osm/relation/10", "osm/way/11", "osm/way/12"
 CUTOFF = "2026-12-21T00:00:00Z"
 SECRET = "NeverStoreThis_Secret_10987"
@@ -594,6 +597,551 @@ class MapillaryTests(unittest.TestCase):
         other = {**rows[0], "registry_id": "osm/way/99", "kgiop_ids": None}
         one, = m._plan([other, rows[0]], m._settings({}))
         self.assertEqual(one["registry_ids"], [A, "osm/way/99"])
+
+
+class MapillaryMediaTests(unittest.TestCase):
+    def setUp(self):
+        self.t = MapillaryTests()
+        self.t.setUp()
+        self.addCleanup(self.t.doCleanups)
+        self.root, self.registry = self.t.root, self.t.registry
+        self.source = self.t.collect("mapillary", "--example")
+        self.inputs = hashes(self.registry), hashes(self.source)
+        self.addCleanup(self.assert_inputs)
+        self.photo = self.root / "random-name.jpg"
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (32, 18), (31, 12, 77)).save(self.photo, exif=exif)
+        self.item = self.decision()
+        self.flags = ["--media-file", self.photo]
+
+    def assert_inputs(self):
+        self.assertEqual(self.inputs, (hashes(self.registry), hashes(self.source)))
+
+    def decision(self, number="201", *, source=None, path=None, **changes):
+        source = source or self.source
+        hit, = [h for h in read_json(source / "candidates.json") if h["image_id"] == number]
+        image = "mapillary:" + number
+        receipt = {"image_id": image, "representation": "thumb_1024_url", "received_at": CUTOFF,
+                   "sha256": sha256(path or self.photo), "evidence": "Synthetic transfer ledger"}
+        return {"schema": "geo-006-review-v1", "source_ref": sha256(source / "run.json"),
+                "as_of": CUTOFF, "candidate_sha256": m.digest(hit), "image_id": image,
+                "representation": "thumb_1024_url", "registry_id": C, "side": "street",
+                "segment": [0, 0, 0], "wall_candidate_id": "wall-a", "analysis": "approved",
+                "display": "unknown", "author": "Fixture", "attribution": "Test image",
+                "reviewer": "fixture", "evidence": "Procedural view and rights",
+                "receipt": receipt, **changes}
+
+    def collect(self, name, *flags, item=None, source=None, registry=None, cutoff=CUTOFF,
+                status="completed", reason=None, calls=0):
+        out = self.root / name
+        path = self.root / (name + "-review.json")
+        write_json(path, item or self.item)
+        args = ["--registry-run", registry or self.registry,
+                "--mapillary-run", source or self.source,
+                "--media-review", path, "--as-of", cutoff, "--out", out, *(flags or self.flags)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            if status == "completed":
+                media.main(list(map(str, args)))
+            else:
+                with self.assertRaises(SystemExit) as failure:
+                    media.main(list(map(str, args)))
+                self.assertEqual(failure.exception.code, 3 if status == "unavailable" else 1)
+        record = read_json(out / "run.json")
+        events = [json.loads(line) for line in (out / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(record["status"], status)
+        self.assertEqual(events[-1]["event_type"], status)
+        self.assertEqual(record["actual_http_requests"], calls)
+        for filename, checksum in record["artifact_sha256"].items():
+            self.assertEqual(sha256(out / filename), checksum)
+        artifacts = [p.read_bytes() for p in out.rglob("*") if p.is_file()]
+        for secret in (SECRET, "signed-cdn-link", "private-error-body"):
+            self.assertNotIn(secret, stdout.getvalue() + stderr.getvalue())
+            for blob in artifacts:
+                self.assertNotIn(secret.encode(), blob)
+        if status != "completed":
+            self.assertFalse((out / "media.json").exists())
+            self.assertFalse((out / "media").exists())
+        if status == "failed":
+            if reason:
+                self.assertEqual(record["error"], reason)
+            return out
+        summary = read_json(out / "summary.json")
+        self.assertEqual(summary, json.loads(stdout.getvalue()))
+        self.assertEqual(summary, events[-1]["summary"])
+        self.assertEqual(summary["actual_http_requests"], calls)
+        self.assertEqual(record["input_sha256"]["mapillary"],
+                         sha256((source or self.source) / "run.json"))
+        self.assertIsNone(summary["verified_photo_coverage"])
+        self.assertIsNone(summary["verified_wall_coverage"])
+        if reason:
+            self.assertIn(reason, summary["reasons"])
+        return out
+
+    def read_media(self, name, folder, *, source=None):
+        out = self.root / name
+        baseline = hashes(folder)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            media.review.main(list(map(str, [
+                "--registry-run", self.registry, "--mapillary-run", source or self.source,
+                "--as-of", CUTOFF, "--media-manifest", folder / "media.json",
+                "--media-root", folder / "media", "--out", out])))
+        self.assertEqual(hashes(folder), baseline)
+        run = read_json(out / "run.json")
+        self.assertEqual(run["actual_http_requests"], 0)
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["summary"]["stages"]["confirmed"]["count"], 0)
+        self.assertIsNone(run["summary"]["verified_photo_coverage"])
+        self.assertIsNone(run["summary"]["verified_wall_coverage"])
+        return out
+
+    def check_chain(self, original, item):
+        runs = [original]
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(media.http.client, "HTTPSConnection") as http:
+            for name, stamp in (("replay", "2026-12-23T09:00:00.000001Z"),
+                                ("again", "2026-12-23T10:00:00Z")):
+                parent = runs[-1]
+                before = hashes(parent)
+                with patch.object(m.commons, "_now", return_value=stamp):
+                    run = self.collect(name, "--media-replay", parent, item=item)
+                self.assertEqual(hashes(parent), before)
+                record = read_json(run / "run.json")
+                log = (run / "events.jsonl").read_text().splitlines()
+                events = [json.loads(line) for line in log]
+                verified, = [e for e in events if e["event_type"] == "file_verified"]
+                for entry in (record, verified):
+                    self.assertEqual(entry["replay_run_sha256"], sha256(parent / "run.json"))
+                    self.assertEqual(entry["replayed_at"], stamp)
+                runs.append(run)
+            http.assert_not_called()
+        outputs = [self.read_media(f"read-{d.name}", d) for d in runs]
+        for run, checked in zip(runs, outputs):
+            for filename in ("media.json", "provenance.json", "rights.json"):
+                self.assertEqual((run / filename).read_bytes(), (original / filename).read_bytes())
+            row, = read_json(run / "media.json")["observations"]
+            self.assertEqual(row["image_id"], "mapillary:201")
+            self.assertEqual(row["source_ref"], sha256(self.source / "run.json"))
+            self.assertEqual((run / "media" / row["path"]).read_bytes(), self.photo.read_bytes())
+            self.assertEqual(row["sha256"], sha256(self.photo))
+            for filename in ("observations.json", "pairs.json", "review.json", "summary.json"):
+                self.assertEqual((checked / filename).read_bytes(),
+                                 (outputs[0] / filename).read_bytes())
+            self.assertEqual(read_json(checked / "pairs.json")["pairs"], [])
+            summary = read_json(checked / "summary.json")
+            self.assertEqual(summary["stages"]["approved_media"]["ids"], [C])
+        return runs
+
+    def test_one_thumbnail_and_exact_offline_replay(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(media.http.client, "HTTPSConnection") as http:
+            local = self.collect("import")
+            http.assert_not_called()
+        for run in self.check_chain(local, self.item):
+            summary = read_json(run / "summary.json")
+            self.assertEqual((run / "summary.json").read_bytes(),
+                             (local / "summary.json").read_bytes())
+            self.assertEqual([summary[k] for k in ("candidate_ids", "selected_ids", "unique_files",
+                                                   "passes", "distinct_dates", "buildings",
+                                                   "pairs", "public_display_approvals")],
+                             [3, 1, 1, 1, 1, 1, 0, 0])
+            self.assertIn("one_year_only", summary["pair_reasons"])
+            proof = read_json(run / "provenance.json")
+            self.assertEqual(proof["captured_at"], "2020-01-01T00:00:00.000Z")
+            self.assertEqual(proof["metadata_available_at"], m.EXAMPLE_TIME)
+            self.assertEqual(proof["receipt"], self.item["receipt"])
+            self.assertEqual((proof["file"]["width"], proof["file"]["height"]), (32, 18))
+            rows = read_json(self.registry / "registry.json")
+            self.assertEqual(proof["split"], rows[2]["split"])
+
+    def reject_changed_record(self, parent, name, field, value, item=None):
+        copy = shutil.copytree(parent, self.root / ("copy-" + name))
+        record = read_json(copy / "run.json")
+        if value is ...:
+            del record[field]
+        else:
+            record[field] = value
+        write_json(copy / "run.json", record)
+        with patch.object(media.http.client, "HTTPSConnection") as http:
+            self.collect("reject-" + name, "--media-replay", copy, item=item, status="failed")
+            http.assert_not_called()
+
+    def test_replay_rejects_changed_parent_hash_or_time(self):
+        original = self.collect("r0")
+        first = self.collect("r1", "--media-replay", original)
+        before = hashes(original), hashes(first)
+        self.collect("r2", "--media-replay", first)
+        for field, variants in (
+                ("replay_run_sha256", (..., None, "invalid", sha256(first / "run.json"))),
+                ("replayed_at", (..., None, "2026-02-30T00:00:00Z", "2026-12-23T12:00:00",
+                                 "2026-12-24T12:00:00Z"))):
+            for i, value in enumerate(variants):
+                with self.subTest(field=field, value=value):
+                    self.reject_changed_record(first, f"{field}-{i}", field, value)
+        self.collect("retry", "--media-replay", first)
+        self.assertEqual((hashes(original), hashes(first)), before)
+
+    def test_acquisition_rejects_replay_metadata(self):
+        local = self.collect("import")
+        fetched = self.fetch("fetch", [self.response(self.provider()),
+                                       self.response(self.photo.read_bytes(), "image/jpeg")])
+        for run, item in ((local, self.item), (fetched, self.fetch_review())):
+            for field, value in (("replayed_at", CUTOFF), ("replay_run_sha256", "a" * 64)):
+                with self.subTest(mode=run.name, field=field):
+                    self.reject_changed_record(run, f"{run.name}-{field}", field, value, item)
+
+    def test_one_pass_then_independent_early_photo(self):
+        from tests.test_2026_12_21_geo_review import make_control
+
+        first = self.collect("first")
+        path = self.root / "second.png"
+        Image.new("RGB", (12, 8), (1, 2, 3)).save(path)
+        second = self.collect("second", "--media-file", path, item=self.decision("202", path=path))
+        combined = self.root / "combined"
+        target = combined / "media"
+        target.mkdir(parents=True)
+        doc = read_json(first / "media.json")
+        doc["observations"].extend(read_json(second / "media.json")["observations"])
+        for folder, row in zip((first, second), doc["observations"]):
+            shutil.copyfile(folder / "media" / row["path"], target / row["path"])
+        self.assertEqual(len({row["group_id"] for row in doc["observations"]}), 1)
+        write_json(combined / "media.json", doc)
+        one = self.read_media("one-pass", combined)
+        self.assertEqual(read_json(one / "pairs.json")["pairs"], [])
+        self.assertIn("same_pass", read_json(one / "review.json")["buildings"][2]["reasons"])
+
+        with redirect_stdout(io.StringIO()):
+            early = make_control(self.root / "control")["observations"][0]
+        extended = self.root / "extended"
+        shutil.copytree(combined, extended)
+        shutil.copyfile(self.root / "control/media" / early["path"],
+                        extended / "media" / early["path"])
+        doc["observations"].append(dict(early, registry_id=C, side="street"))
+        write_json(extended / "media.json", doc)
+        both = self.read_media("two-dates", extended)
+        pair, = read_json(both / "pairs.json")["pairs"]
+        self.assertEqual(pair["reference"]["image_id"], "local:early")
+        self.assertEqual(pair["source"]["image_id"], "mapillary:201")
+        self.assertEqual(read_json(both / "review.json")["pairs"][0]["decision"], "pending")
+
+    def test_pixel_receipt_cutoff_is_independent_of_metadata(self):
+        for name, stamp, allowed in (("before", "2026-12-20T18:59:59.999999-05:00", 1),
+                                     ("exact", "2026-12-21T03:00:00+03:00", 1),
+                                     ("late", "2026-12-21T00:00:00.000001Z", 0)):
+            with self.subTest(name=name):
+                item = dict(self.item, receipt=dict(self.item["receipt"], received_at=stamp))
+                reason = None if allowed else "file_after_cutoff"
+                out = self.collect(name, item=item, reason=reason)
+                summary = read_json(out / "summary.json")
+                self.assertEqual(summary["approved_files"], allowed)
+                self.assertEqual(summary["temporal_scope"],
+                                 "causal" if allowed else "retrospective_only")
+                self.assertEqual(len(hashes(out / "media")), allowed)
+                checked = self.read_media("read-" + name, out)
+                stage = read_json(checked / "summary.json")["stages"]["approved_media"]
+                self.assertEqual(stage["count"], allowed)
+                self.assertEqual(read_json(checked / "pairs.json")["pairs"], [])
+                group, = [o for o in read_json(checked / "observations.json")
+                          if o["registry_ids"] == [C]]
+                self.assertEqual(group["side"], "street")
+
+    def test_analysis_and_display_require_distinct_permissions(self):
+        with patch.dict(os.environ, MAPILLARY_ACCESS_TOKEN=SECRET), \
+                patch.object(media.http.client, "HTTPSConnection") as http, \
+                patch.object(media, "_read_bytes") as read:
+            for flag, decision in (("unknown", "pending"), ("denied", "excluded")):
+                for name, mode, review in (("file", self.flags, self.item),
+                                           ("fetch", ["--fetch-media"], self.fetch_review())):
+                    item = dict(review, analysis=flag, display="approved")
+                    out = self.collect(f"{flag}-{name}", *mode, item=item,
+                                       reason="analysis_" + flag)
+                    rights = read_json(out / "rights.json")
+                    self.assertEqual(rights["decision"], decision)
+                    self.assertFalse(rights["public_display"])
+                    self.assertEqual(read_json(out / "media.json")["observations"], [])
+                    self.assertEqual(hashes(out / "media"), {})
+            read.assert_not_called()
+            http.assert_not_called()
+        out = self.collect("display", item=dict(self.item, display="approved"))
+        self.assertTrue(read_json(out / "rights.json")["public_display"])
+
+    def test_review_receipt_and_view_substitutions(self):
+        cases = [{"image_id": "mapillary:202"}, {"registry_id": B}, {"source_ref": "a" * 64},
+                 {"candidate_sha256": "b" * 64}, {"representation": "thumb_original_url"},
+                 {"as_of": m.EXAMPLE_TIME}, {"segment": [0, 0, 1]}, {"side": "courtyard"},
+                 {"receipt": None}, {"reviewer": ""}]
+        for fields in ({"image_id": "mapillary:202"}, {"representation": "thumb_2048_url"},
+                       {"sha256": "c" * 64}, {"received_at": "2019-01-01T00:00:00Z"},
+                       {"received_at": "2026-12-21"}, {"evidence": ""}):
+            cases.append({"receipt": dict(self.item["receipt"], **fields)})
+        for i, changes in enumerate(cases):
+            with self.subTest(changes=changes):
+                self.collect(f"invalid-{i}", item={**self.item, **changes}, status="failed")
+        self.collect("cutoff", cutoff=m.EXAMPLE_TIME, status="failed")
+        other = self.t.collect("same-frames", "--replay", self.source)
+        self.collect("wrong-run", source=other, status="failed",
+                     reason="source_or_cutoff_mismatch")
+
+    def test_damaged_inputs_and_media_never_fall_back(self):
+        from tests.test_2026_12_18_geo_commons import reindex
+
+        original = self.collect("original")
+        saved = hashes(original)
+        with patch.object(media.http.client, "HTTPSConnection") as http:
+            for name in ("bytes", "path", "side", "receipt", "link", "journal"):
+                folder = self.root / name
+                shutil.copytree(original, folder)
+                manifest = read_json(folder / "media.json")
+                row, = manifest["observations"]
+                file = folder / "media" / row["path"]
+                if name == "bytes":
+                    file.write_bytes(b"corrupt")
+                elif name == "link":
+                    file.unlink()
+                    file.symlink_to(self.photo)
+                elif name == "journal":
+                    (folder / "events.jsonl").write_bytes(b"")
+                elif name == "receipt":
+                    proof = read_json(folder / "provenance.json")
+                    proof["receipt"]["received_at"] = m.EXAMPLE_TIME
+                    reindex(folder, "provenance.json", proof)
+                else:
+                    row[name] = "../random-name.jpg" if name == "path" else "courtyard"
+                    reindex(folder, "media.json", manifest)
+                with self.subTest(name=name):
+                    self.collect("reject-" + name, "--media-replay", folder, status="failed")
+            self.collect("changed", "--media-replay", original, status="failed",
+                         item=dict(self.item, reviewer="other"))
+            damaged = self.root / "damaged"
+            shutil.copytree(self.source, damaged)
+            next((damaged / "pages").iterdir()).write_bytes(b"{}")
+            self.collect("broken", source=damaged, status="failed")
+            self.collect("retry", "--media-replay", original)
+            http.assert_not_called()
+        self.assertEqual(hashes(original), saved)
+
+    def test_partial_search_keeps_lower_bounds(self):
+        original = self.t.capture("partial", [page(), page(), page(frame(201), url=NEXT),
+                                              (500, {"error": SECRET})])
+        before = hashes(original)
+        out = self.collect("one", source=original, item=self.decision(source=original))
+        summary = read_json(out / "summary.json")
+        self.assertTrue(summary["counts_are_lower_bounds"])
+        self.assertEqual(summary["mapillary_candidates"]["incomplete_ids"], [C])
+        self.assertIsNone(summary["mapillary_candidates"]["fraction"])
+        checked = self.read_media("read", out, source=original)
+        self.assertEqual(read_json(checked / "summary.json")["comparison"]["mapillary"],
+                         summary["mapillary_candidates"])
+        self.assertEqual(hashes(original), before)
+
+    def fetch_review(self):
+        return dict(self.item, receipt=None,
+                    fetch={"access": "approved", "storage": "approved",
+                           "access_evidence": "Synthetic application approval A-01",
+                           "storage_evidence": "Synthetic permission to retain thumbnail 201 S-01"})
+
+    def test_fetch_requires_explicit_permissions_and_evidence(self):
+        item = self.fetch_review()
+        valid = item["fetch"]
+        cases = [
+            {"access": "denied", "storage": "unknown"},
+            {"access": "Synthetic app", "storage": "Test storage permission"},
+            {"access": "<основание доступа>", "storage": "<основание хранения>"},
+            {"access": "approved", "storage": "approved"},
+            None,
+        ]
+        for key in ("access", "storage", "access_evidence", "storage_evidence"):
+            cases.append({k: v for k, v in valid.items() if k != key})
+            if key in ("access", "storage"):
+                invalid = ("denied", "unknown", "Approved", True)
+            else:
+                invalid = ("", "   ", "<основание>", "TBD", "https://example.invalid", "a\nb")
+            cases.extend({**valid, key: value} for value in invalid)
+        with patch.dict(os.environ, MAPILLARY_ACCESS_TOKEN=SECRET):
+            for i, permission in enumerate(cases):
+                with self.subTest(fetch=permission), \
+                        patch.object(media.http.client, "HTTPSConnection") as http:
+                    http.return_value.getresponse.return_value = self.response({}, status=403)
+                    self.collect(f"unverified-{i}", "--fetch-media",
+                                 item=dict(item, fetch=permission), status="unavailable",
+                                 reason="access_or_storage_unverified")
+                    http.assert_not_called()
+            with patch.object(media.http.client, "HTTPSConnection") as http:
+                self.collect("malformed", "--fetch-media", status="failed",
+                             item=dict(item, fetch=dict(valid, extra="unexpected")))
+                http.assert_not_called()
+
+    def provider(self):
+        return {**frame(201, x=.0084), "thumb_1024_url":
+                "https://scontent-test.xx.fbcdn.net/m1/v/thumb.jpg?sig=signed-cdn-link"}
+
+    def response(self, data, mime="application/json", status=200, size=None):
+        if not isinstance(data, bytes):
+            data = json.dumps(data).encode()
+        reply = Mock(status=status)
+        reply.read.side_effect = lambda n: data[:n]
+        length = len(data) if size is None else size
+        reply.getheader.side_effect = {"Content-Type": mime, "Content-Length": str(length)}.get
+        return reply
+
+    def fetch(self, name, replies, *, received=CUTOFF, **expected):
+        requests = []
+
+        def request(method, target, headers):
+            self.assertEqual(method, "GET")
+            self.assertNotIn(SECRET, target)
+            if not requests:
+                self.assertEqual(urlsplit(target).path, "/201")
+                self.assertEqual(headers["Authorization"], "OAuth " + SECRET)
+                self.assertEqual(parse_qs(urlsplit(target).query),
+                                 {"fields": [",".join([*m.FIELDS, "thumb_1024_url"])]})
+            else:
+                self.assertNotIn("Authorization", headers)
+                self.assertNotIn(SECRET, str(headers))
+                self.assertEqual(target, "/m1/v/thumb.jpg?sig=signed-cdn-link")
+            requests.append(target)
+
+        with patch.dict(os.environ, MAPILLARY_ACCESS_TOKEN=SECRET), \
+                patch.object(m.commons, "_now", return_value=received), \
+                patch.object(media.http.client, "HTTPSConnection") as http:
+            http.return_value.request.side_effect = request
+            http.return_value.getresponse.side_effect = replies
+            out = self.collect(name, "--fetch-media", item=self.fetch_review(),
+                               calls=len(replies), **expected)
+            self.assertEqual([call.args[0] for call in http.call_args_list],
+                             ["graph.mapillary.com", "scontent-test.xx.fbcdn.net"][:len(replies)])
+        self.assertEqual(len(requests), len(replies))
+        return out
+
+    def test_two_mocked_requests_then_secret_free_replay(self):
+        graph = self.response(self.provider())
+        thumbnail = self.response(self.photo.read_bytes(), "image/jpeg")
+        out = self.fetch("fetch", [graph, thumbnail])
+        self.assertEqual(read_json(out / "summary.json")["decision"], "approved")
+        self.check_chain(out, self.fetch_review())
+        late = self.fetch("late", [graph, thumbnail], received="2026-12-21T00:00:00.000001Z",
+                          reason="file_after_cutoff")
+        self.assertEqual(hashes(late / "media"), {})
+        self.assertEqual(read_json(late / "media.json")["observations"], [])
+
+    def test_provider_unavailable_denied_and_empty_are_distinct(self):
+        with patch.dict(os.environ, {"MAPILLARY_ACCESS_TOKEN": ""}), \
+                patch.object(media.http.client, "HTTPSConnection") as http:
+            self.collect("no-access", "--fetch-media", item=self.fetch_review(),
+                         status="unavailable", reason="access_unavailable")
+            self.collect("no-storage", "--fetch-media", item=dict(self.item, receipt=None),
+                         status="unavailable", reason="access_or_storage_unverified")
+            http.assert_not_called()
+        for name, responses in (
+                ("provider_denied", [self.response(b"private-error-body", status=403)]),
+                ("provider_error", [self.response(self.provider()),
+                                    self.response(b"private-error-body", status=503)]),
+                ("empty_result", [self.response({})]),
+                ("transport_unavailable", [TimeoutError("private-error-body " + SECRET)])):
+            with self.subTest(name=name):
+                self.fetch(name, responses, status="unavailable", reason=name)
+
+    def test_no_redirects_foreign_hosts_inconsistent_metadata_or_bad_pixels(self):
+        raw = self.photo.read_bytes()
+        row = self.provider()
+        cases = [[self.response(dict(row, id="202"))],
+                 [self.response(dict(row, captured_at=1))],
+                 [self.response(dict(row, compass_angle=90))],
+                 [self.response(row, status=302)]]
+        for url in ("http://scontent-test.xx.fbcdn.net/m1/v/thumb",
+                    "https://scontent-test.xx.fbcdn.net.evil.invalid/m1/v/thumb",
+                    "https://user@scontent-test.xx.fbcdn.net/m1/v/thumb",
+                    row["thumb_1024_url"] + "&access_token=" + SECRET):
+            cases.append([self.response(dict(row, thumb_1024_url=url))])
+        for thumb in (self.response(raw, status=301), self.response(raw, "text/html"),
+                      self.response(raw, "image/jpeg", size=media.MAX_BYTES + 1),
+                      self.response(raw, "image/jpeg", size=len(raw) + 1),
+                      self.response(b"not an image", "image/jpeg"),
+                      self.response(raw, "image/png")):
+            cases.append([self.response(row), thumb])
+        for index, replies in enumerate(cases):
+            with self.subTest(index=index):
+                self.fetch(f"bad-{index}", replies, status="failed")
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+            media.main(["--token", SECRET])
+        self.assertNotIn(SECRET, stderr.getvalue())
+
+    def test_late_hint_does_not_change_pass_side(self):
+        from tests.test_2026_12_21_geo_review import ReviewTests
+
+        controls = ReviewTests()
+        controls.setUp()
+        self.addCleanup(controls.doCleanups)
+        inside, outside = controls._courtyard_boundary()
+        for name, stamp, side in (("late", "2026-12-21T00:00:00.000001Z", "courtyard"),
+                                  ("exact", CUTOFF, "unknown")):
+            source = controls._boundary_pass(name, inside, page(outside), stamp)
+            item = self.decision("101", source=source, registry_id=B, side=side)
+            out = self.collect(name, source=source, registry=controls.registry, item=item)
+            proof = read_json(out / "provenance.json")
+            self.assertEqual(proof["side"], side)
+            self.assertEqual(proof["segment"], [0, 0, 0])
+            summary = read_json(out / "summary.json")
+            self.assertEqual(summary["approved_files"], int(name == "late"))
+
+    def test_offline_commons_pair_does_not_depend_on_mapillary_access(self):
+        from tests.test_2026_12_18_geo_commons import CommonsTests
+
+        t = CommonsTests()
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        with patch.object(media.http.client, "HTTPSConnection") as http:
+            self.collect("unavailable", "--fetch-media", item=dict(self.item, receipt=None),
+                         status="unavailable", reason="access_or_storage_unverified")
+            t.freeze()
+            approved = t.media("local")
+            out = t.into_geo004(t.with_later_photo(approved))
+            http.assert_not_called()
+        pair, = read_json(out / "pairs.json")["pairs"]
+        self.assertEqual(pair["reference"]["image_id"], "commons:" + t.selected["candidate_id"])
+        self.assertEqual(pair["source"]["image_id"], "local:later")
+        self.assertEqual(read_json(out / "review.json")["pairs"][0]["decision"], "pending")
+        summary = read_json(out / "summary.json")
+        self.assertIsNone(summary["comparison"]["mapillary"])
+        self.assertEqual(summary["stages"]["confirmed"]["count"], 0)
+
+    def test_ambiguous_building_and_late_metadata_stay_pending(self):
+        common = frame(201, .0035, .0025, kind="spherical")
+        source = self.t.capture("shared", [page(common), page(common), page()],
+                                "--padding-m", "80")
+        groups = read_json(source / "observations.json")
+        self.assertEqual({g["registry_id"] for g in groups}, {A, B})
+        b, = [g for g in groups if g["registry_id"] == B]
+        item = self.decision(source=source, registry_id=B, segment=b["segment"], side=b["side"])
+        held = self.collect("held", "--media-file", "absent", source=source, item=item,
+                            reason="ambiguous_building")
+        self.assertEqual(read_json(held / "summary.json")["decision"], "pending")
+        self.assertFalse(hashes(held / "media"))
+
+        earlier = "2026-12-20T09:59:59.999999Z"
+        late = self.t.collect("metadata-late", "--example", cutoff=earlier)
+        item = self.decision(source=late, as_of=earlier, side="unknown")
+        out = self.collect("causal", "--media-file", "absent", cutoff=earlier,
+                           source=late, item=item, reason="first_evidence_after_cutoff")
+        self.assertEqual(read_json(out / "media.json")["observations"], [])
+
+    def test_decoding_and_fresh_output_are_required(self):
+        for name, mode, size in (("greyscale", "L", (8, 4)), ("large", "RGB", (1025, 2))):
+            file = self.root / (name + ".png")
+            Image.new(mode, size).save(file)
+            self.collect(name, "--media-file", file, item=self.decision(path=file),
+                         status="failed", reason="invalid_image")
+        out = self.collect("valid")
+        snapshot = hashes(out)
+        args = ["--registry-run", self.registry, "--mapillary-run", self.source,
+                "--as-of", CUTOFF, "--media-review", self.root / "valid-review.json",
+                "--media-file", self.photo]
+        for destination in (out, self.source / "child", self.registry / "child"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                media.main(list(map(str, [*args, "--out", destination])))
+            self.assertEqual(error.exception.code, 2)
+        self.assertEqual(snapshot, hashes(out))
 
 
 if __name__ == "__main__":
