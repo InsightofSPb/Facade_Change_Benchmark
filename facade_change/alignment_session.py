@@ -1,4 +1,4 @@
-"""Read frozen incremental alignment selections, without inference.
+"""Read frozen incremental or manually reviewed alignment selections, without inference.
 
 Selection belongs to pairs.json. Quality rankings are advisory and never replace
 that selection. The immutable review.csv binds each decision to exact run bytes.
@@ -142,7 +142,11 @@ def _load_session(root, fingerprints, quality_report=None):
     record = read_json(remember(root / "run.json", hashes))
     status = record.get("status")
     complete = status in {"completed_needs_review", "completed_with_issues", "completed"}
-    if record.get("kind") != "incremental_alignment_preparation" or record.get("config", {}).get("plan_only"):
+    manual = record.get("kind") == "reviewed_alignment_selection"
+    if manual and (status != "completed" or quality_report is not None):
+        raise ValueError("A reviewed comparison requires its own completed selection")
+    if ((not manual and record.get("kind") != "incremental_alignment_preparation")
+            or record.get("config", {}).get("plan_only")):
         raise ValueError("Expected a preparation session with real alignments, not a plan-only run")
     if not complete and (quality_report is None or status not in {"failed", "interrupted", "running"}):
         raise ValueError(f"Alignment session is not completed (status={status!r}): {root / 'run.json'}. "
@@ -160,7 +164,7 @@ def _load_session(root, fingerprints, quality_report=None):
                      for name in ("inputs", "pairs", "summary")}
         inputs, pairs, summary = (documents[name] for name in ("inputs", "pairs", "summary"))
         review_path = artifact(root, record, "review.csv", hashes)
-        if quality is None and summary.get("quality_report"):
+        if not manual and quality is None and summary.get("quality_report"):
             qroot, qrecord = _quality_snapshot(summary["quality_report"], root, hashes, summary["quality_run_sha256"])
             quality = str(qroot)
     else:
@@ -208,6 +212,9 @@ def _load_session(root, fingerprints, quality_report=None):
                 raise ValueError("Duplicate alignment review row")
             reviews[key] = row
     selected, seen = {}, set()
+    allowed_methods = {"sift", "loftr", "geoscd"}
+    if manual:
+        allowed_methods.update({"cascade", "superpoint_lightglue"})
     prepared = {(str(p["reference_id"]), str(p["source_id"])) for p in manifest.get("pairs", [])}
     for pair in tqdm(pairs, desc="Validate saved alignments", unit="pair", dynamic_ncols=True):
         pid = pair["pair_id"]
@@ -232,9 +239,12 @@ def _load_session(root, fingerprints, quality_report=None):
             if pair.get("selection_status") != "unresolved":
                 raise ValueError("Unselected session pair has a selection verdict")
             continue
-        if method not in {"sift", "loftr", "geoscd"}:
+        if method not in allowed_methods:
             raise ValueError(f"Unsupported session alignment method: {method}")
         entry = pair["methods"][method]
+        if manual and (entry.get("review") != "accept" or pair.get("review_status") != "chosen"
+                       or entry["state"] != ("computed_needs_review" if method == "geoscd" else "passed")):
+            raise ValueError("Reviewed comparison requires an explicit choice of an available result")
         review = reviews.get((pid, method), {})
         if (review.get("reference_sha256") != reference["sha256"]
                 or review.get("source_sha256") != source["sha256"]

@@ -23,10 +23,11 @@ from tqdm import tqdm
 from .batch import batch_pairs, comparison_counts, comparison_page, run_batch
 from .data import EXTENSIONS
 from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
-from .pipeline import ALIGNMENT_METHODS, require_digest
+from .pipeline import ALIGNMENT_METHODS, read_json_snapshot, require_digest
 from .preparation import temporal_pairs, validate_partitions
 
-DENSE = "geoscd_geometry"
+review = importlib.import_module(".2026-12-27_alignment_review", __package__)
+DENSE = review.DENSE
 SPLITS = ("train", "val", "test")
 METRICS = {"coverage": "Cover↑", "directional_chamfer_px": "DCh(px)↓", "edge_f1_3px": "F1@3↑",
            "gradient_ncc": "GradNCC↑", "ssim": "SSIM↑", "rgb_diff": "RGB-DIFF↓"}
@@ -231,9 +232,6 @@ def score_rows(root, pairs, images, rows, methods, index):
     evaluator = importlib.import_module(".2026-12-21_alignment_evaluation", __package__)
     by_id = {r["image_id"]: r["sha256"] for r in images}
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
-    keys = {(p["pair_id"], method) for p in pairs for method in methods}
-    if set(lookup) != keys or len(lookup) != len(rows):
-        raise ValueError("Expected one result per selected pair and method")
     for pair in tqdm(pairs, desc="Alignment quality", unit="pair", dynamic_ncols=True):
         selected = {}
         for method in methods:
@@ -280,8 +278,6 @@ def quality_summary(pairs, methods, rows):
 def quality_tables(summary):
     counts, quality = summary["method_counts"], summary["quality"]
     total, shared = summary["eligible_pairs"], quality["common_pairs"]
-    labels = {"sift": "SIFT", "loftr": "LoFTR", "cascade": "Cascade",
-              "superpoint_lightglue": "SP+LightGlue", DENSE: "GeoSCD*"}
     header = ["Method", "Used/N", "Rej", "Fail", "Unavail", "Scored", *METRICS.values()]
     note = ("Used = gate passed. *GeoSCD = computed, pending review. Equal weight per building. "
             "Counts in parentheses exclude undefined scores.")
@@ -297,7 +293,7 @@ def quality_tables(summary):
         for method, metrics in quality[scope].items():
             stats = counts[method]
             used = stats.get("computed_needs_review" if method == DENSE else "passed", 0)
-            line = [labels[method], f"{used}/{total}", "-" if method == DENSE else str(stats["rejected"]),
+            line = [review.LABELS[method], f"{used}/{total}", "-" if method == DENSE else str(stats["rejected"]),
                     str(stats.get("failed", 0)), str(stats.get("unavailable", 0)), str(metrics["pairs"])]
             for name in METRICS:
                 value, n = metrics[name], metrics["metric_pairs"][name]
@@ -313,10 +309,11 @@ def print_tables(tables):
         widths = [max(map(len, column)) for column in zip(header, *lines)]
         for row in (header, *lines):
             print("  ".join([row[0].ljust(widths[0]), *(s.rjust(w) for s, w in zip(row[1:], widths[1:]))]))
-    print(tables[0][-1], flush=True)
+    for note in dict.fromkeys(table[-1] for table in tables if table[-1]):
+        print(note, flush=True)
 
 
-def report(out, pairs, images, rows, config, *, tables=()):
+def report(out, pairs, images, rows, config, *, tables=(), review_html=""):
     """Keep actual inference devices and failures visible in a single per-pair table."""
     by_id = {r["image_id"]: r for r in images}
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
@@ -344,23 +341,27 @@ def report(out, pairs, images, rows, config, *, tables=()):
                                  "original_split": ref["original_split"],
                                  "reference_file": ref["file_name"], "source_file": src["file_name"],
                                  "device": device})
-    comparison_page(out, pairs, config["methods"], rows, {}, tables=tables)
+    comparison_page(out, pairs, config["methods"], rows, {}, tables=tables, review_html=review_html)
 
 
 def publish(root, out, record, pairs, images, rows, index):
     config = record["config"]
     methods = config["methods"]
-    score_rows(root, pairs, images, rows, methods, index)
+    catalog = review.candidates(pairs, rows, index, config["manifest_sha256"])
     counts = comparison_counts(pairs, ALIGNMENT_METHODS, rows)["method_counts"]
     counts[DENSE] = dict(Counter(r["status"] for r in rows if r["method"] == DENSE))
-    summary = dict(eligible_pairs=len(pairs), method_counts=counts,
-                   quality=quality_summary(pairs, methods, rows))
-    tables = list(quality_tables(summary))
+    summary = dict(eligible_pairs=len(pairs), method_counts=counts, review_key=catalog["key"],
+                   method_overlap=review.overlap(catalog["options"]))
+    tables = list(review.overlap_tables(summary))
+    if not config.get("review_only"):
+        score_rows(root, pairs, images, rows, methods, index)
+        summary["quality"] = quality_summary(pairs, methods, rows)
+        tables = list(quality_tables(summary)) + tables
     if root != out:
         for row in rows:
             if row.get("path"):
                 row["path"] = Path(os.path.relpath(root / row["path"], out)).as_posix()
-    report(out, pairs, images, rows, config, tables=tables)
+    report(out, pairs, images, rows, config, tables=tables, review_html=review.controls(catalog, methods))
     write_json(out / "summary.json", summary)
     record["method_counts"] = counts
     issues = any(r["status"] not in ("passed", "computed_needs_review") for r in rows)
@@ -368,7 +369,7 @@ def publish(root, out, record, pairs, images, rows, index):
                   progress_desc="Verify alignment outputs")
     print(f"Comparison: {out / 'comparison.html'}", flush=True)
     print_tables(tables)
-    return 2 if issues else 0
+    return 2 if issues and not config.get("review_only") else 0
 
 
 def score_saved(args):
@@ -397,22 +398,36 @@ def score_saved(args):
                 if row["path"] != f"{expected}/pair-{row['pair_id']}":
                     raise ValueError("Unexpected saved pair directory")
             if row["status"] in ("passed", "rejected", "computed_needs_review"):
-                filename = row["path"] + "/diagnostics.json"
-                require_digest(root / filename, index[filename], "Saved diagnostics")
-                row["diagnostics"] = read_json(root / filename)
+                for name in ("run.json", "diagnostics.json", "overlay_preview.jpg", "residual_preview.jpg",
+                             "gallery.html"):
+                    filename = row["path"] + "/" + name
+                    require_digest(root / filename, index[filename], "Saved alignment")
+                row["diagnostics"] = read_json(root / row["path"] / "diagnostics.json")
             rows.append(row)
-    target = args.out or root.parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-quality")
+    suffix = "reviewed" if args.review_file else "review" if args.review_only else "quality"
+    target = args.out or root.parent / (datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-") + suffix)
     if target.resolve().is_relative_to(root):
         raise ValueError("Save the new report outside the original run")
     require_digest(root / "run.json", digest, "Saved comparison record")
+    source = dict(source_run=str(root), source_run_sha256=digest, manifest_sha256=config["manifest_sha256"])
+    if args.review_file:
+        catalog = review.candidates(pairs, rows, index, config["manifest_sha256"])
+        payload, review_digest = read_json_snapshot(args.review_file)
+        record = run_record("reviewed_alignment_selection", dict(source, review_sha256=review_digest,
+                                                                 review_key=catalog["key"]))
+    elif args.review_only:
+        record = run_record("alignment_review_gallery", dict(source, review_only=True, methods=config["methods"],
+                                                            device=config["device"]))
+    else:
+        record = run_record("alignment_quality", dict(config, **source, quality=QUALITY_PROTOCOL))
     out = new_directory(target)
-    record = run_record("alignment_quality", dict(config, quality=QUALITY_PROTOCOL,
-                                                 source_run=str(root), source_run_sha256=digest))
     write_json(out / "run.json", record)
     try:
+        if args.review_file:
+            return review.save_session(root, out, record, manifest, data, pairs, rows, catalog, payload)
         return publish(root, out, record, pairs, data["images"], rows, index)
     except KeyboardInterrupt:
-        finish_record(out, record, "interrupted", "User interrupted scoring")
+        finish_record(out, record, "interrupted", "User interrupted alignment reporting")
         raise
     except Exception as exc:
         finish_record(out, record, "failed", str(exc))
@@ -469,7 +484,10 @@ def main(argv=None):
                                      description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input-dir", type=Path, help="Contains train/, val/, test/ and *-selection.csv")
-    source.add_argument("--from-run", type=Path, help="Score a completed align-all run without inference")
+    source.add_argument("--from-run", type=Path, help="Score or review a completed align-all run without inference")
+    saved = parser.add_mutually_exclusive_group()
+    saved.add_argument("--review-only", action="store_true", help="Build review gallery without rescoring")
+    saved.add_argument("--review-file", type=Path, help="Apply exported review JSON to a new alignment session")
     parser.add_argument("--catalog", type=Path, help="Explicit selection CSV or reviewed preparation manifest.json")
     parser.add_argument("--out", type=Path, help="New run directory (default INPUT/alignment/TIMESTAMP)")
     parser.add_argument("--pair-policy", choices=["first-anchor", "adjacent", "all"], default="first-anchor")
@@ -489,9 +507,11 @@ def main(argv=None):
                         default=sibling if sibling.is_file() else Path(sys.executable))
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
-    if args.from_run and any(arg.split("=")[0] not in ("--from-run", "--out")
-                             for arg in argv if arg.startswith("--")):
-        parser.error("--from-run uses the recorded selection. Only --out can be supplied with it.")
+    if (args.review_only or args.review_file) and not args.from_run:
+        parser.error("--review-only and --review-file require --from-run")
+    allowed = ("--from-run", "--out", "--review-only", "--review-file")
+    if args.from_run and any(arg.split("=")[0] not in allowed for arg in argv if arg.startswith("--")):
+        parser.error("--from-run uses the recorded selection. Only --out and review options are allowed.")
     if not re.fullmatch(r"cuda:(0|[1-9][0-9]*)", args.device):
         parser.error("--device must be cuda:N, e.g. cuda:0")
     for key, value in vars(args).items():

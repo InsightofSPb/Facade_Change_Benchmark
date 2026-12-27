@@ -146,6 +146,36 @@ class AlignAllTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main([*self.args[:-4], "--device", "cpu"])
 
+    def test_complementary_gates_and_dense_candidates_are_separate(self):
+        review = self.module.review
+        dense, sp = review.DENSE, "superpoint_lightglue"
+        options = {"0-1": {"sift", "loftr", "cascade", sp}, "0-2": {sp, dense},
+                   "0-3": {dense}, "0-4": {"loftr", "cascade"}, "0-5": set()}
+        result = review.overlap(options)
+        self.assertEqual(result["automatic_pairs"], 3)
+        self.assertEqual(result["dense_only"], ["0-3"])
+        self.assertEqual(result["no_candidate"], ["0-5"])
+        alternatives = result["alternatives"]
+        self.assertEqual(alternatives["loftr"]["covered_by"][sp], ["0-2"])
+        self.assertEqual(alternatives["loftr"]["covered_by"][dense], ["0-2", "0-3"])
+        self.assertEqual(alternatives[sp]["covered_by"]["loftr"], ["0-4"])
+        tables = list(review.overlap_tables(dict(eligible_pairs=5, method_overlap=result)))
+        self.assertEqual(tables[-1][2], [["0-2", "SP+LightGlue", "Review"],
+                                         ["0-3", "-", "Review"], ["0-5", "-", "-"]])
+
+    def test_manual_choices_must_match_the_exact_available_outputs(self):
+        review = self.module.review
+        catalog = dict(key="a", options={"1-2": {"sift": {}, review.DENSE: {}}})
+        choice = dict(selected=review.DENSE, excluded=False, rejected=["sift"], note="edges line up")
+        payload = dict(key="a", schema=review.SCHEMA, decisions={"1-2": choice})
+        self.assertEqual(review.validate_review(catalog, payload)["1-2"], choice)
+        for invalid in [dict(payload, key="b"), dict(payload, decisions={}),
+                        dict(payload, decisions={"1-2": dict(choice, selected="loftr")}),
+                        dict(payload, decisions={"1-2": dict(choice, selected="sift")}),
+                        dict(payload, decisions={"1-2": dict(choice, excluded=True)})]:
+            with self.assertRaises(ValueError):
+                review.validate_review(catalog, invalid)
+
     def test_setup_stops_before_batch_if_kornia_cannot_load(self):
         with patch.dict(sys.modules, {"kornia": None}), \
                 patch.object(self.module, "check_cuda", return_value={}), \
@@ -254,8 +284,38 @@ class AlignAllTests(unittest.TestCase):
         self.assertEqual(digest, sha256(self.out / "run.json"))
         self.assertEqual(summary, read_json(other / "summary.json"))
         self.assertIn("../comparison/homographies/sift", (other / "comparison.html").read_text(encoding="utf-8"))
+        self.check_saved_review(args, summary["review_key"])
+        self.assertEqual(digest, sha256(self.out / "run.json"))
         (self.out / "results.csv").write_bytes(b"changed")
         self.assertEqual(main([*args, "--out", str(self.root / "bad")]), 1)
+
+    def check_saved_review(self, args, key):
+        from facade_change.alignment_session import load_session
+
+        gallery = self.root / "review"
+        exported = self.root / "2026-12-27-review.json"
+        with patch.object(self.module, "score_rows") as score, patch.object(self.module, "run_batch") as batch:
+            self.assertEqual(main([*args, "--review-only", "--out", str(gallery)]), 0)
+            self.assertEqual(read_json(gallery / "summary.json")["review_key"], key)
+            page = (gallery / "comparison.html").read_text(encoding="utf-8")
+            for label in ("LoFTR misses", "Exclude pair", "Use this", "Export review"):
+                self.assertIn(label, page)
+            for status, selected in (("chosen", "sift"), ("pending", None), ("excluded", None)):
+                choice = dict(selected=selected, excluded=status == "excluded", rejected=[], note="manual check")
+                write_json(exported, dict(schema=self.module.review.SCHEMA, key=key, decisions={"0-1": choice}))
+                target = self.root / status
+                self.assertEqual(main([*args, "--review-file", str(exported), "--out", str(target)]), 0)
+                session = load_session(target)
+                self.assertEqual(session.pairs[0]["review_status"], status)
+                self.assertEqual(list(session.selected), ["0-1"] if selected else [])
+                if selected:
+                    self.assertEqual(session.selected["0-1"]["selection"]["review"], "accept")
+                self.assertEqual(read_json(target / "summary.json")[status], 1)
+            score.assert_not_called()
+            batch.assert_not_called()
+        preview = self.out / "homographies/sift/pair-0-1/overlay_preview.jpg"
+        preview.write_bytes(b"changed")
+        self.assertEqual(main([*args, "--review-only", "--out", str(self.root / "changed")]), 1)
 
     def test_dense_worker_uses_selected_cuda_device_and_saved_batch(self):
         source = self.root / "src"

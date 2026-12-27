@@ -111,7 +111,7 @@ def write_batch_summary(out, pairs, methods, rows, derivatives):
     return summary
 
 
-def comparison_page(out, pairs, methods, rows, derivatives, *, tables=()):
+def comparison_page(out, pairs, methods, rows, derivatives, *, tables=(), review_html=""):
     lookup = {(row["pair_id"], row["method"]): row for row in rows}
     counts = comparison_counts(pairs, methods, rows)["method_counts"]
     totals = []
@@ -139,14 +139,15 @@ def comparison_page(out, pairs, methods, rows, derivatives, *, tables=()):
             parts.append('<tr>' + ''.join(f'<td>{html.escape(cell)}</td>' for cell in line) + '</tr>')
         parts.append(f'</table><p>{html.escape(note)}</p>')
     columns = ''.join(f'<th>{html.escape(method)}</th>' for method in methods)
-    parts.append(f'<table><tr><th>Pair</th>{columns}</tr>')
+    parts.append(f'<table id="alignments"><tr><th>Pair</th>{columns}</tr>')
     for pair in pairs:
         if pair["split"] == "diagnostic":
             label = f"{pair['pair_id']} · {pair['building_id']} · {pair['wall_candidate_id']}"
         else:
             label = (f"{pair['view_id']}: source {pair['source_year']} → "
                      f"reference {pair['reference_year']} ({pair['pair_id']})")
-        parts.append('<tr><th>' + html.escape(label) + '<br>' + html.escape(pair['split']))
+        pid = html.escape(pair["pair_id"], quote=True)
+        parts.append(f'<tr data-pair="{pid}"><th>' + html.escape(label) + '<br>' + html.escape(pair['split']))
         derivative = derivatives.get(pair['pair_id'])
         if derivative:
             for kind in ('crops', 'controls'):
@@ -170,13 +171,15 @@ def comparison_page(out, pairs, methods, rows, derivatives, *, tables=()):
             device = 'cpu' if metrics['selected_method'] == 'sift' else metrics.get('forward_device')
             if device:
                 detail += f' · {html.escape(device)}'
-            parts.append(f'<td><a href="{path}/gallery.html">Open details</a>'
-                         f'<small>Selected: {html.escape(metrics["selected_method"])}; {detail}</small>'
-                         f'<small>Overlap: {metrics["overlap_fraction_of_reference_support"]:.1%}</small>'
-                         f'<img loading="lazy" src="{path}/overlay_preview.jpg">'
-                         f'<img loading="lazy" src="{path}/residual_preview.jpg"></td>')
+            route = "Route" if review_html else "Selected"
+            stats = (f'<small>{route}: {html.escape(metrics["selected_method"])}; {detail}</small>'
+                     f'<small>Overlap: {metrics["overlap_fraction_of_reference_support"]:.1%}</small>')
+            previews = (f'<img loading="lazy" alt="Overlay" src="{path}/overlay_preview.jpg">'
+                        f'<img loading="lazy" alt="Residual" src="{path}/residual_preview.jpg">')
+            content = previews + stats if review_html else stats + previews
+            parts.append(f'<td><a href="{path}/gallery.html">Open details</a>{content}</td>')
         parts.append('</tr>')
-    parts.append('</table></html>')
+    parts.extend(['</table>', review_html, '</html>'])
     (out / 'comparison.html').write_text('\n'.join(parts), encoding='utf-8')
 
 
