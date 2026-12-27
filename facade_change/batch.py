@@ -111,7 +111,7 @@ def write_batch_summary(out, pairs, methods, rows, derivatives):
     return summary
 
 
-def comparison_page(out, pairs, methods, rows, derivatives):
+def comparison_page(out, pairs, methods, rows, derivatives, *, tables=()):
     lookup = {(row["pair_id"], row["method"]): row for row in rows}
     counts = comparison_counts(pairs, methods, rows)["method_counts"]
     totals = []
@@ -130,8 +130,16 @@ def comparison_page(out, pairs, methods, rows, derivatives):
              '<h1>Facade alignment comparison</h1><p>Raw photographs, native reference scale. '
              'Overlay above; absolute RGB residual below. Gate results are routing heuristics; '
              'physical visibility and dense registration need visual review.</p>',
-             '<p>' + '; '.join(totals) + '</p>',
-             '<table><tr><th>Pair</th>' + ''.join(f'<th>{html.escape(method)}</th>' for method in methods) + '</tr>']
+             '<p>' + '; '.join(totals) + '</p>']
+    for title, header, values, note in tables:
+        parts.append(f'<h2>{html.escape(title)}</h2><table><tr>')
+        parts.extend(f'<th>{html.escape(cell)}</th>' for cell in header)
+        parts.append('</tr>')
+        for line in values:
+            parts.append('<tr>' + ''.join(f'<td>{html.escape(cell)}</td>' for cell in line) + '</tr>')
+        parts.append(f'</table><p>{html.escape(note)}</p>')
+    columns = ''.join(f'<th>{html.escape(method)}</th>' for method in methods)
+    parts.append(f'<table><tr><th>Pair</th>{columns}</tr>')
     for pair in pairs:
         if pair["split"] == "diagnostic":
             label = f"{pair['pair_id']} · {pair['building_id']} · {pair['wall_candidate_id']}"

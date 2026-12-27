@@ -21,6 +21,44 @@ def _native(folder, record, box, filename):
         return np.asarray(image.crop(box))
 
 
+def _common_views(out, selected, *, index=None, expected=None):
+    """Undo integer canvas offsets. GeoSCD is already on the native reference grid."""
+    inputs, views, common = None, {}, None
+    for method, row in selected.items():
+        folder = out / row["path"]
+        if index is not None and sha256(folder / "run.json") != index[row["path"] + "/run.json"]:
+            raise ValueError(f"Changed registration record: {folder}")
+        record = read_json(folder / "run.json")
+        metrics = row["diagnostics"]
+        geometry = folder / "geometry.json"
+        if sha256(geometry) != record["artifact_sha256"]["geometry.json"]:
+            raise ValueError("Geometry fingerprint mismatch")
+        geometry = read_json(geometry)
+        if method == "geoscd_geometry":
+            h, w = geometry["reference_native_shape"]
+            x = y = 0
+            pixels = int((_native(folder, record, (0, 0, w, h), "reference_support.png") == 255).sum())
+        else:
+            h, w = metrics["reference_shape"]
+            pixels = metrics["reference_pixels"]
+            shift = np.array(geometry["reference_to_canvas"])
+            x, y = map(int, shift[:2, 2])
+            if min(x, y) < 0 or not np.array_equal(shift, [[1, 0, x], [0, 1, y], [0, 0, 1]]):
+                raise ValueError("Expected integer reference-to-canvas translation")
+        hashes = tuple(record["observations"][r]["sha256"] for r in ("reference", "source"))
+        identity = (h, w, pixels, *hashes)
+        if (inputs is not None and identity != inputs) or (expected is not None and hashes != expected):
+            raise ValueError("Inconsistent native inputs across registration methods")
+        inputs = identity
+        view = (folder, record, (x, y, x + w, y + h))
+        overlap = _native(*view, "overlap.png") == 255
+        if overlap.sum() != metrics["overlap_pixels"]:
+            raise ValueError("Inconsistent native overlap")
+        common = overlap if common is None else common & overlap
+        views[method] = view
+    return views, common, inputs[2]
+
+
 def common_rgb(out, pair_id, index, results, *, _issued=None):
     """Intersect supports back on the earlier native grid, without a second warp."""
     passed = {k: r for k, r in results.items() if r["status"] == "passed"}
@@ -29,33 +67,8 @@ def common_rgb(out, pair_id, index, results, *, _issued=None):
     if len(passed) < 2:
         return {**report, "reason": "fewer than two passed alignments"}
 
-    inputs, views, common = None, {}, None
-    for method, row in passed.items():
-        folder = out / row["path"]
-        record = read_json(folder / "run.json")
-        metrics = row["diagnostics"]
-        h, w = metrics["reference_shape"]
-        identity = (h, w, metrics["reference_pixels"],
-                    *(record["observations"][r]["sha256"] for r in ("reference", "source")))
-        if inputs is not None and identity != inputs:
-            raise ValueError("Inconsistent native inputs across registration methods")
-        inputs = identity
-        geometry = folder / "geometry.json"
-        if sha256(geometry) != record["artifact_sha256"]["geometry.json"]:
-            raise ValueError("Geometry fingerprint mismatch")
-        shift = np.array(read_json(geometry)["reference_to_canvas"])
-        x, y = map(int, shift[:2, 2])
-        if min(x, y) < 0 or not np.array_equal(shift, [[1, 0, x], [0, 1, y], [0, 0, 1]]):
-            raise ValueError("Expected integer reference-to-canvas translation")
-        view = (folder, record, (x, y, x + w, y + h))
-        overlap = _native(*view, "overlap.png") == 255
-        if overlap.sum() != metrics["overlap_pixels"]:
-            raise ValueError("Inconsistent native overlap")
-        common = overlap if common is None else common & overlap
-        views[method] = view
-
+    views, common, denominator = _common_views(out, passed)
     count = int(common.sum())
-    denominator = inputs[2]
     report.update(reference_pixels=denominator, common_pixels=count,
                   coverage=count / denominator)
     if not count:
@@ -73,6 +86,121 @@ def common_rgb(out, pair_id, index, results, *, _issued=None):
             raise ValueError("Invalid RGB-DIFF support")
         report["mean"][method] = float(np.mean(scores[common], dtype=np.float64))
     return report
+
+
+def _appearance(reference, source, support):
+    """Reuse the benchmark scorers. Five rows of context preserve the 11x11 SSIM window."""
+    rgb, ssim = RGBScorer("rgb_diff"), RGBScorer("ssim")
+    total_rgb = total_change = 0.
+    h, w = support.shape
+    step = max(1, 262144 // w)
+    for start in range(0, h, step):
+        end = min(start + step, h)
+        mask = support[start:end]
+        if not mask.any():
+            continue
+        diff = rgb(reference[start:end], source[start:end], mask)
+        total_rgb += diff[mask].sum(dtype=np.float64)
+        top = max(0, start - 5)
+        rows = slice(top, end + 5)
+        change = ssim(reference[rows], source[rows], support[rows])
+        total_change += change[start - top:end - top][mask].sum(dtype=np.float64)
+    count = int(support.sum())
+    return float(total_rgb / count), float(1 - 2 * total_change / count)
+
+
+def _structure(rgb, interior):
+    import cv2
+
+    gray = cv2.GaussianBlur(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), (5, 5), 1.)
+    dx, dy = (cv2.Sobel(gray, cv2.CV_16S, i, 1 - i) for i in (1, 0))
+    dx[~interior] = dy[~interior] = 0
+    edge = cv2.Canny(dx, dy, 50, 100, L2gradient=True) != 0
+    # Undirected orientations, so reversing the contrast preserves the direction.
+    directions = np.full(edge.shape, -1, np.int8)
+    angle = np.arctan2(dy[edge].astype(np.float32), dx[edge])
+    directions[edge] = np.rint(angle * (8 / np.pi)).astype(np.int8) % 8
+    # Sobel responses are integers. Retain the same magnitudes in a fresh replay process.
+    mag = np.sqrt(np.square(dx[interior], dtype=np.float32) + np.square(dy[interior], dtype=np.float32))
+    if mag.size:
+        mag -= mag.mean(dtype=np.float64)
+    return directions, mag
+
+
+def _edge_distances(left, right):
+    """Nearest edge for F1, minimum spatial + angular cost for directional Chamfer."""
+    import cv2
+
+    pos = np.nonzero(left >= 0)
+    angles = left[pos]
+    nearest = np.full(angles.shape, np.inf, np.float32)
+    cost = nearest.copy()
+    for direction in range(8):
+        other = right != direction
+        if other.all():
+            continue
+        d = cv2.distanceTransform(other.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[pos]
+        # Integer pixel centres have integer squared distances, including exactly 3² at the F1 boundary.
+        d = np.sqrt(np.rint(d * d))
+        delta = np.abs(angles - direction)
+        np.minimum(nearest, d, out=nearest)
+        np.minimum(cost, d + np.minimum(delta, 8 - delta), out=cost)
+    return float(cost.mean(dtype=np.float64)), float((nearest <= 3).mean())
+
+
+def _structure_scores(a, b):
+    left, x = a
+    right, y = b
+    denom = np.sqrt(np.sum(x * x, dtype=np.float64) * np.sum(y * y, dtype=np.float64))
+    ncc = float(np.clip(np.sum(x * y, dtype=np.float64) / denom, -1, 1)) if denom else None
+    has_left, has_right = (left >= 0).any(), (right >= 0).any()
+    if not has_left or not has_right:
+        return None, (0. if has_left or has_right else None), ncc
+    if np.array_equal(left, right):
+        return 0., 1., ncc
+    forward, recall = _edge_distances(left, right)
+    reverse, precision = _edge_distances(right, left)
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.
+    return (forward + reverse) / 2, f1, ncc
+
+
+def alignment_scores(out, selected, index, expected):
+    """Score only finished warps, on the same supported reference pixels for each method."""
+    import cv2
+
+    views, common, denominator = _common_views(out, selected, index=index, expected=expected)
+    count = int(common.sum())
+    info = dict(common_pixels=count, common_fraction=count / denominator, compared_methods=len(views))
+    if not count:
+        return {name: dict(info, score_note="empty common support") for name in views}
+
+    # Trim empty margins for large photos, preserving the reference pixel scale.
+    x, y, w, h = cv2.boundingRect(common.view(np.uint8))
+    common = common[y:y + h, x:x + w]
+    for name, (folder, record, box) in views.items():
+        left, top = box[0] + x, box[1] + y
+        views[name] = (folder, record, (left, top, left + w, top + h))
+
+    # Keep smoothing, derivative and edge neighbourhoods inside the supported region.
+    interior = cv2.erode(common.astype(np.uint8), np.ones((9, 9), np.uint8),
+                         borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+    reference = _native(*next(iter(views.values())), "reference_rgb.png")
+    baseline = _structure(reference, interior)
+    scores, cache = {}, {}
+    for method, view in views.items():
+        # A cascade often selects the exact same warp as a standalone method.
+        key = (view[1]["artifact_sha256"]["source_rgb.png"], view[2])
+        if key in cache:
+            if sha256(view[0] / "source_rgb.png") != key[0]:
+                raise ValueError(f"Changed registration output: {view[0]}")
+        else:
+            source = _native(*view, "source_rgb.png")
+            rgb, ssim = _appearance(reference, source, common)
+            chamfer, f1, ncc = _structure_scores(baseline, _structure(source, interior))
+            cache[key] = dict(info, directional_chamfer_px=chamfer, edge_f1_3px=f1,
+                              gradient_ncc=ncc, ssim=ssim, rgb_diff=rgb)
+        scores[method] = cache[key].copy()
+    return scores
 
 
 def _reviews(path, digest, known):

@@ -239,6 +239,23 @@ class AlignAllTests(unittest.TestCase):
         self.assertIn("homographies/sift/pair-0-1/gallery.html", page)
         self.assertIn("fixture: missing weights", page)
         self.assertEqual(sha256(self.out / "comparison.html"), record["artifact_sha256"]["comparison.html"])
+        summary = read_json(self.out / "summary.json")
+        self.assertIn("F1@3", page)
+        self.assertEqual(summary["quality"]["common_pairs"], 0)
+        self.assertEqual(summary["quality"]["available"]["sift"]["pairs"], 1)
+        self.assertIsNone(summary["quality"]["available"]["loftr"]["ssim"])
+        digest = sha256(self.out / "run.json")
+        other = self.root / "quality"
+        args = ["workflow", "prepare", "align-all", "--from-run", str(self.out)]
+        with patch.object(self.module, "check_cuda") as gpu, patch.object(self.module, "run_batch") as batch:
+            self.assertEqual(main([*args, "--out", str(other)]), 2)
+            gpu.assert_not_called()
+            batch.assert_not_called()
+        self.assertEqual(digest, sha256(self.out / "run.json"))
+        self.assertEqual(summary, read_json(other / "summary.json"))
+        self.assertIn("../comparison/homographies/sift", (other / "comparison.html").read_text(encoding="utf-8"))
+        (self.out / "results.csv").write_bytes(b"changed")
+        self.assertEqual(main([*args, "--out", str(self.root / "bad")]), 1)
 
     def test_dense_worker_uses_selected_cuda_device_and_saved_batch(self):
         source = self.root / "src"
@@ -264,6 +281,114 @@ class AlignAllTests(unittest.TestCase):
             self.assertEqual(rows[0]["path"], "dense/geoscd/pair-0-1")
             with self.assertRaisesRegex(ValueError, "different selection"):
                 self.module.dense_rows(args, manifest, self.out, [], self.catalog)
+
+
+@unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV required")
+class AlignmentQualityTests(unittest.TestCase):
+    def setUp(self):
+        self.evaluation = importlib.import_module("facade_change.2026-12-21_alignment_evaluation")
+        self.runner = importlib.import_module("facade_change.2026-12-27_align_all")
+
+    def test_native_step_edges_and_undefined_flat_regions(self):
+        ev = self.evaluation
+        mask = np.ones((70, 90), bool)
+        ref = np.zeros((*mask.shape, 3), np.uint8)
+        ref[:, 35:] = 190
+        base = ev._structure(ref, mask)
+        self.assertEqual(ev._structure_scores(base, base), (0., 1., 1.))
+        for shift in (3, 4):
+            shifted = np.zeros_like(ref)
+            shifted[:, 35 + shift:] = 190
+            distance, f1, ncc = ev._structure_scores(base, ev._structure(shifted, mask))
+            self.assertAlmostEqual(distance, shift)
+            self.assertEqual(f1, float(shift <= 3))
+            self.assertLess(ncc, 1)
+        flat = ev._structure(np.zeros_like(ref), mask)
+        self.assertEqual(ev._structure_scores(flat, flat), (None, None, None))
+        self.assertEqual(ev._structure_scores(base, flat), (None, 0., None))
+        edges = np.full((20, 20), -1, np.int8)
+        edges[5, 5] = 0
+        other = edges.copy()
+        other[5, 5] = 7
+        self.assertEqual(ev._edge_distances(edges, other), (1., 1.))
+
+    def test_masked_strips_match_full_native_appearance(self):
+        ev = self.evaluation
+        rng = np.random.default_rng(42)
+        ref = rng.integers(0, 256, (530, 512, 3), dtype=np.uint8)
+        src = ref.copy()
+        src[509:516] = 0
+        support = np.ones(ref.shape[:2], bool)
+        support[450:512, 20:300] = False
+        rgb, ssim = ev._appearance(ref, src, support)
+        for key, actual in (("rgb_diff", rgb), ("ssim", (1 - ssim) / 2)):
+            full = ev.RGBScorer(key)(ref, src, support)
+            self.assertAlmostEqual(actual, float(full[support].mean(dtype=np.float64)), places=10)
+
+    def test_dense_and_offset_canvas_use_identical_supported_pixels(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        ref = np.zeros((60, 90, 3), np.uint8)
+        ref[:, 36:] = 200
+        selected, index = {}, {}
+        hashes = ("early", "late")
+        for method, x, y in (("sift", 8, 2), ("geoscd_geometry", 0, 0)):
+            folder = root / method
+            folder.mkdir()
+            valid = np.ones(ref.shape[:2], np.uint8) * 255
+            valid[:, :10] = 0
+            valid[28:34, 20:30] = 0
+            if method == "sift":
+                valid[:, :10] = 255
+            source = ref.copy()
+            source[:, :10] = 255
+            source[28:34, 20:30] = 255
+            for name, array in (("overlap", valid), ("reference_support", np.full_like(valid, 255)),
+                                ("reference_rgb", ref), ("source_rgb", source)):
+                image = Image.new("L" if array.ndim == 2 else "RGB", (90 + x, 60 + y))
+                image.paste(Image.fromarray(array), (x, y))
+                image.save(folder / (name + ".png"))
+            write_json(folder / "geometry.json", dict(reference_native_shape=[60, 90],
+                       reference_to_canvas=[[1, 0, x], [0, 1, y], [0, 0, 1]]))
+            record = dict(observations=dict(reference=dict(sha256=hashes[0]), source=dict(sha256=hashes[1])),
+                          artifact_sha256={p.name: sha256(p) for p in folder.iterdir()})
+            write_json(folder / "run.json", record)
+            index[method + "/run.json"] = sha256(folder / "run.json")
+            selected[method] = dict(path=method, diagnostics=dict(reference_shape=[60, 90],
+                                    reference_pixels=5400, overlap_pixels=int((valid > 0).sum())))
+        result = self.evaluation.alignment_scores(root, selected, index, hashes)
+        self.assertEqual(result["sift"], result["geoscd_geometry"])
+        scores = result["sift"]
+        self.assertEqual(scores["common_pixels"], 60 * 80 - 60)
+        self.assertEqual([scores[k] for k in ("ssim", "gradient_ncc", "edge_f1_3px")], [1., 1., 1.])
+        self.assertEqual([scores[k] for k in ("rgb_diff", "directional_chamfer_px")], [0., 0.])
+        (root / "geoscd_geometry/source_rgb.png").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Changed registration output"):
+            self.evaluation.alignment_scores(root, selected, index, hashes)
+
+    def test_common_denominators_and_equal_building_weight(self):
+        methods = [*ALIGNMENT_METHODS, self.runner.DENSE]
+        pairs = [dict(pair_id=str(i), building_id=b) for i, b in enumerate(("a", "a", "b", "c"))]
+        rows = []
+        for method in methods:
+            for i, pair in enumerate(pairs):
+                score = dict.fromkeys(self.runner.METRICS, float(i >= 2))
+                score.update(common_pixels=100, common_fraction=.5)
+                if method == self.runner.DENSE and i == 2:
+                    score["gradient_ncc"] = None
+                if i == 3 and method == "sift":
+                    score = {}
+                rows.append(dict(method=method, pair_id=pair["pair_id"], quality=score))
+        totals = self.runner.quality_summary(pairs, methods, rows)
+        self.assertEqual(totals["common_pairs"], 3)
+        self.assertEqual(totals["available"]["loftr"]["pairs"], 4)
+        self.assertEqual(totals["available"]["sift"]["pairs"], 3)
+        for result in totals["common"].values():
+            self.assertEqual(result["buildings"], 2)
+            self.assertEqual(result["ssim"], .5)
+            self.assertEqual(result["metric_pairs"]["gradient_ncc"], 2)
+            self.assertEqual(result["gradient_ncc"], 0.)
 
 
 class ComparisonCountsTests(unittest.TestCase):

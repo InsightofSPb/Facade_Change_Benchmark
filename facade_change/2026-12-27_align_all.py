@@ -6,6 +6,7 @@ import csv
 import gc
 import importlib
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -14,10 +15,12 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
+from statistics import fmean
 
 from PIL import Image
+from tqdm import tqdm
 
-from .batch import batch_pairs, comparison_page, run_batch
+from .batch import batch_pairs, comparison_counts, comparison_page, run_batch
 from .data import EXTENSIONS
 from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
 from .pipeline import ALIGNMENT_METHODS, require_digest
@@ -25,6 +28,15 @@ from .preparation import temporal_pairs, validate_partitions
 
 DENSE = "geoscd_geometry"
 SPLITS = ("train", "val", "test")
+METRICS = {"coverage": "Cover↑", "directional_chamfer_px": "DCh(px)↓", "edge_f1_3px": "F1@3↑",
+           "gradient_ncc": "GradNCC↑", "ssim": "SSIM↑", "rgb_diff": "RGB-DIFF↓"}
+QUALITY_PROTOCOL = dict(grid="native reference", support="intersection of eligible outputs per pair",
+                        aggregation="mean by pair within building, then mean across buildings",
+                        edge="Gaussian 5x5 sigma 1, Sobel 3x3, Canny L2 50/100, 4px interior",
+                        chamfer="symmetric L2 + 1px per 22.5 degrees, 8 unsigned bins",
+                        edge_f1_radius_px=3, gradient="Pearson correlation of Sobel magnitudes",
+                        appearance="benchmark native RGB-DIFF and support-weighted RGB SSIM",
+                        interpretation="alignment diagnostics, no ground-truth correspondences")
 
 
 def folder_manifest(root, catalog, policy):
@@ -214,13 +226,104 @@ def dense_rows(args, manifest, out, pairs, vggt):
     return [dict(pair_id=p["pair_id"], method=DENSE, status=status, error=error) for p in pairs]
 
 
-def report(out, pairs, images, rows, config):
+def score_rows(root, pairs, images, rows, methods, index):
+    """Attach per-pair quality after all routing decisions, without refitting any method."""
+    evaluator = importlib.import_module(".2026-12-21_alignment_evaluation", __package__)
+    by_id = {r["image_id"]: r["sha256"] for r in images}
+    lookup = {(r["pair_id"], r["method"]): r for r in rows}
+    keys = {(p["pair_id"], method) for p in pairs for method in methods}
+    if set(lookup) != keys or len(lookup) != len(rows):
+        raise ValueError("Expected one result per selected pair and method")
+    for pair in tqdm(pairs, desc="Alignment quality", unit="pair", dynamic_ncols=True):
+        selected = {}
+        for method in methods:
+            row = lookup[pair["pair_id"], method]
+            if row["status"] == ("computed_needs_review" if method == DENSE else "passed"):
+                selected[method] = row
+        if not selected:
+            continue
+        expected = tuple(by_id[pair[role + "_id"]] for role in ("reference", "source"))
+        scores = evaluator.alignment_scores(root, selected, index, expected)
+        for method, row in selected.items():
+            coverage = row["diagnostics"]["overlap_fraction_of_reference_support"]
+            row["quality"] = dict(scores[method], coverage=coverage)
+
+
+def quality_summary(pairs, methods, rows):
+    """Common columns exclude a pair for every method if any value is undefined."""
+    buildings = {p["pair_id"]: p["building_id"] for p in pairs}
+    groups = {name: {} for name in methods}
+    for row in rows:
+        quality = row.get("quality", {})
+        if quality.get("common_pixels"):
+            groups[row["method"]][row["pair_id"]] = quality
+    shared = set.intersection(*(set(group) for group in groups.values()))
+    summary = {"common_pairs": len(shared), "common_buildings": len({buildings[k] for k in shared}),
+               "available": {}, "common": {}}
+    for scope in ("available", "common"):
+        for name, group in groups.items():
+            ids = sorted(shared if scope == "common" else group)
+            result = {"pairs": len(ids), "buildings": len({buildings[k] for k in ids}), "metric_pairs": {}}
+            for metric in (*METRICS, "common_fraction"):
+                values = defaultdict(list)
+                for key in ids:
+                    value = group[key][metric]
+                    if value is None or (scope == "common" and any(g[key][metric] is None for g in groups.values())):
+                        continue
+                    values[buildings[key]].append(value)
+                result["metric_pairs"][metric] = sum(map(len, values.values()))
+                result[metric] = fmean(map(fmean, values.values())) if values else None
+            summary[scope][name] = result
+    return summary
+
+
+def quality_tables(summary):
+    counts, quality = summary["method_counts"], summary["quality"]
+    total, shared = summary["eligible_pairs"], quality["common_pairs"]
+    labels = {"sift": "SIFT", "loftr": "LoFTR", "cascade": "Cascade",
+              "superpoint_lightglue": "SP+LightGlue", DENSE: "GeoSCD*"}
+    header = ["Method", "Used/N", "Rej", "Fail", "Unavail", "Scored", *METRICS.values()]
+    note = ("Used = gate passed. *GeoSCD = computed, pending review. Equal weight per building. "
+            "Counts in parentheses exclude undefined scores.")
+    scopes = []
+    if any(v["pairs"] != shared for v in quality["available"].values()) or not shared:
+        scopes.append(("available", f"Available pairs per method | {shared}/{total} shared by all five"))
+    if shared:
+        area = next(iter(quality["common"].values()))["common_fraction"]
+        scopes.append(("common", f"Same pairs and pixels | {shared}/{total} pairs, "
+                       f"{quality['common_buildings']} buildings, {area:.1%} shared area"))
+    for scope, title in scopes:
+        lines = []
+        for method, metrics in quality[scope].items():
+            stats = counts[method]
+            used = stats.get("computed_needs_review" if method == DENSE else "passed", 0)
+            line = [labels[method], f"{used}/{total}", "-" if method == DENSE else str(stats["rejected"]),
+                    str(stats.get("failed", 0)), str(stats.get("unavailable", 0)), str(metrics["pairs"])]
+            for name in METRICS:
+                value, n = metrics[name], metrics["metric_pairs"][name]
+                cell = "-" if value is None else (f"{value:.1%}" if name == "coverage" else f"{value:.4f}")
+                line.append(f"{cell} ({n})" if 0 < n < metrics["pairs"] else cell)
+            lines.append(line)
+        yield title, header, lines, note
+
+
+def print_tables(tables):
+    for title, header, lines, _ in tables:
+        print(f"\n{title}")
+        widths = [max(map(len, column)) for column in zip(header, *lines)]
+        for row in (header, *lines):
+            print("  ".join([row[0].ljust(widths[0]), *(s.rjust(w) for s, w in zip(row[1:], widths[1:]))]))
+    print(tables[0][-1], flush=True)
+
+
+def report(out, pairs, images, rows, config, *, tables=()):
     """Keep actual inference devices and failures visible in a single per-pair table."""
     by_id = {r["image_id"]: r for r in images}
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
     fields = ("pair_id split original_split building_id view_id reference_file source_file method "
               "selected_method device status inliers inlier_reprojection_median_px "
-              "overlap_fraction_of_reference_support path error").split()
+              "overlap_fraction_of_reference_support path error common_pixels common_fraction "
+              "compared_methods score_note").split() + list(METRICS)
     with (out / "results.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -237,10 +340,83 @@ def report(out, pairs, images, rows, config):
                         device = metrics.get("forward_device")
                         if device != config["device"]:
                             raise ValueError(f"{pair['pair_id']} {method}: missing or wrong CUDA device")
-                writer.writerow({**pair, **row, **metrics, "original_split": ref["original_split"],
+                writer.writerow({**pair, **row, **metrics, **row.get("quality", {}),
+                                 "original_split": ref["original_split"],
                                  "reference_file": ref["file_name"], "source_file": src["file_name"],
                                  "device": device})
-    comparison_page(out, pairs, config["methods"], rows, {})
+    comparison_page(out, pairs, config["methods"], rows, {}, tables=tables)
+
+
+def publish(root, out, record, pairs, images, rows, index):
+    config = record["config"]
+    methods = config["methods"]
+    score_rows(root, pairs, images, rows, methods, index)
+    counts = comparison_counts(pairs, ALIGNMENT_METHODS, rows)["method_counts"]
+    counts[DENSE] = dict(Counter(r["status"] for r in rows if r["method"] == DENSE))
+    summary = dict(eligible_pairs=len(pairs), method_counts=counts,
+                   quality=quality_summary(pairs, methods, rows))
+    tables = list(quality_tables(summary))
+    if root != out:
+        for row in rows:
+            if row.get("path"):
+                row["path"] = Path(os.path.relpath(root / row["path"], out)).as_posix()
+    report(out, pairs, images, rows, config, tables=tables)
+    write_json(out / "summary.json", summary)
+    record["method_counts"] = counts
+    issues = any(r["status"] not in ("passed", "computed_needs_review") for r in rows)
+    finish_record(out, record, "completed_with_issues" if issues else "completed_needs_review",
+                  progress_desc="Verify alignment outputs")
+    print(f"Comparison: {out / 'comparison.html'}", flush=True)
+    print_tables(tables)
+    return 2 if issues else 0
+
+
+def score_saved(args):
+    """Read only a finished align-all run. Never replace its indexed artifacts."""
+    root = args.from_run.resolve()
+    digest = sha256(root / "run.json")
+    original = read_json(root / "run.json")
+    if (original["kind"] != "alignment_comparison"
+            or original["status"] not in ("completed_needs_review", "completed_with_issues")):
+        raise ValueError("--from-run requires a completed align-all directory")
+    config = original["config"]
+    if config["methods"] != [*ALIGNMENT_METHODS, DENSE]:
+        raise ValueError("Unexpected methods in saved comparison")
+    index = original["artifact_sha256"]
+    manifest, = root.glob("*-manifest.json")
+    require_digest(manifest, config["manifest_sha256"], "Saved manifest")
+    data = read_json(manifest)
+    pairs = batch_pairs(data, limit=config["limit"], split=config["split"])
+    require_digest(root / "results.csv", index["results.csv"], "Saved comparison")
+    rows = []
+    with (root / "results.csv").open(encoding="utf-8", newline="") as stream:
+        for item in csv.DictReader(stream):
+            row = {key: item[key] for key in ("pair_id", "method", "status", "path", "error")}
+            if row["path"]:
+                expected = ("dense/geoscd" if row["method"] == DENSE else "homographies/" + row["method"])
+                if row["path"] != f"{expected}/pair-{row['pair_id']}":
+                    raise ValueError("Unexpected saved pair directory")
+            if row["status"] in ("passed", "rejected", "computed_needs_review"):
+                filename = row["path"] + "/diagnostics.json"
+                require_digest(root / filename, index[filename], "Saved diagnostics")
+                row["diagnostics"] = read_json(root / filename)
+            rows.append(row)
+    target = args.out or root.parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-quality")
+    if target.resolve().is_relative_to(root):
+        raise ValueError("Save the new report outside the original run")
+    require_digest(root / "run.json", digest, "Saved comparison record")
+    out = new_directory(target)
+    record = run_record("alignment_quality", dict(config, quality=QUALITY_PROTOCOL,
+                                                 source_run=str(root), source_run_sha256=digest))
+    write_json(out / "run.json", record)
+    try:
+        return publish(root, out, record, pairs, data["images"], rows, index)
+    except KeyboardInterrupt:
+        finish_record(out, record, "interrupted", "User interrupted scoring")
+        raise
+    except Exception as exc:
+        finish_record(out, record, "failed", str(exc))
+        raise
 
 
 def compare(args):
@@ -256,7 +432,7 @@ def compare(args):
     manifest = out / f"{stamp[:10]}-manifest.json"
     write_json(manifest, data)
     config = dict(manifest_sha256=sha256(manifest), device=args.device, split=args.split, limit=args.limit,
-                  python=sys.executable, setup_matchers=args.setup_matchers,
+                  python=sys.executable, setup_matchers=args.setup_matchers, quality=QUALITY_PROTOCOL,
                   methods=[*ALIGNMENT_METHODS, DENSE], geoscd_python=str(args.geoscd_python))
     record = run_record("alignment_comparison", config)
     record["gpu"] = gpu
@@ -265,9 +441,9 @@ def compare(args):
         checkpoint, lightglue_config, vggt = local_weights(args, root, out)
         batch = out / "homographies"
         with matcher_sources() if args.setup_matchers else nullcontext():
-            summary = run_batch(manifest, batch, methods=ALIGNMENT_METHODS, device=args.device,
-                                checkpoint=checkpoint, lightglue_config=lightglue_config,
-                                split=args.split, limit=args.limit, preload_matchers=args.setup_matchers)
+            run_batch(manifest, batch, methods=ALIGNMENT_METHODS, device=args.device,
+                      checkpoint=checkpoint, lightglue_config=lightglue_config,
+                      split=args.split, limit=args.limit, preload_matchers=args.setup_matchers)
         batch_record = read_json(batch / "run.json")
         require_digest(manifest, config["manifest_sha256"], "Comparison manifest")
         require_digest(batch / "results.json", batch_record["artifact_sha256"]["results.json"], "Batch")
@@ -275,18 +451,11 @@ def compare(args):
         dense = dense_rows(args, manifest, out, pairs, vggt)
         require_digest(manifest, config["manifest_sha256"], "Comparison manifest")
         rows.extend(dense)
-        report(out, pairs, data["images"], rows, config)
-        counts = {**summary["method_counts"], DENSE: dict(Counter(r["status"] for r in dense))}
-        write_json(out / "summary.json", dict(eligible_pairs=len(pairs), method_counts=counts))
-        record["method_counts"] = counts
-        for method, totals in counts.items():
-            print(f"{method}: {totals}", flush=True)
-        issues = (summary["failed_runs"] or summary["unavailable_runs"] or summary["rejected_runs"]
-                  or any(r["status"] != "computed_needs_review" for r in dense))
-        finish_record(out, record, "completed_with_issues" if issues else "completed_needs_review",
-                      progress_desc="Verify alignment outputs")
-        print(f"Comparison: {out / 'comparison.html'}", flush=True)
-        return 2 if issues else 0
+        index = {"homographies/" + k: v for k, v in batch_record["artifact_sha256"].items()}
+        if any(r["status"] == "computed_needs_review" for r in dense):
+            artifacts = read_json(out / "dense/run.json")["artifact_sha256"]
+            index.update({"dense/" + k: v for k, v in artifacts.items()})
+        return publish(out, out, record, pairs, data["images"], rows, index)
     except KeyboardInterrupt:
         finish_record(out, record, "interrupted", "User interrupted comparison")
         raise
@@ -298,8 +467,9 @@ def compare(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="facade workflow prepare align-all", allow_abbrev=False,
                                      description=__doc__)
-    parser.add_argument("--input-dir", required=True, type=Path,
-                        help="Contains train/, val/, test/ and *-selection.csv")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input-dir", type=Path, help="Contains train/, val/, test/ and *-selection.csv")
+    source.add_argument("--from-run", type=Path, help="Score a completed align-all run without inference")
     parser.add_argument("--catalog", type=Path, help="Explicit selection CSV or reviewed preparation manifest.json")
     parser.add_argument("--out", type=Path, help="New run directory (default INPUT/alignment/TIMESTAMP)")
     parser.add_argument("--pair-policy", choices=["first-anchor", "adjacent", "all"], default="first-anchor")
@@ -317,14 +487,18 @@ def main(argv=None):
     sibling = Path(sys.prefix).parent / "facade-geoscd/bin/python"
     parser.add_argument("--geoscd-python", type=Path,
                         default=sibling if sibling.is_file() else Path(sys.executable))
+    argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.from_run and any(arg.split("=")[0] not in ("--from-run", "--out")
+                             for arg in argv if arg.startswith("--")):
+        parser.error("--from-run uses the recorded selection. Only --out can be supplied with it.")
     if not re.fullmatch(r"cuda:(0|[1-9][0-9]*)", args.device):
         parser.error("--device must be cuda:N, e.g. cuda:0")
     for key, value in vars(args).items():
         if isinstance(value, Path):
             setattr(args, key, value.expanduser().absolute())
     try:
-        return compare(args)
+        return score_saved(args) if args.from_run else compare(args)
     except KeyboardInterrupt:
         print("Alignment interrupted by user.", file=sys.stderr)
         return 130
