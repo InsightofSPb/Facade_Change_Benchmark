@@ -163,6 +163,38 @@ class AlignAllTests(unittest.TestCase):
         self.assertEqual(tables[-1][2], [["0-2", "SP+LightGlue", "Review"],
                                          ["0-3", "-", "Review"], ["0-5", "-", "-"]])
 
+    def test_suggestion_uses_structure_then_shared_tiebreaks_without_accepting(self):
+        review = self.module.review
+        base = dict(common_pixels=1200, directional_chamfer_px=2., edge_f1_3px=.6,
+                    gradient_ncc=.5, ssim=.95, rgb_diff=.03, coverage=.92)
+        dense = dict(base, directional_chamfer_px=1., edge_f1_3px=.8, gradient_ncc=.4,
+                     ssim=.4, rgb_diff=.18, coverage=.6)
+        result = review.suggest({"loftr": base, review.DENSE: dense})
+        self.assertEqual(result["rank_sums"], {"loftr": 5, review.DENSE: 4})
+        self.assertEqual((result["method"], result["reason"]), (review.DENSE, "structure"))
+        self.assertEqual(result, review.suggest({review.DENSE: dense, "loftr": base}))
+        tied = dict(base, directional_chamfer_px=1., edge_f1_3px=.4)
+        for key, value in (("ssim", .98), ("rgb_diff", .02), ("coverage", .95)):
+            result = review.suggest({"sift": base, "loftr": dict(tied, **{key: value})})
+            self.assertEqual((result["method"], result["reason"]), ("loftr", key))
+        result = review.suggest({"sift": base, "loftr": dict(tied, ssim=.950001)})
+        self.assertEqual((result["method"], result["reason"]), (None, "tie"))
+
+    def test_suggestion_requires_distinct_candidates_and_comparable_evidence(self):
+        suggest = self.module.review.suggest
+        full = dict(common_pixels=1200, directional_chamfer_px=1., edge_f1_3px=.8, gradient_ncc=.7)
+        partial = dict(full, directional_chamfer_px=None, edge_f1_3px=.6, gradient_ncc=.5)
+        self.assertEqual(suggest({})["reason"], "no_candidate")
+        self.assertEqual(suggest({"geoscd_geometry": full}),
+                         dict(method=None, reason="only_option", only_option="geoscd_geometry"))
+        result = suggest({"loftr": full, "sift": partial})
+        self.assertEqual(result["metrics"], ["edge_f1_3px", "gradient_ncc"])
+        self.assertEqual(result["rank_sums"], {"loftr": 2, "sift": 4})
+        for other, reason in [(dict(partial, gradient_ncc=None), "insufficient_structure"),
+                              (dict(partial, common_pixels=0), "no_support")]:
+            result = suggest({"loftr": full, "sift": other})
+            self.assertEqual((result["method"], result["reason"]), (None, reason))
+
     def test_manual_choices_must_match_the_exact_available_outputs(self):
         review = self.module.review
         catalog = dict(key="a", options={"1-2": {"sift": {}, review.DENSE: {}}})
@@ -274,6 +306,10 @@ class AlignAllTests(unittest.TestCase):
         self.assertEqual(summary["quality"]["common_pairs"], 0)
         self.assertEqual(summary["quality"]["available"]["sift"]["pairs"], 1)
         self.assertIsNone(summary["quality"]["available"]["loftr"]["ssim"])
+        suggestion = summary["suggestions"]["0-1"]
+        self.assertEqual(suggestion["only_option"], "sift")
+        self.assertEqual(suggestion["same_as"], {"cascade": "sift"})
+        self.assertIsNone(suggestion["method"])
         digest = sha256(self.out / "run.json")
         other = self.root / "quality"
         args = ["workflow", "prepare", "align-all", "--from-run", str(self.out)]
@@ -296,6 +332,7 @@ class AlignAllTests(unittest.TestCase):
         exported = self.root / "2026-12-27-review.json"
         with patch.object(self.module, "score_rows") as score, patch.object(self.module, "run_batch") as batch:
             self.assertEqual(main([*args, "--review-only", "--out", str(gallery)]), 0)
+            self.assertEqual(read_json(gallery / "summary.json"), read_json(self.out / "summary.json"))
             self.assertEqual(read_json(gallery / "summary.json")["review_key"], key)
             page = (gallery / "comparison.html").read_text(encoding="utf-8")
             for label in ("LoFTR misses", "Exclude pair", "Use this", "Export review"):
@@ -423,6 +460,16 @@ class AlignmentQualityTests(unittest.TestCase):
         self.assertEqual(scores["common_pixels"], 60 * 80 - 60)
         self.assertEqual([scores[k] for k in ("ssim", "gradient_ncc", "edge_f1_3px")], [1., 1., 1.])
         self.assertEqual([scores[k] for k in ("rgb_diff", "directional_chamfer_px")], [0., 0.])
+        # Move the dense result by five native pixels and compare the same valid support.
+        dense = root / "geoscd_geometry"
+        Image.fromarray(np.roll(ref, 5, axis=1)).save(dense / "source_rgb.png")
+        record = read_json(dense / "run.json")
+        record["artifact_sha256"]["source_rgb.png"] = sha256(dense / "source_rgb.png")
+        write_json(dense / "run.json", record)
+        index["geoscd_geometry/run.json"] = sha256(dense / "run.json")
+        shifted = self.evaluation.alignment_scores(root, selected, index, hashes)
+        self.assertAlmostEqual(shifted["geoscd_geometry"]["directional_chamfer_px"], 5.)
+        self.assertEqual(self.runner.review.suggest(shifted)["method"], "sift")
         (root / "geoscd_geometry/source_rgb.png").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "Changed registration output"):
             self.evaluation.alignment_scores(root, selected, index, hashes)

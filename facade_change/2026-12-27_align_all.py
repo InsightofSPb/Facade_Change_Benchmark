@@ -320,7 +320,8 @@ def report(out, pairs, images, rows, config, *, tables=(), review_html=""):
     fields = ("pair_id split original_split building_id view_id reference_file source_file method "
               "selected_method device status inliers inlier_reprojection_median_px "
               "overlap_fraction_of_reference_support path error common_pixels common_fraction "
-              "compared_methods score_note").split() + list(METRICS)
+              "compared_methods score_note").split() + list(METRICS) + [
+                  "suggested_method", "suggestion_reason", "structure_rank_sum", "same_as"]
     with (out / "results.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -355,8 +356,12 @@ def publish(root, out, record, pairs, images, rows, index):
     tables = list(review.overlap_tables(summary))
     if not config.get("review_only"):
         score_rows(root, pairs, images, rows, methods, index)
+    if config.get("quality") == QUALITY_PROTOCOL:
         summary["quality"] = quality_summary(pairs, methods, rows)
-        tables = list(quality_tables(summary)) + tables
+        summary["suggestions"] = review.add_suggestions(catalog, rows, index)
+        tables = [*quality_tables(summary), *tables, review.suggestion_table(summary["suggestions"])]
+    else:
+        print("No saved quality metrics. Run --from-run without --review-only for suggestions.", flush=True)
     if root != out:
         for row in rows:
             if row.get("path"):
@@ -389,6 +394,7 @@ def score_saved(args):
     data = read_json(manifest)
     pairs = batch_pairs(data, limit=config["limit"], split=config["split"])
     require_digest(root / "results.csv", index["results.csv"], "Saved comparison")
+    reuse_scores = args.review_only and config.get("quality") == QUALITY_PROTOCOL
     rows = []
     with (root / "results.csv").open(encoding="utf-8", newline="") as stream:
         for item in csv.DictReader(stream):
@@ -403,6 +409,12 @@ def score_saved(args):
                     filename = row["path"] + "/" + name
                     require_digest(root / filename, index[filename], "Saved alignment")
                 row["diagnostics"] = read_json(root / row["path"] / "diagnostics.json")
+            if reuse_scores and row["status"] in ("passed", "computed_needs_review"):
+                quality = {k: float(item[k]) if item[k] else None for k in (*METRICS, "common_fraction")}
+                quality.update(common_pixels=int(item["common_pixels"]), compared_methods=int(item["compared_methods"]))
+                if item["score_note"]:
+                    quality["score_note"] = item["score_note"]
+                row["quality"] = quality
             rows.append(row)
     suffix = "reviewed" if args.review_file else "review" if args.review_only else "quality"
     target = args.out or root.parent / (datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-") + suffix)
@@ -416,10 +428,13 @@ def score_saved(args):
         record = run_record("reviewed_alignment_selection", dict(source, review_sha256=review_digest,
                                                                  review_key=catalog["key"]))
     elif args.review_only:
-        record = run_record("alignment_review_gallery", dict(source, review_only=True, methods=config["methods"],
-                                                            device=config["device"]))
+        gallery = dict(source, review_only=True, methods=config["methods"], device=config["device"])
+        if reuse_scores:
+            gallery.update(quality=QUALITY_PROTOCOL, suggestions=review.SUGGESTION_PROTOCOL)
+        record = run_record("alignment_review_gallery", gallery)
     else:
-        record = run_record("alignment_quality", dict(config, **source, quality=QUALITY_PROTOCOL))
+        record = run_record("alignment_quality", dict(config, **source, quality=QUALITY_PROTOCOL,
+                                                     suggestions=review.SUGGESTION_PROTOCOL))
     out = new_directory(target)
     write_json(out / "run.json", record)
     try:
@@ -448,6 +463,7 @@ def compare(args):
     write_json(manifest, data)
     config = dict(manifest_sha256=sha256(manifest), device=args.device, split=args.split, limit=args.limit,
                   python=sys.executable, setup_matchers=args.setup_matchers, quality=QUALITY_PROTOCOL,
+                  suggestions=review.SUGGESTION_PROTOCOL,
                   methods=[*ALIGNMENT_METHODS, DENSE], geoscd_python=str(args.geoscd_python))
     record = run_record("alignment_comparison", config)
     record["gpu"] = gpu
@@ -486,7 +502,7 @@ def main(argv=None):
     source.add_argument("--input-dir", type=Path, help="Contains train/, val/, test/ and *-selection.csv")
     source.add_argument("--from-run", type=Path, help="Score or review a completed align-all run without inference")
     saved = parser.add_mutually_exclusive_group()
-    saved.add_argument("--review-only", action="store_true", help="Build review gallery without rescoring")
+    saved.add_argument("--review-only", action="store_true", help="Reuse saved scores when available, skip scoring")
     saved.add_argument("--review-file", type=Path, help="Apply exported review JSON to a new alignment session")
     parser.add_argument("--catalog", type=Path, help="Explicit selection CSV or reviewed preparation manifest.json")
     parser.add_argument("--out", type=Path, help="New run directory (default INPUT/alignment/TIMESTAMP)")

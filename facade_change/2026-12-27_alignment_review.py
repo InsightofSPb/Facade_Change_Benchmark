@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 from collections import Counter
 
 from .alignment_session import load_session
@@ -14,6 +15,11 @@ DENSE = "geoscd_geometry"
 LABELS = {"sift": "SIFT", "loftr": "LoFTR", "cascade": "Cascade",
           LIGHTGLUE: "SP+LightGlue", DENSE: "GeoSCD*"}
 SCHEMA = "facade-alignment-review-v1"
+STRUCTURE = {"directional_chamfer_px": "min", "edge_f1_3px": "max", "gradient_ncc": "max"}
+TIEBREAK = {"ssim": "max", "rgb_diff": "min", "coverage": "max"}
+SUGGESTION_PROTOCOL = dict(version=1, structure=STRUCTURE, minimum_metrics=2, decimals=4,
+                           ranking="lowest sum of dense ranks on common pixels within each pair",
+                           tiebreak=list(TIEBREAK.items()), acceptance="explicit manual choice only")
 
 
 def candidates(pairs, rows, index, manifest_sha256):
@@ -70,6 +76,88 @@ def overlap_tables(summary):
             dense = "Review" if pid in misses["covered_by"][DENSE] else "-"
             lines.append([pid, ", ".join(others) or "-", dense])
         yield "LoFTR misses", ["Pair", "Other gates passed", "GeoSCD"], lines, ""
+
+
+def suggest(qualities):
+    """Compare distinct outputs on one mask. A missing metric is omitted for everyone."""
+    if not qualities:
+        return dict(method=None, reason="no_candidate")
+    if any(not q.get("common_pixels") for q in qualities.values()):
+        return dict(method=None, reason="no_support")
+    if len(qualities) == 1:
+        return dict(method=None, reason="only_option", only_option=next(iter(qualities)))
+
+    # Dense ranks avoid mixing units or giving repeated values extra weight.
+    values = {}
+    for metric, direction in {**STRUCTURE, **TIEBREAK}.items():
+        if all(q.get(metric) is not None and math.isfinite(q[metric]) for q in qualities.values()):
+            sign = 1 if direction == "min" else -1
+            values[metric] = {m: sign * round(q[metric], SUGGESTION_PROTOCOL["decimals"])
+                              for m, q in qualities.items()}
+    metrics = [k for k in STRUCTURE if k in values]
+    if len(metrics) < SUGGESTION_PROTOCOL["minimum_metrics"]:
+        return dict(method=None, reason="insufficient_structure", metrics=metrics)
+    sums = dict.fromkeys(qualities, 0)
+    for metric in metrics:
+        column = values[metric]
+        ordered = sorted(set(column.values()))
+        for method, value in column.items():
+            sums[method] += 1 + ordered.index(value)
+    lowest = min(sums.values())
+    leaders = [m for m, total in sums.items() if total == lowest]
+    reason = "structure"
+    for metric in TIEBREAK:
+        if len(leaders) > 1 and metric in values:
+            best = min(values[metric][m] for m in leaders)
+            leaders = [m for m in leaders if values[metric][m] == best]
+            reason = metric
+    if len(leaders) > 1:
+        return dict(method=None, reason="tie", metrics=metrics, rank_sums=sums)
+    return dict(method=leaders[0], reason=reason, metrics=metrics, rank_sums=sums)
+
+
+def add_suggestions(catalog, rows, index):
+    """Annotate the gallery and CSV without changing the review key, gate or selected route."""
+    lookup = {(r["pair_id"], r["method"]): r for r in rows}
+    suggestions = {}
+    # Prefer a standalone method when Cascade returns the very same warp.
+    order = sorted(LABELS, key=lambda method: method == "cascade")
+    for pid, options in catalog["options"].items():
+        distinct, duplicates, seen = {}, {}, {}
+        for method in order:
+            if method not in options:
+                continue
+            option = options[method]
+            quality = lookup[pid, method]["quality"]
+            option["quality"] = quality
+            identity = tuple(index[option["path"] + "/" + name]
+                             for name in ("geometry.json", "source_rgb.png", "overlap.png"))
+            if identity in seen:
+                duplicates[method] = seen[identity]
+            else:
+                seen[identity] = method
+                distinct[method] = quality
+        advice = suggest(distinct)
+        if duplicates:
+            advice["same_as"] = duplicates
+        suggestions[pid] = advice
+        for method in LABELS:
+            lookup[pid, method].update(suggested_method=advice["method"], suggestion_reason=advice["reason"],
+                                      same_as=duplicates.get(method),
+                                      structure_rank_sum=advice.get("rank_sums", {}).get(method))
+    catalog["suggestions"] = suggestions
+    return suggestions
+
+
+def suggestion_table(suggestions):
+    winners = Counter(s["method"] for s in suggestions.values() if s["method"])
+    ranked = sum(winners.values())
+    single = sum(s["reason"] == "only_option" for s in suggestions.values())
+    title = (f"Review suggestions | {ranked}/{len(suggestions)} ranked, "
+             f"{single} with one option, {len(suggestions) - ranked - single} without a clear choice")
+    return (title, ["Review", *LABELS.values()], [["Suggested", *(str(winners[m]) for m in LABELS)]],
+            "Lower sum of DCh, F1@3 and GradNCC ranks wins. Ties use SSIM, RGB-DIFF, then coverage. "
+            "Every choice needs manual confirmation.")
 
 
 def validate_review(catalog, payload):
@@ -158,6 +246,14 @@ td{font-variant-numeric:tabular-nums}a{color:#085aab}
 #alignments tr:first-child th{position:sticky;top:var(--bar-height);background:#193448;color:white;z-index:1}
 #alignments img{width:100%;margin:5px 0}
 #alignments small{font-size:13px;min-height:20px}
+#alignments .suggested{background:#edf5ff;box-shadow:inset 0 0 0 3px #2266af}
+.suggested .choices button:first-child{background:#15569c;color:white;border-color:#15569c}
+.advice{background:white;border-left:3px solid #2266af;margin:12px 0;padding:9px;color:#164e89}
+.advice.caution{border-color:#b57112;color:#824610;background:#fff9ed}
+.advice small{font-weight:500;margin-top:3px}
+.scores{border-top:1px solid #c8d6e0;padding-top:5px;margin-top:6px;font-size:13px}
+.scores summary{font-weight:600;cursor:pointer;color:#164e89}
+.scores div{display:flex;justify-content:space-between}
 #alignments tr.excluded td{background:#f4f4f4}
 #alignments .chosen{background:#e2f6ec;box-shadow:inset 0 0 0 3px #087455}
 #alignments .rejected{background:#fff0eb;box-shadow:inset 0 0 0 2px #ac462e}
@@ -193,7 +289,7 @@ textarea{width:100%;resize:vertical;cursor:text;box-sizing:border-box;margin:9px
 <script>
 (() => {
 "use strict";
-const {schema, key, methods, options, labels} = __CATALOG__;
+const {schema, key, methods, options, labels, suggestions} = __CATALOG__;
 const get = id => document.getElementById(id);
 const table = get("alignments"), bar = get("review"), filter = get("filter");
 const storage = schema + "-" + key;
@@ -239,8 +335,37 @@ function toggle(b, active, off, on) {
     b.textContent = active ? on : off;
     b.setAttribute("aria-pressed", String(active));
 }
+const methodName = m => labels[m].replace("*", "");
+const reasons = {
+    structure:"Lowest structural rank sum",
+    ssim:"Tie broken by SSIM", rgb_diff:"Tie broken by RGB difference", coverage:"Tie broken by coverage",
+    no_candidate:"No eligible result", no_support:"No shared pixels", tie:"Metrics tied",
+    insufficient_structure:"Too few comparable structural metrics", only_option:"No independent alternative"
+};
+function showScores(cell, quality, advice, method) {
+    const same = advice.same_as?.[method], sum = advice.rank_sums?.[method];
+    const panel = add(cell, "details", "scores");
+    add(panel, "summary").textContent = same ? "Same warp as " + methodName(same) :
+        sum ? "Rank sum " + sum + " · scores" : "Scores";
+    const metrics = {directional_chamfer_px:"DCh (px) ↓", edge_f1_3px:"F1@3 ↑",
+                     gradient_ncc:"GradNCC ↑", ssim:"SSIM ↑", rgb_diff:"RGB-DIFF ↓"};
+    for (const [k, label] of Object.entries(metrics)) {
+        const line = add(panel, "div");
+        add(line, "span").textContent = label;
+        add(line, "span").textContent = quality[k] == null ? "—" : quality[k].toFixed(4);
+    }
+}
 function setup(row) {
     const id = row.dataset.pair, available = options[id], head = row.cells[0];
+    const advice = suggestions?.[id], pick = advice?.method;
+    if (advice) {
+        const box = add(head, "div", pick ? "advice" : "advice caution");
+        box.textContent = pick ? "Suggested · " + methodName(pick) :
+            advice.only_option ? "Only option · " + methodName(advice.only_option) : "Manual review";
+        const q = Object.values(available)[0]?.quality;
+        add(box, "small").textContent = reasons[advice.reason];
+        if (q) add(box, "small").textContent = (100 * q.common_fraction).toFixed(1) + "% of reference scored";
+    }
     const verdict = add(head, "span", "verdict"), note = add(head, "textarea");
     note.placeholder = "Review note";
     note.setAttribute("aria-label", "Note for " + id);
@@ -275,23 +400,27 @@ function setup(row) {
             if (d.rejected.includes(m)) d.rejected = d.rejected.filter(item => item !== m);
             else d.rejected.push(m);
         });
+        if (advice) showScores(cell, available[m].quality, advice, m);
         buttons.push({m, cell, use, reject});
     });
     return () => {
         const d = decisions[id], state = status(d), mode = filter.value;
         row.hidden = !(mode === "all" || mode === state || (mode === "miss" && !available.loftr) ||
+                       (mode === "unranked" && !pick) ||
                        (mode === "dense" && available.geoscd_geometry && Object.keys(available).length === 1));
         row.classList.toggle("excluded", d.excluded);
-        verdict.textContent = d.selected ? "Chosen · " + labels[d.selected].replace("*", "") :
-                              d.excluded ? "Excluded" : "Pending";
+        verdict.textContent = d.selected ? "Chosen · " + methodName(d.selected) : d.excluded ? "Excluded" :
+                              d.rejected.includes(pick) ? "Pending · suggestion rejected" : "Pending";
         if (note.value !== d.note) note.value = d.note;
         toggle(exclude, d.excluded, "Exclude pair", "Restore pair");
         for (const {m, cell, use, reject} of buttons) {
             const chosen = d.selected === m, bad = d.rejected.includes(m);
+            const suggested = pick === m && !bad && state === "pending";
+            cell.classList.toggle("suggested", suggested);
             cell.classList.toggle("chosen", chosen);
             cell.classList.toggle("rejected", bad);
             use.disabled = reject.disabled = d.excluded;
-            toggle(use, chosen, "Use this", "Chosen ✓");
+            toggle(use, chosen, suggested ? "Confirm" : "Use this", "Chosen ✓");
             toggle(reject, bad, "Reject", "Undo");
         }
         return !row.hidden;
@@ -299,6 +428,10 @@ function setup(row) {
 }
 table.before(bar);
 bar.hidden = false;
+if (suggestions) filter.add(new Option("No ranking", "unranked"));
+else bar.before(Object.assign(document.createElement("p"), {
+    textContent:"No saved metrics. Run --from-run without --review-only to get suggestions."
+}));
 const jump = document.createElement("button");
 jump.textContent = "Go to manual review";
 jump.onclick = () => bar.scrollIntoView();
@@ -323,12 +456,12 @@ function download(name, body, type) {
 }
 get("export").onclick = () => download("review-" + key.slice(0, 10) + ".json", pack(), "application/json");
 get("csv").onclick = () => {
-    const lines = ["pair_id,method,selected_method,path,alignment_run_sha256"];
+    const lines = ["pair_id,method,selected_method,path,alignment_run_sha256,suggested_method,suggestion_reason"];
     for (const id of ids) {
         const method = decisions[id].selected;
         if (!method) continue;
         const {via, path, sha256} = options[id][method];
-        lines.push([id, method, via, path, sha256].join(","));
+        lines.push([id, method, via, path, sha256, suggestions?.[id].method, suggestions?.[id].reason].join(","));
     }
     download("chosen-" + key.slice(0, 10) + ".csv", lines.join("\r\n") + "\r\n", "text/csv");
 };
@@ -355,7 +488,8 @@ try {
     const saved = localStorage.getItem(storage);
     if (saved) decisions = unpack(saved);
     get("draft").textContent = (saved ? "Draft restored. " : "") +
-        "Use this chooses one result per pair. Reject flags one result. Exclude pair removes it from the selection.";
+        (suggestions ? "Confirm the suggestion or use another result. " : "Use this chooses one result. ") +
+        "Reject flags one result. Exclude pair removes it from the selection.";
 } catch { get("draft").textContent = "Could not load a local draft. Import a review or export before closing."; }
 render();
 })();
