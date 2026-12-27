@@ -274,7 +274,7 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
         attempts = record["attempts"] = []
         chosen = None
         for candidate in (("sift", "loftr") if method == "cascade" else (method,)):
-            print(f"  Matching {candidate}: {reference_id} -> {source_id}", flush=True)
+            print(f"  Matching {candidate}: source {source_id} -> reference {reference_id}", flush=True)
             attempt = {"method": candidate, "cached": candidate in matchers}
             attempts.append(attempt)
             actual_device = "cpu" if candidate == "sift" else device

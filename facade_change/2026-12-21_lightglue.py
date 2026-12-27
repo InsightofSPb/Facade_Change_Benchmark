@@ -54,14 +54,17 @@ def _local_files(config_path):
     return payloads, {**config, "config_sha256": hashlib.sha256(raw).hexdigest()}
 
 
+def verify_sources(package):
+    for name, digest in SOURCES.items():
+        if sha256(package / name) != digest:
+            raise ValueError(f"Unsupported LightGlue source {package / name}, require {REVISION}")
+
+
 def _classes():
     spec = importlib.util.find_spec("lightglue")
     if spec is None or not spec.origin or Path(spec.origin).name != "__init__.py":
         raise ImportError("Install the reviewed optional LightGlue package")
-    package = Path(spec.origin).parent
-    for name, digest in SOURCES.items():
-        if sha256(package / name) != digest:
-            raise ValueError(f"Unsupported LightGlue source {name}, require {REVISION}")
+    verify_sources(Path(spec.origin).parent)
     from lightglue.lightglue import LightGlue
     from lightglue.superpoint import SuperPoint
     return SuperPoint, LightGlue

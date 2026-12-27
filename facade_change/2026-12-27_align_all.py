@@ -5,10 +5,13 @@ import argparse
 import csv
 import gc
 import importlib
+import importlib.util
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -129,6 +132,52 @@ def check_cuda(device):
     return dict(name=name, free_bytes=free, total_bytes=total, torch_cuda=torch.version.cuda)
 
 
+@contextmanager
+def matcher_sources():
+    """Keep the CVG package local to this process. GeoSCD uses its own LightGlue fork."""
+    try:
+        import kornia
+        from kornia.feature import LoFTR
+    except ImportError as exc:
+        raise RuntimeError(f"Cannot import Kornia LoFTR in {sys.executable}: {exc}. "
+                           "Use the facade-geoscd environment with kornia==0.8.1.") from exc
+
+    print(f"Kornia {kornia.__version__}: {LoFTR.__name__}", flush=True)
+    adapter = importlib.import_module(".2026-12-21_lightglue", __package__)
+    spec = importlib.util.find_spec("lightglue")
+    if spec and spec.origin and Path(spec.origin).name == "__init__.py":
+        try:
+            adapter.verify_sources(Path(spec.origin).parent)
+        except (OSError, ValueError):
+            if "lightglue" in sys.modules:
+                raise RuntimeError("Another LightGlue is already imported. Start a fresh Python process.")
+        else:
+            print(f"Using verified LightGlue: {spec.origin}", flush=True)
+            yield
+            return
+
+    cache = Path.home() / ".cache/facade-change" / f"LightGlue-{adapter.REVISION}"
+    package = cache / "lightglue"
+    if not package.exists():
+        print(f"Fetching cvg/LightGlue source {adapter.REVISION} (no weights)", flush=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            git = ["git", "-C", tmp, "-c", "core.autocrlf=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "fetch", "--depth=1", "--no-tags",
+                            "https://github.com/cvg/LightGlue.git", adapter.REVISION], check=True)
+            subprocess.run([*git, "checkout", adapter.REVISION, "--", "lightglue"], check=True)
+            adapter.verify_sources(Path(tmp) / "lightglue")
+            (Path(tmp) / "lightglue").rename(package)
+    adapter.verify_sources(package)
+    print(f"Using verified LightGlue: {package}", flush=True)
+    sys.path.insert(0, str(cache))
+    try:
+        yield
+    finally:
+        sys.path.remove(str(cache))
+
+
 def dense_rows(args, manifest, out, pairs, vggt):
     """Run the existing VGGT entry point in its own Python environment after the batch."""
     import torch
@@ -196,6 +245,7 @@ def report(out, pairs, images, rows, config):
 
 
 def compare(args):
+    print(f"Alignment Python: {sys.executable}", flush=True)
     root = args.input_dir
     data = folder_manifest(root, args.catalog, args.pair_policy)
     pairs = batch_pairs(data, limit=args.limit, split=args.split)
@@ -207,6 +257,7 @@ def compare(args):
     manifest = out / f"{stamp[:10]}-manifest.json"
     write_json(manifest, data)
     config = dict(manifest_sha256=sha256(manifest), device=args.device, split=args.split, limit=args.limit,
+                  python=sys.executable, setup_matchers=args.setup_matchers,
                   methods=[*ALIGNMENT_METHODS, DENSE], geoscd_python=str(args.geoscd_python))
     record = run_record("alignment_comparison", config)
     record["gpu"] = gpu
@@ -214,9 +265,10 @@ def compare(args):
     try:
         checkpoint, lightglue_config, vggt = local_weights(args, root, out)
         batch = out / "homographies"
-        summary = run_batch(manifest, batch, methods=ALIGNMENT_METHODS, device=args.device,
-                            checkpoint=checkpoint, lightglue_config=lightglue_config,
-                            split=args.split, limit=args.limit)
+        with matcher_sources() if args.setup_matchers else nullcontext():
+            summary = run_batch(manifest, batch, methods=ALIGNMENT_METHODS, device=args.device,
+                                checkpoint=checkpoint, lightglue_config=lightglue_config,
+                                split=args.split, limit=args.limit, preload_matchers=args.setup_matchers)
         batch_record = read_json(batch / "run.json")
         require_digest(manifest, config["manifest_sha256"], "Comparison manifest")
         require_digest(batch / "results.json", batch_record["artifact_sha256"]["results.json"], "Batch")
@@ -255,6 +307,9 @@ def main(argv=None):
     parser.add_argument("--split", choices=["all", *SPLITS], default="all")
     parser.add_argument("--limit", type=int, default=0, help="0 runs all eligible pairs")
     parser.add_argument("--device", default="cuda:0", help="CUDA device for all learned models")
+    parser.add_argument("--setup-matchers", action="store_true",
+                        help="Check Kornia, cache pinned CVG LightGlue code if needed and load both "
+                             "matchers before pair 1. Never downloads weights.")
     parser.add_argument("--weights-dir", type=Path, help="First directory to check for existing weights")
     parser.add_argument("--checkpoint", type=Path, help="Local LoFTR outdoor weights")
     parser.add_argument("--lightglue-config", type=Path, help="Local SuperPoint and LightGlue pins")
@@ -271,6 +326,9 @@ def main(argv=None):
             setattr(args, key, value.expanduser().absolute())
     try:
         return compare(args)
+    except KeyboardInterrupt:
+        print("Alignment interrupted by user.", file=sys.stderr)
+        return 130
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

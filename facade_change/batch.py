@@ -136,8 +136,8 @@ def comparison_page(out, pairs, methods, rows, derivatives):
         if pair["split"] == "diagnostic":
             label = f"{pair['pair_id']} · {pair['building_id']} · {pair['wall_candidate_id']}"
         else:
-            label = (f"{pair['view_id']}: {pair['reference_year']} → "
-                     f"{pair['source_year']} ({pair['pair_id']})")
+            label = (f"{pair['view_id']}: source {pair['source_year']} → "
+                     f"reference {pair['reference_year']} ({pair['pair_id']})")
         parts.append('<tr><th>' + html.escape(label) + '<br>' + html.escape(pair['split']))
         derivative = derivatives.get(pair['pair_id'])
         if derivative:
@@ -306,7 +306,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               min_inliers=30, min_inlier_ratio=.2, min_hull_fraction=.1, min_overlap_fraction=.2,
               crops=False, tile_size=256, stride=128, min_valid_fraction=.8,
               controls=0, crop_method=None, *, lightglue_config=None,
-              geo_pairs=None, media_root=None, judgments=None):
+              geo_pairs=None, media_root=None, judgments=None, preload_matchers=False):
     methods = list(methods or ["sift", "loftr", "cascade"])
     if len(set(methods)) != len(methods) or not set(methods) <= set(ALIGNMENT_METHODS):
         raise ValueError(f"Expected unique methods from {ALIGNMENT_METHODS}")
@@ -354,6 +354,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               "controls_per_pair": controls, "crop_method": crop_method}
     if judgments is not None:
         config["judgments_path"] = str(judgments)
+    if preload_matchers:
+        config["preload_matchers"] = True
     evaluation = importlib.import_module(".2026-12-21_alignment_evaluation", __package__)
     out = new_directory(out)
     kind = "alignment_and_data_batch" if geo_pairs is None else "diagnostic_registration_batch"
@@ -370,6 +372,15 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
             else:
                 record["gpu_state_before_models"] = "nvidia-smi unavailable; matcher will check CUDA"
             write_json(out / "run.json", record)
+        if preload_matchers:
+            from .pipeline import _matcher
+
+            for name in ("loftr", LIGHTGLUE):
+                if name in methods or (name == "loftr" and "cascade" in methods):
+                    print(f"Loading {name} on {device} ...", flush=True)
+                    matchers[name] = _matcher(name, device, checkpoint, confidence, trust_checkpoint,
+                                              download_weights, lightglue_config)
+                    print(f"Ready: {name} on {matchers[name].device}", flush=True)
         _write_batch_json(out, "selected_pairs.json", selected, expected_files)
         for index, pair in enumerate(selected, 1):
             label = pair.get("view_id", "diagnostic")
@@ -389,7 +400,9 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                                        **options, **selection)
                     row.update(status="passed" if metrics["quality_gate"]["passed"] else "rejected", diagnostics=metrics)
                     pair_results[method] = row
-                    print(f"  {method}: {row['status']}; {metrics['inliers']} inliers", flush=True)
+                    forward = metrics.get("forward_device")
+                    where = f", forward on {forward}" if forward else ""
+                    print(f"  {method}: {row['status']}, {metrics['inliers']} inliers{where}", flush=True)
                 except PairIntegrityError as exc:
                     raise PairIntegrityError(f"Pair {pair['pair_id']} ({method}): {exc}") from exc
                 except Exception as exc:

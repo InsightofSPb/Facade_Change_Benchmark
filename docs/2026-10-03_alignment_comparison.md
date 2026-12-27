@@ -2,14 +2,25 @@
 
 ## Все методы одним запуском на GPU · 2026-12-27
 
-Из корня актуального checkout в среде с CUDA PyTorch, OpenCV, Kornia
-и [проверенной версией LightGlue](https://github.com/cvg/LightGlue/tree/5a650c444718caffc2669dc0094cde908f42dd73)
-выполните одну команду.
+Из корня актуального checkout используйте Python из готовой среды
+[`facade-geoscd`](2026-10-04_geoscd_and_crop_preparation.md) с CUDA PyTorch и Kornia.
 
 ```bash
-python -s -B -u -m facade_change workflow prepare align-all \
-  --input-dir "$HOME/Facade_Change_Benchmark/pipeline_full_tests" --device cuda:0
+"$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+  --input-dir "$HOME/Facade_Change_Benchmark/pipeline_full_tests" \
+  --setup-matchers --pair-policy first-anchor --device cuda:0
 ```
+
+Параметр `--setup-matchers` проверяет импорт Kornia. Если в среде отсутствует
+[нужная версия CVG LightGlue](https://github.com/cvg/LightGlue/tree/5a650c444718caffc2669dc0094cde908f42dd73),
+команда один раз загружает её исходники через Git в `~/.cache/facade-change/`
+и сверяет SHA-256 файлов перед импортом. Пакеты Conda и версия LightGlue
+для отдельного процесса GeoSCD остаются без изменений. LoFTR и SuperPoint
+с LightGlue загружаются на GPU до первой пары и используются повторно.
+Ошибка загрузки останавливает запуск. В журнале `Ready` означает загрузку
+модели, а `forward on cuda:0` подтверждает устройство по выходным тензорам.
+Без этого флага команда работает с установленными пакетами и сохраняет
+частичные результаты при недоступности метода.
 
 Команда читает фотографии из текущих каталогов `train/`, `val/` и `test/`.
 Идентификаторы здания, вида, снимка и год определяются по SHA-256 из единственного
@@ -53,7 +64,7 @@ python -s -B -u -m facade_change workflow prepare align-all \
 
 Код выхода 0 означает завершение без замечаний автоматики, 2 — наличие
 отклонений, ошибок или недоступных методов, 1 — ошибку запуска или проверки
-данных. При недоступности отдельного метода остальные результаты сохраняются.
+данных. Код 130 означает прерывание пользователем.
 
 ## История первых сравнений · 2026-10-03
 

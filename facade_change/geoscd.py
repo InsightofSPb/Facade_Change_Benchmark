@@ -337,7 +337,8 @@ def _write_batch_outputs(out, selected, rows, comparison_root, previous_rows):
     parts = ['<!doctype html><html lang="ru"><meta charset="utf-8"><style>body{font:16px system-ui;margin:24px}td,th{padding:12px;vertical-align:top;border:1px solid #ccc}img{width:320px;max-width:100%}small{display:block;max-width:320px}</style>',
              '<h1>SIFT / LoFTR / GeoSCD geometry</h1><p>GeoSCD: вычислено ≠ принято. Холст GeoSCD — исходная опора; гомографии — объединённый холст. Маски окклюзий не исключают ошибки из сравнения.</p><table><tr><th>Пара</th><th>SIFT</th><th>LoFTR</th><th>GeoSCD geometry</th></tr>']
     for pair in selected:
-        parts.append('<tr><th>' + html.escape(f"{pair['reference_file']} → {pair['source_file']}") + '<br>' + html.escape(pair['split']) + '</th>')
+        label = f"source {pair['source_file']} → reference {pair['reference_file']}"
+        parts.append('<tr><th>' + html.escape(label) + '<br>' + html.escape(pair['split']) + '</th>')
         for method in ("sift", "loftr", "geoscd_geometry"):
             row = lookup.get(pair["pair_id"]) if method == "geoscd_geometry" else old_lookup.get((pair["pair_id"], method))
             if not row:
@@ -402,7 +403,8 @@ def run_geoscd(manifest_path, out, geoscd_root, checkpoint, pairs=None, limit=3,
             writer.writerows({**{key: pair[key] for key in ("pair_id", "reference_file", "source_file")},
                               "review_status": "pending", "notes": ""} for pair in selected)
         for index, pair in enumerate(selected, 1):
-            print(f"GeoSCD {index}/{len(selected)}: {pair['reference_file']} → {pair['source_file']}", flush=True)
+            print(f"GeoSCD {index}/{len(selected)}: source {pair['source_file']} → "
+                  f"reference {pair['reference_file']}", flush=True)
             row = {**pair, "method": "geoscd_geometry", "path": f"geoscd/pair-{pair['pair_id']}"}
             child = new_directory(out / row["path"])
             child_record = run_record("geoscd_geometry_pair", {**config, "reference_id": str(pair["reference_id"]), "source_id": str(pair["source_id"])})
@@ -437,7 +439,9 @@ def run_geoscd(manifest_path, out, geoscd_root, checkpoint, pairs=None, limit=3,
                 row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
                 finish_record(child, child_record, "failed", row["error"])
             rows.append(row)
-            print(f"  geoscd_geometry: {row['status']}{'; ' + row['error'] if 'error' in row else ''}", flush=True)
+            forward = row.get("diagnostics", {}).get("forward_device")
+            detail = row.get("error") or (f"forward on {forward}" if forward else "")
+            print(f"  geoscd_geometry: {row['status']}{', ' + detail if detail else ''}", flush=True)
             summary = _write_batch_outputs(out, selected, rows, comparison_root, previous_rows)
         record["summary"] = summary
         if source_provenance(geoscd_root) != record["upstream"]:

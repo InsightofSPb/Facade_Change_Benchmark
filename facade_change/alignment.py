@@ -175,8 +175,7 @@ class LoFTRMatcher:
             import kornia
             from kornia.feature import LoFTR
         except ImportError as exc:
-            raise MatcherUnavailable(
-                "LoFTR requires torch and kornia in the selected environment") from exc
+            raise MatcherUnavailable(f"LoFTR requires torch and kornia: {exc}") from exc
         if device != "cpu" and not device.startswith("cuda"):
             raise ValueError("Device must be cpu or cuda[:index]")
         if device.startswith("cuda") and not torch.cuda.is_available():
