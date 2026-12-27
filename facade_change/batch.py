@@ -113,6 +113,16 @@ def write_batch_summary(out, pairs, methods, rows, derivatives):
 
 def comparison_page(out, pairs, methods, rows, derivatives):
     lookup = {(row["pair_id"], row["method"]): row for row in rows}
+    counts = comparison_counts(pairs, methods, rows)["method_counts"]
+    totals = []
+    for method, result in counts.items():
+        if method == "geoscd_geometry":
+            computed = sum(r["status"] == "computed_needs_review" for r in rows if r["method"] == method)
+            label = f"{computed}/{len(pairs)} computed on the reference grid, pending review"
+        else:
+            label = f"{result['passed']}/{len(pairs)} passed, {result['rejected']} rejected"
+        totals.append(f"{html.escape(method)}: {label}, {result['failed']} failed, "
+                      f"{result['unavailable']} unavailable, {result['not_attempted']} not attempted")
     parts = ['<!doctype html><html lang="en"><meta charset="utf-8"><title>Facade comparison</title>',
              '<style>body{font:16px system-ui;margin:24px}td,th{padding:10px;vertical-align:top}'
              'td{border:1px solid #ccc}img{display:block;width:320px;max-width:100%}'
@@ -120,12 +130,7 @@ def comparison_page(out, pairs, methods, rows, derivatives):
              '<h1>Facade alignment comparison</h1><p>Raw photographs, native reference scale. '
              'Overlay above; absolute RGB residual below. Gate results are routing heuristics; '
              'physical visibility and dense registration need visual review.</p>',
-             '<p>' + '; '.join(f"{html.escape(method)}: {counts['passed']}/{len(pairs)} passed, "
-                              f"{counts['rejected']} rejected, {counts['failed']} failed, "
-                              f"{counts['unavailable']} unavailable, "
-                              f"{counts['not_attempted']} not attempted"
-                              for method, counts in comparison_counts(pairs, methods, rows)['method_counts'].items())
-             + '</p>',
+             '<p>' + '; '.join(totals) + '</p>',
              '<table><tr><th>Pair</th>' + ''.join(f'<th>{html.escape(method)}</th>' for method in methods) + '</tr>']
     for pair in pairs:
         if pair["split"] == "diagnostic":
@@ -148,13 +153,18 @@ def comparison_page(out, pairs, methods, rows, derivatives):
                 parts.append('<td>Not run</td>')
                 continue
             if row['status'] in ('failed', 'unavailable'):
-                parts.append('<td class="bad">' + html.escape(row['error']) + '</td>')
+                parts.append('<td class="bad">' + html.escape(row['status'] + ': ' + row['error']) + '</td>')
                 continue
             path = html.escape(row['path'], quote=True)
             metrics = row['diagnostics']
+            detail = ('Dense projection, pending review' if method == 'geoscd_geometry' else
+                      f'inliers: {metrics["inliers"]}; gate: {row["status"]}')
+            device = 'cpu' if metrics['selected_method'] == 'sift' else metrics.get('forward_device')
+            if device:
+                detail += f' · {html.escape(device)}'
             parts.append(f'<td><a href="{path}/gallery.html">Open details</a>'
-                         f'<small>Selected: {html.escape(metrics["selected_method"])}; '
-                         f'inliers: {metrics["inliers"]}; gate: {row["status"]}</small>'
+                         f'<small>Selected: {html.escape(metrics["selected_method"])}; {detail}</small>'
+                         f'<small>Overlap: {metrics["overlap_fraction_of_reference_support"]:.1%}</small>'
                          f'<img loading="lazy" src="{path}/overlay_preview.jpg">'
                          f'<img loading="lazy" src="{path}/residual_preview.jpg"></td>')
         parts.append('</tr>')

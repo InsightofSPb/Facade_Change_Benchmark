@@ -33,6 +33,8 @@ COMMANDS = {
         "agentic-index": Command("facade_change.agentic.cli", "Local causal observation embeddings", ("index",)),
         "dataset": Command("facade_change.dataset_setup", "COCO, reviewed identities and facade-disjoint splits"),
         "align": Command(CORE, "Align original RGB pairs; optionally export crops", ("batch",)),
+        "align-all": Command("facade_change.2026-12-27_align_all",
+                             "Compare every alignment method on the same pairs, with CUDA inference"),
         "crops": Command(CORE, "Export a crop dataset from saved alignment", ("crop-dataset",)),
         "crop-histories": Command("facade_change.history_features", "Canonical multi-year RGB crop tracks from saved alignment", ("prepare",)),
         "history-features": Command("facade_change.history_features", "Frozen DINOv2 features and year-aware crop sequences", ("embed",)),

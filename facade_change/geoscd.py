@@ -168,6 +168,8 @@ class OfficialGeometry:
             images = pixel.load_and_resize_images([str(reference_path), str(source_path)], 1024,
                                                    light=False, transfer=False).to(self.device)
             extrinsic, intrinsic, depth, confidence = pixel.run_VGGT(self.model, images, self.dtype, 518)
+            if any(t.device != self.device for t in (extrinsic, intrinsic, depth, confidence)):
+                raise RuntimeError(f"VGGT returned predictions outside {self.device}")
             transform = relative_camera_transform(extrinsic[0, 0].float().cpu().numpy(),
                                                   extrinsic[0, 1].float().cpu().numpy())
             transform = torch.as_tensor(transform, dtype=torch.float32, device=self.device)
@@ -187,6 +189,7 @@ class OfficialGeometry:
                       "predicted_depth": convert(depth[0]), "predicted_depth_confidence": convert(confidence[0])}
         torch.cuda.synchronize(self.device)
         result["inference_seconds"] = time.monotonic() - start
+        result["forward_device"] = str(depth.device)
         result["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated(self.device)
         result["peak_cuda_reserved_bytes"] = torch.cuda.max_memory_reserved(self.device)
         return result
@@ -223,7 +226,8 @@ def _save_pair(out, reference, source, arrays, prediction, elapsed):
     if not count:
         raise ValueError("No fully supported finite, positive-depth geometric overlap")
     archive = {key: np.asarray(value) for key, value in prediction.items()
-               if key not in {"inference_seconds", "peak_cuda_allocated_bytes", "peak_cuda_reserved_bytes"}}
+               if key not in {"inference_seconds", "forward_device", "peak_cuda_allocated_bytes",
+                              "peak_cuda_reserved_bytes"}}
     archive.update(reference_projection_valid=valid[0], source_projection_valid=valid[1])
     np.savez_compressed(out / "correspondences.npz", **archive)
     for role in ("reference", "source"):
@@ -269,6 +273,7 @@ def _save_pair(out, reference, source, arrays, prediction, elapsed):
                                          "finite positive projected depth required for geometric support"]}
     write_json(out / "geometry.json", geometry)
     metrics = {"selected_method": "geoscd_geometry", "overlap_pixels": count,
+               "forward_device": prediction.get("forward_device"),
                "overlap_fraction_of_reference_support": count / max(1, int(ref_opaque.sum())),
                "mean_rgb_difference_on_overlap": mean_difference,
                "predicted_occlusion_fraction_on_model_grid": occ_fractions,
@@ -339,7 +344,7 @@ def _write_batch_outputs(out, selected, rows, comparison_root, previous_rows):
                 parts.append('<td>Не запущено</td>')
                 continue
             status = html.escape(row["status"])
-            if row["status"] == "failed":
+            if row["status"] in ("failed", "unavailable"):
                 parts.append('<td>' + status + '<small>' + html.escape(row.get("error", "")) + '</small></td>')
                 continue
             root = out if method == "geoscd_geometry" else comparison_root

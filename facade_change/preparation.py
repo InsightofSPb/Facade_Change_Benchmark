@@ -408,6 +408,53 @@ def split_reviewed_buildings(images, val_fraction=.10, test_fraction=.20, seed=4
     return assignments, balance
 
 
+def temporal_pairs(eligible, pair_policy):
+    """Build chronological pairs within each view, preserving split ownership."""
+    if pair_policy not in {"adjacent", "first-anchor", "all"}:
+        raise ValueError("pair_policy must be adjacent, first-anchor or all")
+    by_view = defaultdict(list)
+    for row in eligible:
+        if row["temporal_eligible"]:
+            by_view[row["view_id"]].append(row)
+    pairs, excluded_pairs = [], []
+    for view, observations in sorted(by_view.items()):
+        by_year = defaultdict(list)
+        for row in sorted(observations, key=lambda r: (r["year"], str(r["image_id"]))):
+            by_year[row["year"]].append(row)
+        years = sorted(by_year)
+        if pair_policy == "adjacent":
+            year_pairs = zip(years, years[1:])
+        elif pair_policy == "first-anchor":
+            year_pairs = ((years[0], year) for year in years[1:])
+            anchor = min(by_year[years[0]], key=lambda row: (
+                normalized_name(Path(row["file_name"]).name), row["sha256"]))
+        else:
+            year_pairs = combinations(years, 2)
+        for earlier, later in year_pairs:
+            references = [anchor] if pair_policy == "first-anchor" else by_year[earlier]
+            for reference, source in product(references, by_year[later]):
+                pair = {"pair_id": f"{reference['image_id']}-{source['image_id']}",
+                        "reference_id": reference["image_id"], "source_id": source["image_id"],
+                        "reference_year": earlier, "source_year": later, "view_id": view,
+                        "building_id": reference.get("building_id"), "split": reference["split"],
+                        "pair_policy": pair_policy,
+                        "metadata_status": "reviewed" if all(r.get("metadata_status") == "reviewed"
+                                                              for r in (reference, source)) else "inferred",
+                        "temporal_ground_truth": False}
+                reason = None
+                if reference.get("building_id") != source.get("building_id"):
+                    reason = "conflicting_or_partial_building_metadata"
+                elif reference["split"] != source["split"]:
+                    reason = "different_partitions"
+                elif reference["sha256"] == source["sha256"]:
+                    reason = "identical_image_bytes"
+                if reason:
+                    excluded_pairs.append({**pair, "reason": reason})
+                else:
+                    pairs.append(pair)
+    return pairs, excluded_pairs
+
+
 def prepare_dataset(manifest_path, out, overrides=None, split_mode="dev",
                     pair_policy="first-anchor", seed=42, val_fraction=.10, test_fraction=.20,
                     assets_config=None, previous_split=None, balance_unit="images",
@@ -592,46 +639,7 @@ def prepare_dataset(manifest_path, out, overrides=None, split_mode="dev",
             validate_partitions([{**row, "metadata_status": "reviewed"} for row in historical_cohort] + eligible,
                                 allow_missing_views=split_policy != "legacy")
 
-        by_view = defaultdict(list)
-        for row in eligible:
-            if row["temporal_eligible"]:
-                by_view[row["view_id"]].append(row)
-        pairs, excluded_pairs = [], []
-        for view, observations in sorted(by_view.items()):
-            by_year = defaultdict(list)
-            for row in sorted(observations, key=lambda r: (r["year"], str(r["image_id"]))):
-                by_year[row["year"]].append(row)
-            years = sorted(by_year)
-            if pair_policy == "adjacent":
-                year_pairs = zip(years, years[1:])
-            elif pair_policy == "first-anchor":
-                year_pairs = ((years[0], year) for year in years[1:])
-                anchor = min(by_year[years[0]], key=lambda row: (
-                    normalized_name(Path(row["file_name"]).name), row["sha256"]))
-            else:
-                year_pairs = combinations(years, 2)
-            for earlier, later in year_pairs:
-                references = [anchor] if pair_policy == "first-anchor" else by_year[earlier]
-                for reference, source in product(references, by_year[later]):
-                    pair = {"pair_id": f"{reference['image_id']}-{source['image_id']}",
-                            "reference_id": reference["image_id"], "source_id": source["image_id"],
-                            "reference_year": earlier, "source_year": later, "view_id": view,
-                            "building_id": reference.get("building_id"), "split": reference["split"],
-                            "pair_policy": pair_policy,
-                            "metadata_status": "reviewed" if all(r.get("metadata_status") == "reviewed"
-                                                                  for r in (reference, source)) else "inferred",
-                            "temporal_ground_truth": False}
-                    reason = None
-                    if reference.get("building_id") != source.get("building_id"):
-                        reason = "conflicting_or_partial_building_metadata"
-                    elif reference["split"] != source["split"]:
-                        reason = "different_partitions"
-                    elif reference["sha256"] == source["sha256"]:
-                        reason = "identical_image_bytes"
-                    if reason:
-                        excluded_pairs.append({**pair, "reason": reason})
-                    else:
-                        pairs.append(pair)
+        pairs, excluded_pairs = temporal_pairs(eligible, pair_policy)
 
         all_views = defaultdict(list)
         for row in images:

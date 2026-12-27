@@ -30,6 +30,8 @@ D — данные, X — внешний перенос, V — визуальн�
 2. **Подготовить данные или обучить сегментацию.**
    `python -m facade_change workflow prepare --help` и
    `python -m facade_change workflow train segmentation --help`.
+   Для [сравнения всех пяти способов совмещения](docs/2026-10-03_alignment_comparison.md)
+   выполните `python -m facade_change workflow prepare align-all --input-dir pipeline_full_tests`.
    [Данные, split и сегментация](docs/2026-10-24-main-workflow.md#данные-и-сегментация).
    Обучение — отдельный явный шаг.
 

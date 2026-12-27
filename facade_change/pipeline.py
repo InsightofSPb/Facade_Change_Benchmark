@@ -324,6 +324,8 @@ def run_pair(manifest_path, reference_id, source_id, out, method="sift", checkpo
                      else RuntimeError)
             raise error("; ".join(f"{a['method']}: {a['error']}" for a in attempts))
         selected, result, canvas, warped, quality = chosen
+        if "forward_device" in result.matches.metadata:
+            result.diagnostics["forward_device"] = result.matches.metadata["forward_device"]
         result.diagnostics.update(requested_method=method, selected_method=selected,
                                   quality_gate=quality, attempts=attempts,
                                   reference_pixels=int(warped["reference_support"].sum()),

@@ -3,18 +3,20 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
-from facade_change.alignment import SIFTMatcher
+from facade_change.alignment import MatcherUnavailable, SIFTMatcher
 from facade_change.batch import comparison_counts, run_batch
+from facade_change.cli import main
 from facade_change.data import build_manifest
 from facade_change.demo import make_fixture
 from facade_change.geometry import transform_points
 from facade_change.io import read_json, sha256, write_json
-from facade_change.pipeline import run_pair
+from facade_change.pipeline import ALIGNMENT_METHODS, run_pair
 from facade_change.preparation import prepare_dataset
 
 
@@ -100,6 +102,142 @@ class BatchTests(unittest.TestCase):
             summary = run_batch(self.manifest, self.root / "empty", methods=["sift"], crops=True)
         self.assertEqual(summary["derivative_failures"], 1)
         self.assertEqual(read_json(self.root / "empty/run.json")["status"], "completed_with_issues")
+
+
+class AlignAllTests(unittest.TestCase):
+    def setUp(self):
+        self.module = importlib.import_module("facade_change.2026-12-27_align_all")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.out = self.root / "comparison"
+        fixture = make_fixture(self.root / "fixture")
+        self.args = ["workflow", "prepare", "align-all", "--input-dir", str(self.root),
+                     "--device", "cuda:1", "--out", str(self.out)]
+        for split in ("train", "val", "test"):
+            (self.root / split).mkdir()
+        self.catalog = self.root / "2026-12-27-selection.csv"
+        with self.catalog.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow("split building_id view_id year image_id filename sha256".split())
+            for i, path in enumerate(sorted((fixture / "images").glob("*.png"))):
+                photo = path.rename(self.root / "train" / path.name)
+                writer.writerow(["val", "building", "wall", 2010 + i, i, photo.name, sha256(photo)])
+
+    def test_current_folders_preserve_original_split_and_reject_leakage_or_substitution(self):
+        data = self.module.folder_manifest(self.root, None, "adjacent")
+        self.assertEqual(data["preparation"]["moved_buildings"], {"building": ["val", "train"]})
+        self.assertEqual(data["pairs"][0]["split"], "train")
+        self.assertFalse(data["preparation"]["evaluation_ready"])
+        photo = next((self.root / "train").iterdir())
+        moved = photo.rename(self.root / "val" / photo.name)
+        with self.assertRaisesRegex(ValueError, "Split leakage"):
+            self.module.folder_manifest(self.root, None, "adjacent")
+        moved.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.module.folder_manifest(self.root, None, "adjacent")
+
+    def test_cuda_required_before_any_alignment(self):
+        with patch("torch.cuda.is_available", return_value=False), patch.object(self.module, "run_batch") as run:
+            self.assertEqual(main(self.args), 1)
+            run.assert_not_called()
+        self.assertFalse(self.out.exists())
+        with self.assertRaises(SystemExit):
+            main([*self.args[:-4], "--device", "cpu"])
+
+    def test_reviewed_catalog_accepts_added_photos_but_ignores_removed_files(self):
+        data = self.module.folder_manifest(self.root, self.catalog, "first-anchor")
+        additions = []
+        for i in range(2, 7):
+            path = self.root / "train" / f"photo-{i}.png"
+            Image.new("RGB", (120, 80), (i, 80, 90)).save(path)
+            additions.append(dict(data["images"][0], image_id=i, year=2010 + i,
+                                  split="val", sha256=sha256(path)))
+        path.unlink()
+        reviewed = self.root / "2026-12-27-reviewed.json"
+        write_json(reviewed, dict(images=[dict(r, split="val") for r in data["images"]] + additions))
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.module.folder_manifest(self.root, self.catalog, "first-anchor")
+        data = self.module.folder_manifest(self.root, reviewed, "first-anchor")
+        self.assertEqual(len(data["pairs"]), 5)
+        self.assertEqual({p["reference_id"] for p in data["pairs"]}, {"0"})
+        self.assertEqual({p["split"] for p in data["pairs"]}, {"train"})
+        self.assertNotIn("6", {r["image_id"] for r in data["images"]})
+
+    def test_all_methods_and_devices_are_preserved_in_joint_report(self):
+        data = self.module.folder_manifest(self.root, self.catalog, "first-anchor")
+        first, last = data["images"]
+        rows = [dict(pair_id="0-1", method=method, status="passed", path=method,
+                     diagnostics=dict(selected_method=method, forward_device="cuda:1",
+                                      overlap_fraction_of_reference_support=.75, inliers=55))
+                for method in ALIGNMENT_METHODS]
+        rows.append(dict(pair_id="0-1", method="geoscd_geometry", status="computed_needs_review",
+                         path="dense/geoscd/pair-0-1", diagnostics=dict(selected_method="geoscd_geometry",
+                         forward_device="cuda:1", overlap_fraction_of_reference_support=.70)))
+        config = dict(methods=[*ALIGNMENT_METHODS, "geoscd_geometry"], device="cuda:1")
+        self.module.report(self.root, data["pairs"], data["images"], rows, config)
+        with (self.root / "results.csv").open(newline="") as stream:
+            results = list(csv.DictReader(stream))
+        self.assertEqual(len(results), 5)
+        self.assertEqual(results[-1]["source_file"], last["file_name"])
+        self.assertEqual(results[0]["reference_file"], first["file_name"])
+        self.assertEqual(results[0]["device"], "cpu")
+        self.assertEqual(results[-1]["device"], "cuda:1")
+        self.assertEqual(results[-1]["status"], "computed_needs_review")
+        self.out.mkdir()
+        rows[-1]["diagnostics"]["forward_device"] = "cpu"
+        with self.assertRaisesRegex(ValueError, "wrong CUDA device"):
+            self.module.report(self.out, data["pairs"], data["images"], rows, config)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV required")
+    def test_all_methods_keep_missing_models_visible_and_use_identical_pairs(self):
+        devices = {}
+
+        def matcher(name, device, *_):
+            if name == "sift":
+                return SIFTMatcher()
+            devices[name] = device
+            raise MatcherUnavailable("fixture: missing weights")
+
+        with patch.object(self.module, "check_cuda", return_value={}), \
+                patch("facade_change.pipeline._matcher", side_effect=matcher):
+            self.assertEqual(main([*self.args, "--geoscd-root", str(self.root)]), 2)
+        self.assertEqual(devices, {"loftr": "cuda:1", "superpoint_lightglue": "cuda:1"})
+        record = read_json(self.out / "run.json")
+        self.assertEqual(record["status"], "completed_with_issues")
+        self.assertEqual(set(record["method_counts"]), {*ALIGNMENT_METHODS, "geoscd_geometry"})
+        self.assertEqual(record["method_counts"]["sift"]["passed"], 1)
+        for method in (*devices, "geoscd_geometry"):
+            self.assertEqual(record["method_counts"][method]["unavailable"], 1)
+        page = (self.out / "comparison.html").read_text(encoding="utf-8")
+        self.assertIn("homographies/sift/pair-0-1/gallery.html", page)
+        self.assertIn("fixture: missing weights", page)
+        self.assertEqual(sha256(self.out / "comparison.html"), record["artifact_sha256"]["comparison.html"])
+
+    def test_dense_worker_uses_selected_cuda_device_and_saved_batch(self):
+        source = self.root / "src"
+        source.mkdir()
+        (source / "pixel_match.py").touch()
+        manifest = self.root / "reviewed.json"
+        write_json(manifest, self.module.folder_manifest(self.root, self.catalog, "first-anchor"))
+        args = SimpleNamespace(geoscd_python="worker", geoscd_root=self.root, split="train",
+                               limit=0, device="cuda:1")
+        pairs = read_json(manifest)["pairs"]
+        dense = self.out / "dense"
+        dense.mkdir(parents=True)
+        write_json(dense / "results.json", [dict(pair_id="0-1", path="geoscd/pair-0-1")])
+        config = dict(device="cuda:1", manifest_sha256=sha256(manifest))
+        write_json(dense / "run.json", dict(status="completed_needs_review", config=config,
+                   artifact_sha256={"results.json": sha256(dense / "results.json")}))
+        with patch.object(self.module, "subprocess") as process:
+            process.run.return_value.returncode = 0
+            rows = self.module.dense_rows(args, manifest, self.out, pairs, self.catalog)
+            cmd = process.run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--device") + 1], "cuda:1")
+            self.assertEqual(cmd[cmd.index("--comparison-run") + 1], str(self.out / "homographies"))
+            self.assertEqual(rows[0]["path"], "dense/geoscd/pair-0-1")
+            with self.assertRaisesRegex(ValueError, "different selection"):
+                self.module.dense_rows(args, manifest, self.out, [], self.catalog)
 
 
 class ComparisonCountsTests(unittest.TestCase):

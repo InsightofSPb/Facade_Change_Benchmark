@@ -148,6 +148,10 @@ class SuperPointLightGlue:
                 image = torch.from_numpy(gray).to(self.device).float()[None, None] / 255
                 features[f"image{i}"] = self.detector.extract(image, resize=None)
             result = self.matcher(features)
+        outputs = (features["image0"]["keypoints"], features["image1"]["keypoints"],
+                   result["matches"][0], result["scores"][0])
+        if any(str(t.device) != self.device for t in outputs):
+            raise RuntimeError(f"SuperPoint or LightGlue returned matches outside {self.device}")
         # Compact, original (unpruned) indices. Unlike matches0 these have no -1.
         indices = result["matches"][0].detach().cpu().numpy()
         scores = result["scores"][0].detach().cpu().numpy()
@@ -167,7 +171,7 @@ class SuperPointLightGlue:
         keep = ((scores > THRESHOLD) & valid_locations(source, source_support)
                 & valid_locations(reference, reference_support))
         return Matches(source[keep], reference[keep], {
-            **self.metadata, "raw_matches": len(indices),
+            **self.metadata, "raw_matches": len(indices), "forward_device": str(outputs[-1].device),
             "confidence_threshold": THRESHOLD,
             "mean_kept_confidence": float(scores[keep].mean()) if keep.any() else None,
         })

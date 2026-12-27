@@ -217,11 +217,14 @@ class LoFTRMatcher:
             inputs[f"mask{i}"] = torch.from_numpy(coarse)[None].to(self.device)
         with torch.inference_mode():
             result = self.model(inputs)
+        if any(str(result[k].device) != self.device for k in ("keypoints0", "keypoints1", "confidence")):
+            raise RuntimeError(f"LoFTR returned matches outside {self.device}")
         source = result["keypoints0"].detach().cpu().numpy()
         reference = result["keypoints1"].detach().cpu().numpy()
         confidence = result["confidence"].detach().cpu().numpy()
         keep = (confidence >= self.confidence) & valid_locations(source, source_support) & valid_locations(reference, reference_support)
         metadata = dict(self.metadata)
+        metadata["forward_device"] = str(result["confidence"].device)
         metadata["source_padded_shape"] = list(inputs["image0"].shape[-2:])
         metadata["reference_padded_shape"] = list(inputs["image1"].shape[-2:])
         metadata["raw_matches"] = len(confidence)
