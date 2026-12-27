@@ -95,6 +95,34 @@ class AdapterTests(unittest.TestCase):
             self.assertIs(torch.hub.load_state_dict_from_url, url)
             url.assert_not_called()
 
+    def test_unused_assignment_keys_are_excluded_only_for_verified_release(self):
+        class TinyGlue(torch.nn.Module):
+            def __init__(self, **options):
+                super().__init__()
+                self.conf = SimpleNamespace(**options)
+                self.register_buffer("confidence_thresholds", torch.zeros(1))
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        legacy = [f"log_assignment.{i}.r" for i in range(9)]
+        state = {key: torch.ones(1) for key in legacy}
+        state["weight"] = torch.tensor([2.])
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(lg, "_classes", return_value=(None, TinyGlue)), \
+                patch.object(lg, "_detector", return_value=TinyGlue()):
+            root = Path(temp)
+            path = root / "config.json"
+            torch.save(state, root / "matcher")
+            torch.save({"probe": torch.ones(1)}, root / "detector")
+            config = {k: {"path": str(root / k), "sha256": sha256(root / k)}
+                      for k in ("detector", "matcher")}
+            write_json(path, dict(config, revision=lg.REVISION))
+            with self.assertRaisesRegex(RuntimeError, "Unexpected key"):
+                lg.SuperPointLightGlue(path)
+            with patch.object(lg, "ARXIV_MATCHER_SHA256", config["matcher"]["sha256"]):
+                loaded = lg.SuperPointLightGlue(path)
+                self.assertEqual(loaded.metadata["ignored_matcher_keys"], legacy)
+                self.assertEqual(loaded.matcher.weight.item(), 2.)
+
     def test_asymmetric_proxy_indices_confidence_and_support(self):
         ref = np.zeros((167, 229, 3), np.uint8)
         src = np.zeros((181, 277, 3), np.uint8)

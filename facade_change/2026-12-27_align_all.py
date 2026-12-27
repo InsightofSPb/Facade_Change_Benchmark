@@ -112,8 +112,7 @@ def local_weights(args, root, out):
                 "revision": adapter.REVISION,
                 "detector": {"path": str(sp),
                              "sha256": "52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e"},
-                "matcher": {"path": str(lg),
-                            "sha256": "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a"},
+                "matcher": {"path": str(lg), "sha256": adapter.ARXIV_MATCHER_SHA256},
             })
     vggt = args.vggt_checkpoint or locate("vggt_1b.pt") or args.geoscd_root / "src/pretrained/model.pt"
     print(f"LoFTR: {loftr or 'auto'} | LightGlue: {config or 'unavailable'} | VGGT: {vggt}", flush=True)

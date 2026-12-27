@@ -348,6 +348,10 @@ PY
 и байты обоих state_dict. SuperPoint получает локальное состояние только
 в области своего конструктора, LightGlue создаётся с `features=None`,
 `weights=None`. Используются `weights_only=True` и строгая проверка параметров.
+Только для проверенного по SHA-256 файла `superpoint_lightglue.pth` из
+`v0.1_arxiv` загрузчик исключает девять констант `log_assignment.0.r` …
+`log_assignment.8.r`. В выбранной версии `MatchAssignment` они не используются.
+Их имена сохраняются в `matcher.ignored_matcher_keys` в отчёте пары.
 Флаги LoFTR `--download-weights` и `--trust-checkpoint` к ним не применяются.
 При отсутствии ресурсов метод получает статус `unavailable`.
 

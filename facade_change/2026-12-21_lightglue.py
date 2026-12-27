@@ -14,6 +14,7 @@ from .io import sha256, strict_json_decoder
 
 
 REVISION = "5a650c444718caffc2669dc0094cde908f42dd73"
+ARXIV_MATCHER_SHA256 = "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a"
 # Check installed code before invoking either constructor. Upstream reports
 # version 0.0 across revisions, which alone cannot identify the adapter API.
 SOURCES = {
@@ -124,6 +125,12 @@ def _load_components(torch, config_path, device):
                     isinstance(k, str) and torch.is_tensor(v) for k, v in state.items()):
                 raise ValueError("Expected plain string-to-tensor state_dict")
         detector = _detector(sp, states["detector"])
+        if metadata["matcher"]["sha256"] == ARXIV_MATCHER_SHA256:
+            # The verified v0.1_arxiv artifact includes nine unused 1.0 tensors.
+            # The pinned MatchAssignment has no r parameter or buffer.
+            metadata["ignored_matcher_keys"] = [f"log_assignment.{i}.r" for i in range(9)]
+            for key in metadata["ignored_matcher_keys"]:
+                del states["matcher"][key]
         matcher = _matcher(lg, states["matcher"])
     finally:
         cudnn.deterministic = deterministic
