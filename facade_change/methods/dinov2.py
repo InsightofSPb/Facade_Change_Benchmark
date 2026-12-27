@@ -178,6 +178,9 @@ class DINOv2Scorer:
             std = torch.tensor([0.229, 0.224, 0.225], device=self.device).view(1, 3, 1, 1)
             features = [self.model.forward_features((_rgb_tensor(image, self.device) - mean) / std)
                         ["x_norm_patchtokens"] for image in (image0, image1)]
+            if any(tokens.device != mean.device for tokens in features):
+                raise RuntimeError(f"DINOv2 returned tokens outside {mean.device}")
+            self.last_forward_device = str(features[0].device)
             expected_tokens = height // 14 * (width // 14)
             if (features[0].ndim != 3 or features[0].shape[0] != 1
                     or features[0].shape[1] != expected_tokens
@@ -243,6 +246,8 @@ class DINOv2Scorer:
             rows, cols = height // 14, width // 14
             if any(t.shape[1] != rows * cols for t in patches):
                 raise RuntimeError("Unexpected intermediate DINOv2 patch-token grid")
+            if any(str(t.device) != self.last_forward_device for t in patches):
+                raise RuntimeError("DINOv2 intermediate tokens changed devices")
             early, late = torch.cat(patches).chunk(2)
             distance = (1 - functional.cosine_similarity(early, late, dim=-1)) / 2
             padded = functional.interpolate(

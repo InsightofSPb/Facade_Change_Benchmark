@@ -49,7 +49,7 @@ def main(argv=None):
     pair.add_argument('--fixture-run', help='Только для примеров из controls --synthetic')
     pair.add_argument('--out', required=True, help='Новый отдельный каталог')
     batch = sub.add_parser('score-pairs', allow_abbrev=False,
-                           help='CPU: девять непрерывных карт на каждую проверенную пару VAL')
+                           help='Девять непрерывных карт на каждую проверенную пару VAL')
     for flag in ('--prepared', '--selection', '--source-root', '--checkpoint-path', '--out'):
         batch.add_argument(flag, required=True, action='append')
     batch.add_argument('--pair-ids', nargs='+', required=True, action='append')
@@ -68,7 +68,10 @@ def main(argv=None):
     compression.add_argument('--msdzip-run',
                              help='run.json с картами MSDZip ABS')
     compression.add_argument('--out', required=True)
-    layers = sub.add_parser('compare-layers', help='CPU: сравнение четырёх блоков DINOv2')
+    layers = sub.add_parser('compare-layers', help='Сравнение четырёх блоков DINOv2')
+    for command in (layers, batch):
+        command.add_argument('--device', action='append', metavar='cpu|cuda:N',
+                             help='DINOv2 и диагностическая голова. По умолчанию cpu. Для GPU укажите cuda:0')
     baseline = layers.add_mutually_exclusive_group(required=True)
     baseline.add_argument('--controls-run', help='Выход controls --synthetic, подставные признаки')
     baseline.add_argument('--pair-run', help='Выход score-pair для реальной VAL / PREVIOUS')
@@ -129,6 +132,8 @@ def main(argv=None):
         if result['status'] != 'completed':
             raise SystemExit(1)
     elif args.command == 'compare-layers':
+        if args.device and len(args.device) != 1:
+            parser.error('--device можно указать только один раз')
         local = (args.pair_id, args.source_root, args.checkpoint_path)
         if (args.pair_run and not all(local)) or (args.controls_run and any(local)):
             parser.error('--pair-id, --source-root и --checkpoint-path нужны только вместе '
@@ -145,7 +150,7 @@ def main(argv=None):
                 checkpoint_path=args.checkpoint_path, include_mean=args.include_mean,
                 layer_weights=args.layer_weights[0] if args.layer_weights else None,
                 layer_head=args.layer_head[0] if args.layer_head else None,
-                all_conditions=args.all_conditions)
+                all_conditions=args.all_conditions, device=args.device[0] if args.device else 'cpu')
         except LayerWeightError as exc:
             parser.error(str(exc))
         print(json.dumps({'out': str(Path(args.out).resolve()), 'status': result['status'],

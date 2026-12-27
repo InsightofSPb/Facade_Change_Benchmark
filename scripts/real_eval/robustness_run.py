@@ -708,7 +708,7 @@ def _bind_condition_json(store, name, issued):
 
 
 def _cpu_run(out_path, config, kind, operation):
-    """Use one append-only RunStore lifecycle for local CPU diagnostics."""
+    """Use one append-only RunStore lifecycle for local diagnostics."""
     x1 = importlib.import_module(".2026-12-16_x1_pair", __package__)
     temporal = importlib.import_module("facade_change.2026-10-14_temporal_experiment")
     started = time.perf_counter()
@@ -1026,13 +1026,24 @@ def _mean_spec():
                 weights=[0.25] * 4, accumulator_dtype="float64")
 
 
+def _inference_device(device):
+    if device == "cuda":
+        return "cuda:0"
+    if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda:(?:0|[1-9][0-9]*)", device):
+        raise ValueError("Expected --device cpu or cuda:N (for example cuda:0)")
+    return device
+
+
 def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
                    source_root=None, checkpoint_path=None, include_mean=False, layer_weights=None,
-                   layer_head=None, all_conditions=False, _shared_rgb=False):
+                   layer_head=None, all_conditions=False, device="cpu", _shared_rgb=False):
     """Use saved RGB baselines from one completed CPU run. No X1 or TEST."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
     synthetic = controls_run is not None
+    device = _inference_device(device)
+    if synthetic and device != "cpu":
+        raise ValueError("Synthetic controls require CPU. CUDA needs a reviewed local VAL pair.")
     local = (pair_id, source_root, checkpoint_path)
     if (synthetic == (pair_run is not None) or (synthetic and any(local))
             or (not synthetic and not all(local))):
@@ -1042,7 +1053,7 @@ def compare_layers(out_path, *, controls_run=None, pair_run=None, pair_id=None,
     if out == root or root in out.parents:
         raise ValueError("Use a new output outside the baseline run")
     config = dict(task="CD-003", mode="synthetic" if synthetic else "local",
-                  baseline_run=str(root), pair_id=pair_id, substitute=synthetic, device="cpu",
+                  baseline_run=str(root), pair_id=pair_id, substitute=synthetic, device=device,
                   indices=list(COMPARISON_BLOCKS), parity_atol=1e-6, methods=["dinov2"],
                   conditions=["shift_0", "shift_1", "shadow"] if synthetic else ["original"])
     if layer_head is not None and layer_head != "diagnostic":
@@ -1183,12 +1194,26 @@ def _local_condition_baselines(store, meta, inputs, clean):
                    artifact_sha256=saved["artifact_sha256"])
 
 
-def _torch_cpu_environment():
+def _torch_environment(store):
+    """Keep transient process/free-memory snapshots out of the resume identity."""
     import torch
 
+    device = store.record["config"]["device"]
     capability = getattr(getattr(torch.backends, "cpu", None), "get_cpu_capability", None)
-    return dict(torch_version=str(torch.__version__),
-                torch_cpu_capability=capability() if capability else None)
+    env = dict(torch_version=str(torch.__version__),
+               torch_cpu_capability=capability() if capability else None)
+    if device != "cpu":
+        from facade_change.segmentation.train import gpu_preflight
+
+        if not torch.cuda.is_available() or int(device.split(":")[1]) >= torch.cuda.device_count():
+            raise RuntimeError(f"Requested {device} unavailable in {sys.executable}. CPU fallback disabled.")
+        report = gpu_preflight(device)
+        store.event("gpu_preflight", report=report)
+        env["torch_cuda"] = dict(device=device, name=report["name"], runtime=torch.version.cuda,
+                                 capability=list(torch.cuda.get_device_capability(device)),
+                                 matmul_tf32=torch.backends.cuda.matmul.allow_tf32,
+                                 cudnn_tf32=torch.backends.cudnn.allow_tf32)
+    store.record["environment"].update(env)
 
 
 def _condition_sources(config, fp, cases):
@@ -1385,23 +1410,22 @@ def _run_layers(store, fp, contract, _x1):
         if not full:
             raise
         raise ValueError(f"Missing baseline field or recorded hash for {exc}") from exc
+    if not config["substitute"] and not Path(config["checkpoint_path"]).is_file():
+        raise FileNotFoundError(f"Missing local DINOv2 checkpoint: {config['checkpoint_path']}")
+    _torch_environment(store)
     if config["substitute"]:
         scorer = make_method("dinov2", _fixture_backbone=_layer_fixture_backbone())
     else:
-        if not Path(config["checkpoint_path"]).is_file():
-            raise FileNotFoundError(
-                f"Missing local DINOv2 checkpoint: {config['checkpoint_path']}")
-        scorer = make_method("dinov2", source_root=config["source_root"], device="cpu",
+        scorer = make_method("dinov2", source_root=config["source_root"], device=config["device"],
                              checkpoint_path=config["checkpoint_path"])
     try:
-        store.record["environment"].update(_torch_cpu_environment())
         if not config["substitute"]:
             if full:
                 from facade_change.methods.base import file_provenance
 
                 model = scorer.metadata
                 if (model.get("substitute") or model.get("checkpoint_loading") != "weights_only"
-                        or model.get("backbone") != "dinov2_vits14" or model["device"] != "cpu"
+                        or model.get("backbone") != "dinov2_vits14" or model["device"] != config["device"]
                         or model.get("downloads") is not False or model["checkpoint_keys"] < 1
                         or model["sources"] != _source_provenance(config["source_root"])
                         or model["checkpoint"] != file_provenance(config["checkpoint_path"])):
@@ -1422,7 +1446,7 @@ def _run_layers(store, fp, contract, _x1):
                        visibility=visibility,
                        baseline_run=config["baseline_run"], baselines=baselines,
                        layers=specs, per_pair=[], extractions=[], parity=[])
-        head = _diagnostic_head() if "head" in config else None
+        head = _diagnostic_head().to(config["device"]) if "head" in config else None
         frozen = {}
         if full and config["substitute"]:
             for point in read_json(Path(config["baseline_run"]) / "thresholds.json"):
@@ -1481,6 +1505,13 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head
     cost = dict(extraction_id=extraction, pair_id=meta["pair_id"], condition=meta["condition"],
                 backbone_passes=2, elapsed_seconds=elapsed,
                 process_peak_rss_bytes=_peak_rss_bytes())
+    if config["device"] != "cpu":
+        import torch
+
+        if scorer.last_forward_device != config["device"]:
+            raise RuntimeError("DINOv2 forward device mismatch")
+        cost.update(forward_device=scorer.last_forward_device,
+                    cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(config["device"]))
     store.event("final_layer_parity", **parity, extraction=cost)
     if not parity["passed"]:
         raise ValueError(f"DINOv2 final layer parity failed: {parity}")
@@ -1520,6 +1551,10 @@ def _score_layers(store, scorer, meta, inputs, frozen, summary, *, pending, head
         try:
             if name == "head":
                 scores = _head_scores(sources, row, support, head)
+                if config["device"] != "cpu":
+                    row["head_device"] = str(next(head.parameters()).device)
+                    if row["head_device"] != config["device"]:
+                        raise RuntimeError("Diagnostic head device mismatch")
             else:
                 scores = _mean_scores(sources, row, support)
         except ValueError as exc:
@@ -1572,16 +1607,20 @@ def _head_scores(sources, row, support, head):
     _check_layer_inputs(sources, row, support)
     if any(row.get(k) != v for k, v in _head_spec().items()):
         raise ValueError("Diagnostic head specification changed")
-    if _head_parameter_sha256(head.state_dict()) != row["parameter_sha256"]:
+    state = {k: v.cpu() for k, v in head.state_dict().items()}
+    if _head_parameter_sha256(state) != row["parameter_sha256"]:
         raise RuntimeError("Diagnostic head parameters changed")
     # Zero the border only in the copy, preserving the source maps and their hashes.
     stack = np.stack([scores for _, scores in sources])
     stack[:, ~support] = 0
     with torch.inference_mode():
-        prediction = head(torch.from_numpy(stack).unsqueeze(0))
+        device = next(head.parameters()).device
+        prediction = head(torch.from_numpy(stack).unsqueeze(0).to(device))
+        if prediction.device != device:
+            raise RuntimeError("Diagnostic head output device mismatch")
     if prediction.shape != (1, 1, *support.shape):
         raise ValueError("Invalid diagnostic head output grid")
-    scores = prediction[0, 0].numpy()
+    scores = prediction[0, 0].cpu().numpy()
     scores[~support] = np.nan
     validate_output(dict(scores=scores), support, "diagnostic head")
     return scores
@@ -1724,7 +1763,7 @@ def _batch_history(out, previous, config):
 
 
 def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpoint_path,
-                layer_weights, layer_head, resume_from=None, all_conditions=False):
+                layer_weights, layer_head, resume_from=None, all_conditions=False, device="cpu"):
     """Run the two reviewed local owners with one fixed nine-map specification."""
     from facade_change.methods.dinov2 import COMPARISON_BLOCKS
 
@@ -1749,7 +1788,7 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
                  Path(manifest["snapshot"]).resolve()):
         _separate_batch_output(out, path)
     config = _batch_config(root, selection, pair_ids, source, checkpoint,
-                           weighted, all_conditions)
+                           weighted, all_conditions, device)
     history = (_batch_history(out, previous, config)
                if previous is not None else None)
     return _cpu_run(out, config, _BATCH_KIND,
@@ -1757,8 +1796,8 @@ def score_pairs(out_path, *, prepared, selection, pair_ids, source_root, checkpo
 
 
 def _batch_config(root, selection, pair_ids, source, checkpoint, weighted,
-                  all_conditions):
-    config = dict(task="CD-007", mode="local", device="cpu", prepared=str(root),
+                  all_conditions, device="cpu"):
+    config = dict(task="CD-007", mode="local", device=_inference_device(device), prepared=str(root),
                   selection=str(selection), pair_ids=list(pair_ids), source_root=str(source),
                   checkpoint_path=str(checkpoint), indices=list(_MEAN_BLOCKS), parity_atol=1e-6,
                   mean=_mean_spec(), weighted=weighted, head=_head_spec(), include_mean=True)
@@ -1927,6 +1966,7 @@ def _child_snapshot(root, owner, expected, producer, inputs, returned):
     if owner == "pair":
         env.pop("torch_version")
         env.pop("torch_cpu_capability")
+        env.pop("torch_cuda", None)
     if (run["kind"] != "real_robustness_" + owner or run["run_id"] != root.name
             or summary["run_id"] != root.name or summary["status"] != run["status"]
             or run["status"] not in ("completed", "completed_with_failures")
@@ -2039,12 +2079,22 @@ def _check_batch_layers(case, summary, contract, model, baseline, meta, inputs, 
             or summary["layers"] != contract["layers"]
             or [r["block_index"] for r in summary["layers"]] != config["indices"]):
         raise ValueError("Wrong layer provenance")
+    if actual["device"] != config["device"]:
+        raise ValueError("DINOv2 device differs from batch")
+    if config["device"] != "cpu":
+        if (not summary["extractions"]
+                or any(e.get("forward_device") != config["device"] or e.get("cuda_peak_allocated_bytes", 0) <= 0
+                       for e in summary["extractions"])):
+            raise ValueError("Missing or inconsistent CUDA forward evidence")
+        if any(row.get("head_device") != config["device"] for row in summary["per_pair"]
+               if row["variant"] == config["head"]["variant"] and row["status"] == "completed"):
+            raise ValueError("Missing or inconsistent CUDA head evidence")
     if config.get("all_conditions"):
         if (summary["parity"] != case["parity"] or summary["extractions"] != case["extractions"]
                 or summary["condition_specs"] != config["condition_specs"]
                 or summary["variants"] != _batch_names(config) or summary["calibration"]
                 or actual.get("checkpoint_loading") != "weights_only" or actual["downloads"]
-                or actual["device"] != "cpu" or actual["checkpoint_keys"] < 1):
+                or actual["checkpoint_keys"] < 1):
             raise ValueError("Wrong condition comparison, loader or parity log")
     else:
         expected = dict(meta, cohort="local", condition="original")
@@ -2317,7 +2367,7 @@ def _batch_chain(store, case, model, frozen_inputs, *, reuse=False,
                     fp.verify()
                     returned = compare_layers(
                         layers, pair_run=base, pair_id=pair_id, source_root=cfg["source_root"],
-                        checkpoint_path=cfg["checkpoint_path"],
+                        checkpoint_path=cfg["checkpoint_path"], device=cfg["device"],
                         layer_weights=cfg["weighted"]["weights"],
                         layer_head="diagnostic",
                         **(dict(include_mean=True, all_conditions=True, _shared_rgb=True)
@@ -2327,7 +2377,7 @@ def _batch_chain(store, case, model, frozen_inputs, *, reuse=False,
         finally:
             case["children"][role] = _child_link(path, case)
 
-        expected = dict(device="cpu", pair_id=pair_id)
+        expected = dict(device="cpu" if role == "pair" else cfg["device"], pair_id=pair_id)
         if role == "pair":
             expected.update(task="CD-002", methods=["rgb_diff", "ssim"], passport=None,
                             fixture_run=None, prepared=cfg["prepared"], selection=cfg["selection"])
@@ -2707,7 +2757,7 @@ def _run_pairs(store, fp, contract, _x1, *, history):
     model = dict(sources=_source_provenance(config["source_root"]),
                  checkpoint=file_provenance(config["checkpoint_path"]))
     fp.add(config["checkpoint_path"], model["checkpoint"]["sha256"])
-    store.record["environment"].update(_torch_cpu_environment())
+    _torch_environment(store)
     contract = dict(contract, model=model, pairs=requests, inputs=fp.files.copy())
     store.contract(contract)
     if config.get("all_conditions"):
@@ -2844,7 +2894,7 @@ def _read_compression_batch(store, fp):
     ids = cfg["pair_ids"]
     expected = _batch_config(
         cfg["prepared"], cfg["selection"], ids, cfg["source_root"],
-        cfg["checkpoint_path"], _weighted_spec(_BATCH_WEIGHTS), True)
+        cfg["checkpoint_path"], _weighted_spec(_BATCH_WEIGHTS), True, cfg["device"])
     if not ids or len(ids) != len(set(ids)) or digest(cfg) != digest(expected):
         raise ValueError(f"Incompatible CD-010 configuration: {marker}")
     _, history, owners = _batch_history(store.out, root, cfg)
