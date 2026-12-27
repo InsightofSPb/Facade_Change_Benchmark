@@ -1,5 +1,6 @@
 import csv
 import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -144,6 +145,31 @@ class AlignAllTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
         with self.assertRaises(SystemExit):
             main([*self.args[:-4], "--device", "cpu"])
+
+    def test_setup_stops_before_batch_if_kornia_cannot_load(self):
+        with patch.dict(sys.modules, {"kornia": None}), \
+                patch.object(self.module, "check_cuda", return_value={}), \
+                patch.object(self.module, "run_batch") as batch, \
+                patch.object(self.module, "subprocess") as process:
+            self.assertEqual(main([*self.args, "--setup-matchers"]), 1)
+            batch.assert_not_called()
+            process.run.assert_not_called()
+        record = read_json(self.out / "run.json")
+        self.assertEqual(record["status"], "failed")
+        self.assertIn(sys.executable, record["error"])
+        self.assertIn("Kornia LoFTR", record["error"])
+
+    def test_setup_stops_before_pair_one_if_lightglue_cannot_load(self):
+        with patch.object(self.module, "check_cuda", return_value={}), \
+                patch.object(self.module, "matcher_sources"), \
+                patch("facade_change.pipeline._matcher", side_effect=[
+                    SimpleNamespace(device="cuda:1"), MatcherUnavailable("missing LightGlue")]) as load, \
+                patch("facade_change.batch.run_pair") as run:
+            self.assertEqual(main([*self.args, "--setup-matchers"]), 1)
+            run.assert_not_called()
+        self.assertEqual([c.args[:2] for c in load.call_args_list],
+                         [("loftr", "cuda:1"), ("superpoint_lightglue", "cuda:1")])
+        self.assertIn("missing LightGlue", read_json(self.out / "run.json")["error"])
 
     def test_reviewed_catalog_accepts_added_photos_but_ignores_removed_files(self):
         data = self.module.folder_manifest(self.root, self.catalog, "first-anchor")
