@@ -20,7 +20,7 @@ from .segmentation.train import gpu_preflight
 checkpoints = importlib.import_module(".2026-10-04_msdzip_h0", __package__)
 
 
-def samples(crops, targets):
+def samples(crops, targets, timing_sample=False):
     """Both initializations use exactly the same precomputed views and labels."""
     run = read_json(targets / "run.json")
     if (run.get("kind") != "shared_cd_augmentations" or run.get("status") != "completed"
@@ -32,7 +32,11 @@ def samples(crops, targets):
         raise ValueError("RSCD split differs from the reviewed crop split")
     rows = {"train": [], "val": []}
     counts = np.zeros(2, dtype=np.int64)
-    for case in tqdm(index["cases"], desc="RSCD · RGB и маски", unit="пар"):
+    cases = index["cases"]
+    if timing_sample:
+        clock = importlib.import_module(".2026-12-28_training_time", __package__)
+        cases = clock.timing_sample(cases, "base_id")
+    for case in tqdm(cases, desc="RSCD · RGB и маски", unit="пар"):
         part = case["split"]
         if (part not in rows or index["split"]["building_assignments"][case["building_id"]] != part
                 or (part == "val" and case["variant"])):
@@ -107,7 +111,7 @@ def run_epoch(model, rows, weight, device, batch_size, epoch, epochs, optimizer=
 
 
 def train(crops, targets, out, options, *, transfer, device, epochs=10, batch_size=4,
-          learning_rate=4e-5, seed=42, on_epoch=None):
+          learning_rate=4e-5, seed=42, on_epoch=None, timing_sample=False):
     """Only TRAIN changes weights. VAL selects the epoch at fixed argmax."""
     out, crops, targets = Path(out), Path(crops), Path(targets)
     gpu = gpu_preflight(device)
@@ -120,7 +124,7 @@ def train(crops, targets, out, options, *, transfer, device, epochs=10, batch_si
     params = [p for p in model.parameters() if p.requires_grad]
     if not params or any(p.requires_grad for p in model.backbone.parameters()):
         raise ValueError("RSCD must have a frozen DINO backbone and a trainable head")
-    rows, counts, coverage = samples(crops, targets)
+    rows, counts, coverage = samples(crops, targets, timing_sample)
     config = dict(initialization="PSCD" if transfer else "random", model=info,
                   crops_sha256=sha256(crops / "run.json"), pairs_sha256=sha256(targets / "run.json"),
                   split_sha256=sha256(crops / "split.json"), seed=seed, epochs=epochs, device=str(device),
@@ -128,6 +132,8 @@ def train(crops, targets, out, options, *, transfer, device, epochs=10, batch_si
                   train_pixel_counts=counts, loss="TRAIN inverse-frequency cross entropy, ignore 255",
                   selection="VAL mean of defined building F1 at argmax, earliest tie",
                   target="annotation-derived change", source_sha256=sha256(__file__))
+    if timing_sample:
+        config["timing_sample"] = {part: len(items) for part, items in rows.items()}
     weight = torch.tensor(counts[::-1], device=device, dtype=torch.float32)
     weight /= weight.sum()
     optimizer = torch.optim.Adam(params, lr=learning_rate)

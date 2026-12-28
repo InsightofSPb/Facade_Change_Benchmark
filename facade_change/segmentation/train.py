@@ -136,7 +136,7 @@ def fixed_batches(prepared, records, batch_size, rng):
 
 def evaluate(model, data, ids, device, batch_size, amp=False, smoke=False, gallery_out=None,
              split="val", groups=None, prepared=None, prediction_callback=None,
-             preview_buffer=None, image_prediction_callback=None):
+             preview_buffer=None, image_prediction_callback=None, selected_crops=None):
     model.eval()
     groups = groups if groups is not None else resolve_groups(data.categories)
     if split not in {"train", "val", "test"} or any(data.images[key]["split"] != split for key in ids):
@@ -147,7 +147,8 @@ def evaluate(model, data, ids, device, batch_size, amp=False, smoke=False, galle
         image = data.images[image_id]
         all_rows = data.crops_by_image[image_id]
         ownership = ownership_masks(all_rows, image["width"], image["height"], data.crop_size)
-        rows = all_rows
+        rows = (all_rows if selected_crops is None else
+                [r for r in all_rows if (image_id, r["crop_id"]) in selected_crops])
         counts = np.zeros((len(data.categories), 3), dtype=np.int64)
         group_counts = np.zeros((len(groups), 3), dtype=np.int64)
         losses = []
@@ -212,7 +213,7 @@ def evaluate(model, data, ids, device, batch_size, amp=False, smoke=False, galle
             if len(candidates) == batch_size:
                 process_batch(candidates)
                 candidates = []
-            if smoke and supervised_crops >= 4:
+            if smoke and selected_crops is None and supervised_crops >= 4:
                 break
         if candidates:
             process_batch(candidates)
@@ -400,7 +401,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
           checkpoint=None, device="cuda:0", epochs=20, batch_size=4,
           learning_rate=1e-3, seed=42, no_amp=False, smoke=False,
           trust_checkpoint=False, class_groups=None, train_eval_fraction=.2,
-          head="linear", lora_rank=0, resume=False, on_epoch=None, coco_background=False):
+          head="linear", lora_rank=0, resume=False, on_epoch=None, coco_background=False, timing_sample=False):
     architecture = model_recipe(head, lora_rank)
     if min(epochs, batch_size) < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("Epochs, batch size and learning rate must be positive")
@@ -414,15 +415,24 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
     train_ids, val_ids = data.image_ids("train"), data.image_ids("val")
     if not train_ids or not val_ids:
         raise ValueError("Both TRAIN and VAL are required")
-    if smoke:
+    chosen_crops = None
+    if timing_sample:
+        clock = importlib.import_module("facade_change.2026-12-28_training_time")
+        subset = clock.timing_sample(prepared.records, "crop_key")
+        chosen_crops = {(r["image_id"], r["crop_id"]) for r in subset}
+        chosen_images = {key for key, _ in chosen_crops}
+        train_ids = [k for k in train_ids if k in chosen_images]
+        val_ids = [k for k in val_ids if k in chosen_images]
+        smoke, epochs = True, 1
+    elif smoke:
         train_ids, val_ids = train_ids[:2], val_ids[:2]
         epochs = 1
     train_eval_epochs = train_evaluation_epochs(epochs, train_eval_fraction)
     selected_train = set(train_ids)
-    all_samples = [item for item in prepared.records
+    all_samples = [item for item in (subset if timing_sample else prepared.records)
                    if item["split"] == "train" and item["image_id"] in selected_train]
     samples = [item for item in all_samples if item["valid_pixels"] > 0]
-    if smoke:
+    if smoke and not timing_sample:
         # Only the run is partial; the reusable preparation always remains complete.
         samples = samples[:min(12, len(samples))]
     if not samples:
@@ -455,6 +465,10 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
               "unknown_train_aggregation": "separate equal-image diagnostic, never counted as known facades",
               "decision": "independent sigmoid >=0.5; primary best.pth by equal-facade VAL mIoU; diagnostic best-train.pth by scheduled original TRAIN known-facade mIoU",
               "supervision_assumption": "inside annotated union, unmarked categories are negative; outside union all categories unknown"}
+    if timing_sample:
+        config.update(timing_sample=[r["sample_id"] for r in subset],
+                      sampler="timing only, fixed crop IDs and their TRAIN augmentations",
+                      epoch_evaluation="selected original TRAIN and VAL crops with native pixel ownership")
     if coco_background:
         config.update(coco_background=True, supervision_assumption=data.metadata["supervision"])
     record = run_record("dino_semantic_training", config)
@@ -548,17 +562,19 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             online_report = online.report(float(np.mean(losses)))
             write_json(destination / f"train-online-epoch-{epoch:03d}.json", online_report)
             _print_epoch_report("train online (augmented, pooled)", online_report)
-            reports, previews = {}, {}
+            reports, previews, eval_seconds = {}, {}, {}
             splits = [("train", train_ids)] if epoch in train_eval_epochs else []
             splits.append(("val", val_ids))
             for split, ids in splits:
+                eval_start = time.monotonic()
                 previews[split] = []
                 reports[split] = evaluate(model, data, ids, device, batch_size, amp, smoke,
                                           split=split, groups=groups, prepared=prepared,
-                                          preview_buffer=previews[split])
+                                          preview_buffer=previews[split], selected_crops=chosen_crops)
                 write_json(destination / f"{split}-epoch-{epoch:03d}.json", reports[split])
                 write_reports(destination / f"epoch-{epoch:03d}" / split, reports[split])
                 _print_epoch_report(split, reports[split])
+                eval_seconds[split] = time.monotonic() - eval_start
             score = reports["val"]["primary"]["miou"]
             if score is None:
                 raise RuntimeError("VAL has no defined annotated-support IoU")
@@ -567,7 +583,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                      "learning_rate": optimizer.param_groups[0]["lr"],
                      "seconds": time.monotonic() - start, "train_seconds": train_seconds,
                      "optimizer_updates": updates,
-                     "train_evaluated": "train" in reports,
+                     "train_evaluated": "train" in reports, "evaluation_seconds": eval_seconds,
                      "train_online": online_report["primary"],
                      "train": reports.get("train", {}).get("primary"), "val": reports["val"]["primary"]}
             for split in ("train", "val"):

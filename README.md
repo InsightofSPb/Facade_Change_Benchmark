@@ -191,9 +191,35 @@ python -s -u -m facade_change workflow train cd-history --with-base
 
 ### Сравнение методов
 
-После сверки запустите сравнение на готовых кропах 51 пары.
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD
 `python -s -m pip install --only-binary=:all: --no-deps openzl==0.3.0`.
+
+После `cd-base --prepare-only` можно оценить время обучения всех 23 моделей
+и сравнения на одной GPU.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --smoke-epoch
+```
+
+Для одной короткой эпохи берём до 64 оригиналов TRAIN с двумя готовыми
+аугментациями и 32 оригинала VAL. У MSDZip дополнительно ограничен объём
+блоков. Для моделей историй берём до 64 и 32 событий без аугментаций.
+Для сравнения карт используем по 4 пары кропов и по 2 истории на часть.
+TEST остаётся закрытым. Замеры и прогноз сохраняются в
+`pipeline_full/cd/2026-12-28-smoke-epoch/2026-12-28-pipeline-time.json`.
+
+Для полного обучения и сравнения на `pipeline_full` запустите отдельно
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --full
+```
+
+Полный запуск использует все данные и свои веса. В очередь входят парные
+методы, включая AnyChange, сравнение PREVIOUS / EARLIEST / HISTORY,
+объединение карт и оценка классификаторов и пространственных моделей.
+Время и метрики каждого этапа доступны в `pipeline_full/cd/2026-12-28-report.html`.
+
+Для сравнения на готовых кропах 51 пары без обучения выполните
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --no-training \

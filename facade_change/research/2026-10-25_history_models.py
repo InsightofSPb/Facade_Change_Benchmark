@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import uuid
 
 import numpy as np
@@ -567,6 +568,7 @@ def train_one(store, train, val, spec, args, torch):
     weights = building_weights(train)
     weights /= weights.mean()
     for epoch in range(start, args.epochs):
+        epoch_start_time = time.monotonic()
         if stale >= args.patience:
             break
         model.train()
@@ -587,8 +589,10 @@ def train_one(store, train, val, spec, args, torch):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             loss_sum += float(loss.detach()) * len(ids)
+        val_started = time.monotonic()
         scores, _ = predict(model, val, args.device, args.batch_size)
         ap = average_precision([s["label"] for s in val], scores, building_weights(val))
+        val_seconds = time.monotonic() - val_started
         improved = ap > best_ap
         if improved:
             best_ap, best_epoch, stale = ap, epoch + 1, 0
@@ -600,7 +604,9 @@ def train_one(store, train, val, spec, args, torch):
                    "best_state": best_state, "stale": stale, "rng": torch.get_rng_state(),
                    "cuda_rng": torch.cuda.get_rng_state_all() if args.device != "cpu" else []}
         atomic_checkpoint(torch, last, payload)
-        store.event("epoch_completed", model=key, epoch=epoch+1, train_loss=loss_sum/len(train),
+        store.event("epoch_completed", model=key, epoch=epoch+1,
+                    seconds=time.monotonic() - epoch_start_time, train_seconds=val_started - epoch_start_time,
+                    val_seconds=val_seconds, train_loss=loss_sum/len(train),
                     val_building_weighted_ap=ap, best_epoch=best_epoch, checkpoint_sha256=sha256(last))
         print(f"{key}: epoch {epoch+1}/{args.epochs}, loss={loss_sum/len(train):.5f}, "
               f"VAL AP={ap:.5f}, best epoch={best_epoch}", flush=True)
@@ -623,9 +629,18 @@ def train_one(store, train, val, spec, args, torch):
     return info
 
 
+def timed_samples(samples, args):
+    if not getattr(args, "timing_sample", False):
+        return samples
+    clock = importlib.import_module("facade_change.2026-12-28_training_time")
+    return clock.timing_sample(samples, "event_id", both_labels=True)
+
+
 def train_models(args):
     data = load_histories(args.features, ("train", "val"), args.min_years, args.history_root)
     samples, coverage = read_labels(data, args.labels, args.min_years, args.allow_derived_labels)
+    all_counts = Counter(s["split"] for s in samples)
+    samples = timed_samples(samples, args)
     train = [s for s in samples if s["split"] == "train"]
     val = [s for s in samples if s["split"] == "val"]
     for split, rows in (("train", train), ("val", val)):
@@ -673,6 +688,8 @@ def train_models(args):
                   "building_splits": {t["building_id"]: t["split"] for t in data.tracks.values()},
                   "feature_index_sha256": sha256(data.index_path),
                   "labels_sha256": sha256(args.labels), "test_used": False}
+        if getattr(args, "timing_sample", False):
+            bundle["timing_counts"] = dict(full=all_counts, sampled=dict(train=len(train), val=len(val)))
         bundle["training_reference"] = coverage["reference_by_split"]
         write_json(store.out / "models.json", bundle)
         finish_run(store, data, {"models": list(models), "labels": coverage,
@@ -700,6 +717,7 @@ def evaluate_models(args):
             raise ValueError("A training building changed splits")
     if args.labels:
         samples, coverage = read_labels(data, args.labels, bundle["min_years"], args.allow_derived_labels)
+        samples = timed_samples(samples, args)
     else:
         samples, coverage = data.samples, {"status": "unlabelled inference; metrics not computed"}
     data.fingerprints.add(run / "run.json")
@@ -802,6 +820,7 @@ def parser():
             command.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=["train", "val"])
             command.add_argument("--gallery-limit", type=int, default=60)
         if name != "score":
+            command.add_argument("--timing-sample", action="store_true", default=argparse.SUPPRESS)
             command.add_argument("--labels", required=name == "train",
                                  help="Reviewed event CSV; omit during evaluate for unlabelled inference only")
             command.add_argument("--allow-derived-labels", action="store_true",
@@ -828,6 +847,9 @@ def parser():
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if getattr(args, "timing_sample", False) and (
+            getattr(args, "epochs", 1) != 1 or "test" in getattr(args, "splits", ())):
+        cli.error("--timing-sample is limited to one epoch and TRAIN/VAL")
     for name in ("min_years", "batch_size", "epochs", "patience"):
         if hasattr(args, name) and getattr(args, name) < (2 if name == "min_years" else 1):
             cli.error(f"--{name.replace('_', '-')} is too small")

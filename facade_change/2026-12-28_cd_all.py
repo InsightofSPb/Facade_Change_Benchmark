@@ -1,4 +1,4 @@
-"""Sequential diagnostic CD on the reviewed subset, using existing workflow backends."""
+"""Sequential CD on the reviewed subset or full export, using existing workflow backends."""
 from __future__ import annotations
 
 import argparse
@@ -35,10 +35,14 @@ PRIOR = Path.home() / "Semantic_Change_Detection_Comparison"
 DEVICE = "cuda:0"
 
 
-def methods(include=None, exclude=None):
+def methods(include=None, exclude=None, *, full=False):
     from facade_change.methods.registry import ALL_METHODS
 
     supported = [m for m in (*ALL_METHODS, *compression.METHODS) if m not in UNSUPPORTED]
+    if full:
+        from .crop_benchmark import TRAINED_ADAPTERS
+
+        supported.extend(TRAINED_ADAPTERS)
     first = ("rgb_diff", "ssim", "lpips", "dinov2", *compression.CODECS, "b11_openzl",
              "semantic_dino", "zstd_abs", "zstd_mod256",
              "lzma_abs", "lzma_mod256", "rscd_cmu", "rscd_diff_cmu", "rscd_pscd")
@@ -278,9 +282,12 @@ def prepare_cd(root, rows, driver, parts, targets, limit):
     return targets
 
 
-def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
+def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, output=None):
+    from .crop_benchmark import TRAINED_ADAPTERS
+
     crops = root / "crops"
-    cd = targets.parent
+    cd = output or targets.parent
+    smoke = "--smoke-pairs" in limit
     out = cd / "methods" / name
     config = cd / "configs" / f"2026-12-28-{name}.local.json"
     current = read_json(crops / "run.json")["config"]["manifest_path"]
@@ -302,7 +309,12 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
                                        "from openzl import ext; assert ext.LIBRARY_VERSION_NUMBER == 300")
             except RuntimeError as exc:
                 raise RuntimeError("Установите openzl==0.3.0 в окружение CD. " + str(exc)) from exc
-        options = {} if name in compression.METHODS else options_for(name, sources, current, driver, bool(limit))
+        adapter = TRAINED_ADAPTERS.get(name, name)
+        if name != adapter:
+            sources = ({**sources[0], adapter: sources[0][name]}, *sources[1:])
+        if adapter == "semantic_dino" and (crops / "semantic_manifest.json").is_file():
+            current = crops / "semantic_manifest.json"
+        options = {} if name in compression.METHODS else options_for(adapter, sources, current, driver, smoke)
         config.parent.mkdir(parents=True, exist_ok=True)
         content = {"methods": {name: options}}
         if (out / "experiment_contract.json").exists():
@@ -316,16 +328,17 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
               ["benchmark", "crops", "--crops", crops, "--targets-run", targets,
                "--splits", *parts, "--methods", name, "--methods-config", config,
                "--device", device, *layers, *components, *limit])
-    return pair_summary(cd, name, len(rows), bool(limit))
+    return pair_summary(cd, name, len(rows), smoke, crops=crops, targets=targets)
 
 
-def pair_summary(cd, name, count, smoke):
+def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
     """Read verified results without activating a scorer, including earlier selections."""
     from .crop_benchmark import FULL_PROTOCOL
 
     out = cd / "methods" / name
     config = cd / "configs" / f"2026-12-28-{name}.local.json"
-    crops = (cd.parent.parent if smoke else cd.parent) / "crops"
+    crops = crops or (cd.parent.parent if smoke else cd.parent) / "crops"
+    targets = targets or cd / "targets"
     saved = read_json(out / "run.json")
     check(saved["kind"] == "crop_export_benchmark" and saved["status"] == "completed", f"Ошибка этапа {out}")
     result = read_json(artifact(out, saved, "summary.json", {}))
@@ -345,7 +358,7 @@ def pair_summary(cd, name, count, smoke):
         contract = read_json(artifact(out, saved, f"method_contracts/{name}.json", {}))
         check(contract["settings"].get("msdzip_protocol") == compression.BLOCK_VERSION,
               "Комбинация рассчитана с другой версией MSDZip.")
-    check(all(inputs.get(str(p)) == sha256(p) for p in (crops / "run.json", cd / "targets/run.json", config)),
+    check(all(inputs.get(str(p)) == sha256(p) for p in (crops / "run.json", targets / "run.json", config)),
           f"Другой набор данных, масок или параметров у {name}.")
     for parent in compression.FUSIONS.get(name, ()):
         record = cd / "methods" / parent / "run.json"
@@ -431,7 +444,7 @@ def write_settings(path, content):
         write_json(path, content)
 
 
-def history_settings(cd, name, methods):
+def history_settings(cd, name, methods, *, config_path=None):
     folder = cd / "configs"
     if name == "history":
         settings = {}
@@ -440,7 +453,7 @@ def history_settings(cd, name, methods):
             file = folder / f"2026-12-28-{method}.local.json"
             check(file.exists(), f"Нет параметров {method}. Проверьте запуск этого метода.")
             settings[method] = read_json(file)["methods"][method]
-        write_settings(folder / "2026-12-28-history.local.json", dict(methods=settings))
+        write_settings(config_path or folder / "2026-12-28-history.local.json", dict(methods=settings))
     elif name == "scenarios":
         config = read_json(REPO / "configs/2026-11-09_history_three_scenarios_reduced.json")
         config.update(memory_run=str(cd / "memory"), benchmark_run=str(cd / "history"),
@@ -506,11 +519,12 @@ def previous_results(cd, count, smoke):
     return stages, results
 
 
-def run_history(cd, driver, name, module, args, methods=canonical.METHODS):
+def run_history(cd, driver, name, module, args, methods=canonical.METHODS, *, destination=None):
     from .crop_benchmark import _gpu_report
 
-    out = cd / name
-    history_settings(cd, name, methods)
+    out = destination or cd / name
+    config_path = args[args.index("--methods-config") + 1] if name == "history" else None
+    history_settings(cd, name, methods, config_path=config_path)
     if name == "history":
         args = [arg for arg in args if arg not in canonical.METHODS or arg in methods]
     if name == "features":
@@ -590,7 +604,7 @@ def _rank(row):
 def _history_rows(cd, stages):
     rows = {}
     for name in [*(f"history-parts/{m}" for m in canonical.METHODS), "history"]:
-        path = cd / name / "metrics.csv"
+        path = cd / stages.get(name, {}).get("folder", name) / "metrics.csv"
         if stages.get(name, {}).get("status") != "completed" or not path.is_file():
             continue
         with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -624,7 +638,11 @@ def print_metrics(cd, stages, results, smoke=False):
     print("— метрика не определена. FPR — доля ложных срабатываний среди отрицательных пикселей.")
 
 
-def report(cd, stages, results, total, covered, count, smoke=False, no_training=False):
+def sorted_scores(scores):
+    return sorted(scores, key=lambda r: (r[0], PARTS.index(r[1]), r[4] is None, -(r[4] or 0), r[2]))
+
+
+def report(cd, stages, results, total, covered, count, smoke=False, no_training=False, *, epoch=False, model_scores=()):
     """A single view over the native reports, kept separate by evaluation protocol."""
     esc = html.escape
     page = ['<!doctype html><html lang="ru"><meta charset="utf-8"><title>Изменения фасадов</title>',
@@ -636,20 +654,25 @@ def report(cd, stages, results, total, covered, count, smoke=False, no_training=
             '<h1>Диагностика изменений фасадов</h1>',
             '<p><b>Текущий запуск без обучения моделей.</b> Таблица включает предыдущие расчёты на этих кропах.</p>'
             if no_training and not smoke else '',
-            (f'<p><b>Проверка запуска на {count} парах кропов TRAIN.</b> Порог 0,5 для просмотра. '
+            (f'<p><b>Замер времени · одна эпоха · {count} пар кропов TRAIN/VAL.</b> '
+             'TEST не оценивается. Метрики служат только для диагностики.</p>' if epoch else
+             f'<p><b>Проверка запуска на {count} парах кропов TRAIN.</b> Порог 0,5 для просмотра. '
              'По этим метрикам нельзя сравнивать качество моделей.</p>' if smoke else
              f'<p>Пары с общими кропами <b>{covered}/{total}</b> · Пар кропов <b>{count}</b></p>'
              '<p>Цели получены из разности разметки COCO. Модели могли видеть здания при обучении. '
              'TRAIN используется для обучения, VAL для подбора порогов и гиперпараметров, TEST для итоговой оценки. '
              'Метрики разных протоколов показаны отдельно.</p>'),
             '<h2>Этапы и галереи</h2><table><tr><th>Этап</th><th>Статус</th><th>Отчёт</th></tr>']
+    if stages and any("timing" in row for row in stages.values()):
+        page.insert(-1, '<p><a href="2026-12-28-pipeline-time.json">Замеры и прогноз времени</a></p>')
     for name, row in stages.items():
         folder = cd / row["folder"]
-        files = sorted({file.name for pattern in ("*.html", "*metrics.csv", "*metrics.json", "*summary.json",
+        files = sorted({file.name for pattern in ("*.html", "*metrics.csv", "*metrics.json", "metrics-*.json", "*summary.json",
                                                  "index.json", "*report.txt", "*resource_report.json", "run.json")
                         for file in folder.glob(pattern) if file.is_file()})
         links = [f'<a href="{esc(row["folder"])}/{esc(file)}">{esc(file)}</a>' for file in files]
-        page.append(f'<tr class="{row["status"]}"><td>{esc(name)}</td><td>{row["status"]}</td>'
+        timing = row.get("timing", "")
+        page.append(f'<tr class="{row["status"]}"><td>{esc(name)}</td><td>{row["status"]}<br>{esc(timing)}</td>'
                     f'<td>{esc(row["detail"])}<br>{" · ".join(links)}</td></tr>')
     page.append("</table><h2>Пары с первым снимком</h2><p>Среднее по зданиям. F1 и IoU учитывают "
                 "участки с размеченными изменениями. Прочерк означает, что метрика не определена.</p>")
@@ -677,12 +700,19 @@ def report(cd, stages, results, total, covered, count, smoke=False, no_training=
             page.append("<tr>" + "".join(f"<td>{esc(record[k])}</td>" for k in fields)
                         + "".join(f'<td class="num">{v}</td>' for v in values) + "</tr>")
         page.append("</table>")
+    if model_scores:
+        page.append("<h2>Оценка моделей на историях</h2><table><tr><th>Задача</th><th>Часть</th>"
+                    "<th>Модель</th><th>Метрика</th><th>Результат</th></tr>")
+        for group, part, model, metric, value in sorted_scores(model_scores):
+            page.append(f'<tr><td>{esc(group)}</td><td>{esc(part)}</td><td>{esc(model)}</td>'
+                        f'<td>{esc(metric)}</td><td class="num">{_score(value)}</td></tr>')
+        page.append("</table>")
     page.append("</html>")
     tmp = cd / "2026-12-28-report.tmp"
     tmp.write_text("\n".join(page), encoding="utf-8")
     tmp.replace(cd / "2026-12-28-report.html")
     write_json(cd / "2026-12-28-status.json", dict(total_pairs=total, covered_pairs=covered,
-               crop_pairs=count, stages=stages, diagnostic_only=True, smoke_only=bool(smoke),
+               crop_pairs=count, stages=stages, diagnostic_only=True, smoke_only=bool(smoke or epoch),
                no_training=bool(no_training or smoke)))
 
 
@@ -830,13 +860,16 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--root", type=Path, default=crops_all.DEFAULT_ROOT)
     cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
-    cli.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
+    scope = cli.add_mutually_exclusive_group()
+    scope.add_argument("--smoke-epoch", action="store_true", help="23 модели по одной эпохе и замер сравнения TRAIN/VAL")
+    scope.add_argument("--full", action="store_true", help="Обучение и сравнение на pipeline_full")
+    scope.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
     cli.add_argument("--no-training", action="store_true",
                      help="Evaluate all crop pairs and histories with frozen models, calibrated thresholds and fixed fusion")
-    cli.add_argument("--methods", nargs="+", help="Run selected methods and their dependencies without training. "
+    cli.add_argument("--methods", nargs="+", help="Select pair methods and dependencies. "
                      "Use quoted wildcards for families. DINOv2 and its layer maps form one group.")
-    cli.add_argument("--exclude-methods", nargs="+", help="Skip matching methods and dependent fusions. No training.")
-    cli.add_argument("--pairs-only", action="store_true", help="Skip all history stages and training")
+    cli.add_argument("--exclude-methods", nargs="+", help="Skip matching methods and dependent fusions.")
+    cli.add_argument("--pairs-only", action="store_true", help="Skip history stages")
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
     mode.add_argument("--check-rscd", action="store_true", help="Locate local RSCD files only, no GPU or network")
@@ -847,9 +880,13 @@ def main(argv=None):
         if args.check_rscd:
             sources = config_sources(root, args.methods_config)
             return int(bool(rscd.prepare(sources, REPO, PRIOR, DRIVE, checkpoint)))
+        if args.full or args.smoke_epoch:
+            if args.smoke_epoch and args.no_training:
+                cli.error("--smoke-epoch требует обучения")
+            return importlib.import_module(".2026-12-28_cd_pipeline", __package__).run(root, args)
         return run(root, args.methods_config, args.plan_only, args.smoke_pairs, args.setup_rscd,
                    no_training=args.no_training, include=args.methods, exclude=args.exclude_methods, pairs_only=args.pairs_only)
-    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+    except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"CD остановлен · {exc}", file=sys.stderr)
         return 1
 

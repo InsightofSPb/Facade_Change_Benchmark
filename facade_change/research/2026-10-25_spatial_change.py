@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import time
 import base64
 from collections import Counter
 from functools import lru_cache
@@ -27,12 +28,14 @@ MODES = ("pair", "mean", "convgru", "convgru-last")
 
 def load_data(args, splits):
     return data_module.SpatialData(args.features, args.targets, splits, args.history_root,
-                                   args.target_features, args.categories, args.auxiliary, args.smoke_buildings)
+                                   args.target_features, args.categories, args.auxiliary, args.smoke_buildings,
+                                   timing_sample=getattr(args, "timing_sample", False))
 
 
 def data_request(args):
-    return {key: getattr(args, key) for key in
-            ("features", "targets", "history_root", "target_features", "categories", "auxiliary", "smoke_buildings")}
+    fields = ("timing_sample", "features", "targets", "history_root", "target_features",
+              "categories", "auxiliary", "smoke_buildings")
+    return {key: getattr(args, key) for key in fields if hasattr(args, key)}
 
 
 def run_store(args, data):
@@ -138,6 +141,7 @@ def train(args):
                 with tqdm(total=args.epochs, initial=epoch_start, desc=f"{mode}: epochs",
                           unit="epoch", position=1, leave=False, **bar_options) as epochs_bar:
                     for epoch in range(epoch_start, args.epochs):
+                        epoch_start_time = time.monotonic()
                         if stale >= args.patience:
                             tqdm.write(f"{mode}: early stopping after {epoch} epochs; best epoch={best_epoch}")
                             sys.stdout.flush()
@@ -164,6 +168,7 @@ def train(args):
                                 processed = offset + len(batch)
                                 train_bar.set_postfix(loss=f"{total_loss / processed:.5f}", refresh=False)
                                 train_bar.update(len(batch))
+                        val_started = time.monotonic()
                         with tqdm(desc=f"{mode} {epoch + 1}/{args.epochs}: VAL", unit="transition",
                                   position=2, leave=False, **bar_options) as val_bar:
                             hist, _ = metrics.collect_histograms(
@@ -171,6 +176,7 @@ def train(args):
                         report = metrics.report(hist, data.categories, [0.5] * (len(data.categories) + 1))
                         score = report["classes"]["primary"]["f1"]
                         score = -1. if score is None else float(score)
+                        val_seconds = time.monotonic() - val_started
                         improved = best_epoch == 0 or score > best_score + 1e-12
                         if improved:
                             best_score, best_epoch, stale = score, epoch + 1, 0
@@ -183,6 +189,8 @@ def train(args):
                             history.atomic_checkpoint(torch, best, payload)
                         history.atomic_checkpoint(torch, last, payload)
                         store.event("spatial_epoch", model=mode, epoch=epoch + 1,
+                                    seconds=time.monotonic() - epoch_start_time,
+                                    train_seconds=val_started - epoch_start_time, val_seconds=val_seconds,
                                     train_loss=total_loss / len(train_rows), val_macro_building_f1=score,
                                     checkpoint_sha256=sha256(last), best_epoch=best_epoch)
                         epochs_bar.set_postfix(loss=f"{total_loss / len(train_rows):.5f}",
@@ -538,6 +546,7 @@ def parser():
         sub.add_argument("--categories", nargs="+")
         sub.add_argument("--auxiliary")
         sub.add_argument("--smoke-buildings", type=int, default=0)
+        sub.add_argument("--timing-sample", action="store_true", default=argparse.SUPPRESS)
         sub.add_argument("--out", required=True)
         sub.add_argument("--device", default="cpu")
         sub.add_argument("--seed", type=int, default=42)
@@ -571,6 +580,9 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if getattr(args, "timing_sample", False) and (
+            getattr(args, "epochs", 1) != 1 or "test" in getattr(args, "splits", ())):
+        raise ValueError("--timing-sample is limited to one epoch and TRAIN/VAL")
     if args.command == "train" and (min(args.epochs, args.patience, args.batch_size, args.hidden) < 1
                                     or not np.isfinite(args.learning_rate) or args.learning_rate <= 0
                                     or not np.isfinite(args.weight_decay) or args.weight_decay < 0):

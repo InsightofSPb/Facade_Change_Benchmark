@@ -28,7 +28,7 @@ def checked_categories(categories):
 
 class SpatialData:
     def __init__(self, features, targets, splits=("train", "val"), history_root=None,
-                 target_features=None, categories=None, auxiliary=None, smoke_buildings=0):
+                 target_features=None, categories=None, auxiliary=None, smoke_buildings=0, timing_sample=False):
         print("Spatial data: checking histories, input hashes and targets before model allocation", flush=True)
         self.history = history.load_histories(features, splits, 3, history_root, progress=progress)
         if smoke_buildings < 0:
@@ -105,6 +105,10 @@ class SpatialData:
             if row["event_id"] in events:
                 raise ValueError("Duplicate target event")
             events[row["event_id"]] = row
+        if timing_sample:
+            clock = importlib.import_module("facade_change.2026-12-28_training_time")
+            selected = {r["event_id"] for r in clock.timing_sample(target_index["events"], "event_id")}
+            self.history.samples = [s for s in self.history.samples if s["event_id"] in selected]
         features_by_id = self.history.index.get("features", {})
         for sample in progress(self.history.samples, "Validate spatial features and targets"):
             row = events.get(sample["event_id"])

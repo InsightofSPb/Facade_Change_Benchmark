@@ -45,6 +45,8 @@ def main(argv=None):
     source = prepare.add_mutually_exclusive_group(required=True)
     source.add_argument('--audit')
     source.add_argument('--histories', help='Готовый canonical manifest.json, 224 px / шаг 192; RGB не пересоздаётся')
+    prepare.add_argument('--timing-tracks', type=int, default=argparse.SUPPRESS,
+                         help='Число коротких и длинных историй на каждую из TRAIN и VAL для оценки времени')
     prepare.add_argument('--smoke-histories', action='store_true', default=argparse.SUPPRESS,
                          help='Только две короткие истории для проверки без обучения, по одной из TRAIN и VAL')
     prepare.add_argument('--annotation-manifest', help='Reviewed manifest с source.coco_json; иначе из provenance истории')
@@ -108,6 +110,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if getattr(args, 'coco_background', False) and not args.histories:
         raise ValueError('--coco-background requires --histories')
+    if hasattr(args, 'timing_tracks') and (args.timing_tracks < 1 or not args.histories
+                                          or getattr(args, 'smoke_histories', False)):
+        parser.error('--timing-tracks needs --histories, a positive limit and no --smoke-histories')
     if getattr(args, 'smoke_histories', False) and not args.histories:
         parser.error('--smoke-histories requires --histories')
     repo = Path(__file__).resolve().parents[2]

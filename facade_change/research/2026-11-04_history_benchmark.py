@@ -305,6 +305,9 @@ def timing_report(store, data, methods, calls, startup):
             if sizes:
                 projected_bytes += float(np.mean(sizes)) * count
     result = dict(methods=rows, unmeasured=sorted(set(methods) - {r["method"] for r in measured_rows}),
+        measured_scoring_seconds=sum(r["scoring_seconds"] for r in records
+                                     if r.get("kind") == "pair_map" and not r.get("reused_from")),
+        startup_seconds=sum(startup.values()),
         estimated_hours_low=sum(r["projected_seconds_low"] for r in measured_rows) / 3600,
         estimated_hours_high=sum(r["projected_seconds_high"] for r in measured_rows) / 3600,
         artifact_bytes=sum((store.out / r["artifact_path"]).stat().st_size for r in records),

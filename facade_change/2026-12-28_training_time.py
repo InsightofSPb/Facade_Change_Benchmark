@@ -8,6 +8,24 @@ from statistics import mean
 from .io import read_json, write_json
 
 REPORT = "2026-12-28-timing"
+LIMITS = {"train": 64, "val": 32}
+
+
+def timing_sample(rows, key, *, both_labels=False):
+    """Select whole crop families by stable ID, regardless of iteration order."""
+    from .history_features import digest
+
+    chosen = set()
+    for part, limit in LIMITS.items():
+        subset = [r for r in rows if r["split"] == part]
+        ids = sorted({r[key] for r in subset}, key=lambda value: digest([42, value]))
+        if both_labels:
+            # Classifier calibration requires a real negative even in very skewed data.
+            labels = {row[key]: str(row["label"]) for row in subset}
+            first = {next((i for i in ids if labels[i] == label), None) for label in ("0", "1")}
+            ids.sort(key=lambda i: i not in first)
+        chosen.update((part, value) for value in ids[:limit])
+    return [r for r in rows if (r["split"], r[key]) in chosen]
 
 
 def duration(seconds):
@@ -75,6 +93,8 @@ class Timing:
         row["history"] = [
             dict(epoch=h["epoch"], train_loss=h.get("train_bpb", h.get("optimizer_loss", h.get("train_loss"))),
                  val_score=h[metric], train_seconds=h["train_seconds"],
+                 train_eval_seconds=h.get("evaluation_seconds", {}).get("train", 0),
+                 val_seconds=h.get("val_seconds", h.get("evaluation_seconds", {}).get("val", 0)),
                  seconds=h.get("seconds", h["train_seconds"] + h.get("val_seconds", 0)))
             for h in history]
         row.update(status="running", train_size=size,
@@ -134,3 +154,100 @@ class Timing:
                   f"{duration(row['estimated_epoch_seconds'])}   "
                   f"{duration(row['eta_seconds'])}    {speed}")
         print(f"Осталось очереди ~{duration(self.data['eta_seconds'])} · чч:мм:сс", flush=True)
+
+
+def base_epoch_projection(folder, base):
+    """Expand actual optimizer and evaluation loops, charging setup just once."""
+    from .segmentation.train import train_evaluation_epochs
+
+    config = read_json(folder / base.CONFIG)
+    shared = folder.parents[2] / "training/shared"
+    pairs = read_json(shared / "pairs/summary.json")["rscd_pairs"]
+    aug = read_json(shared / "augmentations/summary.json")
+    timing = read_json(folder / (REPORT + ".json"))
+    total, models = sum(timing["wall_seconds"].values()), {}
+    for name, spec in base.JOBS.items():
+        row = timing["models"][name]
+        epoch, count = row["history"][0], spec["epochs"]
+        scheduled, train_eval = 0, 0
+        if name in base.DINO:
+            run = read_json(folder / name / "run.json")["config"]
+            scheduled = len(train_evaluation_epochs(count, run["train_eval_fraction"]))
+            scale = aug["train_originals"] / min(aug["train_originals"], LIMITS["train"])
+            train_eval = epoch["train_eval_seconds"] * scale
+            full_train, full_val = aug["train_originals"] + aug["train_augmented"], aug["val_originals"]
+            val_size = min(full_val, LIMITS["val"])
+        elif name in base.RSCD:
+            full_train, full_val = pairs["train"], pairs["val"]
+            val_size = read_json(folder / name / "run.json")["config"]["timing_sample"]["val"]
+        else:
+            full_train, full_val = base.TRAIN_BYTES, base.VAL_BYTES
+            val_size = config["msdzip_bytes"][1]
+        seconds = (epoch["train_seconds"] * full_train / row["train_size"]
+                   + epoch["val_seconds"] * full_val / val_size)
+        projected = seconds * count + train_eval * scheduled
+        models[name] = dict(sample_epoch_seconds=epoch["seconds"], sample_train=row["train_size"],
+                            full_train=full_train, epochs=count, total_epoch_seconds=projected)
+        total += projected - epoch["seconds"]
+    return total, total, models
+
+
+def history_epoch_projection(folder, wall, full, sampled, count, patience, expected):
+    """Compare earliest possible stopping with the configured epoch limit."""
+    import json
+
+    from math import ceil
+
+    batch = read_json(folder / "run.json")["config"]["batch_size"] if folder.name == "classifiers" else 1
+    ratios = {p: ceil(full[p] / batch) / ceil(sampled[p] / batch) for p in LIMITS}
+    seconds, projections = {}, {}
+    with (folder / "events.jsonl").open(encoding="utf-8") as events:
+        for line in events:
+            event = json.loads(line)
+            if event["event_type"] in ("epoch_completed", "spatial_epoch"):
+                seconds[event["model"]] = event["seconds"]
+                projections[event["model"]] = (event["seconds"] + event["train_seconds"] * (ratios["train"] - 1)
+                                               + event["val_seconds"] * (ratios["val"] - 1))
+    if len(seconds) != expected:
+        raise ValueError(f"{folder.name} · есть замеры только {len(seconds)}/{expected} моделей")
+    per_epoch = sum(seconds.values())
+    overhead = max(0, wall - per_epoch)
+    projected = sum(projections.values())
+    return (overhead + (patience + 1) * projected, overhead + count * projected,
+            dict(sample_epoch_seconds=seconds, full_epoch_seconds=projections, full_events=full, sampled_events=sampled,
+                 early_stop_epoch=patience + 1, max_epochs=count))
+
+
+def pair_projection(summary, name, wall, sampled, full):
+    """VAL is scored in calibration and read from cache in evaluation."""
+    times = summary["case_seconds"][name]
+    train, val = (times["evaluation"][part] for part in ("train", "val"))
+    validation, calibration = summary["inputs_seconds"], times["calibration"]
+    fixed = max(0, wall - validation - calibration - train - val)
+    total = sum(full.values())
+    estimate = (fixed + validation * total / sum(sampled.values())
+                + (val + calibration) * full["val"] / sampled["val"]
+                + train * (total - full["val"]) / sampled["train"])
+    return estimate, estimate, dict(fixed_seconds=fixed, per_train_pair=train / sampled["train"],
+                                    per_val_pair=(val + calibration) / sampled["val"])
+
+
+def map_projection(folder, wall, scale):
+    report = read_json(folder / "timing.json")
+    if report["unmeasured"]:
+        raise ValueError("Нет замеров " + ", ".join(report["unmeasured"]))
+    startup = report["startup_seconds"]
+    overhead = max(0, wall - startup - report["measured_scoring_seconds"])
+    # The unprofiled portion includes both fixed work and per-event I/O and metrics.
+    return (startup + overhead + report["estimated_hours_low"] * 3600,
+            startup + overhead * scale + report["estimated_hours_high"] * 3600,
+            dict(scoring=report["methods"], projected_map_bytes=report["projected_full_artifact_bytes_without_cache_savings"]))
+
+
+def fusion_projection(folder, wall, events, observations):
+    summary = read_json(next(folder.glob("*_summary.json")))
+    context, maps = summary["context_seconds"], summary["maps_seconds"]
+    setup_and_fit = max(0, wall - context - maps)
+    estimate = setup_and_fit + context * observations + maps * events
+    return estimate, estimate, dict(variants=summary["variants"], maps_seconds=maps, context_seconds=context)
+

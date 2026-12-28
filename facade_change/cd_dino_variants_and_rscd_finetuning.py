@@ -18,6 +18,7 @@ cd = importlib.import_module(".2026-12-28_cd_all", __package__)
 clock = importlib.import_module(".2026-12-28_training_time", __package__)
 msd = importlib.import_module(".2026-10-04_msdzip_h0", __package__)
 H0 = cd.REPO / "configs/2026-12-28_msdzip_h0.json"
+EPOCH_DIR = "2026-12-28-smoke-epoch"
 CONFIG = "2026-12-28-config.json"
 INPUTS = "2026-12-28-inputs.json"
 DINO = {"dino_linear": ("linear", 0), "dino_cnn": ("cnn", 0), "dino_lora": ("linear", 8)}
@@ -220,24 +221,28 @@ def inference_speed(crops, checkpoint, rep, device):
 
 
 def run_msd(crops, folder, timer):
+    pairs = crops.parent / "cd/training/shared/pairs"
+    config = read_json(folder / CONFIG)
+    train_bytes, val_bytes = config["msdzip_bytes"]
     out = folder / "msdzip-9x9"
     record = read_json(out / "run.json") if out.is_dir() else {}
     if record.get("status") == "completed_exploratory":
         summary = record["summary"]
         params = record["config"]
         sampling = read_json(cd.artifact(out, record, "2026-10-04_sampling.json", {}))
-        cd.check(summary["input_sha256"]["parent_run"] == sha256(folder / "pairs/run.json")
-                 and params["epochs"] == JOBS[MSD[0]]["epochs"] and params["seed"] == 42
+        cd.check(summary["input_sha256"]["parent_run"] == sha256(pairs / "run.json")
+                 and params["epochs"] == timer.jobs[MSD[0]]["epochs"] and params["seed"] == 42
                  and params["representations"] == list(REPS)
-                 and sampling["requested_bytes"] == {"train": TRAIN_BYTES, "val": VAL_BYTES}
+                 and sampling["requested_bytes"] == {"train": train_bytes, "val": val_bytes}
                  and summary["protocol"] == msd.BLOCK_PROTOCOL, f"Другое обучение MSDZip · {out}")
     else:
         def update(rep, history, size):
             timer.epoch("msdzip_" + rep, history, size)
 
         summary = msd.train_msdzip_h0(
-            folder / "pairs", out, representations=REPS, layout="blocks9", device=timer.device,
-            epochs=JOBS[MSD[0]]["epochs"], max_train_bytes=TRAIN_BYTES, max_val_bytes=VAL_BYTES,
+            pairs, out, representations=REPS, layout="blocks9", device=timer.device,
+            epochs=timer.jobs[MSD[0]]["epochs"], max_train_bytes=train_bytes, max_val_bytes=val_bytes,
+            timing_sample=config.get("smoke_epoch", False),
             resume=bool(record), checkpoint_every_steps=record.get("config", {}).get("checkpoint_every_steps", 1000),
             on_epoch=update)
     for rep, name in zip(REPS, MSD):
@@ -255,29 +260,33 @@ def run_msd(crops, folder, timer):
 
 
 def run_network(name, crops, folder, timer, options):
+    shared = crops.parent / "cd/training/shared"
     out = folder / name
     record = read_json(out / "run.json") if out.is_dir() else {}
-    if record.get("status") != "completed_exploratory":
+    smoke = read_json(folder / CONFIG).get("smoke_epoch", False)
+    expected_status = "completed_smoke" if smoke and name in DINO else "completed_exploratory"
+    if record.get("status") != expected_status:
         def update(history, size):
             timer.epoch(name, history, size)
 
-        args = dict(device=timer.device, epochs=JOBS[name]["epochs"], batch_size=BATCH, seed=42, on_epoch=update)
+        args = dict(device=timer.device, epochs=timer.jobs[name]["epochs"], batch_size=BATCH, seed=42,
+                    on_epoch=update, timing_sample=smoke)
         if name in DINO:
             from .segmentation.train import train
 
             head, rank = DINO[name]
-            train(crops, out, augmentations=folder / "augmentations", head=head, lora_rank=rank, coco_background=True,
+            train(crops, out, augmentations=shared / "augmentations", head=head, lora_rank=rank, coco_background=True,
                   source_root=options["dino_root"], checkpoint=options["dino_checkpoint"], resume=True, **args)
         else:
             rscd = importlib.import_module(".2026-12-28_rscd_training", __package__)
-            rscd.train(crops, folder / "pairs", out, options, transfer=RSCD[name], **args)
+            rscd.train(crops, shared / "pairs", out, options, transfer=RSCD[name], **args)
         record = read_json(out / "run.json")
     summary = read_json(cd.artifact(out, record, "summary.json", {}))
     checkpoint = cd.artifact(out, record, "best.pth", {})
-    cd.check(record["status"] == "completed_exploratory" and summary["test_evaluated"] is False,
+    cd.check(record["status"] == expected_status and summary["test_evaluated"] is False,
              f"Обучение не завершилось · {name}")
     row = timer.rows[name]
-    if len(row["history"]) != JOBS[name]["epochs"]:
+    if len(row["history"]) != timer.jobs[name]["epochs"]:
         history = read_json(cd.artifact(out, record, "history.json", {}))
         timer.epoch(name, history, summary["training_samples_per_epoch" if name in DINO else "train_pairs"])
     row.update(status="completed", best_epoch=summary["best_epoch"], best_value=summary["best_" + row["metric"]],
@@ -302,12 +311,14 @@ def worker(folder, stage):
     config = read_json(folder / CONFIG)
     for path, digest in config["input_sha256"].items():
         cd.check(sha256(path) == digest, f"Изменён вход во время обучения · {path}")
-    timer = clock.Timing(folder, JOBS, config["device"])
+    base = Path(config.get("data_root", base))
+    timer = clock.Timing(folder, config["jobs"], config["device"])
     options = config["paths"]
     if stage == "prepare":
         timer.data["gpu"] = gpu_preflight(timer.device)["name"]
-        counts, data, prepared = prepare(base, folder, sys.executable)
-        forecast(timer, options, counts, data, prepared)
+        counts, data, prepared = prepare(base, base / "cd/training/shared", sys.executable)
+        if not config.get("smoke_epoch"):
+            forecast(timer, options, counts, data, prepared)
         timer.show()
         return
     torch.cuda.set_device(timer.device)
@@ -355,19 +366,23 @@ def replace_old_labels(root, folder):
     print("Старые маски CD и результаты очереди удалены. Нарезка сохранена.", flush=True)
 
 
-def launch(root, folder, options, driver, device):
+def launch(root, folder, options, driver, device, smoke_epoch=False):
+    jobs = {k: dict(v, epochs=1) for k, v in JOBS.items()} if smoke_epoch else JOBS
     crops = root / "pipeline_full/crops"
     paths = {k: options[k] for k in ("checkpoint_path", "dino_checkpoint", "source_root", "py_utils_root", "dino_root")}
     files = [crops / p for p in ("run.json", "dataset.json", "split.json", "manifest.json")]
     files += [H0, Path(paths["checkpoint_path"]), Path(paths["dino_checkpoint"])]
-    config = dict(device=device, jobs=JOBS, batch_size=BATCH, seed=42, paths=paths, worker_python=driver,
+    config = dict(device=device, jobs=jobs, batch_size=BATCH, seed=42, paths=paths, worker_python=driver,
                   dino={k: list(v) for k, v in DINO.items()}, rscd_transfer=RSCD,
                   msdzip_bytes=[TRAIN_BYTES, VAL_BYTES], coco_background=True,
                   input_sha256={str(p): sha256(p) for p in files})
+    if smoke_epoch:
+        config.update(smoke_epoch=True, data_root=str(crops.parent), msdzip_bytes=[100_000, 10_000],
+                      crop_limits=clock.LIMITS)
     cd.write_settings(folder / CONFIG, config)
     print("Python для обучения", driver, "\nРезультаты", folder, flush=True)
     for stage in ("prepare", "msdzip", *DINO, *RSCD):
-        timer = clock.Timing(folder, JOBS, device)
+        timer = clock.Timing(folder, jobs, device)
         names = MSD if stage == "msdzip" else (stage,)
         if stage != "prepare":
             label = "1–2" if stage == "msdzip" else str(list(JOBS).index(stage) + 1)
@@ -377,7 +392,8 @@ def launch(root, folder, options, driver, device):
                     row = timer.rows[name]
                     path = Path(row["checkpoint"])
                     record = read_json(path.parent / "run.json")
-                    cd.check(record.get("status") == "completed_exploratory" and
+                    status = "completed_smoke" if smoke_epoch and name in DINO else "completed_exploratory"
+                    cd.check(record.get("status") == status and
                              record["artifact_sha256"][path.name] == row["sha256"] == sha256(path),
                              f"Изменены веса или статус обучения · {name}")
                 print("Уже обучено, веса проверены.", flush=True)
@@ -389,7 +405,7 @@ def launch(root, folder, options, driver, device):
             subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name, "--worker", str(folder), stage],
                            cwd=cd.REPO, check=True)
         finally:
-            timer = clock.Timing(folder, JOBS, device)
+            timer = clock.Timing(folder, jobs, device)
             walls = timer.data.setdefault("wall_seconds", {})
             walls[stage] = walls.get(stage, 0.) + time.monotonic() - started
             timer.save()
@@ -408,9 +424,12 @@ def main(argv=None):
                      help="Remove this queue's legacy targets and training outputs once, preserving current runs")
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--plan-only", action="store_true", help="Print the queue without loading data or weights")
+    mode.add_argument("--smoke-epoch", action="store_true", help="Одна эпоха в отдельном каталоге")
     mode.add_argument("--prepare-only", action="store_true",
                       help="Сохранить данные TRAIN/VAL, вывести баланс классов и остановиться до обучения")
     args = cli.parse_args(argv)
+    if args.smoke_epoch and args.replace_old_labels:
+        cli.error("--smoke-epoch использует готовые данные без удаления")
     if not args.device.startswith("cuda:") or not args.device[5:].isdigit():
         cli.error("Обучение требует GPU, например --device cuda:0")
     root = args.root.expanduser().resolve()
@@ -419,7 +438,9 @@ def main(argv=None):
     else:
         print(f"Очередь · {args.device} · один запуск на модель · TRAIN → VAL")
         for i, (name, spec) in enumerate(JOBS.items(), 1):
-            print(f"[{i}/7] {name:24} {spec['epochs']:2} эпох · {spec['metric']}")
+            print(f"[{i}/7] {name:24} {1 if args.smoke_epoch else spec['epochs']:2} эпох · {spec['metric']}")
+    if args.smoke_epoch:
+        print("Замер · до 64 оригиналов TRAIN с аугментациями и 32 оригиналов VAL · MSDZip 100 000 / 10 000 байт")
     print("TRAIN · оригинал и две фиксированные аугментации · seed 42. VAL · только оригиналы.")
     print("COCO · на валидной области отсутствие полигонов означает отсутствие всех целевых классов.")
     if args.plan_only:
@@ -437,6 +458,10 @@ def main(argv=None):
                   f"torch.cuda.set_device({args.device!r})")
     driver = cd.choose_python([opt.get("worker_python"), *cd.workers(), sys.executable], probe)
     with cache_lock(root / "pipeline_full/cd/training/shared") as folder:
+        if args.smoke_epoch:
+            cd.check((folder / INPUTS).is_file(), "Сначала завершите workflow train cd-base --prepare-only")
+            folder = folder.parents[1] / EPOCH_DIR / "training/shared"
+            folder.mkdir(parents=True, exist_ok=True)
         if args.replace_old_labels:
             replace_old_labels(root, folder)
         if (folder / CONFIG).is_file():
@@ -452,7 +477,7 @@ def main(argv=None):
                 subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name,
                                 "--worker", str(folder), "prepare-only"], cwd=cd.REPO, check=True)
             return 0
-        launch(root, folder, opt, driver, args.device)
+        launch(root, folder, opt, driver, args.device, args.smoke_epoch)
     return 0
 
 

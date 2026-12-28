@@ -594,7 +594,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                     timesteps=None, hidden_dim=256, ffn_dim=4096, vocab_dim=16, lr=.001,
                     seed=42, max_bases_per_split=0, trust_checkpoint=False, window_groups=16,
                     resume=False, checkpoint_every_steps=100, max_steps_per_call=0, layout="rows",
-                    on_epoch=None):
+                    on_epoch=None, timing_sample=False):
     """Fit H0 predictors, with exact compatible resume from committed steps.
 
     History datasets use clean-arm adjacent observed RGB pairs. Existing damage
@@ -625,8 +625,13 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
         raise ValueError("Vendored original MSDZip source hash disagrees with pinned upstream")
     torch = _torch()
     root, parent, index, split, fingerprints = _parent(dataset_run)
+    if timing_sample and parent["kind"] != "shared_cd_augmentations":
+        raise ValueError("A timing sample requires shared CD crops")
     if parent["kind"] == "shared_cd_augmentations":
         cases = index["cases"]
+        if timing_sample:
+            clock = importlib.import_module(".2026-12-28_training_time", __package__)
+            cases = clock.timing_sample(cases, "base_id")
         if max_bases_per_split:
             raise ValueError("The shared CD queue uses the full frozen TRAIN/VAL export")
         for case in cases:
@@ -676,6 +681,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
               "training_dataset_kind": parent["kind"],
               "pair_policy": "adjacent observed clean-arm frames" if parent["kind"] == "history_dataset" else "unchanged non-sham H0 cases",
               "execution_backend": "torch.vmap" if hasattr(torch, "vmap") else "serial original forwards"}
+    if timing_sample:
+        config["timing_sample"] = dict(clock.LIMITS)
     if parent["kind"] == "shared_cd_augmentations":
         config["pair_policy"] = ("TRAIN same-anchor H0, original + two fixed views, excluding occlusions. "
                                  "VAL original pairs, COCO-stable target offsets only.")

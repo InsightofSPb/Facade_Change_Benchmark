@@ -61,6 +61,33 @@ def select_tracks(document):
     return sorted(tracks, key=lambda t: (t["split"], t["building_id"], t["track_id"]))
 
 
+def select_pilot_tracks(tracks, pilot_tracks):
+    """Alternate short and long series across TRAIN and VAL buildings."""
+    chosen = []
+    for split in ("train", "val"):
+        candidates = sorted((t for t in tracks if t["split"] == split),
+                            key=lambda t: (len(t["observations"]), t["building_id"], t["track_id"]))
+        order = []
+        while candidates:
+            order.append(candidates.pop(0 if len(order) % 2 == 0 else -1))
+        buildings = set()
+        for track in order:
+            if track["building_id"] not in buildings:
+                chosen.append(track)
+                buildings.add(track["building_id"])
+                if len(buildings) == pilot_tracks:
+                    break
+        ids = {t["track_id"] for t in chosen}
+        selected = [t for t in chosen if t["split"] == split]
+        for track in order:
+            if len(selected) >= pilot_tracks:
+                break
+            if track["track_id"] not in ids:
+                chosen.append(track)
+                selected.append(track)
+    return chosen
+
+
 def counts(tracks):
     result = {}
     for split in ("all", *SPLITS):
@@ -111,7 +138,11 @@ def prepare(args):
     tracks = select_tracks(document)
     full_counts = counts(tracks)
     smoke = getattr(args, "smoke_histories", False)
-    if smoke:
+    timing_tracks = getattr(args, "timing_tracks", 0)
+    if timing_tracks:
+        tracks = select_pilot_tracks(tracks, timing_tracks)
+        smoke = True
+    elif smoke:
         tracks = smoke_tracks(tracks)
     elif not tracks or set(t["split"] for t in tracks) != set(SPLITS):
         raise ValueError("Need at least one >=3-year history in each of TRAIN/VAL/TEST")
@@ -240,7 +271,7 @@ class Dataset:
         self.root = Path(prepared).expanduser().resolve()
         self.index = read_json(self.root / "index.json")
         if self.index.get("smoke_histories") and not pilot:
-            raise ValueError("A two-history smoke preparation requires benchmark pilot")
+            raise ValueError("A limited history preparation requires benchmark pilot")
         record = read_json(self.root / "run.json")
         if (self.index.get("kind") != "canonical_history_prepared" or record.get("status") != "completed"
                 or record.get("index_sha256") != sha256(self.root / "index.json")):
@@ -253,29 +284,7 @@ class Dataset:
         tracks = self.index["tracks"]
         self.full_counts = self.index["full_counts"]
         if pilot:
-            chosen = []
-            for split in ("train", "val"):
-                candidates = sorted((t for t in tracks if t["split"] == split),
-                                    key=lambda t: (len(t["observations"]), t["building_id"], t["track_id"]))
-                order = []
-                while candidates:
-                    order.append(candidates.pop(0 if len(order) % 2 == 0 else -1))
-                buildings = set()
-                for track in order:
-                    if track["building_id"] not in buildings:
-                        chosen.append(track)
-                        buildings.add(track["building_id"])
-                        if len(buildings) == pilot_tracks:
-                            break
-                ids = {t["track_id"] for t in chosen}
-                selected = [t for t in chosen if t["split"] == split]
-                for track in order:
-                    if len(selected) >= pilot_tracks:
-                        break
-                    if track["track_id"] not in ids:
-                        chosen.append(track)
-                        selected.append(track)
-            tracks = chosen
+            tracks = select_pilot_tracks(tracks, pilot_tracks)
         self.tracks = {t["track_id"]: t for t in tracks}
         self.samples = [s for s in self.index["events"] if s["track_id"] in self.tracks]
         self.events = {s["event_id"]: s for s in self.samples}

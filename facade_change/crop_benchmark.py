@@ -34,7 +34,10 @@ from scripts.real_eval.real_gt_metrics import evaluate_mask
 
 
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
-EXPORT_METHODS = (*ALL_METHODS, *compression.METHODS)
+# Distinct runs and thresholds, shared inference implementations.
+TRAINED_ADAPTERS = {"semantic_dino_cnn": "semantic_dino", "semantic_dino_lora": "semantic_dino",
+                    "rscd_facade": "rscd_pscd", "rscd_facade_finetuned": "rscd_pscd"}
+EXPORT_METHODS = (*ALL_METHODS, *compression.METHODS, *TRAINED_ADAPTERS)
 PROTOCOL = "crop-development-clean-train-v1"
 FULL_PROTOCOL = "crop-export-clean-val-v2"
 SMOKE_PROTOCOL = "crop-export-smoke-v1"
@@ -314,6 +317,7 @@ class ExportCrops(FrozenCrops):
                 raise ValueError(f"No exported crops in requested split: {part}")
             for row in selected[:max_pairs_per_split] if max_pairs_per_split else selected:
                 self.pairs[row["dataset_crop_id"]] = row
+        validation_start = time.monotonic()
         self.cases, self.events, self.target_root, self.target_record = [], {}, None, None
         self.categories = []
         for key, row in self.pairs.items():
@@ -360,6 +364,7 @@ class ExportCrops(FrozenCrops):
             counts["unknown_pairs"] += int(known == 0)
             counts["known_pixel_contributions"] += known
             counts["ignored_pixel_contributions"] += target.size - known
+        self.validation_seconds = time.monotonic() - validation_start
         self.selection = dict(protocol=self.protocol, max_pairs_per_split=max_pairs_per_split,
             requested_splits=list(splits), pair_ids=sorted(self.pairs), case_ids={"real": [c["case_id"] for c in self.cases]},
             source_pair_count=len(pairs), selected_pair_count=len(self.pairs),
@@ -633,7 +638,7 @@ def run(args):
     store.record["kind"] = run_kind
     pool = RemotePool(log_dir=out / "worker_logs")
     processed, computed, reused, thresholds, macro, html_rows = 0, 0, 0, {}, Macro(), []
-    checkpoint_exposure, block_summary = {}, {}
+    checkpoint_exposure, block_summary, case_seconds = {}, {}, {}
     gallery_ids = _gallery_case_ids(data.cases, args.gallery_limit)
     try:
         store.contract(dict(protocol=protocol, inputs=dict(data.fp.files), sources=source_hashes,
@@ -660,21 +665,22 @@ def run(args):
                 writers[key] = csv.DictWriter(stream, fieldnames=FIELDS, extrasaction="ignore")
                 writers[key].writeheader()
             for method in args.methods:
+                adapter = TRAINED_ADAPTERS.get(method, method)
                 settings = {"device": args.device, "trust_checkpoint": args.trust_checkpoint, **options.get(method, {})}
                 variants = {method: "scores"}
                 if method == "dinov2" and layer_mode:
                     settings["export_layers"] = True
                     variants.update({key: key for key in LAYER_MAPS})
-                if method in {"geoscd", "semantic_dino"}:
+                if adapter in {"geoscd", "semantic_dino"}:
                     settings.pop("trust_checkpoint", None)
                 if raw_export and method.startswith("msdzip_"):
                     settings.pop("dataset_fingerprint", None)
                     settings["evaluation_split"] = data.split
                 elif method.startswith(("arib_bps_", "msdzip_")) or method == "bcm_net_rgb":
                     settings["dataset_fingerprint"] = data.index["input_sha256"]
-                use_worker = method in EXTERNAL_METHODS or (
+                use_worker = adapter in EXTERNAL_METHODS or (
                     method.startswith("msdzip_") and bool(settings.get("worker_python")))
-                if method not in EXTERNAL_METHODS:
+                if adapter not in EXTERNAL_METHODS:
                     allowed = {"device", "trust_checkpoint", "checkpoint_path", "dataset_fingerprint",
                                "compression_tile_size", "compression_stride", "zstd_level", "lzma_preset", "evaluation_split"}
                     if method.startswith("msdzip_"):
@@ -694,10 +700,12 @@ def run(args):
                 elif method in compression.CODECS:
                     scorer = compression.OpenZLScorer(method)
                 else:
-                    scorer = RemoteScorer(method, settings, pool) if use_worker else make_scorer(method, **settings)
+                    scorer = RemoteScorer(adapter, settings, pool) if use_worker else make_scorer(adapter, **settings)
                 if isinstance(scorer, RemoteScorer):
                     scorer.activate()
-                identity = _identity(scorer.metadata)
+                scorer_identity = _identity(scorer.metadata)
+                identity = (dict(scorer_identity, method=method, adapter=adapter)
+                            if adapter != method else scorer_identity)
                 block_mode = identity.get("implementation_version") == compression.BLOCK_VERSION
                 block_cases = {}
                 method_contract = out / "method_contracts" / (method+".json")
@@ -718,7 +726,7 @@ def run(args):
                         print(f"{method}: checkpoint training/selection overlaps {parts}; "
                               "affected results are exploratory; continuing inference", flush=True)
                 native = scorer.metadata.get("output_kind") == "native_mask"
-                grid = _threshold_grid(method)
+                grid = _threshold_grid(adapter)
                 method_hash = digest([snapshot_hash, selection_hash, method, settings, identity])
 
                 def score_case(case):
@@ -741,7 +749,7 @@ def run(args):
                         else:
                             scores = np.asarray(scorer(reference.copy(), source.copy(), support.copy()))
                         seconds = time.perf_counter()-started
-                        if _identity(scorer.metadata) != identity:
+                        if _identity(scorer.metadata) != scorer_identity:
                             raise ValueError("Method source/weights/worker settings changed during inference")
                         arrays = {"scores": scores}
                         for name in ("raw_scores", "native_prediction"):
@@ -770,6 +778,7 @@ def run(args):
                     return record, arrays, reference, source, target, layers
 
                 calibration = defaultdict(list)
+                loop_started = time.monotonic()
                 clean_cases = [c for c in data.cases if c["split"] == calibration_split and c["nuisance_kind"] == "identity"]
                 for case in (() if smoke or native else progress(clean_cases, f"{method}: {calibration_label}")):
                     record, arrays, _, _, labels, _ = score_case(case)
@@ -788,7 +797,10 @@ def run(args):
                     store.event("thresholds_frozen", method=variant,
                                 thresholds={b: t["threshold"] for b, t in thresholds[variant].items()})
                 write_json(out / "threshold_selection.json", dict(protocol=protocol, methods=thresholds))
+                calibration_seconds = time.monotonic() - loop_started
+                eval_seconds = defaultdict(float)
                 for case in progress(data.cases, f"{method}: frozen thresholds"):
+                    case_started = time.monotonic()
                     record, arrays, reference, source, target, layers = score_case(case)
                     for variant, score_key in variants.items():
                         threshold = thresholds[variant][case["branch"]]["threshold"]
@@ -815,6 +827,8 @@ def run(args):
                         processed += 1
                         if (case["branch"], case["case_id"]) in gallery_ids:
                             html_rows.append(_gallery_row(case, variant, reference, source, target, arrays[score_key], prediction))
+                    eval_seconds[case["split"]] += time.monotonic() - case_started
+                case_seconds[method] = dict(calibration=calibration_seconds, evaluation=dict(eval_seconds))
                 if block_cases:
                     stats = list(block_cases.values())
                     totals = {key: sum(row[key] for row in stats) for key in
@@ -851,6 +865,7 @@ def run(args):
         summary = dict(kind=run_kind, status="completed", protocol=protocol,
             selected_pair_count=data.selection["selected_pair_count"], methods=list(thresholds),
             cases_by_branch=dict(Counter(c["branch"] for c in data.cases)),
+            inputs_seconds=getattr(data, "validation_seconds", 0), case_seconds=case_seconds,
             case_method_evaluations=processed, computed_maps=computed, reused_map_reads=reused,
             threshold_split=calibration_label if any(t["selection_split"] for v in thresholds.values() for t in v.values()) else None,
             evaluation_split=("; ".join({"train": "TRAIN diagnostics", "val": "VAL calibration", "test": "TEST evaluation"}[part]

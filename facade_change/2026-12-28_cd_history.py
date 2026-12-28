@@ -31,7 +31,7 @@ def check_features(out):
     print(f"DINOv2 · {len(expected)} историй от трёх лет · {path}")
 
 
-def history_stage(out, name, module, args, explicit):
+def history_stage(out, name, module, args, explicit, *, inputs=None):
     if name == "features":
         if (out / "features/index.json").exists():
             return check_features(out)
@@ -56,27 +56,31 @@ def history_stage(out, name, module, args, explicit):
                  f"Другие признаки, разметка или части выборки · {folder}")
         print("Разметка историй по COCO", counts)
     else:
-        check_models(out, name, args)
+        check_models(out, name, args, inputs=inputs)
 
 
-def check_models(out, name, args):
+def check_models(out, name, args, *, inputs=None):
+    inputs = inputs or out
     folder = out / name
     run = read_json(folder / "run.json")
-    features = out / "features/index.json"
+    cd.check(run.get("status") == "completed" and
+             bool(run["config"].get("timing_sample")) == ("--timing-sample" in args),
+             f"Другой режим обучения или неполный результат · {folder}")
+    features = inputs / "features/index.json"
     if name == "classifiers":
         source = "2026-10-25_temporal_networks.py"
         bundle = read_json(cd.artifact(folder, run, "models.json", {}))
         cd.check(bundle["feature_index_sha256"] == sha256(features)
-                 and bundle["labels_sha256"] == sha256(out / "labels/labels.csv") and not bundle["test_used"],
+                 and bundle["labels_sha256"] == sha256(inputs / "labels/labels.csv") and not bundle["test_used"],
                  "Классификаторы обучены с другими входными данными")
         expected = {f"{m}_{mode}" for m in args[args.index("--models") + 1:] for mode in ("none", "gaps")}
         models = bundle["models"]
     else:
         source = "2026-10-25_spatial_change_model.py"
-        inputs = folder / "inputs.json"
-        cd.check(sha256(inputs) == run["inputs_sha256"], "Изменён список входов spatial")
-        hashes = read_json(inputs)
-        cd.check(all(hashes.get(str(p)) == sha256(p) for p in (features, out / "labels/index.json")),
+        inputs_file = folder / "inputs.json"
+        cd.check(sha256(inputs_file) == run["inputs_sha256"], "Изменён список входов spatial")
+        hashes = read_json(inputs_file)
+        cd.check(all(hashes.get(str(p)) == sha256(p) for p in (features, inputs / "labels/index.json")),
                  "Пространственные модели обучены с другими входными данными")
         expected = set(importlib.import_module(".research.2026-10-25_spatial_change", __package__).MODES)
         bundle = read_json(folder / "models.json")
@@ -93,7 +97,7 @@ def check_models(out, name, args):
     print(f"{name} · готово {len(models)}/{len(expected)} · {folder}")
 
 
-def train_base(root, explicit):
+def train_base(root, explicit, *, smoke_epoch=False):
     import fcntl
 
     folder = root / "pipeline_full/cd/training/shared"
@@ -105,6 +109,8 @@ def train_base(root, explicit):
             fcntl.flock(stream, fcntl.LOCK_SH)
     cd.check((folder / base.INPUTS).is_file(), "Сначала завершите workflow train cd-base --prepare-only")
     args = ["--root", str(root), "--device", cd.DEVICE]
+    if smoke_epoch:
+        args.append("--smoke-epoch")
     if explicit:
         args += ["--methods-config", str(explicit)]
     cd.check(base.main(args) == 0, "Не завершено обучение cd-base")

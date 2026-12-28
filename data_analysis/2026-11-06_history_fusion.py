@@ -7,6 +7,7 @@ from functools import lru_cache
 import importlib
 import itertools
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -27,13 +28,13 @@ training = importlib.import_module("data_analysis.2026-11-08_fusion_training")
 class Source:
     """Read-only source maps, labels and RGB with their original fingerprints."""
 
-    def __init__(self, path, *, fixed_only=False):
+    def __init__(self, path, *, fixed_only=False, timing_pilot=False, allow_subset=False):
         self.fixed_only = fixed_only
         self.root = Path(path).expanduser().resolve()
         self.record = read_json(self.root / "run.json")
         if (self.record.get("kind") != "canonical_history_benchmark"
-                or self.record.get("status") != "completed" or self.record.get("pilot")):
-            raise ValueError("--run must be a completed full canonical-history benchmark")
+                or self.record.get("status") != "completed" or bool(self.record.get("pilot")) != timing_pilot):
+            raise ValueError("Expected a completed canonical-history run matching --timing-pilot")
         self.hashes = {}
         for name in ("summary", "maps_index", "thresholds"):
             path = self.root / (name + ".json")
@@ -43,13 +44,21 @@ class Source:
         self.hashes[str(self.root / "run.json")] = sha256(self.root / "run.json")
         self.summary = read_json(self.root / "summary.json")
         self.config = self.record["config"]
-        self.data = data_module.Dataset(self.config["prepared"])
+        self.data = data_module.Dataset(self.config["prepared"], pilot=timing_pilot,
+                                        pilot_tracks=self.config.get("pilot_tracks", 3))
+        if timing_pilot and not self.data.index.get("smoke_histories"):
+            raise ValueError("Timing requires preparation limited to TRAIN/VAL")
         self.maps = read_json(self.root / "maps_index.json")
         self.thresholds = read_json(self.root / "thresholds.json")
-        self.columns = [(mode, method) for mode in MODES for method in METHODS]
+        self.methods = tuple(m for m in METHODS if m in self.maps)
+        if set(self.methods) != set(self.maps) or len(self.methods) < 2:
+            raise ValueError("Fusion requires at least two supported methods")
+        if not fixed_only and "semantic_dino" not in self.methods:
+            raise ValueError("Semantic stacking requires semantic_dino. Use --fixed-only for saved maps.")
+        self.columns = [(mode, method) for mode in MODES for method in self.methods]
         self.native = [method == "anychange" for mode, method in self.columns]
         expected = set(self.data.events)
-        if set(self.maps) != set(METHODS):
+        if not allow_subset and set(self.maps) != set(METHODS):
             raise ValueError("This comparison needs all seven saved methods")
         assignments = {}
         for sample in self.data.samples:
@@ -62,9 +71,10 @@ class Source:
             if set(self.maps[method].get(mode, {})) != expected:
                 raise ValueError(f"Missing or mismatched events: {method}/{mode}")
             self.readers.append(benchmark.prediction_reader(self.root, self.maps[method][mode]))
-        self.contract = read_json(self.root / "method_contracts/semantic_dino.json")
-        self.hashes[str(self.root / "method_contracts/semantic_dino.json")] = sha256(
-            self.root / "method_contracts/semantic_dino.json")
+        if "semantic_dino" in self.methods:
+            path = self.root / "method_contracts/semantic_dino.json"
+            self.contract = read_json(path)
+            self.hashes[str(path)] = sha256(path)
 
     def verify(self):
         self.data.fp.verify()
@@ -270,15 +280,16 @@ def fit_logistic(x, y, sample_weight, l2):
 
 def variants(source, all_pairs=False):
     """Small default matrix; --all-pairs adds all 21 unordered method pairs."""
+    available = getattr(source, "methods", METHODS)
     sets = [("anychange", "semantic_dino"), ("anychange", "msdzip_abs"),
             ("anychange", "semantic_dino", "msdzip_abs"),
-            ("lpips", "dinov2"), ("lpips", "dinov2", "semantic_dino"), METHODS]
+            ("lpips", "dinov2"), ("lpips", "dinov2", "semantic_dino"), available]
     if all_pairs:
-        sets.extend(itertools.combinations(METHODS, 2))
-    sets = sorted({tuple(sorted(s)) for s in sets})
+        sets.extend(itertools.combinations(available, 2))
+    sets = sorted({tuple(sorted(s)) for s in sets if set(s).issubset(available)})
     result = []
     for mode in MODES:
-        for method in METHODS:
+        for method in available:
             result.append(dict(method=method, mode=mode, kind="single",
                 columns=[source.columns.index((mode, method))], native=method == "anychange"))
         for subset in sets:
@@ -576,7 +587,7 @@ def comparisons(aggregates, rows, seed):
     return output, dict(method=baseline[0], mode=baseline[1], selected_on="VAL")
 
 
-def write_outputs(store, aggregates, rows, deltas, baseline, selection, operating, *, fixed_only=False):
+def write_outputs(store, aggregates, rows, deltas, baseline, selection, operating, *, fixed_only=False, pilot=False):
     import csv
 
     for name, data in (("metrics", aggregates), ("per_building", rows), ("comparisons", deltas),
@@ -598,7 +609,9 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
              f"VAL-selected single baseline: {baseline['method']} / {baseline['mode']}",
              f"VAL-selected fusion: {selection['method']} / {selection['mode']}",
              "Bootstrap intervals are exploratory and not corrected for multiple comparisons.", ""]
-    for split in SPLITS:
+    if pilot:
+        lines[:2] = ["Замер времени · TRAIN / VAL", "Диагностика на части историй. TEST не использовался."]
+    for split in (SPLITS[:2] if pilot else SPLITS):
         lines.append(split.upper() + " | OVERALL")
         for row in aggregates:
             if row["split"] == split and row["slice_type"] == "overall":
@@ -614,6 +627,8 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
                          f"95% CI [{100 * item['ci_low']:+.2f}, {100 * item['ci_high']:+.2f}]")
     lines.extend(["", "Operating points selected at VAL FPR <= 5% are in " + PREFIX + "fpr05.csv.",
                   "Their actual TRAIN/TEST FPR is reported; the budget is not imposed using TEST labels."])
+    if pilot:
+        lines.pop()
     text = "\n".join(lines) + "\n"
     (store.out / (PREFIX + "report.txt")).write_text(text, encoding="utf-8")
     if fixed_only:
@@ -633,7 +648,9 @@ def run(args):
         except ImportError as exc:
             raise ValueError("SciPy is required; run in the existing research Python environment") from exc
         numeric_environment["scipy"] = scipy.__version__
-    source = Source(args.run, fixed_only=fixed_only)
+    pilot = getattr(args, "timing_pilot", False)
+    subset = getattr(args, "allow_subset", False)
+    source = Source(args.run, fixed_only=fixed_only, timing_pilot=pilot, allow_subset=subset)
     out = Path(args.out).expanduser().resolve()
     if out == source.root or out in source.root.parents or source.root in out.parents:
         raise ValueError("Output must be separate from the original run")
@@ -646,6 +663,8 @@ def run(args):
         semantic_device=args.semantic_device, all_pairs=args.all_pairs)
     if fixed_only:
         config["fixed_only"] = True
+    if pilot or subset:
+        config.update(timing_pilot=pilot, methods=list(source.methods))
     cached_context = None
     if not fixed_only and getattr(args, "semantic_cache", None):
         cached_context = training.SemanticCache(args.semantic_cache, source)
@@ -679,9 +698,10 @@ def run(args):
                   semantic_file.name: sha256(semantic_file), Path(training.__file__).name: sha256(training.__file__)},
             numeric_environment=numeric_environment, variants=specifications,
             fit_split=fit_split, normalization_split="train", threshold_split="val",
-            test_previously_inspected=True, checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
+            test_previously_inspected=not pilot, checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
             semantic_input=None if fixed_only else "max endpoint sigmoid; EARLIEST uses first/current, others previous/current",
             test_used_for_fit=False, target_scope=source.summary["target_scope"]))
+        context_start = time.monotonic()
         if fixed_only:
             context = None
         elif cached_context:
@@ -689,6 +709,7 @@ def run(args):
                            newly_computed=0, target_labels_used=False, reused_from=str(cached_context.out))
         else:
             context = semantic_context(source, store, args.semantic_device)
+        context_seconds = time.monotonic() - context_start
         context_reader = cached_context or store
         sample = training_sample(source, store, args.sample_per_building, args.seed, context_reader)
         if fixed_only:
@@ -697,6 +718,7 @@ def run(args):
             normalizer, groups, models = fit_models(source, store, specifications, sample, args.l2)
         write_json(out / (PREFIX + "normalizer.json"),
                    {k: v.tolist() for k, v in normalizer.items()})
+        maps_start = time.monotonic()
         val_units, overall = building_histograms(
             source, store, specifications, normalizer, groups, models, "val", context_reader)
         selected = select_thresholds(source, specifications, overall)
@@ -711,13 +733,14 @@ def run(args):
                          criterion="building macro F1; minimum FPR; deterministic name tie break")
         write_json(out / (PREFIX + "selection.json"), selection)
         store.event("selection_frozen_before_test", selection=selection)
-        for split in ("train", "test"):
+        for split in (("train",) if pilot else ("train", "test")):
             units, _ = building_histograms(source, store, specifications, normalizer, groups, models, split,
                                           context_reader)
             a, r = reports(source, store, specifications, units, selected, split)
             aggregates.extend(a)
             rows.extend(r)
             operating.extend(operating_points(store, specifications, units, fpr_selected, split))
+        maps_seconds = time.monotonic() - maps_start
         parity = check_baseline_parity(source, aggregates, rows)
         deltas, baseline = comparisons(aggregates, rows, args.seed)
         source.verify()
@@ -728,10 +751,11 @@ def run(args):
             rows=len(aggregates), context=context, selection=selection, baseline=baseline,
             baseline_parity_rows=parity, fit_split=fit_split, normalization_split="train", threshold_split="val",
             checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
-            independent_event_labels=False, test_previously_inspected=True,
+            independent_event_labels=False, test_previously_inspected=not pilot,
+            timing_pilot=pilot, methods=list(source.methods), context_seconds=context_seconds, maps_seconds=maps_seconds,
             results=aggregates, comparisons=deltas, fpr05=operating)
         write_json(out / (PREFIX + "summary.json"), summary)
-        write_outputs(store, aggregates, rows, deltas, baseline, selection, operating, fixed_only=fixed_only)
+        write_outputs(store, aggregates, rows, deltas, baseline, selection, operating, fixed_only=fixed_only, pilot=pilot)
         store.finish("completed", summary_sha256=sha256(out / (PREFIX + "summary.json")),
                      variants=len(specifications), rows=len(aggregates), baseline_parity_rows=parity)
         return summary
@@ -753,6 +777,8 @@ def main(argv=None):
     parser.add_argument("--l2", type=float, default=.01, help="Fixed TRAIN ridge penalty, not TEST tuned")
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--all-pairs", action="store_true", help="Add every unordered pair of seven methods")
+    parser.add_argument("--allow-subset", action="store_true", help="Use just the available canonical methods")
+    parser.add_argument("--timing-pilot", action="store_true", help="Timing on a limited TRAIN/VAL pilot only")
     parser.add_argument("--fixed-only", action="store_true", help="Use saved maps without fitting any model")
     args = parser.parse_args(argv)
     try:
