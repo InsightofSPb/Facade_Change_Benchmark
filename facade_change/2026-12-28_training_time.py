@@ -117,7 +117,7 @@ class Timing:
             peer = self.rows[self.jobs[name].get("peer", name)]
             estimate = row.get("epoch_seconds", peer.get("epoch_seconds", row.get("probe_epoch_seconds")))
             row["estimated_epoch_seconds"] = estimate
-            left = 0 if row["status"] == "completed" else row["epochs"] - row["epochs_completed"]
+            left = 0 if row["status"] in {"completed", "deferred"} else row["epochs"] - row["epochs_completed"]
             row["eta_seconds"] = 0 if not left else None if estimate is None else left * estimate
         remaining = [row["eta_seconds"] for row in self.rows.values()]
         self.data["eta_seconds"] = None if None in remaining else sum(remaining)
@@ -166,7 +166,8 @@ def base_epoch_projection(folder, base):
     aug = read_json(shared / "augmentations/summary.json")
     timing = read_json(folder / (REPORT + ".json"))
     total, models = sum(timing["wall_seconds"].values()), {}
-    for name, spec in base.JOBS.items():
+    for name in config["jobs"]:
+        spec = base.JOBS[name]
         row = timing["models"][name]
         epoch, count = row["history"][0], spec["epochs"]
         scheduled, train_eval = 0, 0

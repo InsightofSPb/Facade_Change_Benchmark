@@ -1,4 +1,4 @@
-"""Train the seven base models sequentially on the reviewed full export."""
+"""Train the base models sequentially on the reviewed full export."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +30,7 @@ JOBS = {
     **{m: dict(epochs=20, metric="val_miou", unit="кропов") for m in DINO},
     **{m: dict(epochs=10, metric="val_f1", unit="пар", peer="rscd_facade") for m in RSCD},
 }
+DEFAULT_JOBS = {name: job for name, job in JOBS.items() if name not in cd.OPT_IN}
 BATCH = 4
 TRAIN_BYTES, VAL_BYTES = 2_000_000, 200_000
 
@@ -146,7 +147,7 @@ def forecast(timer, options, counts, data, prepared):
 
     device = torch.device(timer.device)
     pending = {name for name, row in timer.rows.items()
-               if row["status"] != "completed" and not row["history"] and "probe_epoch_seconds" not in row}
+               if row["status"] == "pending" and not row["history"] and "probe_epoch_seconds" not in row}
     if not pending:
         return
     print("Короткий замер GPU на синтетических батчах без обновления весов.", flush=True)
@@ -224,6 +225,7 @@ def run_msd(crops, folder, timer):
     pairs = crops.parent / "cd/training/shared/pairs"
     config = read_json(folder / CONFIG)
     train_bytes, val_bytes = config["msdzip_bytes"]
+    reps = [rep for rep in REPS if "msdzip_" + rep in timer.jobs]
     out = folder / "msdzip-9x9"
     record = read_json(out / "run.json") if out.is_dir() else {}
     if record.get("status") == "completed_exploratory":
@@ -232,7 +234,7 @@ def run_msd(crops, folder, timer):
         sampling = read_json(cd.artifact(out, record, "2026-10-04_sampling.json", {}))
         cd.check(summary["input_sha256"]["parent_run"] == sha256(pairs / "run.json")
                  and params["epochs"] == timer.jobs[MSD[0]]["epochs"] and params["seed"] == 42
-                 and params["representations"] == list(REPS)
+                 and params["representations"] == reps
                  and sampling["requested_bytes"] == {"train": train_bytes, "val": val_bytes}
                  and summary["protocol"] == msd.BLOCK_PROTOCOL, f"Другое обучение MSDZip · {out}")
     else:
@@ -240,12 +242,13 @@ def run_msd(crops, folder, timer):
             timer.epoch("msdzip_" + rep, history, size)
 
         summary = msd.train_msdzip_h0(
-            pairs, out, representations=REPS, layout="blocks9", device=timer.device,
+            pairs, out, representations=reps, layout="blocks9", device=timer.device,
             epochs=timer.jobs[MSD[0]]["epochs"], max_train_bytes=train_bytes, max_val_bytes=val_bytes,
             timing_sample=config.get("smoke_epoch", False),
             resume=bool(record), checkpoint_every_steps=record.get("config", {}).get("checkpoint_every_steps", 1000),
             on_epoch=update)
-    for rep, name in zip(REPS, MSD):
+    for rep in reps:
+        name = "msdzip_" + rep
         result = summary["results"][rep]
         checkpoint = out / result["checkpoint_path"]
         cd.check(sha256(checkpoint) == result["checkpoint_sha256"], f"Изменены веса · {checkpoint}")
@@ -366,8 +369,9 @@ def replace_old_labels(root, folder):
     print("Старые маски CD и результаты очереди удалены. Нарезка сохранена.", flush=True)
 
 
-def launch(root, folder, options, driver, device, smoke_epoch=False):
-    jobs = {k: dict(v, epochs=1) for k, v in JOBS.items()} if smoke_epoch else JOBS
+def launch(root, folder, options, driver, device, smoke_epoch=False, *, jobs=DEFAULT_JOBS, defer_dino=False):
+    if smoke_epoch:
+        jobs = {k: dict(v, epochs=1) for k, v in jobs.items()}
     crops = root / "pipeline_full/crops"
     paths = {k: options[k] for k in ("checkpoint_path", "dino_checkpoint", "source_root", "py_utils_root", "dino_root")}
     files = [crops / p for p in ("run.json", "dataset.json", "split.json", "manifest.json")]
@@ -381,12 +385,20 @@ def launch(root, folder, options, driver, device, smoke_epoch=False):
                       crop_limits=clock.LIMITS)
     cd.write_settings(folder / CONFIG, config)
     print("Python для обучения", driver, "\nРезультаты", folder, flush=True)
-    for stage in ("prepare", "msdzip", *DINO, *RSCD):
+    # Deferral changes only the schedule. The same config and checkpoints serve both runs.
+    timer = clock.Timing(folder, jobs, device)
+    for name in DINO:
+        row = timer.rows[name]
+        if row["status"] in {"pending", "deferred"}:
+            row["status"] = "deferred" if defer_dino else "pending"
+    timer.save()
+    active = [name for name in jobs if not defer_dino or name not in DINO]
+    for stage in ("prepare", "msdzip", *(m for m in active if m not in MSD)):
         timer = clock.Timing(folder, jobs, device)
-        names = MSD if stage == "msdzip" else (stage,)
+        names = [m for m in MSD if m in jobs] if stage == "msdzip" else [stage]
         if stage != "prepare":
-            label = "1–2" if stage == "msdzip" else str(list(JOBS).index(stage) + 1)
-            print(f"\n[{label}/7] {', '.join(names)}", flush=True)
+            label = "1–2" if len(names) == 2 else str(active.index(names[0]) + 1)
+            print(f"\n[{label}/{len(active)}] {', '.join(names)}", flush=True)
             if all(timer.rows[m]["status"] == "completed" for m in names):
                 for name in names:
                     row = timer.rows[name]
@@ -410,8 +422,10 @@ def launch(root, folder, options, driver, device, smoke_epoch=False):
             walls[stage] = walls.get(stage, 0.) + time.monotonic() - started
             timer.save()
     timer.show()
-    print("Все семь моделей готовы. Время запусков с подготовкой",
+    print(f"Готово в выбранной очереди · {len(active)}. Время запусков с подготовкой",
           clock.duration(sum(timer.data["wall_seconds"].values())))
+    if defer_dino:
+        print("Для продолжения с Semantic DINOv2 запустите workflow train cd-base.")
     print("Отчёт", timer.path.with_suffix(".html"), "\nСкорость", timer.path.with_suffix(".csv"))
 
 
@@ -420,6 +434,8 @@ def main(argv=None):
     cli.add_argument("--root", type=Path, default=Path.home() / "Facade_Change_Benchmark")
     cli.add_argument("--device", default="cuda:0", help="CUDA device, e.g. cuda:0")
     cli.add_argument("--methods-config", type=Path)
+    cli.add_argument("--with-mod256", action="store_true", help="Дополнительно обучить MSDZip MOD256 в новой очереди")
+    cli.add_argument("--defer-dino", action="store_true", help="Оставить Semantic DINOv2 на следующий запуск")
     cli.add_argument("--replace-old-labels", action="store_true",
                      help="Remove this queue's legacy targets and training outputs once, preserving current runs")
     mode = cli.add_mutually_exclusive_group()
@@ -428,17 +444,22 @@ def main(argv=None):
     mode.add_argument("--prepare-only", action="store_true",
                       help="Сохранить данные TRAIN/VAL, вывести баланс классов и остановиться до обучения")
     args = cli.parse_args(argv)
+    if args.defer_dino and (args.prepare_only or args.smoke_epoch):
+        cli.error("--defer-dino применяется только к очереди обучения")
     if args.smoke_epoch and args.replace_old_labels:
         cli.error("--smoke-epoch использует готовые данные без удаления")
     if not args.device.startswith("cuda:") or not args.device[5:].isdigit():
         cli.error("Обучение требует GPU, например --device cuda:0")
     root = args.root.expanduser().resolve()
+    jobs = JOBS if args.with_mod256 else DEFAULT_JOBS
     if args.prepare_only:
         print("Подготовка TRAIN и VAL и расчёт баланса классов без обучения")
     else:
         print(f"Очередь · {args.device} · один запуск на модель · TRAIN → VAL")
-        for i, (name, spec) in enumerate(JOBS.items(), 1):
-            print(f"[{i}/7] {name:24} {1 if args.smoke_epoch else spec['epochs']:2} эпох · {spec['metric']}")
+        active = [name for name in jobs if not args.defer_dino or name not in DINO]
+        for i, name in enumerate(active, 1):
+            spec = jobs[name]
+            print(f"[{i}/{len(active)}] {name:24} {1 if args.smoke_epoch else spec['epochs']:2} эпох · {spec['metric']}")
     if args.smoke_epoch:
         print("Замер · до 64 оригиналов TRAIN с аугментациями и 32 оригиналов VAL · MSDZip 100 000 / 10 000 байт")
     print("TRAIN · оригинал и две фиксированные аугментации · seed 42. VAL · только оригиналы.")
@@ -465,8 +486,15 @@ def main(argv=None):
         if args.replace_old_labels:
             replace_old_labels(root, folder)
         if (folder / CONFIG).is_file():
-            cd.check(read_json(folder / CONFIG).get("coco_background") is True,
+            saved = read_json(folder / CONFIG)
+            cd.check(saved.get("coco_background") is True,
                      "Обнаружена старая разметка CD. Для замены результатов укажите --replace-old-labels.")
+            if not args.prepare_only and "msdzip_mod256" in saved["jobs"] and not args.with_mod256:
+                # Preserve old completed seven-model runs without starting an unwanted fit.
+                report = folder / (clock.REPORT + ".json")
+                cd.check(report.is_file() and read_json(report)["models"]["msdzip_mod256"]["status"] == "completed",
+                         "У сохранённой очереди остался MOD256. Для продолжения укажите --with-mod256.")
+                jobs = JOBS
         else:
             cd.check(not any((folder / m).exists() for m in (*DINO, *RSCD, "msdzip-9x9")),
                      f"Есть результаты без конфигурации очереди · {folder}")
@@ -477,7 +505,7 @@ def main(argv=None):
                 subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name,
                                 "--worker", str(folder), "prepare-only"], cwd=cd.REPO, check=True)
             return 0
-        launch(root, folder, opt, driver, args.device, args.smoke_epoch)
+        launch(root, folder, opt, driver, args.device, args.smoke_epoch, jobs=jobs, defer_dino=args.defer_dino)
     return 0
 
 

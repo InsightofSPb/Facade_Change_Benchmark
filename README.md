@@ -131,7 +131,7 @@ python -s -u -m facade_change workflow prepare crops-all
 
 ## Обнаружение изменений
 
-### Обучение семи моделей
+### Обучение базовых моделей
 
 После нарезки подготовьте маски, пары и аугментации для полного набора.
 При переходе со старых масок один раз добавьте `--replace-old-labels`.
@@ -162,7 +162,7 @@ python -s -u -m facade_change workflow gallery class-balance --open
 python -s -u -m facade_change workflow train cd-base
 ```
 
-На одной GPU последовательно обучатся MSDZip 9×9 (ABS, MOD256), Semantic DINOv2
+На одной GPU последовательно обучатся MSDZip ABS 9×9, Semantic DINOv2
 (Linear, CNN, LoRA) и RSCD Facade (с нуля и с весов PSCD для головы).
 Для TRAIN скрипт один раз готовит оригинал и две версии каждого кропа
 по [общим правилам](docs/2026-10-24-main-workflow.md#обучение-семи-моделей).
@@ -176,17 +176,25 @@ python -s -u -m facade_change workflow train cd-base
 
 ### Обучение на историях
 
-Чтобы обучить все 23 модели, после запуска `cd-base --prepare-only`
-выполните одну команду в другом терминале.
+После подготовки данных обучите 22 модели на одной GPU.
 
 ```bash
 python -s -u -m facade_change workflow train cd-history --with-base
 ```
 
-Пока готовятся аугментации семи базовых моделей, GPU может обучать 12 классификаторов
-и 4 пространственные модели на исходных историях без аугментаций.
+Шесть базовых моделей получают аугментации TRAIN. Для 12 классификаторов
+и 4 пространственных моделей используются исходные истории без аугментаций.
 Для продолжения повторите команду. Готовые признаки DINOv2 и совместимые веса
 используются повторно. Для обучения только на историях уберите `--with-base`.
+
+Чтобы разделить обучение на два запуска, сначала обучите 16 моделей историй,
+MSDZip ABS и обе RSCD. Затем продолжите с трёх моделей Semantic DINOv2.
+
+```bash
+python -s -u -m facade_change workflow train cd-history --with-base --defer-dino
+python -s -u -m facade_change workflow train cd-base
+```
+
 [Состав очереди и результаты](docs/2026-10-24-main-workflow.md#обучение-на-историях).
 
 ### Сравнение методов
@@ -194,7 +202,7 @@ python -s -u -m facade_change workflow train cd-history --with-base
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD
 `python -s -m pip install --only-binary=:all: --no-deps openzl==0.3.0`.
 
-После `cd-base --prepare-only` можно оценить время обучения всех 23 моделей
+После `cd-base --prepare-only` можно оценить время обучения всех 22 моделей
 и сравнения на одной GPU.
 
 ```bash
@@ -214,16 +222,22 @@ TEST остаётся закрытым. Замеры и прогноз сохр�
 python -s -u -m facade_change workflow benchmark cd-all --full
 ```
 
-Полный запуск использует все данные и свои веса. В очередь входят парные
+Полный запуск использует готовые веса основной очереди и дообучает недостающие модели.
+В очередь входят парные
 методы, включая AnyChange, сравнение PREVIOUS / EARLIEST / HISTORY,
 объединение карт и оценка классификаторов и пространственных моделей.
 Время и метрики каждого этапа доступны в `pipeline_full/cd/2026-12-28-report.html`.
+
+По умолчанию CD пропускает `geoscd`, `jpegls_abs`, `jpegls_mod256`, `h264_rgb`
+и `msdzip_mod256`. Их можно выбрать явно через `--methods`. Для обучения обоих
+вариантов MSDZip добавьте `--with-mod256` при первом запуске обучения `cd-base`.
+GeoSCD по-прежнему доступен для совмещения снимков.
 
 Для сравнения на готовых кропах 51 пары без обучения выполните
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --no-training \
-  --exclude-methods 'jpegls_*' h264_rgb 'msdzip_*' geoscd anychange
+  --exclude-methods 'msdzip_*' anychange
 ```
 
 Откройте HTML-отчёт по пути из строки `Отчёт` в консоли.
@@ -236,12 +250,12 @@ python -s -u -m facade_change workflow benchmark cd-all --no-training \
 
 ### MSDZip 9×9
 
-Для ABS и MOD256 основной режим использует независимые блоки 9×9.
+MSDZip ABS использует независимые блоки 9×9.
 После `train cd-base` или [отдельного обучения](docs/2026-10-24-main-workflow.md#msdzip-9x9)
-добавьте их карты в общую таблицу.
+добавьте карты в общую таблицу.
 
 ```bash
-python -s -u -m facade_change workflow benchmark cd-all --methods 'msdzip_*'
+python -s -u -m facade_change workflow benchmark cd-all --methods msdzip_abs
 ```
 
 ## Работа с кодом

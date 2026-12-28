@@ -97,7 +97,7 @@ def check_models(out, name, args, *, inputs=None):
     print(f"{name} · готово {len(models)}/{len(expected)} · {folder}")
 
 
-def train_base(root, explicit, *, smoke_epoch=False):
+def train_base(root, explicit, *, smoke_epoch=False, with_mod256=False, defer_dino=False):
     import fcntl
 
     folder = root / "pipeline_full/cd/training/shared"
@@ -111,12 +111,16 @@ def train_base(root, explicit, *, smoke_epoch=False):
     args = ["--root", str(root), "--device", cd.DEVICE]
     if smoke_epoch:
         args.append("--smoke-epoch")
+    if with_mod256:
+        args.append("--with-mod256")
+    if defer_dino:
+        args.append("--defer-dino")
     if explicit:
         args += ["--methods-config", str(explicit)]
     cd.check(base.main(args) == 0, "Не завершено обучение cd-base")
 
 
-def run(root, explicit=None, with_base=False):
+def run(root, explicit=None, with_base=False, defer_dino=False):
     full = root / "pipeline_full"
     out = full / "cd"
     cd.crops_all.crop_rows(full, cd.crops_all.full_selection(full, None))
@@ -126,8 +130,9 @@ def run(root, explicit=None, with_base=False):
     if with_base:
         # While the CPU prepares augmentations, the independent history jobs can use the GPU.
         ready = (out / "training/shared" / base.INPUTS).is_file()
-        order.insert(0 if ready else len(order), "cd-base")
-        print("23 модели · 7 базовых с аугментациями TRAIN · 12 классификаторов и 4 пространственные без аугментаций")
+        order.insert(0 if ready and not defer_dino else len(order), "cd-base")
+        models = "MSDZip ABS и две RSCD" if defer_dino else "6 базовых моделей"
+        print(f"{models} с аугментациями TRAIN · 12 классификаторов и 4 пространственные без аугментаций")
     print("GRU ×2 · Transformer ×4 · Pooled 768/2048 · Spatial 64 · два остаточных блока")
     failed = []
     with cache_lock(out):
@@ -137,7 +142,7 @@ def run(root, explicit=None, with_base=False):
             start = time.monotonic()
             try:
                 if name == "cd-base":
-                    train_base(root, explicit)
+                    train_base(root, explicit, defer_dino=defer_dino)
                 elif "features" in failed or "labels" in failed:
                     print("Пропуск из-за незавершённой подготовки историй")
                     continue
@@ -157,6 +162,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=Path, default=cd.crops_all.DEFAULT_ROOT)
     parser.add_argument("--methods-config", type=Path)
-    parser.add_argument("--with-base", action="store_true", help="Also train the seven prepared cd-base models")
+    parser.add_argument("--with-base", action="store_true", help="Also train the prepared cd-base models")
+    parser.add_argument("--defer-dino", action="store_true",
+                        help="С --with-base обучить после историй только MSDZip и RSCD")
     args = parser.parse_args(argv)
-    return run(args.root.expanduser().resolve(), args.methods_config, args.with_base)
+    if args.defer_dino and not args.with_base:
+        parser.error("--defer-dino требует --with-base")
+    return run(args.root.expanduser().resolve(), args.methods_config, args.with_base, args.defer_dino)

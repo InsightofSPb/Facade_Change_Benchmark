@@ -56,7 +56,7 @@ COMMANDS = {
     },
     "train": {
         "cd-base": Command("facade_change.cd_dino_variants_and_rscd_finetuning",
-                           "Train two MSDZip, three semantic DINOv2 and two RSCD models on one GPU"),
+                           "Train MSDZip ABS, three semantic DINOv2 and two RSCD models on one GPU"),
         "cd-history": Command("facade_change.2026-12-28_cd_history",
                               "Train temporal classifiers and spatial models on the full crop histories"),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",

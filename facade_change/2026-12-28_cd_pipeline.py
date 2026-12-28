@@ -223,7 +223,7 @@ def run(root, args):
             previous = {k: v for k, v in saved["stages"].items()
                         if k not in saved["incomplete"] and "estimated_seconds_high" in v}
         if not smoke and (args.methods or args.exclude_methods):
-            for method in cd.methods(full=True):
+            for method in cd.methods(["*"], full=True):
                 record = out / "methods" / method / "run.json"
                 if method in names or not record.is_file() or read_json(record)["status"] != "completed":
                     continue
@@ -232,7 +232,8 @@ def run(root, args):
                 for values in saved["overall_by_split"].values():
                     results.extend(values)
         if not args.no_training:
-            step("cd-base", training, lambda: history.train_base(root, args.methods_config, smoke_epoch=smoke))
+            step("cd-base", training, lambda: history.train_base(
+                root, args.methods_config, smoke_epoch=smoke, with_mod256="msdzip_mod256" in names))
         if not args.pairs_only:
             steps = {k: (mod, argv) for k, _, mod, argv in cd.history_steps(shared, ("train", "val"))}
             for name in ("features", "labels", "classifiers", "spatial"):

@@ -27,6 +27,8 @@ MEASURES = ("f1", "iou", "precision", "recall", "fpr")
 # benchmark crops --crops explicitly rejects transfer of these three trained codecs.
 UNSUPPORTED = {"arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"}
 SLOW = ("jpegls_abs", "jpegls_mod256", "h264_rgb")
+# Explicit --methods may still select these. GeoSCD alignment is independent of CD.
+OPT_IN = {*SLOW, "geoscd", "msdzip_mod256"}
 CLASSICAL = {"rgb_diff", "ssim", "zstd_abs", "zstd_mod256", "lzma_abs", "lzma_mod256",
              *SLOW, *compression.METHODS}
 ENVIRONMENTS = Path.home() / "miniconda3/envs"
@@ -60,7 +62,7 @@ def methods(include=None, exclude=None, *, full=False):
             names.update(found)
         return names
 
-    wanted = expand(include) if include else set(order)
+    wanted = expand(include) if include else set(order) - OPT_IN
     skipped = expand(exclude)
     # Dependencies precede their fusions. An excluded source must never be relaunched.
     for name in order:
@@ -483,7 +485,7 @@ def block_detail(stats):
 def previous_results(cd, count, smoke):
     """Rebuild the cumulative tables from completed, compatible runs only."""
     stages, results = {}, []
-    for method in methods():
+    for method in methods(["*"]):
         folder = f"methods/{method}"
         record = cd / folder / "run.json"
         if not record.is_file() or read_json(record).get("status") != "completed":
@@ -861,12 +863,13 @@ def main(argv=None):
     cli.add_argument("--root", type=Path, default=crops_all.DEFAULT_ROOT)
     cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
     scope = cli.add_mutually_exclusive_group()
-    scope.add_argument("--smoke-epoch", action="store_true", help="23 модели по одной эпохе и замер сравнения TRAIN/VAL")
+    scope.add_argument("--smoke-epoch", action="store_true", help="По одной эпохе и замер сравнения TRAIN/VAL")
     scope.add_argument("--full", action="store_true", help="Обучение и сравнение на pipeline_full")
     scope.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
     cli.add_argument("--no-training", action="store_true",
                      help="Evaluate all crop pairs and histories with frozen models, calibrated thresholds and fixed fusion")
-    cli.add_argument("--methods", nargs="+", help="Select pair methods and dependencies. "
+    cli.add_argument("--methods", nargs="+", help="Select pair methods and dependencies. Opt-in: "
+                     + ", ".join(sorted(OPT_IN)) + ". "
                      "Use quoted wildcards for families. DINOv2 and its layer maps form one group.")
     cli.add_argument("--exclude-methods", nargs="+", help="Skip matching methods and dependent fusions.")
     cli.add_argument("--pairs-only", action="store_true", help="Skip history stages")

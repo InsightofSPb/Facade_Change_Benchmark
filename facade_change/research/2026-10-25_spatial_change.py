@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import time
 import base64
 from collections import Counter
 from functools import lru_cache
@@ -11,9 +10,11 @@ import importlib
 import io
 from pathlib import Path
 import sys
+import time
 
 import numpy as np
 from PIL import Image
+from tqdm import tqdm
 
 from ..history_features import _inside, digest
 from ..io import read_json, sha256, write_json
@@ -98,8 +99,6 @@ def finish(store, data, summary):
 
 
 def train(args):
-    from tqdm import tqdm
-
     data = load_data(args, ("train", "val"))
     train_rows = [s for s in data.samples if s["split"] == "train"]
     val_rows = [s for s in data.samples if s["split"] == "val"]
@@ -347,7 +346,8 @@ def evaluation(args):
             torch.set_num_threads(min(4, torch.get_num_threads()))
         reports, units, calibrations = {}, [], {}
         jobs = [(r["name"], r) for r in model_records] + [(name, None) for name in args.baselines]
-        for name, model_record in jobs:
+        for number, (name, model_record) in enumerate(jobs, 1):
+            title = f"Spatial [{number}/{len(jobs)}] {name}"
             binary_only = model_record is None
             model = None
             if model_record:
@@ -371,7 +371,7 @@ def evaluation(args):
                     raise ValueError("Baseline calibration model/checkpoint/implementation differs")
                 thresholds = calibration[name]["thresholds"]
             saved_units = {}
-            for index, sample in enumerate(data.samples):
+            for sample in tqdm(data.samples, desc=f"{title} · карты", unit="кроп", dynamic_ncols=True):
                 unit_id = "spatial-" + digest([name, sample["event_id"]])
                 cached = store.read_unit(unit_id)
                 if cached is None:
@@ -389,8 +389,6 @@ def evaluation(args):
                     if record["provenance_sha256"] != digest(provenance):
                         raise ValueError("Resume inference implementation/checkpoint changed")
                 saved_units[sample["event_id"]] = record
-                if index % 100 == 0 or index + 1 == len(data.samples):
-                    print(f"{name}: {index + 1}/{len(data.samples)} spatial maps", flush=True)
 
             @lru_cache(maxsize=96)
             def read_prediction(event_id):
@@ -404,7 +402,9 @@ def evaluation(args):
                 selected = [s for s in data.samples if s["split"] == split]
                 if not selected:
                     raise ValueError(f"No evaluable spatial events for split {split}")
-                split_histograms[split] = metrics.collect_histograms(data, selected, prediction, binary_only, native)
+                with tqdm(desc=f"{title} · метрики {split.upper()}", unit="переход", dynamic_ncols=True) as bar:
+                    split_histograms[split] = metrics.collect_histograms(
+                        data, selected, prediction, binary_only, native, progress=bar)
             if binary_only and not native and name not in calibration:
                 if "val" not in split_histograms or "test" in args.splits:
                     raise ValueError("Continuous baseline needs a separate VAL calibration before TEST")
@@ -481,7 +481,7 @@ def render_gallery(data, units, root, path, limit):
              '<h1>Изменения целевых классов</h1><p>Красное — изменение, серое — неизвестная область.',
              ' Цели получены сравнением аннотаций. Одинаковые примеры для всех методов;',
              ' выбор по зданиям и переходам, без отбора по качеству предсказания.</p>']
-    for sample in chosen:
+    for sample in tqdm(chosen, desc="Spatial · галерея", unit="пример", dynamic_ncols=True):
         rgb = data.rgb_pair(sample)[1]
         target = data.load(sample)["target"]
         parts.append("<section><h2>" + html.escape(f"{sample['building_id']} / {sample['view_id']} "
@@ -494,6 +494,14 @@ def render_gallery(data, units, root, path, limit):
             parts.append(f'<span>{observation["year"]}<img src="{uri}"></span>')
         parts.append("</div><table><tr><th>Класс</th><th>Целевая маска</th>" +
                      "".join("<th>" + html.escape(m) + "</th>" for m in methods) + "</tr>")
+        # All class overlays of this event share one probability map per method.
+        predictions = {}
+        for name, unit in by_event[sample["event_id"]].items():
+            artifact = root / unit["artifact_path"]
+            if sha256(artifact) != unit["artifact_sha256"]:
+                raise ValueError("Gallery map hash differs from evaluation")
+            with np.load(artifact, allow_pickle=False) as archive:
+                predictions[name] = archive["probabilities"]
         all_targets = [*target, metrics.binary_target(target)]
         for channel, (category, labels) in enumerate(zip([*data.categories, {"name": "ANY_TARGET_CHANGE"}], all_targets)):
             known = labels != 255
@@ -504,11 +512,7 @@ def render_gallery(data, units, root, path, limit):
                 if unit is None or (unit["binary_only"] and channel < len(data.categories)):
                     parts.append("<td>—</td>")
                     continue
-                artifact = root / unit["artifact_path"]
-                if sha256(artifact) != unit["artifact_sha256"]:
-                    raise ValueError("Gallery map hash differs from evaluation")
-                with np.load(artifact, allow_pickle=False) as archive:
-                    scores = archive["probabilities"]
+                scores = predictions[name]
                 value = scores[0] if unit["binary_only"] else (
                     scores.max(0) if channel == len(data.categories) else scores[channel])
                 parts.append('<td><img src="' + image_uri(overlay(rgb, value >= unit["thresholds"][channel], known)) + '"></td>')
