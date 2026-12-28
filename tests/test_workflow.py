@@ -1,6 +1,7 @@
 """One CLI across stages; preserve scientific results and legacy exit behavior."""
 import argparse
 import contextlib
+import csv
 import importlib.util
 import io
 import json
@@ -70,6 +71,67 @@ class WorkflowCLITests(unittest.TestCase):
                     main([*map(str, argv), "--out", str(Path("subset/cd") / name)])
                 done.add(name)
         self.assertTrue({"history", "fusion", "classifiers-eval", "spatial-eval", "scenarios"} <= done)
+
+    def test_cd_all_local_rscd_precedes_setup_and_lists_missing_head(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        rs = cd.rscd
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as output, \
+                patch.object(Path, "home", return_value=Path(tmp)), patch.object(rs, "_checkout") as clone, \
+                patch.object(rs, "_download_head") as download, patch.object(cd, "DRIVE", Path(tmp) / "drive"), \
+                patch.object(cd, "PRIOR", Path(tmp) / "prior"), patch.object(cd, "choose_python") as choose:
+            data = Path(tmp)
+            src = data / "sources/Robust-Scene-Change-Detection"
+            models = data / "models"
+            old = data / "runs/2026-12-28-old/run.json"
+            cmu = data / "2026-12-28-cmu.pth"
+            diff = models / "dinov2.2CrossAttn.Diff-CMU.pth"
+            pscd = models / "dinov2.2CrossAttn.PSCD.pth"
+            for path in (src / rs.MODEL, src / "thirdparties/py_utils" / rs.UTILS,
+                         data / "sources/dinov2/hubconf.py", models / "dinov2_vits14_pretrain.pth", cmu, diff, old):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            options = {"rscd_cmu": {"checkpoint_path": str(cmu), "trust_checkpoint": True}}
+            old.write_text(json.dumps(dict(kind="hypothesis_benchmark", config=dict(method_options=options))))
+            self.assertEqual(cd.main(["--root", tmp, "--check-rscd"]), 1)
+            self.assertIn("не найден " + pscd.name, output.getvalue())
+            download.assert_not_called()
+            choose.assert_not_called()
+            download.side_effect = lambda path: path.write_bytes(b"fixture")
+            sources = cd.config_sources(data, None)
+            self.assertEqual(rs.prepare(sources, cd.REPO, cd.PRIOR, cd.DRIVE, cd.checkpoint, setup=True), set())
+            download.assert_called_once_with(pscd)
+            clone.assert_not_called()
+            self.assertEqual(cd.main(["--root", tmp, "--check-rscd"]), 0)
+            for method, weight in zip(rs.HEADS, (cmu, diff, pscd)):
+                opt = cd.options_for(method, sources, None, "driver")
+                self.assertEqual(opt["source_root"], str(src))
+                self.assertEqual(opt["py_utils_root"], str(src / "thirdparties/py_utils"))
+                self.assertEqual(opt["checkpoint_path"], str(weight))
+                self.assertNotIn("trust_checkpoint", opt)
+
+    def test_cd_all_reports_completed_scores_by_split_and_history_mode(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as output:
+            folder = Path(tmp)
+            (folder / "history").mkdir()
+            (folder / "history/metrics.csv").write_text(
+                "method,mode,split,slice_type,buildings,f1,iou,precision,recall,fpr\n"
+                "example,history,val,overall,1,0.4,0.3,1,0.25,0\n"
+                "example,previous,val,overall,1,0,0,,0,0\n"
+                "example,earliest,val,category,1,0.93,0.9,1,1,0\n", encoding="utf-8")
+            stages = {name: dict(folder=name, status=status, detail="") for name, status in
+                      (("history", "completed"), ("zstd_abs", "failed"))}
+            values = [("val", "other", .99), ("train", "none", None), ("train", "zero", 0), ("train", "all", .81)]
+            rows = [dict(method=m, split=s, case_count=2, f1=f, fpr=1) for s, m, f in values]
+            cd.report(folder, stages, rows, 51, 2, 2, smoke=True)
+            cd.print_metrics(folder, stages, rows, smoke=True)
+            with (folder / "2026-12-28-metrics.csv").open(encoding="utf-8-sig") as file:
+                self.assertEqual([r["method"] for r in csv.DictReader(file)], ["all", "zero", "none", "other"])
+            lines = output.getvalue().splitlines()
+            self.assertIn("0.8100", next(line for line in lines if line.startswith("all ")))
+            self.assertEqual(next(line.split() for line in lines if line.startswith("example ")),
+                             ["example", "val", "0.0000", "—", "0.4000"])
+            self.assertNotIn("0.9300", (folder / "2026-12-28-report.html").read_text(encoding="utf-8"))
 
     def test_agentic_route_keeps_backend_arguments_and_exit_status(self):
         backend = Mock()

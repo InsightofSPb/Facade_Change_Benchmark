@@ -16,10 +16,12 @@ from .methods.dinov2 import LAYER_MAPS
 
 crops_all = importlib.import_module(".2026-12-28_crops_all", __package__)
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
+rscd = importlib.import_module(".2026-12-28_rscd_setup", __package__)
 canonical = importlib.import_module(".research.2026-11-04_history_benchmark", __package__)
 check = crops_all.check
 REPO = Path(__file__).resolve().parents[1]
 PARTS = ("train", "val", "test")
+MEASURES = ("f1", "iou", "precision", "recall", "fpr")
 
 # benchmark crops --crops explicitly rejects transfer of these three trained codecs.
 UNSUPPORTED = {"arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"}
@@ -75,7 +77,11 @@ def config_sources(data, explicit):
             continue
         print("Настройки CD", path)
         for method, options in load_method_options(path).items():
-            models.setdefault(method, options)
+            if method in rscd.HEADS:
+                # A partial override should not hide local paths in an older config.
+                models[method] = {**options, **models.get(method, {})}
+            else:
+                models.setdefault(method, options)
     defaults = load_method_options(REPO / "configs/methods.example.json")
     return models, defaults, offline, data
 
@@ -143,12 +149,11 @@ def options_for(name, sources, manifest, driver):
     elif name == "dinov2":
         source("source_root", "hubconf.py")
         weight("checkpoint_path", "dinov2_vits14_pretrain.pth", "d2")
-    elif name.startswith("rscd_"):
-        source("source_root", "src/robust_scene_change_detect")
-        source("py_utils_root", "src/py_utils")
-        source("dino_root", "hubconf.py")
-        weight("dino_checkpoint", "dinov2_vits14_pretrain.pth", "d2")
-        weight("checkpoint_path", Path(defaults[name]["checkpoint_path"]).name)
+    elif name in rscd.HEADS:
+        fields = ("source_root", "py_utils_root", "dino_root", "dino_checkpoint", "checkpoint_path")
+        missing = [field for field in fields if not opt.get(field)]
+        if missing:
+            raise FileNotFoundError(f"{name} · нет {', '.join(missing)} · проверьте --check-rscd и --setup-rscd")
     elif name == "anychange":
         source("source_root", "torchange/models/segment_any_change/anychange.py")
         weight("checkpoint_path", "sam_vit_h_4b8939.pth", "vit-h")
@@ -177,6 +182,9 @@ def options_for(name, sources, manifest, driver):
     probe = "import torch; from importlib import import_module; "
     if name == "lpips":
         probe += "import lpips; "
+    if name in rscd.HEADS:
+        probe += ("from facade_change.methods.rscd import _local_imports; "
+                  f"_local_imports({opt['source_root']!r}, {opt['py_utils_root']!r}); ")
     if name in {"geoscd", "anychange"}:
         probe += "import cv2, pycocotools; "
     probe += ("from facade_change import cli; "
@@ -231,7 +239,16 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
     current = read_json(crops / "run.json")["config"]["manifest_path"]
     device = "cpu" if name in CLASSICAL else DEVICE
     if not (out / "run.json").exists() or read_json(out / "run.json")["status"] != "completed":
-        if name in compression.CODECS:
+        if name.startswith("zstd_"):
+            # Resume must retain the original runtime recorded in experiment_contract.json.
+            candidates = [driver]
+            if not (out / "experiment_contract.json").exists():
+                candidates.extend([sys.executable, *workers()])
+            try:
+                driver = choose_python(candidates, "import zstandard, numpy, cv2, PIL, tqdm, facade_change.crop_benchmark")
+            except RuntimeError as exc:
+                raise RuntimeError(f"Zstd · {driver} -s -m pip install zstandard · {exc}") from exc
+        elif name in compression.CODECS:
             try:
                 driver = choose_python([driver, sys.executable, *workers()],
                                        "import numpy, cv2, PIL, tqdm, facade_change.crop_benchmark; "
@@ -408,6 +425,50 @@ def run_history(cd, driver, name, module, args, methods=canonical.METHODS):
     return "Готово"
 
 
+def _score(value):
+    return "—" if value in ("", None) else f"{float(value):.4f}"
+
+
+def _rank(row):
+    """Keep splits and protocols separate. Missing metrics sort behind zero."""
+    def descending(key):
+        return -float(row[key]) if row.get(key) not in ("", None) else float("inf")
+
+    return PARTS.index(row["split"]), row.get("mode", ""), descending("f1"), descending("iou"), row["method"]
+
+
+def _history_rows(cd, stages):
+    path = cd / "history/metrics.csv"
+    if stages.get("history", {}).get("status") != "completed" or not path.is_file():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return sorted((r for r in csv.DictReader(stream) if r["slice_type"] == "overall"), key=_rank)
+
+
+def print_metrics(cd, stages, results, smoke=False):
+    if smoke:
+        print("\nПроверка запуска · порог 0,5 для карт оценок · без обучения и калибровки."
+              "\nПорядок по F1 на этих кропах не показывает, какой метод лучше.")
+    if results:
+        print("\nПары с опорным снимком · среднее по зданиям · F1 по убыванию внутри каждой части")
+        print(f"{'Метод':<24} Часть     N       F1      IoU  Precision   Recall      FPR")
+        for r in sorted(results, key=_rank):
+            scores = [_score(r.get(k)) for k in MEASURES]
+            print(f"{r['method']:<24} {r['split']:<5} {r['case_count']:>5}"
+                  + "".join(f"{v:>{w}}" for v, w in zip(scores, (9, 9, 11, 9, 9))))
+    modes = {}
+    for row in _history_rows(cd, stages):
+        modes.setdefault((row["split"], row["method"]), {})[row["mode"]] = row["f1"]
+    if modes:
+        print("\nИстории · F1 на последнем переходе · сортировка по HISTORY")
+        print(f"{'Метод':<42} Часть   PREVIOUS  EARLIEST   HISTORY")
+        rows = [dict(split=s, method=m, f1=values.get("history"), values=values) for (s, m), values in modes.items()]
+        for r in sorted(rows, key=_rank):
+            scores = [_score(r["values"].get(mode)) for mode in ("previous", "earliest", "history")]
+            print(f"{r['method']:<42} {r['split']:<5}" + "".join(f"{v:>10}" for v in scores))
+    print("— метрика не определена. FPR — доля ложных срабатываний среди отрицательных пикселей.")
+
+
 def report(cd, stages, results, total, covered, count, smoke=False):
     """A single view over the native reports, kept separate by evaluation protocol."""
     esc = html.escape
@@ -435,33 +496,29 @@ def report(cd, stages, results, total, covered, count, smoke=False):
                     f'<td>{esc(row["detail"])}<br>{" · ".join(links)}</td></tr>')
     page.append("</table><h2>Пары с первым снимком</h2><p>Среднее по зданиям. F1 и IoU учитывают "
                 "участки с размеченными изменениями. Прочерк означает, что метрика не определена.</p>")
-    measures = ("f1", "iou", "precision", "recall", "fpr")
     page.append("<table><tr><th>Метод</th><th>Часть</th><th>Кропов</th><th>F1</th><th>IoU</th>"
                 "<th>Precision</th><th>Recall</th><th>FPR</th></tr>")
     with (cd / "2026-12-28-metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.DictWriter(stream, fieldnames=("method", "split", "case_count", *measures), extrasaction="ignore")
+        writer = csv.DictWriter(stream, fieldnames=("method", "split", "case_count", *MEASURES), extrasaction="ignore")
         writer.writeheader()
-        for row in results:
+        for row in sorted(results, key=_rank):
             writer.writerow(row)
-            values = ["—" if row.get(key) is None else f"{row[key]:.4f}" for key in measures]
+            values = [_score(row.get(key)) for key in MEASURES]
             page.append(f'<tr><td>{esc(row["method"])}</td><td>{esc(row["split"])}</td><td>{row["case_count"]}</td>'
                         + "".join(f'<td class="num">{v}</td>' for v in values) + "</tr>")
     page.append("</table>")
-    history = cd / "history/metrics.csv"
-    if stages.get("history", {}).get("status") == "completed" and history.is_file():
+    history = _history_rows(cd, stages)
+    if history:
         page.append("<h2>Истории от трёх лет</h2><p>Оценка последнего перехода. Перекрытия кропов объединены, "
                     "здания имеют одинаковый вес. PREVIOUS использует предыдущее наблюдение, "
                     "EARLIEST первое, HISTORY предшествующую серию.</p><table><tr><th>Метод</th>"
                     "<th>Режим</th><th>Часть</th><th>Зданий</th><th>F1</th><th>IoU</th><th>Precision</th>"
                     "<th>Recall</th><th>FPR</th></tr>")
-        with history.open(encoding="utf-8-sig", newline="") as stream:
-            for record in csv.DictReader(stream):
-                if record["slice_type"] != "overall":
-                    continue
-                fields = ("method", "mode", "split", "buildings")
-                values = [f"{float(record[k]):.4f}" if record[k] else "—" for k in measures]
-                page.append("<tr>" + "".join(f"<td>{esc(record[k])}</td>" for k in fields)
-                            + "".join(f'<td class="num">{v}</td>' for v in values) + "</tr>")
+        for record in history:
+            fields = ("method", "mode", "split", "buildings")
+            values = [_score(record[k]) for k in MEASURES]
+            page.append("<tr>" + "".join(f"<td>{esc(record[k])}</td>" for k in fields)
+                        + "".join(f'<td class="num">{v}</td>' for v in values) + "</tr>")
         page.append("</table>")
     page.append("</html>")
     tmp = cd / "2026-12-28-report.tmp"
@@ -471,7 +528,7 @@ def report(cd, stages, results, total, covered, count, smoke=False):
                crop_pairs=count, stages=stages, diagnostic_only=True, smoke_only=bool(smoke)))
 
 
-def run(root, explicit=None, plan_only=False, smoke_pairs=None):
+def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False):
     small, base = root / "pipeline_full_tests", root / "pipeline_full"
     cd = small / "cd"
     full = crops_all.full_selection(base, None)
@@ -517,6 +574,13 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None):
                        selection_sha256=sha256(selected.path / "run.json"))
         write_settings(cd / "2026-12-28-inputs.json", binding)
         stages, results = {}, []
+        pending = []
+        for name in names:
+            record = cd / "methods" / name / "run.json"
+            if name in rscd.HEADS and (not record.is_file() or read_json(record).get("status") != "completed"):
+                pending.append(name)
+        if pending:
+            rscd.prepare(sources, REPO, PRIOR, DRIVE, checkpoint, setup=setup_rscd, methods=pending)
 
         def step(name, folder, action, requires=()):
             missing = [k for k in requires if stages[k]["status"] != "completed"]
@@ -558,6 +622,8 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None):
             if name in names:
                 step(name, "methods/" + name, lambda: pair(name), ("targets",))
         missing = [name for name, row in stages.items() if row["status"] != "completed"]
+        print_metrics(cd, stages, results, smoke=bool(limit))
+        print(f"Завершено этапов {len(stages) - len(missing)}/{len(stages)}")
         print("Отчёт", cd / "2026-12-28-report.html")
         if missing:
             print("Не завершено", ", ".join(missing), file=sys.stderr)
@@ -569,10 +635,17 @@ def main(argv=None):
     cli.add_argument("--root", type=Path, default=crops_all.DEFAULT_ROOT)
     cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
     cli.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
-    cli.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
+    mode.add_argument("--check-rscd", action="store_true", help="Locate local RSCD files only, no GPU or network")
+    mode.add_argument("--setup-rscd", action="store_true", help="Fetch missing author RSCD code and heads before CD")
     args = cli.parse_args(argv)
     try:
-        return run(args.root.expanduser().resolve(), args.methods_config, args.plan_only, args.smoke_pairs)
+        root = args.root.expanduser().resolve()
+        if args.check_rscd:
+            sources = config_sources(root, args.methods_config)
+            return int(bool(rscd.prepare(sources, REPO, PRIOR, DRIVE, checkpoint)))
+        return run(root, args.methods_config, args.plan_only, args.smoke_pairs, args.setup_rscd)
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         print(f"CD остановлен · {exc}", file=sys.stderr)
         return 1
