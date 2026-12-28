@@ -422,7 +422,9 @@ class AlignAllTests(unittest.TestCase):
 
         gallery = self.root / "review"
         exported = self.root / "2026-12-27-review.json"
-        with patch.object(self.module, "score_rows") as score, patch.object(self.module, "run_batch") as batch:
+        evaluator = importlib.import_module("facade_change.2026-12-21_alignment_evaluation")
+        with patch.object(evaluator, "alignment_scores") as score, patch.object(self.module, "run_batch") as batch, \
+                patch.object(self.module, "dense_rows") as dense:
             self.assertEqual(main([*args, "--review-only", "--out", str(gallery)]), 0)
             self.assertEqual(read_json(gallery / "summary.json"), read_json(self.out / "summary.json"))
             self.assertEqual(read_json(gallery / "summary.json")["review_key"], key)
@@ -440,8 +442,38 @@ class AlignAllTests(unittest.TestCase):
                 if selected:
                     self.assertEqual(session.selected["0-1"]["selection"]["review"], "accept")
                 self.assertEqual(read_json(target / "summary.json")[status], 1)
+            choice = dict(selected="sift", excluded=False, usable=[], rejected=[], note="check </script> карниз")
+            payload = dict(schema=self.module.review.SCHEMA, key=key, decisions={"0-1": choice})
+            write_json(exported, payload)
+            digest = sha256(exported)
+            resumed = self.root / "resumed"
+            command = [*args, "--review-only", "--review-file", str(exported)]
+            self.assertEqual(main([*command, "--out", str(resumed)]), 0)
+            self.assertEqual(sha256(exported), digest)
+            self.assertEqual(read_json(resumed / "summary.json"), read_json(self.out / "summary.json"))
+            self.assertFalse((resumed / "pairs.json").exists())
+            record = read_json(resumed / "run.json")
+            self.assertEqual(record["kind"], "alignment_review_gallery")
+            self.assertEqual(record["config"]["review_sha256"], digest)
+            page = (resumed / "comparison.html").read_text(encoding="utf-8")
+            self.assertIn('"initial_decisions": {"0-1": {"selected": "sift"', page)
+            self.assertNotIn("check </script>", page)
+            self.assertIn("../comparison/homographies/sift/pair-0-1/gallery.html", page)
+            self.assertNotIn("../comparison/homographies/sift/pair-0-1/overlay_preview.jpg", page)
+            self.assertIn('width="512" height="384"', page)
+            for kind in ("overlay", "residual"):
+                name, = (resumed / "previews").glob(f"*-0-1-sift-{kind}.jpg")
+                relative = name.relative_to(resumed).as_posix()
+                self.assertIn(f'src="{relative}"', page)
+                self.assertEqual(record["artifact_sha256"][relative], sha256(name))
+                with Image.open(name) as preview:
+                    self.assertEqual(preview.size, (512, 384))
+            write_json(exported, dict(payload, key="another run"))
+            self.assertEqual(main([*command, "--out", str(self.root / "wrong")]), 1)
+            self.assertFalse((self.root / "wrong/comparison.html").exists())
             score.assert_not_called()
             batch.assert_not_called()
+            dense.assert_not_called()
         preview = self.out / "homographies/sift/pair-0-1/overlay_preview.jpg"
         preview.write_bytes(b"changed")
         self.assertEqual(main([*args, "--review-only", "--out", str(self.root / "changed")]), 1)
@@ -522,7 +554,8 @@ class AlignmentQualityTests(unittest.TestCase):
         ref[:, 36:] = 200
         selected, index = {}, {}
         hashes = ("early", "late")
-        for method, x, y in (("sift", 8, 2), ("geoscd_geometry", 0, 0)):
+        for method, x, y in (("sift", 8, 2), ("loftr", 77, 212), ("superpoint_lightglue", 24, 42),
+                             ("geoscd_geometry", 0, 0)):
             folder = root / method
             folder.mkdir()
             valid = np.ones(ref.shape[:2], np.uint8) * 255
@@ -546,6 +579,18 @@ class AlignmentQualityTests(unittest.TestCase):
             index[method + "/run.json"] = sha256(folder / "run.json")
             selected[method] = dict(path=method, diagnostics=dict(reference_shape=[60, 90],
                                     reference_pixels=5400, overlap_pixels=int((valid > 0).sum())))
+        # Keep the full reference and each method's own overlap, including SIFT's extra strip.
+        previews = dict(self.evaluation.reference_previews(root, selected, index, hashes))
+        self.assertEqual(len(previews), 4)
+        for method, (overlay, residual) in previews.items():
+            self.assertEqual(overlay.size, (90, 60))
+            self.assertEqual(residual.size, (90, 60))
+            self.assertEqual(overlay.getpixel((36, 24)), (200,) * 3)
+            self.assertEqual(overlay.getpixel((35, 24)), (0,) * 3)
+            self.assertEqual(overlay.getpixel((25, 30)), (40,) * 3)
+            self.assertEqual(residual.getpixel((25, 30)), (0,) * 3)
+            self.assertEqual(residual.getpixel((5, 24)), (255 if method == "sift" else 0,) * 3)
+        selected = {k: selected[k] for k in ("sift", "geoscd_geometry")}
         result = self.evaluation.alignment_scores(root, selected, index, hashes)
         self.assertEqual(result["sift"], result["geoscd_geometry"])
         scores = result["sift"]

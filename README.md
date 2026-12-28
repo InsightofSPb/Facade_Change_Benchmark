@@ -96,6 +96,36 @@ git pull --ff-only origin dev_late_cuda_inference && (
 варианты участвуют в сравнении, включая варианты с предупреждениями.
 Итоговый метод для каждой пары выбирает человек.
 
+### Пересобрать галерею и продолжить проверку из JSON
+
+В WSL вставьте путь к файлу **Export review**. Подходит и «Копировать как путь»
+в Проводнике Windows. Команда найдёт соответствующую папку `*-all` по ключу
+из JSON и откроет новую галерею рядом с ней. Модели не запускаются, метрики
+берутся из исходного прогона. Его файлы и исходный JSON сохраняются без изменений.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && \
+git pull --ff-only origin dev_late_cuda_inference && (
+  base="$HOME/Facade_Change_Benchmark/pipeline_full_tests/alignment"
+  py="$HOME/miniconda3/envs/facade-geoscd/bin/python"
+  read -r -p 'Путь к JSON из Export review (Windows или WSL) > ' review
+  review="${review//\"/}"
+  [[ "$review" == /* ]] || review="$(wslpath -u "$review")" || exit 1
+  key=$("$py" -s -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["key"])' "$review") || exit 1
+  summary=$(grep -lF -- "$key" "$base"/*-all/summary.json | sort -r | head -n 1)
+  [[ -n "$summary" ]] || { echo "Не нашёл исходный прогон для этого JSON"; exit 1; }
+  out="$base/$(date +%Y-%m-%d-%H%M%S-%N)-review"
+  "$py" -s -B -u -m facade_change workflow prepare align-all \
+    --from-run "${summary%/*}" --review-only --review-file "$review" --out "$out" && \
+  explorer.exe "$(wslpath -w "$out/comparison.html")"
+)
+```
+
+Фильтр **Different from suggestion** показывает расхождения с рекомендацией,
+**GeoSCD chosen** — пары с выбранным GeoSCD, **Pending** — оставшиеся пары.
+После правок снова нажмите **Export review**. Для создания сессии из итогового
+JSON используйте `--review-file` без `--review-only`, как показано ниже.
+
 ### Обновить галерею готового прогона без запуска моделей
 
 Для старого прогона с пятью столбцами укажите исходную папку `Run` с
@@ -125,6 +155,11 @@ git pull --ff-only origin dev_late_cuda_inference && (
 не открылся, откройте файл из строки `Comparison:`. В новом прогоне это
 `<Run>/comparison.html`. Суффикс `-quality` по умолчанию получает отдельный
 [пересчёт метрик без запуска моделей](docs/2026-10-03_alignment_comparison.md#таблица-качества-для-четырёх-методов).
+
+Для каждой пары все четыре столбца показывают полный опорный кадр в одном
+масштабе. Сверху расположено наложение, снизу — абсолютная разность RGB.
+Серые поля на наложении показывают область без перекрытия у данного метода.
+Щелчок по изображению открывает увеличенную версию в тех же границах.
 
 1. Нажмите **Go to manual review**. Фильтр **Gate warnings** покажет пары
    с предупреждениями. В жёлтом блоке видны значения и нарушенные пороги.

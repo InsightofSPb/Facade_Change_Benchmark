@@ -284,7 +284,7 @@ td{font-variant-numeric:tabular-nums}a{color:#085aab}
 #alignments{width:100%;min-width:1060px;table-layout:fixed}
 #alignments td,#alignments th{overflow-wrap:anywhere}
 #alignments tr:first-child th{position:sticky;top:var(--bar-height);background:#193448;color:white;z-index:1}
-#alignments img{width:100%;margin:5px 0}
+#alignments img{width:100%;height:auto;margin:5px 0}
 #alignments small{font-size:13px;min-height:20px}
 #alignments .suggested{background:#edf5ff;box-shadow:inset 0 0 0 3px #2266af}
 .suggested .choices button:first-child{background:#15569c;color:white;border-color:#15569c}
@@ -304,7 +304,7 @@ td{font-variant-numeric:tabular-nums}a{color:#085aab}
 #alignments .rejected:hover img,#alignments .excluded:hover img{opacity:1}
 #review{position:sticky;top:0;z-index:2;background:white;padding:10px 0;margin-top:24px;
         border-top:2px solid #193448;box-shadow:0 2px 0 #ced7de}
-#review>div,.choices{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+#review>div{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 #review strong{font-size:17px;margin-right:8px}#count{margin-right:auto;font-variant-numeric:tabular-nums}
 #draft{color:#4b6172;margin-top:4px;font-size:13px}
 button,select,textarea{font:500 14px system-ui;color:#183346;border:1px solid #9cadbd;
@@ -314,7 +314,8 @@ button:disabled{opacity:.55;cursor:default}
 button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #3799ff}
 button[aria-pressed=true],#export{color:white;background:#087455;border-color:#087455}
 .negative{color:#952e1a}button.negative[aria-pressed=true]{background:#a03620;border-color:#a03620}
-.choices{margin:8px 0;min-height:33px}.choices button{flex:1;padding:6px;white-space:nowrap}
+.choices{display:grid;grid-template-columns:1.15fr 1fr .85fr;gap:4px;margin:8px 0;min-height:33px}
+.choices button{padding:6px 2px;font-size:clamp(12px,1vw,14px);white-space:nowrap}
 .verdict{display:block;color:#115e50;margin:12px 0 6px}
 textarea{width:100%;resize:vertical;cursor:text;box-sizing:border-box;margin:9px 0}
 </style>
@@ -324,7 +325,8 @@ textarea{width:100%;resize:vertical;cursor:text;box-sizing:border-box;margin:9px
 <select id="filter" aria-label="Filter pairs">
 <option value="all">All pairs</option><option value="warnings">Gate warnings</option>
 <option value="miss">LoFTR misses</option>
-<option value="dense">GeoSCD only</option><option value="pending">Pending</option>
+<option value="dense">GeoSCD only</option><option value="geo-chosen">GeoSCD chosen</option>
+<option value="pending">Pending</option>
 <option value="chosen">Chosen</option><option value="excluded">Excluded</option></select>
 <button id="import">Import review</button><input id="file" type="file" accept=".json" hidden>
 <button id="csv">Chosen CSV</button><button id="export">Export review</button></div>
@@ -333,12 +335,15 @@ textarea{width:100%;resize:vertical;cursor:text;box-sizing:border-box;margin:9px
 <script>
 (() => {
 "use strict";
-const {schema, key, methods, options, labels, suggestions} = __CATALOG__;
+const {schema, key, methods, options, labels, suggestions, initial_decisions, review_sha256} = __CATALOG__;
 const get = id => document.getElementById(id);
 const table = get("alignments"), bar = get("review"), filter = get("filter");
-const storage = schema + "-" + key;
+// Keep edits on reload without letting an older gallery override an explicit import.
+const storage = schema + "-" + key + (initial_decisions ? "-" + review_sha256 + "-" + location.pathname : "");
 const ids = Object.keys(options);
-let decisions = Object.fromEntries(ids.map(id => [id, {selected:null, excluded:false, usable:[], rejected:[], note:""}]));
+let decisions = Object.fromEntries(ids.map(id => [id, {
+    selected:null, excluded:false, usable:[], rejected:[], note:"", ...initial_decisions?.[id]
+}]));
 const pack = () => JSON.stringify({schema, key, decisions}, null, 2);
 const status = d => d.excluded ? "excluded" : d.selected ? "chosen" : "pending";
 function unpack(raw) {
@@ -473,6 +478,8 @@ function setup(row) {
         row.hidden = !(mode === "all" || mode === state || (mode === "warnings" && warningLines) ||
                        (mode === "miss" && (!available.loftr || available.loftr.warnings.length)) ||
                        (mode === "unranked" && !pick) ||
+                       (mode === "different" && d.selected && pick && d.selected !== pick) ||
+                       (mode === "geo-chosen" && d.selected === "geoscd_geometry") ||
                        (mode === "dense" && available.geoscd_geometry && Object.keys(available).length === 1));
         row.classList.toggle("excluded", d.excluded);
         verdict.textContent = d.selected ? "Chosen · " + methodName(d.selected) : d.excluded ? "Excluded" :
@@ -496,8 +503,10 @@ function setup(row) {
 }
 table.before(bar);
 bar.hidden = false;
-if (suggestions) filter.add(new Option("No ranking", "unranked"));
-else bar.before(Object.assign(document.createElement("p"), {
+if (suggestions) {
+    filter.add(new Option("Different from suggestion", "different"));
+    filter.add(new Option("No ranking", "unranked"));
+} else bar.before(Object.assign(document.createElement("p"), {
     textContent:"No saved metrics. Run --from-run without --review-only to get suggestions."
 }));
 const jump = document.createElement("button");
@@ -555,10 +564,11 @@ new ResizeObserver(() => {
 try {
     const saved = localStorage.getItem(storage);
     if (saved) decisions = unpack(saved);
-    get("draft").textContent = (saved ? "Draft restored. " : "") +
+    get("draft").textContent = (saved ? "Draft restored. " : initial_decisions ? "Review loaded from JSON. " : "") +
         (suggestions ? "Confirm the suggestion or use another result. " : "Use this chooses one result. ") +
         "Usable rates an alternative without choosing it. Reject marks a bad result. Amber warnings are advisory.";
-} catch { get("draft").textContent = "Could not load a local draft. Import a review or export before closing."; }
+} catch { get("draft").textContent = (initial_decisions ? "Review loaded from JSON. " : "") +
+    "Could not load a local draft. Export review before closing."; }
 render();
 })();
 </script>

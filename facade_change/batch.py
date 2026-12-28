@@ -125,11 +125,14 @@ def comparison_page(out, pairs, methods, rows, derivatives, *, tables=(), review
             label = f"{result['passed']}/{len(pairs)} passed, {result['rejected']} rejected"
         totals.append(f"{html.escape(method)}: {label}, {result['failed']} failed, "
                       f"{result['unavailable']} unavailable, {result['not_attempted']} not attempted")
+    frame = ("Each row shows the full reference frame at the same scale. Dark margins show each method's "
+             "missing coverage. Click an image to enlarge it. Open details shows the original diagnostics."
+             if review_html else "Raw photographs, native reference scale.")
     parts = ['<!doctype html><html lang="en"><meta charset="utf-8"><title>Facade comparison</title>',
              '<style>body{font:16px system-ui;margin:24px}td,th{padding:10px;vertical-align:top}'
              'td{border:1px solid #ccc}img{display:block;width:320px;max-width:100%}'
              '.bad{color:#a20}small{display:block;max-width:320px}a{display:block;margin:6px 0}</style>',
-             '<h1>Facade alignment comparison</h1><p>Raw photographs, native reference scale. '
+             f'<h1>Facade alignment comparison</h1><p>{frame} '
              'Overlay above; absolute RGB residual below. Gate results are routing heuristics; '
              'physical visibility and dense registration need visual review.</p>',
              '<p>' + '; '.join(totals) + '</p>']
@@ -177,8 +180,17 @@ def comparison_page(out, pairs, methods, rows, derivatives, *, tables=(), review
             route = "Route" if review_html else "Selected"
             stats = (f'<small>{route}: {html.escape(metrics["selected_method"])}; {detail}</small>'
                      f'<small>Overlap: {metrics["overlap_fraction_of_reference_support"]:.1%}</small>')
-            previews = (f'<img loading="lazy" alt="Overlay" src="{path}/overlay_preview.jpg">'
-                        f'<img loading="lazy" alt="Residual" src="{path}/residual_preview.jpg">')
+            if review_html:
+                prefix = html.escape(row["preview_prefix"], quote=True)
+                width, height = row["preview_size"]
+                previews = ''.join(
+                    f'<a href="{prefix}-{kind}.jpg" target="_blank" rel="noopener">'
+                    f'<img loading="lazy" width="{width}" height="{height}" '
+                    f'alt="{kind.title()}" src="{prefix}-{kind}.jpg"></a>'
+                    for kind in ("overlay", "residual"))
+            else:
+                previews = (f'<img loading="lazy" alt="Overlay" src="{path}/overlay_preview.jpg">'
+                            f'<img loading="lazy" alt="Residual" src="{path}/residual_preview.jpg">')
             content = previews + stats if review_html else stats + previews
             parts.append(f'<td><a href="{path}/gallery.html">Open details</a>{content}</td>')
         parts.append('</tr>')

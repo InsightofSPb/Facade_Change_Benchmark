@@ -5,25 +5,29 @@ import hashlib
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 
 from .geometry import transform_points
 from .io import read_json, sha256, strict_json_decoder
 from .methods.rgb import RGBScorer
 
 
-def _native(folder, record, box, filename):
+def _native_image(folder, record, box, filename):
     if sha256(folder / filename) != record["artifact_sha256"][filename]:
         raise ValueError(f"Changed registration output: {filename}")
     with Image.open(folder / filename) as image:
         if box[2] > image.width or box[3] > image.height:
             raise ValueError("Reference does not fit on saved canvas")
-        return np.asarray(image.crop(box))
+        return image.crop(box)
 
 
-def _common_views(out, selected, *, index=None, expected=None):
+def _native(folder, record, box, filename):
+    return np.asarray(_native_image(folder, record, box, filename))
+
+
+def _reference_views(out, selected, index, expected):
     """Undo integer canvas offsets. GeoSCD is already on the native reference grid."""
-    inputs, views, common = None, {}, None
+    inputs = None
     for method, row in selected.items():
         folder = out / row["path"]
         if index is not None and sha256(folder / "run.json") != index[row["path"] + "/run.json"]:
@@ -54,9 +58,30 @@ def _common_views(out, selected, *, index=None, expected=None):
         overlap = _native(*view, "overlap.png") == 255
         if overlap.sum() != metrics["overlap_pixels"]:
             raise ValueError("Inconsistent native overlap")
+        yield method, view, overlap, pixels
+
+
+def _common_views(out, selected, *, index=None, expected=None):
+    views, common, denominator = {}, None, 0
+    for method, view, overlap, denominator in _reference_views(out, selected, index, expected):
         common = overlap if common is None else common & overlap
         views[method] = view
-    return views, common, inputs[2]
+    return views, common, denominator
+
+
+def reference_previews(out, selected, index, expected):
+    """Keep the entire reference frame and each method's own overlap for visual review."""
+    for method, view, overlap, _ in _reference_views(out, selected, index, expected):
+        reference = _native_image(*view, "reference_rgb.png")
+        source = _native_image(*view, "source_rgb.png")
+        outside = Image.fromarray(~overlap)
+        overlay = Image.blend(reference, source, .5)
+        overlay.paste((40, 40, 40), mask=outside)
+        overlay.thumbnail((1400, 1000))
+        residual = ImageChops.difference(reference, source)
+        residual.paste((0, 0, 0), mask=outside)
+        residual.thumbnail((1400, 1000))
+        yield method, (overlay, residual)
 
 
 def common_rgb(out, pair_id, index, results, *, _issued=None):

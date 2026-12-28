@@ -227,20 +227,30 @@ def dense_rows(args, manifest, out, pairs, vggt):
     return [dict(pair_id=p["pair_id"], method=DENSE, status=status, error=error) for p in pairs]
 
 
-def score_rows(root, pairs, images, rows, methods, index):
-    """Attach per-pair quality after all routing decisions, without refitting any method."""
+def prepare_gallery(root, out, pairs, images, rows, config, index):
+    """Render saved warps in a common frame, optionally measuring their quality."""
     evaluator = importlib.import_module(".2026-12-21_alignment_evaluation", __package__)
+    (out / "previews").mkdir()
+    date = datetime.now().date().isoformat()
     by_id = {r["image_id"]: r["sha256"] for r in images}
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
-    for pair in tqdm(pairs, desc="Alignment quality", unit="pair", dynamic_ncols=True):
+    desc = "Reference previews" if config.get("review_only") else "Alignment quality and previews"
+    for pair in tqdm(pairs, desc=desc, unit="pair", dynamic_ncols=True):
         selected = {}
-        for method in methods:
+        for method in config["methods"]:
             row = lookup[pair["pair_id"], method]
             if review.available(method, row["status"]):
                 selected[method] = row
         if not selected:
             continue
         expected = tuple(by_id[pair[role + "_id"]] for role in ("reference", "source"))
+        for method, (overlay, residual) in evaluator.reference_previews(root, selected, index, expected):
+            prefix = f"previews/{date}-{pair['pair_id']}-{method}"
+            overlay.save(out / f"{prefix}-overlay.jpg", quality=92)
+            residual.save(out / f"{prefix}-residual.jpg", quality=92)
+            selected[method].update(preview_prefix=prefix, preview_size=overlay.size)
+        if config.get("review_only"):
+            continue
         scores = evaluator.alignment_scores(root, selected, index, expected)
         for method, row in selected.items():
             coverage = row["diagnostics"]["overlap_fraction_of_reference_support"]
@@ -348,17 +358,21 @@ def report(out, pairs, images, rows, config, *, tables=(), review_html=""):
     comparison_page(out, pairs, config["methods"], rows, {}, tables=tables, review_html=review_html)
 
 
-def publish(root, out, record, pairs, images, rows, index):
+def publish(root, out, record, pairs, images, rows, index, *, initial_review=None):
     config = record["config"]
     methods = config["methods"]
     catalog = review.candidates(pairs, rows, index, config["manifest_sha256"])
+    if initial_review is not None:
+        decisions = review.validate_review(catalog, initial_review)
+        catalog.update(initial_decisions=decisions, review_sha256=config["review_sha256"])
+        chosen = sum(d["selected"] is not None for d in decisions.values())
+        print(f"Loaded review: {chosen}/{len(pairs)} chosen. You can edit these decisions in the gallery.")
     counts = comparison_counts(pairs, review.HOMOGRAPHIES, rows)["method_counts"]
     counts[DENSE] = dict(Counter(r["status"] for r in rows if r["method"] == DENSE))
     summary = dict(eligible_pairs=len(pairs), method_counts=counts, review_key=catalog["key"],
                    method_overlap=review.overlap(catalog["options"]))
     tables = list(review.overlap_tables(summary))
-    if not config.get("review_only"):
-        score_rows(root, pairs, images, rows, methods, index)
+    prepare_gallery(root, out, pairs, images, rows, config, index)
     if config.get("quality") == QUALITY_PROTOCOL:
         summary["quality"] = quality_summary(pairs, methods, rows)
         summary["suggestions"] = review.add_suggestions(catalog, rows, index)
@@ -392,10 +406,13 @@ def score_saved(args):
     old_run = config["methods"] == [*ALIGNMENT_METHODS, DENSE]
     if not old_run and config["methods"] != list(review.LABELS):
         raise ValueError("Unexpected methods in saved comparison")
-    legacy = False
+    apply_review = args.review_file is not None and not args.review_only
+    payload, legacy = None, False
     if args.review_file:
         payload, review_digest = read_json_snapshot(args.review_file)
-        legacy = old_run and isinstance(payload, dict) and payload.get("schema") == review.LEGACY_SCHEMA
+        if not isinstance(payload, dict):
+            raise ValueError("Expected an exported review JSON object")
+        legacy = apply_review and old_run and payload.get("schema") == review.LEGACY_SCHEMA
     index = original["artifact_sha256"]
     manifest, = root.glob("*-manifest.json")
     require_digest(manifest, config["manifest_sha256"], "Saved manifest")
@@ -426,18 +443,20 @@ def score_saved(args):
                     quality["score_note"] = item["score_note"]
                 row["quality"] = quality
             rows.append(row)
-    suffix = "reviewed" if args.review_file else "review" if args.review_only else "quality"
+    suffix = "reviewed" if apply_review else "review" if args.review_only else "quality"
     target = args.out or root.parent / (datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-") + suffix)
     if target.resolve().is_relative_to(root):
         raise ValueError("Save the new report outside the original run")
     require_digest(root / "run.json", digest, "Saved comparison record")
     source = dict(source_run=str(root), source_run_sha256=digest, manifest_sha256=config["manifest_sha256"])
-    if args.review_file:
+    if apply_review:
         catalog = review.candidates(pairs, rows, index, config["manifest_sha256"], legacy=legacy)
         record = run_record("reviewed_alignment_selection", dict(source, review_sha256=review_digest,
                                                                  review_key=catalog["key"]))
     elif args.review_only:
         gallery = dict(source, review_only=True, methods=list(review.LABELS), device=config["device"])
+        if args.review_file:
+            gallery["review_sha256"] = review_digest
         if reuse_scores:
             gallery.update(quality=QUALITY_PROTOCOL, suggestions=review.SUGGESTION_PROTOCOL)
         record = run_record("alignment_review_gallery", gallery)
@@ -448,9 +467,9 @@ def score_saved(args):
     out = new_directory(target)
     write_json(out / "run.json", record)
     try:
-        if args.review_file:
+        if apply_review:
             return review.save_session(root, out, record, manifest, data, pairs, rows, catalog, payload)
-        return publish(root, out, record, pairs, data["images"], rows, index)
+        return publish(root, out, record, pairs, data["images"], rows, index, initial_review=payload)
     except KeyboardInterrupt:
         finish_record(out, record, "interrupted", "User interrupted alignment reporting")
         raise
@@ -511,9 +530,9 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input-dir", type=Path, help="Contains train/, val/, test/ and *-selection.csv")
     source.add_argument("--from-run", type=Path, help="Score or review a completed align-all run without inference")
-    saved = parser.add_mutually_exclusive_group()
-    saved.add_argument("--review-only", action="store_true", help="Reuse saved scores when available, skip scoring")
-    saved.add_argument("--review-file", type=Path, help="Apply exported review JSON to a new alignment session")
+    parser.add_argument("--review-only", action="store_true", help="Rebuild previews and reuse saved scores")
+    parser.add_argument("--review-file", type=Path,
+                        help="With --review-only, preload decisions for editing. Alone, create a reviewed session.")
     parser.add_argument("--catalog", type=Path, help="Explicit selection CSV or reviewed preparation manifest.json")
     parser.add_argument("--out", type=Path, help="New run directory (default INPUT/alignment/TIMESTAMP)")
     parser.add_argument("--pair-policy", choices=["first-anchor", "adjacent", "all"], default="first-anchor")
