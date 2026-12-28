@@ -1,0 +1,540 @@
+"""Sequential diagnostic CD on the reviewed subset, using existing workflow backends."""
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import importlib
+import subprocess
+import sys
+from pathlib import Path
+
+from .alignment_session import artifact, load_session
+from .history_features import cache_lock
+from .io import read_json, sha256, write_json
+from .methods.dinov2 import LAYER_MAPS
+
+crops_all = importlib.import_module(".2026-12-28_crops_all", __package__)
+canonical = importlib.import_module(".research.2026-11-04_history_benchmark", __package__)
+check = crops_all.check
+REPO = Path(__file__).resolve().parents[1]
+PARTS = ("train", "val", "test")
+
+# benchmark crops --crops explicitly rejects transfer of these three trained codecs.
+UNSUPPORTED = {"arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"}
+SLOW = ("jpegls_abs", "jpegls_mod256", "h264_rgb")
+CLASSICAL = {"rgb_diff", "ssim", "zstd_abs", "zstd_mod256", "lzma_abs", "lzma_mod256", *SLOW}
+ENVIRONMENTS = Path.home() / "miniconda3/envs"
+DRIVE = Path("/mnt/d/FacadeModels")
+PRIOR = Path.home() / "Semantic_Change_Detection_Comparison"
+DEVICE = "cuda:0"
+
+
+def methods():
+    from facade_change.methods.registry import ALL_METHODS
+
+    supported = [m for m in ALL_METHODS if m not in UNSUPPORTED]
+    first = ("rgb_diff", "ssim", "lpips", "dinov2", "semantic_dino", "zstd_abs", "zstd_mod256",
+             "lzma_abs", "lzma_mod256", "rscd_cmu", "rscd_diff_cmu", "rscd_pscd")
+    order = [m for m in first if m in supported]
+    order += [m for m in supported if m not in order and m not in SLOW]
+    return order + [m for m in SLOW if m in supported]
+
+
+def config_sources(data, explicit):
+    """Reuse local paths only. No model downloads and no modification of existing configs."""
+    from facade_change.benchmark_config import load_method_options
+
+    models = {}
+    local = [data / "configs", REPO / "configs"]
+    candidates = []
+    for folder in local:
+        candidates.extend(sorted(folder.glob("*methods*.local.json")))
+        candidates.extend(sorted(folder.glob("*models*.local.json")))
+    offline = {}
+    for index in sorted((DRIVE / "local-pr48").glob("*/*-index.json"), reverse=True):
+        paths = read_json(index).get("paths", {})
+        for key, path in paths.items():
+            if isinstance(path, str) and Path(path).is_file():
+                offline.setdefault(key, path)
+        if "methods" in offline:
+            break
+    if "methods" in offline:
+        candidates.append(Path(offline["methods"]))
+    if explicit:
+        candidates.append(explicit.expanduser().resolve(strict=True))
+    for path in dict.fromkeys(reversed(candidates)):
+        if not path.is_file():
+            continue
+        if set(read_json(path)) != {"methods"}:
+            if explicit and path == explicit.expanduser().resolve():
+                raise ValueError(f"В {path} нужен верхний ключ methods")
+            continue
+        print("Настройки CD", path)
+        for method, options in load_method_options(path).items():
+            models.setdefault(method, options)
+    defaults = load_method_options(REPO / "configs/methods.example.json")
+    return models, defaults, offline, data
+
+
+def checkpoint(data, filename, paths, offline, key=None):
+    local = [Path(p) for p in paths if p]
+    if key and key in offline:
+        local.append(Path(offline[key]))
+    roots = (data / "models", REPO / "models", PRIOR / "competitors_model_weights",
+             Path.home() / ".cache/torch/hub/checkpoints", DRIVE / "weights", DRIVE)
+    local += [base / filename for base in roots]
+    for path in local:
+        if path.is_file():
+            return str(path)
+    for base in (data / "models", DRIVE):
+        found = sorted(p for p in base.glob("**/" + filename) if p.is_file())
+        if len(found) == 1:
+            return str(found[0])
+    raise FileNotFoundError(f"Не найден {filename}. Проверьте --methods-config и локальные веса.")
+
+
+def choose_python(candidates, code):
+    messages = []
+    for exe in dict.fromkeys(str(p) for p in candidates if p):
+        if not Path(exe).is_file():
+            continue
+        result = subprocess.run([exe, "-s", "-B", "-c", code], cwd=REPO, text=True, capture_output=True)
+        if result.returncode == 0:
+            if result.stdout.strip():
+                print(result.stdout.strip())
+            return exe
+        messages.append(f"{exe} · {(result.stderr.strip() or str(result.returncode)).splitlines()[-1]}")
+    raise RuntimeError("Нет готового Python для этого шага. " + " / ".join(messages))
+
+
+def workers():
+    return [ENVIRONMENTS / name / "bin/python" for name in ("scd_bench", "facade-geoscd", "lposs", "main")]
+
+
+def options_for(name, sources, manifest, driver):
+    configured, defaults, offline, data = sources
+    opt = dict(configured.get(name, defaults.get(name, {})))
+    for field in ("device", "trust_checkpoint", "dataset_fingerprint", "evaluation_split"):
+        opt.pop(field, None)
+    if name in CLASSICAL:
+        if name in SLOW:
+            opt["worker_python"] = driver
+        return opt
+
+    def weight(field, filename, key=None):
+        opt[field] = checkpoint(data, filename, [opt.get(field), defaults.get(name, {}).get(field)], offline, key)
+
+    def source(field, test):
+        values = [opt.get(field), defaults.get(name, {}).get(field)]
+        if field == "dino_root":
+            values.insert(1, configured.get("dinov2", {}).get("source_root"))
+        for path in values:
+            if path and (Path(path) / test).exists():
+                opt[field] = path
+                return
+        raise FileNotFoundError(f"{name} · проверьте {field} ({test}) в --methods-config")
+
+    if name == "lpips":
+        weight("backbone_checkpoint", "alexnet-owt-7be5be79.pth", "alex")
+    elif name == "dinov2":
+        source("source_root", "hubconf.py")
+        weight("checkpoint_path", "dinov2_vits14_pretrain.pth", "d2")
+    elif name.startswith("rscd_"):
+        source("source_root", "src/robust_scene_change_detect")
+        source("py_utils_root", "src/py_utils")
+        source("dino_root", "hubconf.py")
+        weight("dino_checkpoint", "dinov2_vits14_pretrain.pth", "d2")
+        weight("checkpoint_path", Path(defaults[name]["checkpoint_path"]).name)
+    elif name == "anychange":
+        source("source_root", "torchange/models/segment_any_change/anychange.py")
+        weight("checkpoint_path", "sam_vit_h_4b8939.pth", "vit-h")
+    elif name == "geoscd":
+        source("source_root", "src")
+        weight("checkpoint_path", "vggt_1b.pt", "vggt")
+        weight("sam_checkpoint", "sam_vit_h_4b8939.pth", "vit-h")
+    elif name.startswith("msdzip_"):
+        filename = "2026-10-04_msdzip_h0_" + name.split("_")[1] + ".pt"
+        if not opt.get("checkpoint_path") or not Path(opt["checkpoint_path"]).is_file():
+            found = list((data / "runs").glob("*/" + filename))
+            if len(found) == 1:
+                opt["checkpoint_path"] = str(found[0])
+        weight("checkpoint_path", filename)
+    elif name == "semantic_dino":
+        if not opt.get("training_run"):
+            runs = [p.parent for p in (data / "runs").glob("*/best.pth")
+                    if (p.parent / "run.json").is_file()
+                    and read_json(p.parent / "run.json").get("kind") == "dino_semantic_training"]
+            check(len(runs) == 1, "Укажите semantic_dino.training_run в --methods-config.")
+            opt["training_run"] = str(runs[0])
+        opt["current_manifest"] = str(manifest)
+    else:
+        raise ValueError(f"Для {name} ещё не указана схема локальных параметров.")
+    candidates = [opt.get("worker_python"), defaults.get(name, {}).get("worker_python"), *workers(), sys.executable]
+    probe = "import torch; from importlib import import_module; "
+    if name == "lpips":
+        probe += "import lpips; "
+    if name in {"geoscd", "anychange"}:
+        probe += "import cv2, pycocotools; "
+    probe += ("from facade_change import cli; "
+              "import_module('facade_change.2026-12-27_align_all').check_cuda('cuda:0')")
+    opt["worker_python"] = choose_python(candidates, probe)
+    return opt
+
+
+def run_stage(driver, folder, kind, args):
+    """Resume only through the repository's RunStore. Never rerun a completed benchmark."""
+    record = folder / "run.json"
+    previous = read_json(record) if record.is_file() else {}
+    if previous.get("status") != "completed":
+        resume = ["--resume"] if (folder / "request.json").is_file() else []
+        cmd = [driver, "-s", "-B", "-u", "-m", "facade_change", "workflow", *map(str, args),
+               "--out", str(folder), *resume]
+        # Keep terminal progress on stderr while condensing the per-method JSON.
+        with subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, text=True) as proc:
+            printing = True
+            for line in proc.stdout:
+                if line.strip() == "{":
+                    printing = False
+                if printing:
+                    print(line.rstrip(), flush=True)
+            code = proc.wait()
+        if code:
+            failure = read_json(record).get("error") if record.is_file() else None
+            raise RuntimeError(failure or f"Код {code}. Проверьте сообщение выше.")
+    saved = read_json(record)
+    check(saved["kind"] == kind and saved["status"] == "completed", f"Ошибка этапа {folder}")
+    return read_json(artifact(folder, saved, "summary.json", {}))
+
+
+def prepare_cd(root, rows, driver, parts):
+    crops = root / "crops"
+    targets = root / "cd/targets"
+    summary = run_stage(driver, targets, "crop_annotation_targets",
+                        ["prepare", "targets", "--crops", crops, "--splits", *parts])
+    index = read_json(artifact(targets, read_json(targets / "run.json"), "index.json", {}))
+    current = crops / read_json(crops / "summary.json")["index_path"]
+    check(index["crop_index_sha256"] == sha256(current) and summary["events"] == len(rows),
+          "Готовые маски CD относятся к другой нарезке. Старые результаты сохранены.")
+    print("Ориентировочная разметка по COCO", summary["by_split"])
+    return targets
+
+
+def evaluate(root, rows, driver, parts, targets, name, sources):
+    crops = root / "crops"
+    cd = root / "cd"
+    out = cd / "methods" / name
+    config = cd / "configs" / f"2026-12-28-{name}.local.json"
+    current = read_json(crops / "run.json")["config"]["manifest_path"]
+    device = "cpu" if name in CLASSICAL else DEVICE
+    if not (out / "run.json").exists() or read_json(out / "run.json")["status"] != "completed":
+        options = options_for(name, sources, current, driver)
+        config.parent.mkdir(parents=True, exist_ok=True)
+        content = {"methods": {name: options}}
+        if (out / "experiment_contract.json").exists():
+            write_settings(config, content)
+        else:
+            write_json(config, content)
+    layers = ["--dino-layers"] if name == "dinov2" else []
+    result = run_stage(driver, out, "crop_export_benchmark",
+                       ["benchmark", "crops", "--crops", crops, "--targets-run", targets,
+                        "--splits", *parts, "--methods", name, "--methods-config", config,
+                        "--device", device, *layers])
+    saved = read_json(out / "run.json")
+    inputs = read_json(artifact(out, saved, "verified_inputs.json", {}))
+    check(all(inputs.get(str(p)) == sha256(p) for p in (crops / "run.json", targets / "run.json", config)),
+          f"Другой набор данных, масок или параметров у {name}.")
+    expected = [name, *LAYER_MAPS] if layers else [name]
+    check(result["methods"] == expected and result["case_method_evaluations"] == len(rows) * len(expected),
+          f"Неполный прогон {name}.")
+    for filename in ("gallery.html", "cases.csv", "metrics.json"):
+        artifact(out, saved, filename, {})
+    return result
+
+
+def history_steps(cd, parts):
+    """Dependency order for the public history commands. Each owns its checkpoints."""
+    crops = cd.parent / "crops"
+    features, labels = cd / "features", cd / "labels"
+    model_config = cd / "configs/2026-12-28-history.local.json"
+    dino = cd / "configs/2026-12-28-dinov2.local.json"
+    scenarios = cd / "configs/2026-12-28-scenarios.local.json"
+    gpu = ["--device", DEVICE]
+    splits = ["--splits", *parts]
+    feature_input = ["--features", features]
+    spatial = [*feature_input, "--targets", labels, *gpu]
+    derived = [*feature_input, "--labels", labels / "labels.csv", "--allow-derived-labels", *gpu]
+    wf = "facade_change"
+    analysis = "data_analysis"
+    yield "prepared", (), wf, ["workflow", "prepare", "real", "--histories", crops]
+    yield "history", ("prepared",), wf, [
+        "workflow", "benchmark", "real", "--prepared", cd / "prepared", "--methods", *canonical.METHODS,
+        "--methods-config", model_config, *gpu]
+    yield "fusion", ("history",), analysis, [
+        "history-fusion", "--run", cd / "history", "--all-pairs", "--semantic-device", DEVICE]
+    yield "features", (), wf, ["workflow", "prepare", "history-features", "--histories", crops,
+                              "--methods-config", dino, "--save-patch-tokens", "--min-years", "3", *gpu]
+    yield "history-scores", ("features",), wf, [
+        "workflow", "benchmark", "history-scores", *feature_input, *splits]
+    yield "labels", ("features",), wf, ["workflow", "prepare", "history-targets", *feature_input, *splits,
+                                      "--annotation-manifest", read_json(crops / "run.json")["config"]["manifest_path"]]
+    yield "classifiers", ("labels",), wf, [
+        "workflow", "train", "history-models", *derived, "--models", "pair", "pooled", "gru",
+        "transformer", "pooled-gru", "pooled-transformer"]
+    yield "classifiers-eval", ("classifiers",), wf, [
+        "workflow", "benchmark", "history-models", *derived, "--training-run", cd / "classifiers", *splits]
+    yield "spatial", ("labels",), wf, ["workflow", "train", "spatial-change", *spatial]
+    yield "spatial-eval", ("spatial",), wf, [
+        "workflow", "benchmark", "spatial-change", *spatial, "--training-run", cd / "spatial",
+        *splits, "--baselines"]
+    yield "memory", ("fusion",), analysis, [
+        "variability-memory", "--run", cd / "history", "--fusion", cd / "fusion", "--seeds", "13", *gpu]
+    yield "memory-eval", ("memory",), analysis, [
+        "memory-evaluate", "--run", cd / "memory", "--seeds", "13", *gpu]
+    yield "followups", ("memory",), analysis, ["memory-followups", "--run", cd / "memory", *gpu]
+    yield "scenarios", ("memory-eval", "followups"), analysis, [
+        "history-scenarios", "full", "--config", scenarios, *gpu]
+
+
+def write_settings(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        check(read_json(path) == content, f"Конфигурация изменилась · {path}")
+    else:
+        write_json(path, content)
+
+
+def history_settings(cd, name):
+    folder = cd / "configs"
+    if name == "history":
+        settings = {}
+        for method in canonical.METHODS:
+            file = folder / f"2026-12-28-{method}.local.json"
+            check(file.exists(), f"Нет параметров {method}. Проверьте запуск этого метода.")
+            settings[method] = read_json(file)["methods"][method]
+        write_settings(folder / "2026-12-28-history.local.json", dict(methods=settings))
+    elif name == "scenarios":
+        config = read_json(REPO / "configs/2026-11-09_history_three_scenarios_reduced.json")
+        config.update(memory_run=str(cd / "memory"), benchmark_run=str(cd / "history"),
+                      fusion_run=str(cd / "fusion"), prior_evaluation_run=str(cd / "memory-eval"),
+                      prior_followups_run=str(cd / "followups"), device=DEVICE)
+        write_settings(folder / "2026-12-28-scenarios.local.json", config)
+    elif name == "features":
+        check((folder / "2026-12-28-dinov2.local.json").exists(), "Нужны локальные веса DINOv2.")
+
+
+def run_history(cd, driver, name, module, args):
+    from .crop_benchmark import _gpu_report
+
+    out = cd / name
+    history_settings(cd, name)
+    if name == "features" and (out / "index.json").exists():
+        index = read_json(out / "index.json")
+        rec = read_json(out / index["report"] / "run.json")
+        if (rec["status"] == "completed" and rec["index_sha256"] == sha256(out / "index.json")
+                and index["history_manifest_sha256"] == sha256(cd.parent / "crops/manifest.json")):
+            return "Проверен индекс признаков"
+    record = out / "run.json"
+    previous = read_json(record) if record.exists() else {}
+    if previous.get("status") == "completed":
+        for key, filename in (("index_sha256", "index.json"), ("maps_index_sha256", "maps_index.json"),
+                              ("thresholds_sha256", "thresholds.json")):
+            if key in previous:
+                check(sha256(out / filename) == previous[key], f"Изменён файл этапа {name} · {filename}")
+        if previous.get("summary_sha256"):
+            check(any(sha256(p) == previous["summary_sha256"] for p in out.glob("*summary.json")),
+                  f"Не найдена исходная сводка этапа {name}")
+        return "Готовый результат"
+    if name == "fusion":
+        driver = choose_python([driver, *workers(), sys.executable],
+                               "import scipy.optimize, numpy, PIL, cv2, tqdm, pycocotools.mask")
+    elif name in {"classifiers", "classifiers-eval", "spatial", "spatial-eval", "scenarios", "memory-eval", "followups"}:
+        driver = choose_python([driver, *workers(), sys.executable], "import torch, numpy, cv2, PIL, tqdm; "
+                               "from importlib import import_module; "
+                               "import_module('facade_change.2026-12-27_align_all').check_cuda('cuda:0')")
+    command = [driver, "-s", "-B", "-u", "-m", module, *map(str, args), "--out", str(out)]
+    if name == "scenarios":
+        state = previous.get("status")
+        if state not in (None, "preflight_completed", "preflight_not_measured"):
+            command[command.index("full")] = "resume"
+        if state == "preflight_completed":
+            command += ["--preflight-report", previous["resource_report"]]
+    elif (out / "request.json").exists() and name != "features":
+        command.append("--resume")
+    if "--device" in args or "--semantic-device" in args:
+        _gpu_report(DEVICE)
+    subprocess.run(command, cwd=REPO, check=True)
+    if name == "features":
+        index = read_json(out / "index.json")
+        check(index["history_manifest_sha256"] == sha256(cd.parent / "crops/manifest.json"), "Другой набор RGB")
+        return f"Историй с признаками {len(index['sequences'])}"
+    saved = read_json(record)
+    if name == "scenarios" and saved["status"] == "preflight_completed":
+        # Native preflight deliberately exits. Train only with its measured resource report.
+        subprocess.run([driver, "-s", "-B", "-u", "-m", module, *map(str, args), "--out", str(out),
+                        "--preflight-report", saved["resource_report"]], cwd=REPO, check=True)
+        saved = read_json(record)
+    check(saved["status"] == "completed", f"{name} · {saved['status']} · {saved.get('reason', record)}")
+    if name == "prepared":
+        return str(saved.get("counts", {}).get("all", {}))
+    return "Готово"
+
+
+def report(cd, stages, results, total, covered, count):
+    """A single view over the native reports, kept separate by evaluation protocol."""
+    esc = html.escape
+    page = ['<!doctype html><html lang="ru"><meta charset="utf-8"><title>Изменения фасадов</title>',
+            '<style>body{font:16px system-ui;color:#162c37;background:#f4f7f8;max-width:1120px;margin:3rem auto;'
+            'padding:0 1rem}table{border-collapse:collapse;width:100%;background:white}th,td{text-align:left;'
+            'padding:.6rem;border-bottom:1px solid #dfe8eb;overflow-wrap:anywhere}th{background:#163b49;'
+            'color:white}a{color:#03636e}tr.failed,tr.blocked{background:#fff1df}td.num{text-align:right;'
+            'font-variant-numeric:tabular-nums}p{line-height:1.55}</style>',
+            '<h1>Диагностика изменений фасадов</h1>',
+            f'<p>Пары с общими кропами <b>{covered}/{total}</b> · Пар кропов <b>{count}</b></p>',
+            '<p>Цели получены из разности разметки COCO. Модели могли видеть здания при обучении. '
+            'Порог парных методов выбирается на TRAIN, порог для сравнения историй на VAL. '
+            'Метрики разных протоколов показаны отдельно.</p>',
+            '<h2>Этапы и галереи</h2><table><tr><th>Этап</th><th>Статус</th><th>Отчёт</th></tr>']
+    for name, row in stages.items():
+        folder = cd / row["folder"]
+        files = sorted({file.name for pattern in ("*.html", "*metrics.csv", "*metrics.json", "*summary.json",
+                                                 "index.json", "*report.txt", "*resource_report.json", "run.json")
+                        for file in folder.glob(pattern) if file.is_file()})
+        links = [f'<a href="{esc(row["folder"])}/{esc(file)}">{esc(file)}</a>' for file in files]
+        page.append(f'<tr class="{row["status"]}"><td>{esc(name)}</td><td>{row["status"]}</td>'
+                    f'<td>{esc(row["detail"])}<br>{" · ".join(links)}</td></tr>')
+    page.append("</table><h2>Пары с первым снимком</h2><p>Среднее по зданиям. F1 и IoU учитывают "
+                "участки с размеченными изменениями. Прочерк означает, что метрика не определена.</p>")
+    measures = ("f1", "iou", "precision", "recall", "fpr")
+    page.append("<table><tr><th>Метод</th><th>Часть</th><th>Кропов</th><th>F1</th><th>IoU</th>"
+                "<th>Precision</th><th>Recall</th><th>FPR</th></tr>")
+    with (cd / "2026-12-28-metrics.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=("method", "split", "case_count", *measures), extrasaction="ignore")
+        writer.writeheader()
+        for row in results:
+            writer.writerow(row)
+            values = ["—" if row.get(key) is None else f"{row[key]:.4f}" for key in measures]
+            page.append(f'<tr><td>{esc(row["method"])}</td><td>{esc(row["split"])}</td><td>{row["case_count"]}</td>'
+                        + "".join(f'<td class="num">{v}</td>' for v in values) + "</tr>")
+    page.append("</table>")
+    history = cd / "history/metrics.csv"
+    if stages.get("history", {}).get("status") == "completed" and history.is_file():
+        page.append("<h2>Истории от трёх лет</h2><p>Оценка последнего перехода. Перекрытия кропов объединены, "
+                    "здания имеют одинаковый вес. PREVIOUS использует предыдущее наблюдение, "
+                    "EARLIEST первое, HISTORY предшествующую серию.</p><table><tr><th>Метод</th>"
+                    "<th>Режим</th><th>Часть</th><th>Зданий</th><th>F1</th><th>IoU</th><th>Precision</th>"
+                    "<th>Recall</th><th>FPR</th></tr>")
+        with history.open(encoding="utf-8-sig", newline="") as stream:
+            for record in csv.DictReader(stream):
+                if record["slice_type"] != "overall":
+                    continue
+                fields = ("method", "mode", "split", "buildings")
+                values = [f"{float(record[k]):.4f}" if record[k] else "—" for k in measures]
+                page.append("<tr>" + "".join(f"<td>{esc(record[k])}</td>" for k in fields)
+                            + "".join(f'<td class="num">{v}</td>' for v in values) + "</tr>")
+        page.append("</table>")
+    page.append("</html>")
+    tmp = cd / "2026-12-28-report.tmp"
+    tmp.write_text("\n".join(page), encoding="utf-8")
+    tmp.replace(cd / "2026-12-28-report.html")
+    write_json(cd / "2026-12-28-status.json", dict(total_pairs=total, covered_pairs=covered,
+               crop_pairs=count, stages=stages, diagnostic_only=True))
+
+
+def run(root, explicit=None, plan_only=False):
+    small, base = root / "pipeline_full_tests", root / "pipeline_full"
+    cd = small / "cd"
+    full = crops_all.full_selection(base, None)
+    selected = load_session(small / "alignment/selected-from-full")
+    source = read_json(selected.path / "run.json")["config"]
+    check(source["full_selection_sha256"] == sha256(full.path / "run.json")
+          and source["original_subset_sha256"] == sha256(small / "alignment/selected/run.json"),
+          "Выбор изменился. Сначала выполните prepare crops-all.")
+    rows = crops_all.crop_rows(small, selected)
+    crops_all.compare_crops(crops_all.crop_rows(base, full), rows, selected.selected)
+    covered = {r["pair_id"] for r in rows}
+    parts = [part for part in PARTS if any(row["split"] == part for row in rows)]
+    check("train" in parts, "Нет TRAIN для калибровки порогов парных методов.")
+    names = methods()
+    history = list(history_steps(cd, parts))
+    print(f"Парные методы ({len(names)})", ", ".join(names))
+    print("Для DINOv2 также считаются", ", ".join(LAYER_MAPS))
+    print("Этапы истории", ", ".join(step[0] for step in history))
+    print("За пределами протокола --crops", ", ".join(sorted(UNSUPPORTED)))
+    print("Диагностический запуск. Старые веса могли видеть часть зданий.")
+    if plan_only:
+        return 0
+    sources = config_sources(root, explicit)
+    driver = choose_python([*workers(), sys.executable],
+                           "import numpy, cv2, PIL, pycocotools.mask, tqdm, facade_change.crop_benchmark")
+    print("Python для CD", driver)
+    with cache_lock(cd):
+        check((cd / "2026-12-28-inputs.json").exists() or
+              not any((cd / name).exists() for name in ("targets", "methods", *(step[0] for step in history))),
+              f"В {cd} уже есть другие результаты. Они сохранены.")
+        binding = dict(crops_sha256=sha256(small / "crops/run.json"),
+                       manifest_sha256=sha256(small / "crops/manifest.json"),
+                       selection_sha256=sha256(selected.path / "run.json"))
+        write_settings(cd / "2026-12-28-inputs.json", binding)
+        stages, results = {}, []
+
+        def step(name, folder, action, requires=()):
+            missing = [k for k in requires if stages[k]["status"] != "completed"]
+            row = stages[name] = dict(folder=folder, status="running", detail="")
+            print(f"\n[{len(stages)}/{1+len(names)+len(history)}] {name}", flush=True)
+            report(cd, stages, results, len(selected.selected), len(covered), len(rows))
+            try:
+                if missing:
+                    row.update(status="blocked", detail="Не завершено · " + ", ".join(missing))
+                else:
+                    detail = action()
+                    row.update(status="completed", detail=detail or "")
+            except KeyboardInterrupt:
+                row.update(status="interrupted", detail="Прервано пользователем")
+                raise
+            except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                row.update(status="failed", detail=str(exc))
+            finally:
+                print(name, row["status"], row["detail"], flush=True)
+                report(cd, stages, results, len(selected.selected), len(covered), len(rows))
+
+        def pair(name):
+            result = evaluate(small, rows, driver, parts, cd / "targets", name, sources)
+            for values in result["overall_by_split"].values():
+                results.extend(values)
+            return f"Пар кропов {result['selected_pair_count']} · оценено карт {result['case_method_evaluations']}"
+
+        def targets():
+            prepare_cd(small, rows, driver, parts)
+
+        step("targets", "targets", targets)
+        for name in names:
+            if name not in SLOW:
+                step(name, "methods/" + name, lambda: pair(name), ("targets",))
+        for name, required, module, args in history:
+            step(name, name, lambda: run_history(cd, driver, name, module, args), required)
+        for name in SLOW:
+            if name in names:
+                step(name, "methods/" + name, lambda: pair(name), ("targets",))
+        missing = [name for name, row in stages.items() if row["status"] != "completed"]
+        print("Отчёт", cd / "2026-12-28-report.html")
+        if missing:
+            print("Не завершено", ", ".join(missing), file=sys.stderr)
+        return int(bool(missing))
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument("--root", type=Path, default=crops_all.DEFAULT_ROOT)
+    cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
+    cli.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
+    args = cli.parse_args(argv)
+    try:
+        return run(args.root.expanduser().resolve(), args.methods_config, args.plan_only)
+    except (OSError, KeyError, ValueError, RuntimeError) as exc:
+        print(f"CD остановлен · {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

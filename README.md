@@ -115,8 +115,7 @@ python -s -m facade_change workflow prepare align-all \
 Когда в сводке **0 pending**, запустите нарезку в той же среде.
 
 ```bash
-python -s -m facade_change workflow prepare crop-histories \
-  --pipeline ~/Facade_Change_Benchmark/pipeline_full
+python -s -u -m facade_change workflow prepare crops-all
 ```
 
 Для всех дат используется сетка опорного снимка. Размер кропа 224×224,
@@ -124,9 +123,24 @@ python -s -m facade_change workflow prepare crop-histories \
 включая участки с одним годом наблюдений. Общая площадь пары нужна для
 статистики. При следующем запуске скрипт использует готовые кропы.
 
+Команда готовит весь набор и сверяет кропы 51 выбранной пары с полным набором.
+Для обоих используются решения полной галереи и одна разбивка по зданиям.
 Откройте `pipeline_full/crops/gallery.html` для просмотра историй и масок.
 Рядом лежат сводка `summary.json` и таблица пар `pairs.csv`.
 [Как устроены данные](docs/2026-10-25_history_features.md).
+
+## Обнаружение изменений
+
+После успешной сверки запустите все совместимые методы на готовых кропах 51 пары.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all
+```
+
+Сводная таблица и ссылки на галереи появятся в
+`pipeline_full_tests/cd/2026-12-28-report.html`.
+Повторите команду, чтобы продолжить после остановки.
+[Методы, локальные веса и ограничения](docs/2026-10-24-main-workflow.md#сравнение-методов-cd).
 
 ## Работа с кодом
 

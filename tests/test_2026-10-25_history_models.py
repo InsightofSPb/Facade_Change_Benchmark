@@ -221,6 +221,17 @@ class DataTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             hm.score_histories(hm.parser().parse_args(["score", "--features", str(self.fixture.features), "--out", str(out)]))
 
+    def test_interrupted_history_score_resumes_only_until_complete(self):
+        out = self.root / "interrupted"
+        args = ["score", "--features", str(self.fixture.features), "--out", str(out)]
+        with mock.patch.object(hm, "render_gallery", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            hm.score_histories(hm.parser().parse_args(args))
+        self.assertEqual(read_json(out / "run.json")["status"], "interrupted")
+        hm.score_histories(hm.parser().parse_args([*args, "--resume"]))
+        self.assertEqual(read_json(out / "run.json")["status"], "completed")
+        with self.assertRaisesRegex(ValueError, "already completed"):
+            hm.score_histories(hm.parser().parse_args([*args, "--resume"]))
+
 
 class MetricsTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("sklearn"), "Optional sklearn AP parity check")

@@ -5,6 +5,7 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from itertools import cycle
 from pathlib import Path
 from types import SimpleNamespace
@@ -537,10 +538,11 @@ class RegistrationTests(unittest.TestCase):
                     write_json(path, changed)
                 return result
 
-            args = ["--manifest", str(path), "--split", "val", "--judgments", str(review),
-                    "--crops", "--methods", *methods]
+            args = ["--manifest", str(path), "--split", "val", "--judgments", str(review), "--methods", *methods]
             name = "sift/pair-0-1/run.json" if case == "changed-child" else path.name
-            with self.subTest(case=case), patch.object(batch, "run_pair", swap), patch.object(
+            # The public batch command no longer exports crops. Exercise the internal derivative guard too.
+            with self.subTest(case=case), patch.object(batch, "run_batch", partial(run_batch, crops=True)), \
+                    patch.object(batch, "run_pair", swap), patch.object(
                     pipeline, "align", wraps=align) as matcher, patch(
                     "facade_change.derived.build_crops") as crops, patch.object(
                     evaluation, "evaluate", wraps=evaluation.evaluate) as evaluate:

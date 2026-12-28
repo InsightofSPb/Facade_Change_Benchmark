@@ -35,6 +35,8 @@ COMMANDS = {
         "align": Command(CORE, "Align original RGB pairs", ("batch",)),
         "align-all": Command("facade_change.2026-12-27_align_all",
                              "Compare every alignment method on the same pairs, with CUDA inference"),
+        "crops-all": Command("facade_change.2026-12-28_crops_all",
+                             "Cut full data and synchronize a reviewed subset without inference"),
         "crop-histories": Command("facade_change.history_features", "Canonical multi-year RGB crop tracks from saved alignment", ("prepare",)),
         "history-features": Command("facade_change.history_features", "Frozen DINOv2 features and year-aware crop sequences", ("embed",)),
         "history-targets": Command("facade_change.research.2026-10-25_history_targets",
@@ -65,6 +67,8 @@ COMMANDS = {
     },
     "benchmark": {
         "agentic": Command("facade_change.agentic.cli", "New RGB pairs, persistent regions and bounded Qwen tools", ("run",)),
+        "cd-all": Command("facade_change.2026-12-28_cd_all",
+                          "Run pair CD, history, fusion and temporal training on the synchronized subset"),
         "crops": Command("facade_change.crop_benchmark", "Selected controls or full RGB export; TRAIN thresholds and separate split/class metrics"),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",
                                   "Shared spatial evaluation with DINO and AnyChange baselines", ("evaluate",)),

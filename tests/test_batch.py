@@ -225,6 +225,33 @@ class AlignAllTests(unittest.TestCase):
             self.assertEqual(read_json(crops / "summary.json")["reused_frames"], 2)
             self.assertNotEqual(main([*crop_args, "--stride", "112"]), 0)
             self.assertEqual(calls, [])
+            combined = self.root / "combined"
+            base, small = combined / "pipeline_full", combined / "pipeline_full_tests"
+            base.mkdir(parents=True)
+            (base / "prepared").symlink_to(prepared, target_is_directory=True)
+            (base / "alignment").symlink_to(self.out, target_is_directory=True)
+            (small / "alignment").mkdir(parents=True)
+            original = small / "alignment/selected"
+            original.symlink_to((self.out / "selected").resolve(), target_is_directory=True)
+            reviewed = combined / "2026-12-28-review.json"
+            payload = read_json(export)
+            payload["decisions"]["0-1"]["selected"] = "superpoint_lightglue"
+            write_json(reviewed, payload)
+            (self.out / "selected").unlink()
+            prepare_all = ["workflow", "prepare", "crops-all", "--root", str(combined)]
+            self.assertEqual(main(prepare_all), 0)
+            self.assertEqual(load_session(original).selected["0-1"]["method"], "geoscd")
+            self.assertEqual(load_session(small / "alignment/selected-from-full").selected["0-1"]["method"],
+                             "superpoint_lightglue")
+            reports = [sha256(folder / "crops/run.json") for folder in (small, base)]
+            self.assertEqual(main(prepare_all), 0)
+            plan = ["workflow", "benchmark", "cd-all", "--root", str(combined), "--plan-only"]
+            self.assertEqual(main(plan), 0)
+            self.assertFalse((small / "cd").exists())
+            self.assertEqual(reports, [sha256(folder / "crops/run.json") for folder in (small, base)])
+            self.assertEqual(main(select), 0)
+            self.assertNotEqual(main(plan), 0)
+            self.assertEqual(calls, [])
             full = self.root / "pipeline_full/alignment"
             self.assertEqual(main([*args[:-1], str(full), "--reuse-session", str(self.out / "selected")]), 0)
             self.assertEqual(calls, [])

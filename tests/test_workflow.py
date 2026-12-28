@@ -1,4 +1,5 @@
 """One CLI across stages; preserve scientific results and legacy exit behavior."""
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -18,6 +19,41 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkflowCLITests(unittest.TestCase):
+    def test_cd_all_is_separate_and_forwards_valid_history_commands(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        from facade_change.methods.registry import ALL_METHODS
+
+        self.assertCountEqual(cd.methods(), set(ALL_METHODS) - {
+            "arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"})
+        self.assertEqual(len(cd.methods()), len(set(cd.methods())))
+        parsed = argparse.ArgumentParser.parse_args
+
+        class Parsed(Exception):
+            pass
+
+        def verify(parser, argv, *args, **kwargs):
+            result = parsed(parser, argv, *args, **kwargs)
+            if hasattr(result, "out"):
+                raise Parsed
+            return result
+
+        with patch.object(cd, "read_json", return_value={"config": {"manifest_path": "manifest.json"}}):
+            steps = list(cd.history_steps(Path("subset/cd"), cd.PARTS))
+        done = set()
+        for name, deps, module, argv in steps:
+            with self.subTest(step=name):
+                self.assertTrue(set(deps) <= done)
+                self.assertNotIn("crop-histories", argv)
+                self.assertNotIn("crops-all", argv)
+                self.assertNotIn("align-all", argv)
+                if "--device" in argv:
+                    self.assertEqual(argv[argv.index("--device") + 1], "cuda:0")
+                main = cli.main if module == "facade_change" else importlib.import_module("data_analysis.__main__").main
+                with patch.object(argparse.ArgumentParser, "parse_args", verify), self.assertRaises(Parsed):
+                    main([*map(str, argv), "--out", str(Path("subset/cd") / name)])
+                done.add(name)
+        self.assertTrue({"history", "fusion", "classifiers-eval", "spatial-eval", "scenarios"} <= done)
+
     def test_agentic_route_keeps_backend_arguments_and_exit_status(self):
         backend = Mock()
         backend.main.return_value = 3

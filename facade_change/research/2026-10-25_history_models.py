@@ -465,10 +465,19 @@ def finish_run(store, data, summary):
     store.finish("completed", summary=summary, artifact_sha256=artifacts)
 
 
+def _prediction_run(args):
+    """Rebuild interrupted reports under the original request and verified input contract."""
+    config = vars(args).copy()
+    resume = config.pop("resume", False)
+    out = Path(args.out)
+    if resume and (out / "run.json").exists() and read_json(out / "run.json").get("status") == "completed":
+        raise ValueError("Prediction already completed")
+    return HistoryRun(out, config, resume=resume)
+
+
 def score_histories(args):
     data = load_histories(args.features, args.splits, args.min_years, args.history_root)
-    config = vars(args).copy()
-    store = HistoryRun(Path(args.out), config)
+    store = _prediction_run(args)
     try:
         store.contract({"inputs": data.fingerprints.files, "module_sha256": sha256(__file__)})
         rows = [{**{k: s[k] for k in LABEL_FIELDS if k in s}, **cosine_scores(s),
@@ -699,7 +708,7 @@ def evaluate_models(args):
         data.fingerprints.add(_inside(run, info["checkpoint"]), info["checkpoint_sha256"])
     if not samples:
         raise ValueError("No eligible events in selected evaluation splits")
-    store = HistoryRun(Path(args.out), vars(args).copy())
+    store = _prediction_run(args)
     try:
         import torch
         networks = importlib.import_module(NETWORK_MODULE)
@@ -785,7 +794,8 @@ def parser():
         command = actions.add_parser(name, allow_abbrev=False)
         command.add_argument("--features", required=True, help="features directory or index.json")
         command.add_argument("--history-root", help="Relocated RGB history root; original snapshot hashes still checked")
-        command.add_argument("--out", required=True, help="New output directory (train alone supports --resume)")
+        command.add_argument("--out", required=True, help="New output directory or an interrupted run with --resume")
+        command.add_argument("--resume", action="store_true")
         if name != "evaluate":
             command.add_argument("--min-years", type=int, default=3, help="Years available at target time, not full-track length")
         if name != "train":
@@ -809,7 +819,6 @@ def parser():
             command.add_argument("--weight-decay", type=float, default=1e-4)
             command.add_argument("--fpr", type=float, default=.05)
             command.add_argument("--seed", type=int, default=42)
-            command.add_argument("--resume", action="store_true")
         if name == "evaluate":
             command.add_argument("--training-run", required=True)
             command.add_argument("--bootstrap", type=int, default=500)
