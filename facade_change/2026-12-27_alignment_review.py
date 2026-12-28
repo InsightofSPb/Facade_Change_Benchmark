@@ -12,19 +12,28 @@ from .io import finish_record, write_json
 from .pipeline import ALIGNMENT_METHODS, LIGHTGLUE, require_digest
 
 DENSE = "geoscd_geometry"
-LABELS = {"sift": "SIFT", "loftr": "LoFTR", "cascade": "Cascade",
-          LIGHTGLUE: "SP+LightGlue", DENSE: "GeoSCD*"}
-SCHEMA = "facade-alignment-review-v1"
+LABELS = {"sift": "SIFT", "loftr": "LoFTR", LIGHTGLUE: "SP+LightGlue", DENSE: "GeoSCD*"}
+HOMOGRAPHIES = tuple(name for name in LABELS if name != DENSE)
+GATE_METRICS = ("inliers", "inlier_ratio", "source_inlier_hull_fraction", "reference_inlier_hull_fraction",
+                "overlap_fraction_of_reference_support")
+LEGACY_SCHEMA = "facade-alignment-review-v1"
+SCHEMA = "facade-alignment-review-v2"
 STRUCTURE = {"directional_chamfer_px": "min", "edge_f1_3px": "max", "gradient_ncc": "max"}
 TIEBREAK = {"ssim": "max", "rgb_diff": "min", "coverage": "max"}
-SUGGESTION_PROTOCOL = dict(version=1, structure=STRUCTURE, minimum_metrics=2, decimals=4,
+SUGGESTION_PROTOCOL = dict(version=2, structure=STRUCTURE, minimum_metrics=2, decimals=4,
+                           candidates="all completed warps, including gate warnings",
                            ranking="lowest sum of dense ranks on common pixels within each pair",
                            tiebreak=list(TIEBREAK.items()), acceptance="explicit manual choice only")
 
 
-def candidates(pairs, rows, index, manifest_sha256):
+def available(method, status):
+    return status == "computed_needs_review" if method == DENSE else status in ("passed", "rejected")
+
+
+def candidates(pairs, rows, index, manifest_sha256, *, legacy=False):
     """Bind the same review to original and replay galleries before paths are relativized."""
-    expected = {(p["pair_id"], method) for p in pairs for method in LABELS}
+    methods = [*ALIGNMENT_METHODS, DENSE] if legacy else list(LABELS)
+    expected = {(p["pair_id"], method) for p in pairs for method in methods}
     if {(r["pair_id"], r["method"]) for r in rows} != expected or len(rows) != len(expected):
         raise ValueError("Expected one result per selected pair and method")
     options = {p["pair_id"]: {} for p in pairs}
@@ -32,27 +41,34 @@ def candidates(pairs, rows, index, manifest_sha256):
     for row in rows:
         pid, method, status = row["pair_id"], row["method"], row["status"]
         path = row.get("path") or ""
-        eligible = status == ("computed_needs_review" if method == DENSE else "passed")
+        # Reconstruct the old key only when applying an existing v1 review.
+        eligible = available(method, status) and not (legacy and status == "rejected")
         digest = index.get(path + "/run.json") if eligible else None
         identities.append((pid, method, status, digest))
         if eligible:
             if not digest:
                 raise ValueError(f"Missing pair record for {pid}/{method}")
-            options[pid][method] = dict(path=path, sha256=digest, via=row["diagnostics"]["selected_method"])
+            metrics = row["diagnostics"]
+            warnings = metrics["quality_gate"]["reasons"] if status == "rejected" else []
+            options[pid][method] = dict(path=path, sha256=digest, via=metrics["selected_method"],
+                                        warnings=warnings)
     raw = json.dumps([manifest_sha256, sorted(identities)], separators=(",", ":")).encode()
-    return dict(schema=SCHEMA, key=hashlib.sha256(raw).hexdigest(), options=options)
+    return dict(schema=LEGACY_SCHEMA if legacy else SCHEMA, key=hashlib.sha256(raw).hexdigest(),
+                methods=methods, options=options)
 
 
 def overlap(options):
     """Directional differences. Dense projections are candidates, never automatic passes."""
-    available = {m: {pid for pid, choices in options.items() if m in choices} for m in LABELS}
-    passed = set.union(*(available[m] for m in ALIGNMENT_METHODS))
+    covered = {m: {pid for pid, choices in options.items() if m in choices and not choices[m].get("warnings")}
+               for m in LABELS}
+    passed = set.union(*(covered[m] for m in HOMOGRAPHIES))
     alternatives = {}
-    for method, ids in available.items():
+    for method, ids in covered.items():
         alternatives[method] = dict(missed=sorted(options.keys() - ids),
-                                    covered_by={m: sorted(other - ids) for m, other in available.items()})
-    return dict(automatic_pairs=len(passed), dense_only=sorted(available[DENSE] - passed),
-                no_candidate=sorted(options.keys() - passed - available[DENSE]), alternatives=alternatives)
+                                    covered_by={m: sorted(other - ids) for m, other in covered.items()})
+    return dict(automatic_pairs=len(passed),
+                dense_only=sorted(pid for pid, opts in options.items() if set(opts) == {DENSE}),
+                no_candidate=sorted(pid for pid, opts in options.items() if not opts), alternatives=alternatives)
 
 
 def overlap_tables(summary):
@@ -65,14 +81,14 @@ def overlap_tables(summary):
                       *["-" if m == method else str(len(row["covered_by"][m])) for m in LABELS]])
     title = (f"Pairs covered by another method | {result['automatic_pairs']}/{total} passed any gate, "
              f"{len(result['dense_only'])} GeoSCD only, {len(result['no_candidate'])} without candidates")
-    note = ("Each cell counts column results on row misses. *GeoSCD counts projections awaiting review. "
-            "Cascade tries LoFTR only if SIFT fails or misses the gate.")
+    note = ("This table counts gate passes on another method's misses. *GeoSCD counts projections. "
+            "Warnings count as gate misses but remain available for ranking and manual review.")
     yield title, header, lines, note
     misses = alternatives["loftr"]
     if misses["missed"]:
         lines = []
         for pid in misses["missed"]:
-            others = [LABELS[m] for m in ALIGNMENT_METHODS if pid in misses["covered_by"][m]]
+            others = [LABELS[m] for m in HOMOGRAPHIES if pid in misses["covered_by"][m]]
             dense = "Review" if pid in misses["covered_by"][DENSE] else "-"
             lines.append([pid, ", ".join(others) or "-", dense])
         yield "LoFTR misses", ["Pair", "Other gates passed", "GeoSCD"], lines, ""
@@ -120,11 +136,9 @@ def add_suggestions(catalog, rows, index):
     """Annotate the gallery and CSV without changing the review key, gate or selected route."""
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
     suggestions = {}
-    # Prefer a standalone method when Cascade returns the very same warp.
-    order = sorted(LABELS, key=lambda method: method == "cascade")
     for pid, options in catalog["options"].items():
         distinct, duplicates, seen = {}, {}, {}
-        for method in order:
+        for method in LABELS:
             if method not in options:
                 continue
             option = options[method]
@@ -161,22 +175,28 @@ def suggestion_table(suggestions):
 
 
 def validate_review(catalog, payload):
-    if (not isinstance(payload, dict) or payload.get("schema") != SCHEMA
+    if (not isinstance(payload, dict) or payload.get("schema") != catalog.get("schema", SCHEMA)
             or payload.get("key") != catalog["key"]):
         raise ValueError("Review belongs to another comparison or has an invalid schema")
     decisions = payload.get("decisions")
     if not isinstance(decisions, dict) or decisions.keys() != catalog["options"].keys():
         raise ValueError("Review must include every original pair once")
+    fields = {"selected", "excluded", "rejected", "note"}
     for pid, choices in catalog["options"].items():
         decision = decisions[pid]
-        if not isinstance(decision, dict) or set(decision) != {"selected", "excluded", "rejected", "note"}:
+        if (not isinstance(decision, dict) or set(decision) not in (fields, fields | {"usable"})
+                or ("usable" in decision and payload["schema"] == LEGACY_SCHEMA)):
             raise ValueError(f"Invalid review fields for {pid}")
-        selected, rejected = decision["selected"], decision["rejected"]
+        selected = decision["selected"]
+        rejected, usable = decision["rejected"], decision.get("usable", [])
+        if not isinstance(rejected, list) or not isinstance(usable, list):
+            raise ValueError(f"Invalid ratings for {pid}")
+        marked = rejected + usable
         if (not isinstance(decision["excluded"], bool) or not isinstance(decision["note"], str)
-                or not isinstance(rejected, list) or not all(isinstance(m, str) and m in choices for m in rejected)
-                or len(set(rejected)) != len(rejected)
+                or not all(isinstance(m, str) and m in choices for m in marked)
+                or len(set(marked)) != len(marked)
                 or (selected is not None and (not isinstance(selected, str) or selected not in choices
-                                             or selected in rejected or decision["excluded"]))):
+                                             or selected in marked or decision["excluded"]))):
             raise ValueError(f"Invalid or unavailable selection for {pid}")
     return decisions
 
@@ -186,9 +206,10 @@ def save_session(root, out, record, manifest, data, pairs, rows, catalog, payloa
     decisions = validate_review(catalog, payload)
     images = {r["image_id"]: r for r in data["images"]}
     results = {(r["pair_id"], r["method"]): r for r in rows}
-    saved, selected = [], Counter()
+    saved, selected, audit = [], Counter(), {}
     fields = ("pair_id", "method", "reference_sha256", "source_sha256", "alignment_run_sha256",
-              "state", "decision", "notes")
+              "state", "decision", "notes", "manual_quality", "gate_reasons", "building_id",
+              "split", "original_split", *GATE_METRICS)
     with (out / "review.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(fields)
@@ -197,7 +218,7 @@ def save_session(root, out, record, manifest, data, pairs, rows, catalog, payloa
             choice, methods = decisions[pid], {}
             ref, src = (images[pair[role + "_id"]]["sha256"] for role in ("reference", "source"))
             chosen = None
-            for method in LABELS:
+            for method in catalog["methods"]:
                 row = results[pid, method]
                 name = "geoscd" if method == DENSE else method
                 option = catalog["options"][pid].get(method, {})
@@ -206,15 +227,28 @@ def save_session(root, out, record, manifest, data, pairs, rows, catalog, payloa
                 if method == choice["selected"]:
                     chosen, verdict = name, "accept"
                     selected[method] += 1
+                rating = "unrated"
+                if verdict == "accept" or method in choice.get("usable", []):
+                    rating = "usable"
+                elif verdict == "reject":
+                    rating = "unusable"
+                if option and method != DENSE:
+                    bucket = audit.setdefault(name, {}).setdefault(
+                        row["status"], dict(usable=0, unusable=0, unrated=0))
+                    bucket[rating] += 1
                 methods[name] = dict(path=path, state=row["status"], review=verdict)
+                metrics = row.get("diagnostics", {})
                 writer.writerow([pid, name, ref, src, option.get("sha256", ""), row["status"], verdict,
-                                 choice["note"]])
+                                 choice["note"], rating if option else "", " | ".join(option.get("warnings", [])),
+                                 pair["building_id"], pair["split"], images[pair["reference_id"]]["original_split"],
+                                 *(metrics.get(key) for key in GATE_METRICS)])
             status = "excluded" if choice["excluded"] else "chosen" if chosen else "pending"
             saved.append(dict(pair, methods=methods, selected_method=chosen, review_status=status,
                               selection_status="reviewed" if chosen else "unresolved"))
     counts = Counter(p["review_status"] for p in saved)
     summary = dict(eligible_pairs=len(pairs), chosen=counts["chosen"], excluded=counts["excluded"],
-                   pending=counts["pending"], selected_by_method=dict(selected), evaluation_ready=False)
+                   pending=counts["pending"], selected_by_method=dict(selected), gate_audit=audit,
+                   evaluation_ready=False)
     config = record["config"]
     write_json(out / "inputs.json", dict(manifest=str(manifest), manifest_sha256=config["manifest_sha256"],
                                          images=data["images"], preparation=data["preparation"]))
@@ -225,12 +259,18 @@ def save_session(root, out, record, manifest, data, pairs, rows, catalog, payloa
     session = load_session(out)
     print(f"Reviewed session: {out}\n{len(session.selected)}/{len(pairs)} chosen, "
           f"{counts['excluded']} excluded, {counts['pending']} pending. Only chosen pairs are used.")
+    if audit:
+        print("Manual quality by original gate (all splits)\nMethod         Gate       Usable  Unusable  Unrated")
+        for method, groups in audit.items():
+            for gate, ratings in groups.items():
+                print(f"{LABELS.get(method, method):14} {gate:9} {ratings['usable']:7} "
+                      f"{ratings['unusable']:9} {ratings['unrated']:8}")
     return 0
 
 
-def controls(catalog, methods):
+def controls(catalog):
     """Self-contained file:// review, with portable decisions and no server or network."""
-    data = json.dumps(dict(catalog, methods=methods, labels=LABELS), ensure_ascii=True)
+    data = json.dumps(dict(catalog, labels=LABELS), ensure_ascii=True)
     return REVIEW_HTML.replace("__CATALOG__", data.replace("<", "\\u003c"))
 
 
@@ -250,6 +290,9 @@ td{font-variant-numeric:tabular-nums}a{color:#085aab}
 .suggested .choices button:first-child{background:#15569c;color:white;border-color:#15569c}
 .advice{background:white;border-left:3px solid #2266af;margin:12px 0;padding:9px;color:#164e89}
 .advice.caution{border-color:#b57112;color:#824610;background:#fff9ed}
+.checks{margin:6px 0;padding:7px 9px;font-size:13px;background:#f0f4f7;color:#415367;
+        display:flex;flex-direction:column;justify-content:center;border-left:4px solid #96a9b9}
+.gate-warning{background:#fff2cf;color:#774000;border-color:#c17806}
 .advice small{font-weight:500;margin-top:3px}
 .scores{border-top:1px solid #c8d6e0;padding-top:5px;margin-top:6px;font-size:13px}
 .scores summary{font-weight:600;cursor:pointer;color:#164e89}
@@ -279,7 +322,8 @@ textarea{width:100%;resize:vertical;cursor:text;box-sizing:border-box;margin:9px
 <section id="review" hidden>
 <div><strong>Manual review</strong><span id="count" aria-live="polite"></span>
 <select id="filter" aria-label="Filter pairs">
-<option value="all">All pairs</option><option value="miss">LoFTR misses</option>
+<option value="all">All pairs</option><option value="warnings">Gate warnings</option>
+<option value="miss">LoFTR misses</option>
 <option value="dense">GeoSCD only</option><option value="pending">Pending</option>
 <option value="chosen">Chosen</option><option value="excluded">Excluded</option></select>
 <button id="import">Import review</button><input id="file" type="file" accept=".json" hidden>
@@ -294,7 +338,7 @@ const get = id => document.getElementById(id);
 const table = get("alignments"), bar = get("review"), filter = get("filter");
 const storage = schema + "-" + key;
 const ids = Object.keys(options);
-let decisions = Object.fromEntries(ids.map(id => [id, {selected:null, excluded:false, rejected:[], note:""}]));
+let decisions = Object.fromEntries(ids.map(id => [id, {selected:null, excluded:false, usable:[], rejected:[], note:""}]));
 const pack = () => JSON.stringify({schema, key, decisions}, null, 2);
 const status = d => d.excluded ? "excluded" : d.selected ? "chosen" : "pending";
 function unpack(raw) {
@@ -304,10 +348,13 @@ function unpack(raw) {
     if (!entries || Object.keys(entries).length !== ids.length) throw Error("Unexpected pair list.");
     for (const id of ids) {
         const d = entries[id], allowed = Object.keys(options[id]);
-        if (!d || Object.keys(d).length !== 4 || typeof d.excluded !== "boolean" ||
-            typeof d.note !== "string" || !Array.isArray(d.rejected) ||
-            new Set(d.rejected).size !== d.rejected.length || d.rejected.some(m => !allowed.includes(m)) ||
-            (d.selected !== null && (d.excluded || !allowed.includes(d.selected) || d.rejected.includes(d.selected))))
+        if (d && !Object.hasOwn(d, "usable")) d.usable = [];
+        if (!d || Object.keys(d).length !== 5 || typeof d.excluded !== "boolean" ||
+            typeof d.note !== "string" || !Array.isArray(d.rejected) || !Array.isArray(d.usable))
+            throw Error("Invalid ratings for pair " + id);
+        const marked = [...d.rejected, ...d.usable];
+        if (new Set(marked).size !== marked.length || marked.some(m => !allowed.includes(m)) ||
+            (d.selected !== null && (d.excluded || !allowed.includes(d.selected) || marked.includes(d.selected))))
             throw Error("Invalid decision for pair " + id);
     }
     return entries;
@@ -355,8 +402,26 @@ function showScores(cell, quality, advice, method) {
         add(line, "span").textContent = quality[k] == null ? "—" : quality[k].toFixed(4);
     }
 }
+function showChecks(cell, method, warnings, lines) {
+    const names = {inliers:"Inliers", inlier_ratio:"Inlier ratio", overlap_fraction:"Overlap",
+                   source_inlier_hull_fraction:"Source hull", reference_inlier_hull_fraction:"Reference hull"};
+    const box = add(cell, "div", warnings.length ? "checks gate-warning" : "checks");
+    box.style.minHeight = (1 + lines) * 1.45 + "em";
+    add(box, "strong").textContent = warnings.length ? "Gate warning" :
+        method === "geoscd_geometry" ? "No homography checks" : "Gate passed";
+    for (const reason of warnings) {
+        const match = /^([a-z_]+)=(\S+) below (\S+)$/.exec(reason);
+        const line = add(box, "div");
+        if (!match || !names[match[1]]) { line.textContent = reason; continue; }
+        const [, key, value, limit] = match;
+        const format = x => key === "inliers" ? x : Number((Number(x) * 100).toPrecision(4)) + "%";
+        line.textContent = names[key] + " " + format(value) + " < " + format(limit);
+    }
+    cell.prepend(box);
+}
 function setup(row) {
     const id = row.dataset.pair, available = options[id], head = row.cells[0];
+    const warningLines = Math.max(0, ...Object.values(available).map(opt => opt.warnings.length));
     const advice = suggestions?.[id], pick = advice?.method;
     if (advice) {
         const box = add(head, "div", pick ? "advice" : "advice caution");
@@ -379,33 +444,34 @@ function setup(row) {
     methods.forEach((m, i) => {
         const cell = row.cells[i + 1], link = cell.querySelector("a");
         if (link) { link.target = "_blank"; link.rel = "noopener"; }
-        if (!available[m]) {
-            if (link) {
-                const info = add(cell, "div", "choices negative");
-                info.textContent = "Rejected by gate";
-                cell.prepend(info);
-            }
-            return;
-        }
+        if (!available[m]) return;
+        if (warningLines) showChecks(cell, m, available[m].warnings, warningLines);
         const group = add(cell, "div", "choices");
         cell.prepend(group);
         const use = action(group, "", () => {
             const d = decisions[id];
             d.selected = d.selected === m ? null : m;
             d.rejected = d.rejected.filter(item => item !== m);
+            d.usable = d.usable.filter(item => item !== m);
         });
-        const reject = action(group, "negative", () => {
+        function rate(field) {
             const d = decisions[id];
+            const undo = d[field].includes(m);
             if (d.selected === m) d.selected = null;
-            if (d.rejected.includes(m)) d.rejected = d.rejected.filter(item => item !== m);
-            else d.rejected.push(m);
-        });
+            d.rejected = d.rejected.filter(item => item !== m);
+            d.usable = d.usable.filter(item => item !== m);
+            if (!undo) d[field].push(m);
+        }
+        const usable = action(group, "", () => rate("usable"));
+        usable.title = "Good alignment, without selecting it for the dataset";
+        const reject = action(group, "negative", () => rate("rejected"));
         if (advice) showScores(cell, available[m].quality, advice, m);
-        buttons.push({m, cell, use, reject});
+        buttons.push({m, cell, use, usable, reject});
     });
     return () => {
         const d = decisions[id], state = status(d), mode = filter.value;
-        row.hidden = !(mode === "all" || mode === state || (mode === "miss" && !available.loftr) ||
+        row.hidden = !(mode === "all" || mode === state || (mode === "warnings" && warningLines) ||
+                       (mode === "miss" && (!available.loftr || available.loftr.warnings.length)) ||
                        (mode === "unranked" && !pick) ||
                        (mode === "dense" && available.geoscd_geometry && Object.keys(available).length === 1));
         row.classList.toggle("excluded", d.excluded);
@@ -413,14 +479,16 @@ function setup(row) {
                               d.rejected.includes(pick) ? "Pending · suggestion rejected" : "Pending";
         if (note.value !== d.note) note.value = d.note;
         toggle(exclude, d.excluded, "Exclude pair", "Restore pair");
-        for (const {m, cell, use, reject} of buttons) {
+        for (const {m, cell, use, usable, reject} of buttons) {
             const chosen = d.selected === m, bad = d.rejected.includes(m);
             const suggested = pick === m && !bad && state === "pending";
             cell.classList.toggle("suggested", suggested);
             cell.classList.toggle("chosen", chosen);
             cell.classList.toggle("rejected", bad);
             use.disabled = reject.disabled = d.excluded;
+            usable.disabled = chosen || d.excluded;
             toggle(use, chosen, suggested ? "Confirm" : "Use this", "Chosen ✓");
+            toggle(usable, d.usable.includes(m), "Usable", "Usable ✓");
             toggle(reject, bad, "Reject", "Undo");
         }
         return !row.hidden;
@@ -471,7 +539,7 @@ get("file").onchange = async e => {
     if (!file) return;
     try {
         const imported = unpack(await file.text());
-        if (ids.some(id => { const d = decisions[id]; return d.selected || d.excluded || d.note || d.rejected.length; })
+        if (ids.some(id => { const d = decisions[id]; return d.selected || d.excluded || d.note || d.rejected.length || d.usable.length; })
             && !confirm("Replace this browser draft with the imported review?")) return;
         decisions = imported;
         save();
@@ -489,7 +557,7 @@ try {
     if (saved) decisions = unpack(saved);
     get("draft").textContent = (saved ? "Draft restored. " : "") +
         (suggestions ? "Confirm the suggestion or use another result. " : "Use this chooses one result. ") +
-        "Reject flags one result. Exclude pair removes it from the selection.";
+        "Usable rates an alternative without choosing it. Reject marks a bad result. Amber warnings are advisory.";
 } catch { get("draft").textContent = "Could not load a local draft. Import a review or export before closing."; }
 render();
 })();

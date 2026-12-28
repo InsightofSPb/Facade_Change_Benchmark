@@ -119,6 +119,8 @@ def comparison_page(out, pairs, methods, rows, derivatives, *, tables=(), review
         if method == "geoscd_geometry":
             computed = sum(r["status"] == "computed_needs_review" for r in rows if r["method"] == method)
             label = f"{computed}/{len(pairs)} computed on the reference grid, pending review"
+        elif review_html:
+            label = f"{result['passed'] + result['rejected']}/{len(pairs)} computed, {result['rejected']} warnings"
         else:
             label = f"{result['passed']}/{len(pairs)} passed, {result['rejected']} rejected"
         totals.append(f"{html.escape(method)}: {label}, {result['failed']} failed, "
@@ -166,8 +168,9 @@ def comparison_page(out, pairs, methods, rows, derivatives, *, tables=(), review
                 continue
             path = html.escape(row['path'], quote=True)
             metrics = row['diagnostics']
+            gate = "warning" if review_html and row["status"] == "rejected" else row["status"]
             detail = ('Dense projection, pending review' if method == 'geoscd_geometry' else
-                      f'inliers: {metrics["inliers"]}; gate: {row["status"]}')
+                      f'inliers: {metrics["inliers"]}; gate: {gate}')
             device = 'cpu' if metrics['selected_method'] == 'sift' else metrics.get('forward_device')
             if device:
                 detail += f' · {html.escape(device)}'

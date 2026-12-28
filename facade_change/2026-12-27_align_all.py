@@ -31,7 +31,7 @@ DENSE = review.DENSE
 SPLITS = ("train", "val", "test")
 METRICS = {"coverage": "Cover↑", "directional_chamfer_px": "DCh(px)↓", "edge_f1_3px": "F1@3↑",
            "gradient_ncc": "GradNCC↑", "ssim": "SSIM↑", "rgb_diff": "RGB-DIFF↓"}
-QUALITY_PROTOCOL = dict(grid="native reference", support="intersection of eligible outputs per pair",
+QUALITY_PROTOCOL = dict(grid="native reference", support="intersection of all completed outputs including warnings",
                         aggregation="mean by pair within building, then mean across buildings",
                         edge="Gaussian 5x5 sigma 1, Sobel 3x3, Canny L2 50/100, 4px interior",
                         chamfer="symmetric L2 + 1px per 22.5 degrees, 8 unsigned bins",
@@ -236,7 +236,7 @@ def score_rows(root, pairs, images, rows, methods, index):
         selected = {}
         for method in methods:
             row = lookup[pair["pair_id"], method]
-            if row["status"] == ("computed_needs_review" if method == DENSE else "passed"):
+            if review.available(method, row["status"]):
                 selected[method] = row
         if not selected:
             continue
@@ -278,12 +278,12 @@ def quality_summary(pairs, methods, rows):
 def quality_tables(summary):
     counts, quality = summary["method_counts"], summary["quality"]
     total, shared = summary["eligible_pairs"], quality["common_pairs"]
-    header = ["Method", "Used/N", "Rej", "Fail", "Unavail", "Scored", *METRICS.values()]
-    note = ("Used = gate passed. *GeoSCD = computed, pending review. Equal weight per building. "
+    header = ["Method", "Computed/N", "Pass", "Warn", "Fail", "Unavail", "Scored", *METRICS.values()]
+    note = ("Computed includes warnings. *GeoSCD has no homography gate. Equal weight per building. "
             "Counts in parentheses exclude undefined scores.")
     scopes = []
     if any(v["pairs"] != shared for v in quality["available"].values()) or not shared:
-        scopes.append(("available", f"Available pairs per method | {shared}/{total} shared by all five"))
+        scopes.append(("available", f"Available pairs per method | {shared}/{total} shared by all four"))
     if shared:
         area = next(iter(quality["common"].values()))["common_fraction"]
         scopes.append(("common", f"Same pairs and pixels | {shared}/{total} pairs, "
@@ -292,9 +292,11 @@ def quality_tables(summary):
         lines = []
         for method, metrics in quality[scope].items():
             stats = counts[method]
-            used = stats.get("computed_needs_review" if method == DENSE else "passed", 0)
-            line = [review.LABELS[method], f"{used}/{total}", "-" if method == DENSE else str(stats["rejected"]),
-                    str(stats.get("failed", 0)), str(stats.get("unavailable", 0)), str(metrics["pairs"])]
+            computed = (stats.get("computed_needs_review", 0) if method == DENSE
+                        else stats["passed"] + stats["rejected"])
+            line = [review.LABELS[method], f"{computed}/{total}", str(stats.get("passed", "-")),
+                    str(stats.get("rejected", "-")), str(stats.get("failed", 0)),
+                    str(stats.get("unavailable", 0)), str(metrics["pairs"])]
             for name in METRICS:
                 value, n = metrics[name], metrics["metric_pairs"][name]
                 cell = "-" if value is None else (f"{value:.1%}" if name == "coverage" else f"{value:.4f}")
@@ -318,9 +320,9 @@ def report(out, pairs, images, rows, config, *, tables=(), review_html=""):
     by_id = {r["image_id"]: r for r in images}
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
     fields = ("pair_id split original_split building_id view_id reference_file source_file method "
-              "selected_method device status inliers inlier_reprojection_median_px "
-              "overlap_fraction_of_reference_support path error common_pixels common_fraction "
-              "compared_methods score_note").split() + list(METRICS) + [
+              "selected_method device status gate_reasons").split() + [
+                  *review.GATE_METRICS, "inlier_reprojection_median_px", "path", "error", "common_pixels",
+                  "common_fraction", "compared_methods", "score_note", *METRICS,
                   "suggested_method", "suggestion_reason", "structure_rank_sum", "same_as"]
     with (out / "results.csv").open("x", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
@@ -339,6 +341,7 @@ def report(out, pairs, images, rows, config, *, tables=(), review_html=""):
                         if device != config["device"]:
                             raise ValueError(f"{pair['pair_id']} {method}: missing or wrong CUDA device")
                 writer.writerow({**pair, **row, **metrics, **row.get("quality", {}),
+                                 "gate_reasons": " | ".join(metrics.get("quality_gate", {}).get("reasons", [])),
                                  "original_split": ref["original_split"],
                                  "reference_file": ref["file_name"], "source_file": src["file_name"],
                                  "device": device})
@@ -349,7 +352,7 @@ def publish(root, out, record, pairs, images, rows, index):
     config = record["config"]
     methods = config["methods"]
     catalog = review.candidates(pairs, rows, index, config["manifest_sha256"])
-    counts = comparison_counts(pairs, ALIGNMENT_METHODS, rows)["method_counts"]
+    counts = comparison_counts(pairs, review.HOMOGRAPHIES, rows)["method_counts"]
     counts[DENSE] = dict(Counter(r["status"] for r in rows if r["method"] == DENSE))
     summary = dict(eligible_pairs=len(pairs), method_counts=counts, review_key=catalog["key"],
                    method_overlap=review.overlap(catalog["options"]))
@@ -366,10 +369,10 @@ def publish(root, out, record, pairs, images, rows, index):
         for row in rows:
             if row.get("path"):
                 row["path"] = Path(os.path.relpath(root / row["path"], out)).as_posix()
-    report(out, pairs, images, rows, config, tables=tables, review_html=review.controls(catalog, methods))
+    report(out, pairs, images, rows, config, tables=tables, review_html=review.controls(catalog))
     write_json(out / "summary.json", summary)
     record["method_counts"] = counts
-    issues = any(r["status"] not in ("passed", "computed_needs_review") for r in rows)
+    issues = any(not review.available(r["method"], r["status"]) for r in rows)
     finish_record(out, record, "completed_with_issues" if issues else "completed_needs_review",
                   progress_desc="Verify alignment outputs")
     print(f"Comparison: {out / 'comparison.html'}", flush=True)
@@ -386,30 +389,37 @@ def score_saved(args):
             or original["status"] not in ("completed_needs_review", "completed_with_issues")):
         raise ValueError("--from-run requires a completed align-all directory")
     config = original["config"]
-    if config["methods"] != [*ALIGNMENT_METHODS, DENSE]:
+    old_run = config["methods"] == [*ALIGNMENT_METHODS, DENSE]
+    if not old_run and config["methods"] != list(review.LABELS):
         raise ValueError("Unexpected methods in saved comparison")
+    legacy = False
+    if args.review_file:
+        payload, review_digest = read_json_snapshot(args.review_file)
+        legacy = old_run and isinstance(payload, dict) and payload.get("schema") == review.LEGACY_SCHEMA
     index = original["artifact_sha256"]
     manifest, = root.glob("*-manifest.json")
     require_digest(manifest, config["manifest_sha256"], "Saved manifest")
     data = read_json(manifest)
     pairs = batch_pairs(data, limit=config["limit"], split=config["split"])
     require_digest(root / "results.csv", index["results.csv"], "Saved comparison")
-    reuse_scores = args.review_only and config.get("quality") == QUALITY_PROTOCOL
+    reuse_scores = args.review_only and not old_run and config.get("quality") == QUALITY_PROTOCOL
     rows = []
     with (root / "results.csv").open(encoding="utf-8", newline="") as stream:
         for item in csv.DictReader(stream):
             row = {key: item[key] for key in ("pair_id", "method", "status", "path", "error")}
+            if old_run and not legacy and row["method"] == "cascade":
+                continue
             if row["path"]:
                 expected = ("dense/geoscd" if row["method"] == DENSE else "homographies/" + row["method"])
                 if row["path"] != f"{expected}/pair-{row['pair_id']}":
                     raise ValueError("Unexpected saved pair directory")
-            if row["status"] in ("passed", "rejected", "computed_needs_review"):
+            if review.available(row["method"], row["status"]):
                 for name in ("run.json", "diagnostics.json", "overlay_preview.jpg", "residual_preview.jpg",
                              "gallery.html"):
                     filename = row["path"] + "/" + name
                     require_digest(root / filename, index[filename], "Saved alignment")
                 row["diagnostics"] = read_json(root / row["path"] / "diagnostics.json")
-            if reuse_scores and row["status"] in ("passed", "computed_needs_review"):
+            if reuse_scores and review.available(row["method"], row["status"]):
                 quality = {k: float(item[k]) if item[k] else None for k in (*METRICS, "common_fraction")}
                 quality.update(common_pixels=int(item["common_pixels"]), compared_methods=int(item["compared_methods"]))
                 if item["score_note"]:
@@ -423,17 +433,17 @@ def score_saved(args):
     require_digest(root / "run.json", digest, "Saved comparison record")
     source = dict(source_run=str(root), source_run_sha256=digest, manifest_sha256=config["manifest_sha256"])
     if args.review_file:
-        catalog = review.candidates(pairs, rows, index, config["manifest_sha256"])
-        payload, review_digest = read_json_snapshot(args.review_file)
+        catalog = review.candidates(pairs, rows, index, config["manifest_sha256"], legacy=legacy)
         record = run_record("reviewed_alignment_selection", dict(source, review_sha256=review_digest,
                                                                  review_key=catalog["key"]))
     elif args.review_only:
-        gallery = dict(source, review_only=True, methods=config["methods"], device=config["device"])
+        gallery = dict(source, review_only=True, methods=list(review.LABELS), device=config["device"])
         if reuse_scores:
             gallery.update(quality=QUALITY_PROTOCOL, suggestions=review.SUGGESTION_PROTOCOL)
         record = run_record("alignment_review_gallery", gallery)
     else:
-        record = run_record("alignment_quality", dict(config, **source, quality=QUALITY_PROTOCOL,
+        record = run_record("alignment_quality", dict(config, **source, methods=list(review.LABELS),
+                                                     quality=QUALITY_PROTOCOL,
                                                      suggestions=review.SUGGESTION_PROTOCOL))
     out = new_directory(target)
     write_json(out / "run.json", record)
@@ -464,7 +474,7 @@ def compare(args):
     config = dict(manifest_sha256=sha256(manifest), device=args.device, split=args.split, limit=args.limit,
                   python=sys.executable, setup_matchers=args.setup_matchers, quality=QUALITY_PROTOCOL,
                   suggestions=review.SUGGESTION_PROTOCOL,
-                  methods=[*ALIGNMENT_METHODS, DENSE], geoscd_python=str(args.geoscd_python))
+                  methods=list(review.LABELS), geoscd_python=str(args.geoscd_python))
     record = run_record("alignment_comparison", config)
     record["gpu"] = gpu
     write_json(out / "run.json", record)
@@ -472,7 +482,7 @@ def compare(args):
         checkpoint, lightglue_config, vggt = local_weights(args, root, out)
         batch = out / "homographies"
         with matcher_sources() if args.setup_matchers else nullcontext():
-            run_batch(manifest, batch, methods=ALIGNMENT_METHODS, device=args.device,
+            run_batch(manifest, batch, methods=review.HOMOGRAPHIES, device=args.device,
                       checkpoint=checkpoint, lightglue_config=lightglue_config,
                       split=args.split, limit=args.limit, preload_matchers=args.setup_matchers)
         batch_record = read_json(batch / "run.json")

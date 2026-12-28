@@ -242,8 +242,7 @@ def _load_session(root, fingerprints, quality_report=None):
         if method not in allowed_methods:
             raise ValueError(f"Unsupported session alignment method: {method}")
         entry = pair["methods"][method]
-        if manual and (entry.get("review") != "accept" or pair.get("review_status") != "chosen"
-                       or entry["state"] != ("computed_needs_review" if method == "geoscd" else "passed")):
+        if manual and (entry.get("review") != "accept" or pair.get("review_status") != "chosen"):
             raise ValueError("Reviewed comparison requires an explicit choice of an available result")
         review = reviews.get((pid, method), {})
         if (review.get("reference_sha256") != reference["sha256"]
@@ -281,6 +280,8 @@ def _load_session(root, fingerprints, quality_report=None):
                 raise ValueError("Selected homography method differs from the pair run")
             passed = original_record.get("quality_gate", {}).get("passed")
             state = "passed" if passed is True else "rejected" if passed is False else "invalid"
+            if manual and state == "rejected" and status != "completed_rejected":
+                raise ValueError("Gate override requires a completed alignment with a recorded warning")
         decision = entry.get("review", "")
         expected_status = "reviewed" if decision == "accept" else "provisional_gate_pass"
         if (state != entry["state"] or state == "invalid" or decision == "reject"

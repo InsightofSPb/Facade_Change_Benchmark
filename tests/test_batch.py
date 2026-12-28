@@ -10,14 +10,14 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from facade_change.alignment import MatcherUnavailable, SIFTMatcher
+from facade_change.alignment import MatcherUnavailable, Matches, SIFTMatcher
 from facade_change.batch import comparison_counts, run_batch
 from facade_change.cli import main
 from facade_change.data import build_manifest
 from facade_change.demo import make_fixture
 from facade_change.geometry import transform_points
 from facade_change.io import read_json, sha256, write_json
-from facade_change.pipeline import ALIGNMENT_METHODS, run_pair
+from facade_change.pipeline import run_pair
 from facade_change.preparation import prepare_dataset
 
 
@@ -149,8 +149,8 @@ class AlignAllTests(unittest.TestCase):
     def test_complementary_gates_and_dense_candidates_are_separate(self):
         review = self.module.review
         dense, sp = review.DENSE, "superpoint_lightglue"
-        options = {"0-1": {"sift", "loftr", "cascade", sp}, "0-2": {sp, dense},
-                   "0-3": {dense}, "0-4": {"loftr", "cascade"}, "0-5": set()}
+        options = {"0-1": {"sift": {}, "loftr": {}, sp: {}}, "0-2": {sp: {}, dense: {}},
+                   "0-3": {dense: {}}, "0-4": {"loftr": {}}, "0-5": {}}
         result = review.overlap(options)
         self.assertEqual(result["automatic_pairs"], 3)
         self.assertEqual(result["dense_only"], ["0-3"])
@@ -162,6 +162,11 @@ class AlignAllTests(unittest.TestCase):
         tables = list(review.overlap_tables(dict(eligible_pairs=5, method_overlap=result)))
         self.assertEqual(tables[-1][2], [["0-2", "SP+LightGlue", "Review"],
                                          ["0-3", "-", "Review"], ["0-5", "-", "-"]])
+        options["0-3"]["sift"] = {"warnings": ["inliers=12 below 30"]}
+        result = review.overlap(options)
+        self.assertEqual(result["dense_only"], [])
+        self.assertEqual(result["automatic_pairs"], 3)
+        self.assertIn("0-3", result["alternatives"]["sift"]["missed"])
 
     def test_suggestion_uses_structure_then_shared_tiebreaks_without_accepting(self):
         review = self.module.review
@@ -202,6 +207,9 @@ class AlignAllTests(unittest.TestCase):
         payload = dict(key="a", schema=review.SCHEMA, decisions={"1-2": choice})
         self.assertEqual(review.validate_review(catalog, payload)["1-2"], choice)
         for invalid in [dict(payload, key="b"), dict(payload, decisions={}),
+                        dict(payload, decisions={"1-2": dict(choice, usable=["sift"])}),
+                        dict(payload, decisions={"1-2": dict(choice, usable=["loftr"])}),
+                        dict(payload, decisions={"1-2": dict(choice, usable=[review.DENSE])}),
                         dict(payload, decisions={"1-2": dict(choice, selected="loftr")}),
                         dict(payload, decisions={"1-2": dict(choice, selected="sift")}),
                         dict(payload, decisions={"1-2": dict(choice, excluded=True)})]:
@@ -258,15 +266,15 @@ class AlignAllTests(unittest.TestCase):
         rows = [dict(pair_id="0-1", method=method, status="passed", path=method,
                      diagnostics=dict(selected_method=method, forward_device="cuda:1",
                                       overlap_fraction_of_reference_support=.75, inliers=55))
-                for method in ALIGNMENT_METHODS]
+                for method in self.module.review.HOMOGRAPHIES]
         rows.append(dict(pair_id="0-1", method="geoscd_geometry", status="computed_needs_review",
                          path="dense/geoscd/pair-0-1", diagnostics=dict(selected_method="geoscd_geometry",
                          forward_device="cuda:1", overlap_fraction_of_reference_support=.70)))
-        config = dict(methods=[*ALIGNMENT_METHODS, "geoscd_geometry"], device="cuda:1")
+        config = dict(methods=list(self.module.review.LABELS), device="cuda:1")
         self.module.report(self.root, data["pairs"], data["images"], rows, config)
         with (self.root / "results.csv").open(newline="") as stream:
             results = list(csv.DictReader(stream))
-        self.assertEqual(len(results), 5)
+        self.assertEqual(len(results), 4)
         self.assertEqual(results[-1]["source_file"], last["file_name"])
         self.assertEqual(results[0]["reference_file"], first["file_name"])
         self.assertEqual(results[0]["device"], "cpu")
@@ -293,7 +301,9 @@ class AlignAllTests(unittest.TestCase):
         self.assertEqual(devices, {"loftr": "cuda:1", "superpoint_lightglue": "cuda:1"})
         record = read_json(self.out / "run.json")
         self.assertEqual(record["status"], "completed_with_issues")
-        self.assertEqual(set(record["method_counts"]), {*ALIGNMENT_METHODS, "geoscd_geometry"})
+        self.assertEqual(record["config"]["methods"], ["sift", "loftr", "superpoint_lightglue", "geoscd_geometry"])
+        self.assertEqual(set(record["method_counts"]), set(record["config"]["methods"]))
+        self.assertFalse((self.out / "homographies/cascade").exists())
         self.assertEqual(record["method_counts"]["sift"]["passed"], 1)
         for method in (*devices, "geoscd_geometry"):
             self.assertEqual(record["method_counts"][method]["unavailable"], 1)
@@ -308,7 +318,8 @@ class AlignAllTests(unittest.TestCase):
         self.assertIsNone(summary["quality"]["available"]["loftr"]["ssim"])
         suggestion = summary["suggestions"]["0-1"]
         self.assertEqual(suggestion["only_option"], "sift")
-        self.assertEqual(suggestion["same_as"], {"cascade": "sift"})
+        self.assertNotIn("same_as", suggestion)
+        self.assertNotIn("cascade", page.lower())
         self.assertIsNone(suggestion["method"])
         digest = sha256(self.out / "run.json")
         other = self.root / "quality"
@@ -324,6 +335,87 @@ class AlignAllTests(unittest.TestCase):
         self.assertEqual(digest, sha256(self.out / "run.json"))
         (self.out / "results.csv").write_bytes(b"changed")
         self.assertEqual(main([*args, "--out", str(self.root / "bad")]), 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV required")
+    def test_exact_warp_with_twelve_inliers_can_beat_a_gate_pass(self):
+        # The fixture has a known 64 px translation. A consistent 72 px shift
+        # passes every geometry check, but misses the edges on the actual images.
+        def matcher(name, device, *_):
+            if name == "superpoint_lightglue":
+                raise MatcherUnavailable("no weights")
+            step, shift = (120, 64) if name == "sift" else (60, 72)
+            points = np.mgrid[20:440:step, 20:370:step].reshape(2, -1).T.astype(float)
+            matches = Matches(points, points + [shift, 0], dict(id=name, forward_device=device))
+            return SimpleNamespace(match=lambda *args: matches)
+
+        with patch.object(self.module, "check_cuda", return_value={}), \
+                patch("facade_change.pipeline._matcher", side_effect=matcher):
+            self.assertEqual(main([*self.args, "--geoscd-root", str(self.root)]), 2)
+        with (self.out / "results.csv").open(newline="") as stream:
+            sift, loftr, sp, dense = list(csv.DictReader(stream))
+        self.assertEqual((sift["status"], loftr["status"]), ("rejected", "passed"))
+        self.assertEqual(sift["gate_reasons"], "inliers=12 below 30")
+        self.assertEqual(sift["common_pixels"], loftr["common_pixels"])
+        self.assertEqual(float(sift["edge_f1_3px"]), 1.)
+        self.assertGreater(float(sift["gradient_ncc"]), float(loftr["gradient_ncc"]))
+        self.assertEqual(sift["suggested_method"], "sift")
+        self.assertEqual([sp["common_pixels"], dense["common_pixels"]], ["", ""])
+
+    @unittest.skipUnless(importlib.util.find_spec("cv2"), "OpenCV required")
+    def test_warning_survives_scoring_replay_manual_choice_and_crop_export(self):
+        from facade_change.alignment_session import load_session
+        from facade_change.derived import build_crops
+
+        def strict_batch(*args, **kwargs):
+            return run_batch(*args, **kwargs, min_inliers=9999)
+
+        def matcher(name, *_):
+            if name == "sift":
+                return SIFTMatcher()
+            raise MatcherUnavailable("no weights")
+
+        with patch.object(self.module, "check_cuda", return_value={}), \
+                patch.object(self.module, "run_batch", side_effect=strict_batch), \
+                patch("facade_change.pipeline._matcher", side_effect=matcher):
+            self.assertEqual(main([*self.args, "--geoscd-root", str(self.root)]), 2)
+        summary = read_json(self.out / "summary.json")
+        self.assertEqual(summary["method_counts"]["sift"]["rejected"], 1)
+        self.assertEqual(summary["method_overlap"]["automatic_pairs"], 0)
+        self.assertEqual(summary["method_overlap"]["no_candidate"], [])
+        self.assertEqual(summary["suggestions"]["0-1"]["only_option"], "sift")
+        with (self.out / "results.csv").open(newline="") as stream:
+            row = next(csv.DictReader(stream))
+        self.assertEqual(row["status"], "rejected")
+        self.assertIn("below 9999", row["gate_reasons"])
+        self.assertGreater(float(row["edge_f1_3px"]), 0)
+        self.assertIn("below 9999", (self.out / "comparison.html").read_text(encoding="utf-8"))
+        args = ["workflow", "prepare", "align-all", "--from-run", str(self.out)]
+        for name, flags in [("replay", []), ("quick", ["--review-only"])]:
+            self.assertEqual(main([*args, *flags, "--out", str(self.root / name)]), 0 if flags else 2)
+            self.assertEqual(read_json(self.root / name / "summary.json"), summary)
+        exported = self.root / "2026-12-28-review.json"
+        for selected, usable in [(None, ["sift"]), ("sift", [])]:
+            choice = dict(selected=selected, excluded=False, usable=usable, rejected=[], note="")
+            write_json(exported, dict(schema=self.module.review.SCHEMA, key=summary["review_key"],
+                                      decisions={"0-1": choice}))
+            target = self.root / ("selected" if selected else "rated")
+            self.assertEqual(main([*args, "--review-file", str(exported), "--out", str(target)]), 0)
+            session = load_session(target)
+            self.assertEqual(bool(session.selected), bool(selected))
+            audit = read_json(target / "summary.json")["gate_audit"]
+            self.assertEqual(audit["sift"]["rejected"]["usable"], 1)
+            with (target / "review.csv").open(newline="") as stream:
+                review = next(csv.DictReader(stream))
+            self.assertEqual(review["gate_reasons"], row["gate_reasons"])
+            self.assertEqual(review["inlier_ratio"], row["inlier_ratio"])
+            self.assertEqual(review["manual_quality"], "usable")
+            self.assertEqual(review["decision"], "accept" if selected else "")
+        match = session.selected["0-1"]
+        self.assertFalse(match["record"]["quality_gate"]["passed"])
+        with self.assertRaisesRegex(ValueError, "Rejected alignment"):
+            build_crops(match["path"], self.root / "unreviewed")
+        crops = build_crops(match["path"], self.root / "crops", split="train", selection=match["selection"])
+        self.assertGreater(crops["crop_count"], 0)
 
     def check_saved_review(self, args, key):
         from facade_change.alignment_session import load_session
@@ -475,7 +567,7 @@ class AlignmentQualityTests(unittest.TestCase):
             self.evaluation.alignment_scores(root, selected, index, hashes)
 
     def test_common_denominators_and_equal_building_weight(self):
-        methods = [*ALIGNMENT_METHODS, self.runner.DENSE]
+        methods = list(self.runner.review.LABELS)
         pairs = [dict(pair_id=str(i), building_id=b) for i, b in enumerate(("a", "a", "b", "c"))]
         rows = []
         for method in methods:
