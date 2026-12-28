@@ -27,7 +27,7 @@
    [Сравнение четырёх методов и ручной отбор в галерее](#совмещение-фасадов-в-wsl).
    [Метрики и параметры совмещения](docs/2026-10-03_alignment_comparison.md).
    [Данные, split и сегментация](docs/2026-10-24-main-workflow.md#данные-и-сегментация).
-   Обучение — отдельный явный шаг.
+   [SET, пространственный контроль, MaskCLIP FT, LPOSS FT и LPOSS+](docs/2026-10-24-main-workflow.md#set-и-lposs).
 
 3. **Сравнить пары и истории.**
    `python -m facade_change workflow benchmark real --help`;

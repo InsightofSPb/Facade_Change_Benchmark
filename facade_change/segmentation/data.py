@@ -196,6 +196,11 @@ class PreparedData:
     def load_image(self, image_id):
         return self._load_image(image_id)[:3]
 
+    def supervised_image(self, image_id):
+        """Return full image arrays and the same supervision mask used by crop()."""
+        rgb, packed, opaque, known = self._load_image(image_id)
+        return rgb, packed, opaque, (packed != 0 if known is None else known)
+
     def _load_image(self, image_id):
         if image_id not in self.images:
             raise ValueError(f"Image is outside selected splits: {image_id}")

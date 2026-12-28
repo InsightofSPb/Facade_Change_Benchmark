@@ -41,6 +41,9 @@ SCORES = {
     GLA: adapters.gla_clip.SCORE,
     'stock_maskclip': 'vocabulary_softmax_uncalibrated',
     'stock_lposs': 'vocabulary_softmax_uncalibrated',
+    'stock_lposs_plus': 'vocabulary_softmax_uncalibrated',
+    'maskclip_ft': 'independent_sigmoid',
+    'lposs_ft': 'independent_sigmoid',
     'finetuned_maskclip': 'native_exclusive_probability',
     'sam3': 'max_instance_score_times_mask_probability',
 }
@@ -51,10 +54,14 @@ PLAN = (
     (1, 'DINOv2 linear', DINO, 'fixed', 'Frozen ViT-S/14, last four maps, BN + 1x1, sigmoid'),
     (2, 'DINOv2 CNN', DINO, 'fixed', 'Frozen ViT-S/14 with the trained CNN head'),
     (3, 'DINOv2 LoRA', DINO, 'fixed', 'Linear probe with trained Q/V adapters'),
+    ('set', 'DINOv2 SET', DINO, 'fixed', 'Spectral tokens in every block'),
+    ('spatial', 'DINOv2 spatial', DINO, 'fixed', 'Parameter-matched spatial tokens'),
     (4, 'MaskCLIP', 'stock_maskclip', 'text', 'Stock cosine scores, vocabulary competition'),
     (4, 'Legacy MaskCLIP', 'finetuned_maskclip', 'fixed', 'Legacy vocabulary, CUDA, no LPOSS graph'),
     (5, 'LPOSS', 'stock_lposs', 'text', 'Stock graph propagation requires local CLIP and DINO'),
-    (6, 'Adapted LPOSS component', None, 'fixed', 'Legacy MaskCLIP alone cannot verify LPOSS adaptation'),
+    (5, 'LPOSS+', 'stock_lposs_plus', 'text', 'Patch graph and pixel refinement'),
+    (6, 'MaskCLIP FT', 'maskclip_ft', 'fixed', 'Fitted visual projection, graph disabled'),
+    (6, 'LPOSS FT', 'lposs_ft', 'fixed', 'Same fitted visual projection with the DINO graph'),
     (7, 'SAM3', 'sam3', 'text', 'Independent text queries, instance score times mask probability'),
     (8, 'RNS + SAM 2.1', None, 'few_shot', 's1-compare-batch --rns-support, variant sam21'),
     (8, 'RNS + SAM3', None, 'few_shot', 's1-compare-batch --rns-support, project variant sam3'),
@@ -106,6 +113,8 @@ def _dino_origin(checked, confidence):
             or model.get('head') != HEAD_DESCRIPTIONS[recipe['head']]):
         raise ValueError('Unverified DINOv2 architecture in training_run')
     plan = 'S1.3' if recipe['lora_rank'] else 'S1.2' if recipe['head'] == 'cnn' else 'S1.0'
+    if recipe['head'] in ('set', 'spatial'):
+        plan = 'S1.' + recipe['head']
     # Never open the prepared dataset to guess crop defaults.
     spatial = {key: cfg.get(key) for key in ('crop_size', 'crop_stride')}
     size, stride = spatial['crop_size'], spatial['crop_stride']
@@ -151,6 +160,9 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
                     'finetuned_maskclip': ('source_root', 'checkpoint'),
                     'stock_maskclip': ('source_root', 'clip_checkpoint'),
                     'stock_lposs': ('source_root', 'clip_checkpoint', 'dino_source_root', 'dino_checkpoint')}
+        required['stock_lposs_plus'] = required['stock_lposs']
+        required['lposs_ft'] = (*required['stock_lposs'], 'training_run')
+        required['maskclip_ft'] = (*required['stock_maskclip'], 'training_run')
         for field in required[kind]:
             if not isinstance(spec.get(field), str) or not spec[field].strip():
                 raise ValueError(f'Missing local path: {field}')
@@ -179,7 +191,7 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
                 _recipe(root, 'checkpoint', dict(evidence, checkpoint=files['checkpoint']))
                 result.update(recipe_bound=True, recipe=evidence)
         else:
-            if kind.startswith('stock_'):
+            if kind in adapters.CLIP_MODES:
                 scale = cfg.get('softmax_scale', 100.)
                 if type(scale) not in (int, float) or not np.isfinite(scale) or scale <= 0:
                     raise ValueError('Invalid stock softmax_scale')
@@ -187,7 +199,7 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
                 missing = inspect_stock_root(cfg['source_root'], cfg['model_config'])['missing']
                 if missing:
                     raise ValueError(f"Missing stock source: {missing[0]['path']}")
-                if kind == 'stock_lposs':
+                if adapters.CLIP_MODES[kind] != 'maskclip_raw':
                     hubconf = Path(cfg['dino_source_root']) / 'hubconf.py'
                     if not hubconf.is_file():
                         raise ValueError(f'Missing DINO source: {hubconf}')
@@ -287,7 +299,7 @@ def inventory(config, variants, vocabulary_key):
         registered = kind in adapters.KINDS
         default = dict(status='registered' if registered else 'not_implemented',
                        reason='No segmenter configured' if registered else limitation)
-        if number in (9, 11, 12):
+        if number in (9, 11, 12) or kind in (*adapters.FITTED_CLIP, 'stock_lposs_plus'):
             default['status'] = 'opt_in'
         if number == 9:
             # Detector preflight is separate from the segmentation adapter registry.
@@ -635,8 +647,9 @@ WORKER_OPTIONS = {
     GLA: set(adapters.gla_clip.PATHS) | {'dino_sha256'},
     DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
            'crop_size', 'crop_stride'},
-    'stock_lposs': {'source_root', 'model_config', 'clip_checkpoint', 'dino_source_root',
-                    'dino_checkpoint', 'cache_home', 'graph', 'softmax_scale', 'trust_checkpoint'},
+    **dict.fromkeys(adapters.CLIP_MODES, {'source_root', 'model_config', 'clip_checkpoint',
+                    'dino_source_root', 'dino_checkpoint', 'cache_home', 'graph', 'softmax_scale',
+                    'trust_checkpoint', 'training_run', 'dataset_sha256', 'tiling'}),
     'sam3': {'checkpoint', 'source_root', 'bpe_path', 'precision', 'confidence_threshold',
              'mask_threshold', 'trust_checkpoint'},
 }
@@ -662,7 +675,11 @@ def _validity_mask(filename, shape):
 
 
 def _frame_arrays(data, image_id, filename, run):
-    rgb, packed, opaque = data.load_image(image_id)
+    if getattr(data, 'coco_background', False):
+        rgb, packed, opaque, known = data.supervised_image(image_id)
+    else:
+        rgb, packed, opaque = data.load_image(image_id)
+        known = packed != 0
     worker.validate_rgb(rgb)
     report._grid(packed, opaque, len(data.categories))
     if packed.shape != rgb.shape[:2]:
@@ -675,7 +692,7 @@ def _frame_arrays(data, image_id, filename, run):
         run['validity_mask'] = identity
         support &= mask
     return dict(rgb=rgb, opaque=opaque, packed=packed, support=support,
-                valid=support & (packed != 0))
+                valid=support & known)
 
 
 def _bind_cache_evidence(run, record, owner=None):
@@ -700,7 +717,8 @@ def _publish_evidence(run, path, payload, owner):
 def _selected_frame(selection, cache, run, data=None):
     split = selection['split']
     if data is None:
-        data = PreparedData(selection['dataset'], splits=(split,))
+        data = PreparedData(selection['dataset'], splits=(split,),
+                            coco_background=selection.get('coco_background', False))
     run['dataset_provenance'] = data.metadata
     image_id = _selected_id(data, split, selection['image_id'])
     image = data.images[image_id]
@@ -780,15 +798,48 @@ def _project_head(rows, categories):
     return head
 
 
+def _comparison_methods(selection):
+    for row in COMPARISON:
+        yield row
+        if row[1] == 'lposs_stock':
+            if selection.get('include_lposs_plus'):
+                yield 'S1.5+', 'lposs_plus', 'stock_lposs_plus'
+            if selection.get('lposs_ft_run'):
+                yield 'S1.4', 'maskclip_stock', 'stock_maskclip'
+                yield 'S1.6', 'maskclip_ft', 'maskclip_ft'
+                yield 'S1.6', 'lposs_ft', 'lposs_ft'
+
+
+def _clip_spec(config, kind, dataset):
+    """Derive all controls from the same declared LPOSS assets and grid."""
+    spec = config['segmenters'].get('lposs_stock')
+    if not isinstance(spec, dict) or spec.get('kind') != 'stock_lposs':
+        raise ValueError('Require segmenters.lposs_stock with kind=stock_lposs')
+    selected = config['selection']
+    if not (selected.get('lposs_ft_run') or selected.get('include_lposs_plus')):
+        return spec
+    spec = dict(spec, kind=kind, tiling={'size': 512, 'stride': 384})
+    if kind == 'stock_lposs_plus':
+        spec['model_config'] = 'configs/stock_lposs_plus.yaml'
+    if kind in adapters.FITTED_CLIP:
+        spec.update(training_run=selected['lposs_ft_run'], dataset_sha256=dataset['sha256'],
+                    confidence=.5, variants=['domain'])
+    if adapters.CLIP_MODES[kind] == 'maskclip_raw':
+        for field in ('dino_source_root', 'dino_checkpoint', 'graph', 'trust_checkpoint'):
+            spec.pop(field, None)
+    return spec
+
+
 def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
     checks = {}
-    for plan, name, kind in COMPARISON:
+    for plan, name, kind in _comparison_methods(config['selection']):
         if kind == GLA and not config['selection'].get('include_gla_clip'):
             continue
         check = dict(plan=plan, kind=kind, status='unavailable')
         checks[name] = check
         try:
-            spec = config['segmenters'].get(name)
+            spec = (_clip_spec(config, kind, dataset) if kind in adapters.CLIP_MODES
+                    else config['segmenters'].get(name))
             if not isinstance(spec, dict) or spec.get('kind') != kind:
                 raise ValueError(f'Require segmenters.{name} with kind={kind}')
             variant = 'fixed' if kind == DINO else 'domain'
@@ -830,9 +881,25 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
                     raise ValueError('Missing local SAM3 bpe_path')
                 rows = config['vocabularies']['domain']
                 vocabulary = adapters._vocabulary(rows)
-                rule = ('softmax argmax and score >= confidence' if kind == 'stock_lposs'
+                rule = ('softmax argmax and score >= confidence' if kind.startswith('stock_')
                         else 'independent score > 0 and score >= confidence')
                 spatial = dict(protocol='whole native image, no external crop or stitching')
+                if kind in adapters.CLIP_MODES and spec.get('tiling'):
+                    spatial = dict(protocol='native RGB tiles, mean raw scores on overlaps', **spec['tiling'])
+                if kind in adapters.FITTED_CLIP:
+                    rule = 'independent sigmoid >= confidence'
+                    training = read_json(check['preflight']['files']['config.json']['path'])
+                    if (training.get('categories') != categories
+                            or training.get('category_to_channel') != dataset['category_to_channel']
+                            or training['maskclip']['vocabulary'] != vocabulary
+                            or not training.get('coco_background')):
+                        raise ValueError('FT training ontology, prompts or COCO policy differ from this comparison')
+                    check['training_smoke'] = bool(training.get('smoke'))
+                    scorer = importlib.import_module('facade_change.methods.2026-10-14_semantic_dino')
+                    audit = scorer._training_origin(training, dataset['paths']['manifest'])
+                    if not audit['training_manifest_verified'] or audit['known_checkpoint_train_holdout_overlap']:
+                        raise ValueError('MaskCLIP training manifest unavailable or TRAIN overlaps VAL/TEST')
+                    check['training_origin'] = audit
                 if kind == GLA:
                     rule = adapters.gla_clip.RULE
                     spatial = dict(protocol='GLA-CLIP forward_kv_expansion',
@@ -1262,9 +1329,13 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key, *, data=None
         checks = _frame_checks(config, run['categories'], run['dataset_provenance'],
                                variants, vocabulary_key)
     if REFINED in checks or YOLOE_REFINED in checks:
-        run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
-                           invalid_known_pixels=int(((frame['packed'] != 0)
-                                                     & ~frame['support']).sum()))
+        if config['selection'].get('coco_background'):
+            run['grid'].update(background_pixels=int(((frame['packed'] == 0) & frame['valid']).sum()),
+                               unknown_label_pixels=int((~frame['valid']).sum()))
+        else:
+            run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
+                               invalid_known_pixels=int(((frame['packed'] != 0)
+                                                         & ~frame['support']).sum()))
     with remote.SemanticPool(log_dir=out / 'logs') as pool:
         return _compare_methods(out, cache, run, event, pool, frame, checks, bank, support)
 
@@ -1392,7 +1463,8 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
         scored = [names[i] for i in active] if 'visual' in check else names
         rows = report.segmentation_metrics(
             arrays['scores'][active], arrays['predictions'][active], scored,
-            frame['packed'], known, run['categories'], run['category_to_channel'])
+            frame['packed'], known, run['categories'], run['category_to_channel'],
+            coco_background=run['config']['selection'].get('coco_background', False))
         if policy or yoloe or name == GLA:
             _class_coverage(rows, meta['class_names'], arrays, frame)
         if yoloe and batch is not None:
@@ -1408,6 +1480,9 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
         if 'batch_id' in run:
             if name == DINO:
                 run['checkpoint_origin_audit'] = meta['method_metadata']['checkpoint_origin_audit']
+            if name in adapters.FITTED_CLIP:
+                run['maskclip_origin_audit'] = check['training_origin']
+                run['maskclip_training_smoke'] = check['training_smoke']
             result['diagnostic_only'] = _diagnostic_only(run, name)
             run['diagnostic_only'] |= result['diagnostic_only']
         result.update(status='completed', covered_pixels=int(covered.sum()),
@@ -1473,6 +1548,10 @@ def _building(image):
 def _diagnostic_only(run, method):
     if run['image']['split'] == 'train' or _building(run['image']) is None:
         return True
+    if method in adapters.FITTED_CLIP:
+        audit = run.get('maskclip_origin_audit', {})
+        return (run.get('maskclip_training_smoke', False)
+                or not audit.get('checkpoint_train_holdout_identity_disjointness_verified', False))
     audit = run.get('checkpoint_origin_audit', {})
     return method == DINO and not audit.get(
         'checkpoint_train_holdout_identity_disjointness_verified', False)
@@ -1583,7 +1662,7 @@ def _matched_results(header, first, second):
 
 def _batch_methods(run):
     selection = run['config']['selection']
-    methods = BATCH_METHODS
+    methods = tuple(name for _, name, _ in _comparison_methods(selection)) + (REFINED, YOLOE_REFINED)
     if 'yoloe_visual_support' in selection:
         methods += tuple(visual.MODES)
     if 'rns_support' in selection:
@@ -1620,7 +1699,8 @@ def _batch_selection(run):
     split = selection['split']
     few_shot = 'yoloe_visual_support' in selection or 'rns_support' in selection
     splits = ('train', 'val') if few_shot else (split,)
-    data = PreparedData(selection['dataset'], splits=splits)
+    data = PreparedData(selection['dataset'], splits=splits,
+                        coco_background=selection.get('coco_background', False))
     ids = [_selected_id(data, split, value) for value in selection['image_ids']]
     masks = {}
     for key in ids:

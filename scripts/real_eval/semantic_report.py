@@ -81,7 +81,8 @@ def _evaluate(prediction, labels):
     return row
 
 
-def segmentation_metrics(scores, predicted, class_names, packed, support, categories, category_to_channel):
+def segmentation_metrics(scores, predicted, class_names, packed, support, categories, category_to_channel,
+                         *, coco_background=False):
     """Per-GT-class counts on known pixels; missing model classes stay N/A.
 
     Channels are matched by exact semantic name, never by channel index. Extra
@@ -98,7 +99,7 @@ def segmentation_metrics(scores, predicted, class_names, packed, support, catego
             or predicted.shape != (len(class_names), *packed.shape)):
         raise ValueError('Predicted channels must be bool C,H,W and match class_names')
     _score_grid(scores, predicted.shape)
-    known = support & (packed != 0)
+    known = support if coco_background else support & (packed != 0)
     rows = []
     for channel, category in enumerate(ordered):
         header = dict(kind='segmentation', target='annotated_semantic_membership',

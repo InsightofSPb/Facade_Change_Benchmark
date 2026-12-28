@@ -318,7 +318,8 @@ class Diagnostics:
         rows = report.segmentation_metrics(
             None, second['predictions'], [c['name'] for c in check['head']],
             frame['packed'], frame['valid'], self.run['categories'],
-            self.run['category_to_channel'])
+            self.run['category_to_channel'],
+            coco_background=self.run['config']['selection'].get('coco_background', False))
         scores = list(self._scores(frame, s1.DINO, second, rows, 'shifted'))
         channels = {c['category_id']: c['channel'] for c in check['head']}
         for row in scores:

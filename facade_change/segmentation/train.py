@@ -143,7 +143,7 @@ def evaluate(model, data, ids, device, batch_size, amp=False, smoke=False, galle
         raise ValueError("Evaluation IDs must belong to the named split")
     records, previews, shown = [], [], set()
     collect_previews = gallery_out is not None or preview_buffer is not None
-    for image_id in tqdm(ids, desc=f"DINO {split.upper()} оценка", unit="фото"):
+    for image_id in tqdm(ids, desc=f"Сегментация {split.upper()} оценка", unit="фото"):
         image = data.images[image_id]
         all_rows = data.crops_by_image[image_id]
         ownership = ownership_masks(all_rows, image["width"], image["height"], data.crop_size)
@@ -311,7 +311,9 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
                      *, selection=None, recovery=None):
     layers = {name: {key: tensor.cpu() for key, tensor in layer.state_dict().items()}
               for name, layer in model.checkpoint_layers().items()}
-    value = {"schema_version": 2, "kind": "dinov2_semantic", "epoch": epoch,
+    adapters = layers.pop("patch_adapters", None)
+    kind = "maskclip_semantic" if "maskclip" in config else "dinov2_semantic"
+    value = {"schema_version": 2, "kind": kind, "epoch": epoch,
              "head_state_dict": layers.pop("head"), "lora_state_dict": layers,
              "optimizer_state_dict": optimizer.state_dict(), "config": config,
              "backbone_provenance": provenance, "val_miou": score,
@@ -319,6 +321,8 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
              "selection_metric": ("unselected_last_epoch" if path.name == "last.pth" else
                                   "original_train_facade_miou" if train_score is not None else
                                   "val_facade_miou")}
+    if adapters is not None:
+        value["adapter_state_dict"] = adapters
     if recovery is not None:
         value["recovery"] = recovery
     temporary = path.with_suffix(".tmp")
@@ -408,8 +412,14 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
     if not augmentations:
         raise ValueError("Training requires --augmentations from a completed --prepare-only run")
     train_evaluation_epochs(epochs, train_eval_fraction)
-    root, weights, config_hashes = dino_paths(methods_config, source_root, checkpoint)
     data = PreparedData(dataset, coco_background=coco_background)
+    clip = head == "maskclip_ft"
+    if clip:
+        maskclip = importlib.import_module(".2026-12-29_maskclip", __package__)
+        root, weights, config_hashes, clip_config = maskclip.training_inputs(
+            data.categories, methods_config, source_root, checkpoint)
+    else:
+        root, weights, config_hashes = dino_paths(methods_config, source_root, checkpoint)
     prepared = PreparedAugmentations(augmentations, data)
     groups = resolve_groups(data.categories, class_groups)
     train_ids, val_ids = data.image_ids("train"), data.image_ids("val")
@@ -471,13 +481,15 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                       epoch_evaluation="selected original TRAIN and VAL crops with native pixel ownership")
     if coco_background:
         config.update(coco_background=True, supervision_assumption=data.metadata["supervision"])
-    record = run_record("dino_semantic_training", config)
+    if clip:
+        config["maskclip"] = clip_config
+    record = run_record("maskclip_semantic_training" if clip else "dino_semantic_training", config)
     destination = Path(out).expanduser().resolve()
     if resume and destination.exists():
         previous = read_json(destination / "run.json")
         if (previous["kind"] != record["kind"] or previous["config_sha256"] != record["config_sha256"]
                 or previous["status"] not in {"running", "failed", "interrupted"}):
-            raise ValueError(f"Incompatible or completed DINO training run · {destination}")
+            raise ValueError(f"Incompatible or completed segmentation training run · {destination}")
     else:
         new_directory(destination)
     record["gpu_preflight"] = gpu
@@ -490,13 +502,16 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         print(f"TRAIN: {len(train_ids)} фото, {len(samples)} сохранённых примеров/эпоха; "
               f"VAL: {len(val_ids)} фото; классов: {len(data.categories)}; TEST не оценивается.", flush=True)
         print(f"Результаты: {destination}", flush=True)
-        print(f"DINOv2: head={head}, LoRA rank={lora_rank}. "
+        print(f"Сегментация · head={head}, LoRA rank={lora_rank}. "
               "Аугментации читаются с диска. VAL — на оригиналах каждую эпоху.", flush=True)
         print(f"Полная TRAIN оценка: эпохи {train_eval_epochs}; TRAIN online — каждую эпоху на учебных batch.", flush=True)
         if torch.device(device).type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        model, provenance = load_model(root, weights, len(data.categories), device,
-                                       trust_checkpoint, head=head, lora_rank=lora_rank)
+        if clip:
+            model, provenance = maskclip.load_model(config, device)
+        else:
+            model, provenance = load_model(root, weights, len(data.categories), device,
+                                           trust_checkpoint, head=head, lora_rank=lora_rank)
         trainable = [p for p in model.parameters() if p.requires_grad]
         record["trainable_parameters"] = sum(p.numel() for p in trainable)
         record["model"] = provenance
@@ -516,7 +531,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             if last.is_file():
                 saved = torch.load(last, map_location="cpu", weights_only=True)
                 if saved["config"] != config or saved["backbone_provenance"] != provenance:
-                    raise ValueError("DINO resume data, backbone or settings changed")
+                    raise ValueError("Segmentation resume data, backbone or settings changed")
                 recovery = saved["recovery"]
                 model.restore_layers(saved)
                 optimizer.load_state_dict(saved["optimizer_state_dict"])
@@ -527,7 +542,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 best, best_epoch = selection["val_miou"], selection["epoch"]
                 best_train_score, best_train_epoch = recovery["train_best"]
                 updates = history[-1]["optimizer_updates"]
-                print(f"DINO · продолжаю после эпохи {len(history)}", flush=True)
+                print(f"{head} · продолжаю после эпохи {len(history)}", flush=True)
         from .metrics import write_gallery
         for epoch in range(len(history) + 1, epochs + 1):
             start = time.monotonic()
@@ -536,7 +551,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             online = OnlineTrainingMetrics(data.categories, groups, device)
             batches = fixed_batches(prepared, samples, batch_size, np.random.default_rng(seed + epoch))
             progress = tqdm(batches, total=math.ceil(len(samples) / batch_size),
-                            desc=f"DINO TRAIN {epoch}/{epochs}", unit="batch")
+                            desc=f"{head} TRAIN {epoch}/{epochs}", unit="batch")
             for crops in progress:
                 rgb, target, valid = _tensor_batch(crops, device)
                 optimizer.zero_grad(set_to_none=True)
@@ -548,7 +563,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 if any(p.grad is None for p in trainable):
-                    raise RuntimeError("Missing gradient for a trainable head or LoRA parameter")
+                    raise RuntimeError("Missing gradient for a trainable segmentation parameter")
                 norm = torch.nn.utils.clip_grad_norm_(trainable, 1.)
                 if not torch.isfinite(norm):
                     raise RuntimeError("Non-finite training gradients; try --no-amp")

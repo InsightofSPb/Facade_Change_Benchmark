@@ -23,7 +23,7 @@ from tqdm import tqdm
 
 from facade_change.methods.registry import ALL_METHODS, _EXTERNAL_ADAPTERS
 from facade_change.methods.remote import RemotePool
-from . import night_common
+from . import night_common, semantic_adapters as adapters
 from .night_run import _caches
 from .real_gt_metrics import calibration
 from .robustness_common import atomic_json, digest, read_json, sha256
@@ -58,6 +58,10 @@ def run_lock(out):
 
 
 def variants(config):
+    if config['kind'] in adapters.FITTED_CLIP:
+        if config.get('variants', ['domain']) != ['domain']:
+            raise ValueError('MaskCLIP FT requires the training domain vocabulary')
+        return ['domain']
     if config['kind'] == 'gla_clip':
         if config.get('variants', ['domain']) != ['domain']:
             raise ValueError('GLA-CLIP requires only the domain vocabulary')
@@ -1056,6 +1060,12 @@ def _s1_check(args):
                 Path(__file__).with_name('semantic_remote.py'))
             selection = dict(dataset=args.dataset, split=args.split)
             config['selection'] = selection
+            if args.include_lposs_plus:
+                selection['include_lposs_plus'] = True
+            if args.lposs_ft_run:
+                selection['lposs_ft_run'] = str(Path(args.lposs_ft_run).expanduser().resolve())
+            if args.coco_background or args.lposs_ft_run or args.include_lposs_plus:
+                selection['coco_background'] = True
             if batch:
                 selection.update(image_ids=args.image_ids, valid_masks=dict(args.valid_mask))
                 if rns:
@@ -1133,6 +1143,12 @@ def _comparison_options(compare, *, batch=False):
     compare.add_argument('--dataset', required=True, action=action,
                          help='Индекс semantic_crop_index')
     compare.add_argument('--split', required=True, action=action, choices=('train', 'val'))
+    compare.add_argument('--lposs-ft-run', metavar='DIR',
+                         help='Добавить MaskCLIP, MaskCLIP FT и LPOSS FT из обучения --head maskclip_ft')
+    compare.add_argument('--include-lposs-plus', action='store_true',
+                         help='Добавить LPOSS+ с пиксельным графом. Общая сетка LPOSS 512/384')
+    compare.add_argument('--coco-background', action='store_true',
+                         help='Оценивать и валидный фон COCO. Включено для новых вариантов LPOSS')
     compare.add_argument('--include-gla-clip', action='store_true', required=batch,
                          help='Добавить S1.12, GLA-CLIP с фиксированным словарём domain')
     for source in ('lposs', 'yoloe'):

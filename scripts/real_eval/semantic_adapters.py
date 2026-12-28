@@ -28,8 +28,10 @@ LEGACY_CLASSES = (
     "WATER_STAIN", "EFFLORESCENCE", "CORROSION", "ORNAMENT_INTACT",
     "REPAIRS", "TEXT_OR_IMAGES",
 )
-KINDS = ("dino_semantic", "semantic_dino", "sam3", "stock_maskclip", "stock_lposs",
-         "finetuned_maskclip", "gla_clip")
+CLIP_MODES = {"stock_maskclip": "maskclip_raw", "stock_lposs": "lposs",
+              "stock_lposs_plus": "lposs_plus", "maskclip_ft": "maskclip_raw", "lposs_ft": "lposs"}
+FITTED_CLIP = ("maskclip_ft", "lposs_ft")
+KINDS = ("dino_semantic", "semantic_dino", "sam3", *CLIP_MODES, "finetuned_maskclip", "gla_clip")
 
 
 @lru_cache(maxsize=128)
@@ -150,12 +152,26 @@ def preflight(config):
                 clip_candidates += list((torch_home.parent / "clip").glob("*ViT-B-16*laion2b_s34b_b88k*"))
                 cfg["clip_checkpoint"] = _one_local(cfg.get("clip_checkpoint"), "clip_checkpoint", clip_candidates)
                 result["files"]["clip_checkpoint"] = _file_info(cfg["clip_checkpoint"])
-                model_config = Path(cfg.get("model_config", root / "configs/stock_lposs.yaml"))
+                default = "stock_lposs_plus.yaml" if kind == "stock_lposs_plus" else "stock_lposs.yaml"
+                model_config = Path(cfg.get("model_config", root / "configs" / default))
                 if not model_config.is_absolute():
                     model_config = root / model_config
                 cfg["model_config"] = str(model_config.resolve(strict=True))
                 result["files"]["model_config"] = _file_info(model_config)
-                if kind == "stock_lposs":
+                if kind in FITTED_CLIP:
+                    run = Path(cfg["training_run"]).expanduser().resolve(strict=True)
+                    cfg["training_run"] = str(run)
+                    for name in ("config.json", "run.json", "summary.json", "best.pth"):
+                        result["files"][name] = _file_info(run / name)
+                    package = Path(__file__).resolve().parents[2] / "facade_change/segmentation"
+                    result["sources"]["projection"] = _source_info(
+                        package, ["2026-12-29_maskclip.py", "__init__.py", "evaluate.py"])
+                    training = json.loads((run / "config.json").read_text(encoding="utf-8"))
+                    if (training.get("architecture", {}).get("head") != "maskclip_ft"
+                            or not cfg.get("dataset_sha256")
+                            or training["dataset_provenance"]["sha256"] != cfg["dataset_sha256"]):
+                        raise ValueError("MaskCLIP FT needs a matching training run, dataset and split")
+                if CLIP_MODES[kind] != "maskclip_raw":
                     candidates = list((torch_home / "hub").glob("facebookresearch_dino_*"))
                     candidates += [root / "third_party/dino"]
                     cfg["dino_source_root"] = _one_local(cfg.get("dino_source_root"), "dino_source_root", candidates)
@@ -520,14 +536,18 @@ class _StockSegmenter(_BaseSegmenter):
             vocab = importlib.import_module("ovs_heritage.vocabulary")
         settings = yaml.safe_load(Path(config["model_config"]).read_text())
         clip = settings["clip"]
-        self.mode = "maskclip_raw" if config["kind"] == "stock_maskclip" else "lposs"
+        self.mode = CLIP_MODES[config["kind"]]
+        self.fitted = config["kind"] in FITTED_CLIP
+        self.tiling = config.get("tiling")
+        if self.tiling is not None and self.tiling != {"size": 512, "stride": 384}:
+            raise ValueError("Expected the S1 LPOSS grid, size 512 and stride 384")
         device = native.resolve_device(config.get("device", "cuda:0"))
         native.graph_preflight(self.mode, device)
         self.model = features.StockFeatureModel(
             clip_model=_local_clip_architecture(clip["model"]), clip_pretrained=config["clip_checkpoint"],
             patch_size=clip["patch_size"], image_size=clip["image_size"],
         )
-        if self.mode == "lposs":
+        if self.mode != "maskclip_raw":
             dino = settings["dino"]
             encoder = torch.hub.load(config["dino_source_root"], dino["model"], source="local", pretrained=False)
             saved = _load_tensors(torch, config["dino_checkpoint"], config.get("trust_checkpoint", False))
@@ -541,12 +561,15 @@ class _StockSegmenter(_BaseSegmenter):
         self.model.to(device.resolved_device).eval().requires_grad_(False)
         entries = _vocabulary(vocabulary)
         self.class_names = [item["name"] for item in entries]
+        if self.fitted:
+            self._restore_projection(config, entries)
         classes = [vocab.RuntimeClass(name=item["name"], prompts=tuple(item["prompts"])) for item in entries]
         self.prototypes = vocab.build_prototypes(classes, self.model.encode_text, device=device.resolved_device)
         graph = dict(settings["graph"])
         graph.update(config.get("graph", {}))
         graph["vit_patch_size"] = settings["dino"]["patch_size"]
-        self.engine = native.StockOVSEngine(self.model, native.UpstreamGraphPropagator() if self.mode == "lposs" else None,
+        propagator = None if self.mode == "maskclip_raw" else native.UpstreamGraphPropagator()
+        self.engine = native.StockOVSEngine(self.model, propagator,
                                             device=device, cosine_scale=1.0, graph_parameters=graph)
         self.scale = float(config.get("softmax_scale", 100.0))
         if not np.isfinite(self.scale) or self.scale <= 0:
@@ -556,16 +579,74 @@ class _StockSegmenter(_BaseSegmenter):
                          "raw_score_scale": 1.0, "softmax_scale": self.scale,
                          "probability": "vocabulary softmax, uncalibrated; not independent class probability",
                          "input_color_order": "rgb", "downloads": False}
+        self.metadata.update(mode=self.mode, tiling=self.tiling, graph=graph if propagator else None)
+        if self.fitted:
+            self.metadata.update(probability="independent sigmoid", training_run=config["training_run"],
+                                 trainable="visual.proj", raw_scores="fine-tuned cosine / propagated cosine")
+
+    def _restore_projection(self, config, entries):
+        import torch
+        from facade_change.segmentation.evaluate import _checked_run
+        clip = importlib.import_module("facade_change.segmentation.2026-12-29_maskclip")
+        _, record, training, saved = _checked_run(config["training_run"], allow_maskclip=True)
+        if (record["kind"] != "maskclip_semantic_training"
+                or training["dataset_provenance"]["sha256"] != config["dataset_sha256"]
+                or training["maskclip"]["vocabulary"] != entries
+                or training["maskclip"]["model_config_sha256"] != _file_info(config["model_config"])["sha256"]
+                or record["model"]["checkpoint"]["sha256"] != _file_info(config["clip_checkpoint"])["sha256"]
+                or Path(training["source_root"]).resolve() != Path(config["source_root"]).resolve()):
+            raise ValueError("MaskCLIP FT source, weights, dataset or prompt order differ from training")
+        visual = self.model.clip.visual.proj
+        with torch.no_grad():
+            visual.copy_(clip.projection(saved, visual.T).T)
+        self.scale_ft = training["architecture"]["cosine_scale"]
+
+    @staticmethod
+    def _starts(length, size, stride):
+        last = max(0, length - size)
+        return [*range(0, last, stride), last]
+
+    def _maps(self, image):
+        """Bound each graph independently. Average raw scores before the decision rule."""
+        height, width = image.shape[-2:]
+        size = self.tiling["size"] if self.tiling else max(height, width)
+        stride = self.tiling["stride"] if self.tiling else size
+        scores = np.zeros((len(self.class_names), height, width), np.float32)
+        seeds = np.zeros_like(scores)
+        count = np.zeros((height, width), np.uint8)
+        for y in self._starts(height, size, stride):
+            for x in self._starts(width, size, stride):
+                cut = (..., slice(y, y + size), slice(x, x + size))
+                result = self.engine.run(image[cut].contiguous(), self.prototypes,
+                                         mode=self.mode, inference="whole")
+                meta = result.metadata
+                if (meta.resolved_mode != self.mode
+                        or meta.patch_propagation_executed != (self.mode != "maskclip_raw")
+                        or meta.pixel_refinement_executed != (self.mode == "lposs_plus")):
+                    raise RuntimeError(f"Native engine did not execute {self.mode}")
+                scores[cut] += _numpy(result.propagated_scores[0])
+                seeds[cut] += _numpy(result.seed_scores[0])
+                count[cut] += 1
+                del result
+        if not count.all():
+            raise RuntimeError("Incomplete LPOSS tile coverage")
+        scores /= count
+        seeds /= count
+        return scores, seeds
 
     def _predict(self, rgb):
         import torch
         image = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float() / 255.
         with _source_path(self.root), torch.inference_mode():
-            output = self.engine.run(image, self.prototypes, mode=self.mode, inference="whole")
-        raw = _numpy(output.propagated_scores[0]).astype(np.float32)
+            raw, seeds = self._maps(image)
+        if self.fitted:
+            scores = torch.sigmoid(torch.from_numpy(raw) * self.scale_ft).numpy()
+            return {"scores": scores, "class_names": self.class_names,
+                    "score_kind": "independent_sigmoid",
+                    "extra_arrays": {"raw_scores": raw, "seed_scores": seeds}}
         return {"scores": softmax_scores(raw, self.scale), "class_names": self.class_names,
                 "score_kind": "vocabulary_softmax_uncalibrated",
-                "extra_arrays": {"raw_scores": raw, "seed_scores": _numpy(output.seed_scores[0]).astype(np.float32)},
+                "extra_arrays": {"raw_scores": raw, "seed_scores": seeds},
                 "softmax_scale": self.scale}
 
 
@@ -673,8 +754,8 @@ def make_segmenter(config, vocabulary):
             gpu = gpu_preflight(cfg["device"])
     classes = {"yoloe": yoloe.Detector, "gla_clip": gla_clip.Segmenter,
                "dino_semantic": _DinoSegmenter, "semantic_dino": _DinoSegmenter,
-               "sam3": _SAM3Segmenter, "stock_maskclip": _StockSegmenter,
-               "stock_lposs": _StockSegmenter, "finetuned_maskclip": _FineTunedSegmenter}
+               "sam3": _SAM3Segmenter, "finetuned_maskclip": _FineTunedSegmenter,
+               **dict.fromkeys(CLIP_MODES, _StockSegmenter)}
     adapter = classes[cfg["kind"]](cfg, vocabulary)
     if gpu is not None:
         adapter.metadata["gpu_preflight"] = gpu

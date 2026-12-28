@@ -7,6 +7,8 @@ we use single-device BatchNorm, overlapping COCO labels and masked BCE + Dice.
 """
 from __future__ import annotations
 
+import importlib
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -67,7 +69,9 @@ class FrozenDinoSegmenter(nn.Module):
         self.patch_size = int(patch_size)
         self.feature_channels = int(backbone.embed_dim) * self.intermediate_layers
         self.backbone.requires_grad_(False)
-        if head == "linear":
+        if head == "maskclip_ft":
+            raise ValueError("MaskCLIP requires a local CLIP encoder, not DINOv2")
+        if head != "cnn":
             self.head = nn.Sequential(
                 nn.BatchNorm2d(self.feature_channels),
                 nn.Conv2d(self.feature_channels, self.num_classes, kernel_size=1),
@@ -81,6 +85,10 @@ class FrozenDinoSegmenter(nn.Module):
                 nn.Conv2d(width, self.num_classes, kernel_size=1),
             )
         # The linear probe is initialized before consuming any RNG for LoRA.
+        self.patch_adapters = None
+        if head in ("set", "spatial"):
+            adapted = importlib.import_module(".2026-12-29_set", __package__)
+            self.patch_adapters = adapted.AdaptedBlocks(backbone, self.architecture)
         self.lora_blocks = []
         if lora_rank:
             blocks = getattr(backbone, "blocks", ())
@@ -102,6 +110,8 @@ class FrozenDinoSegmenter(nn.Module):
     def checkpoint_layers(self):
         """Return only trained modules, including the head's normalization buffers."""
         layers = {"head": self.head}
+        if self.patch_adapters is not None:
+            layers["patch_adapters"] = self.patch_adapters
         for index in self.lora_blocks:
             layers[f"blocks.{index}.attn.qkv"] = self.backbone.blocks[index].attn.qkv.adapters
         return layers
@@ -111,9 +121,13 @@ class FrozenDinoSegmenter(nn.Module):
             raise ValueError("Checkpoint architecture differs from model")
         layers = self.checkpoint_layers()
         states = saved.get("lora_state_dict", {})
-        if not isinstance(states, dict) or set(states) != set(layers) - {"head"}:
+        if not isinstance(states, dict) or set(states) != set(layers) - {"head", "patch_adapters"}:
             raise ValueError("Checkpoint LoRA blocks differ from model")
         states = dict(states, head=saved.get("head_state_dict"))
+        if ("adapter_state_dict" in saved) != (self.patch_adapters is not None):
+            raise ValueError("Checkpoint patch adapters differ from model")
+        if self.patch_adapters is not None:
+            states["patch_adapters"] = saved["adapter_state_dict"]
         for name, layer in layers.items():
             state, expected = states[name], layer.state_dict()
             if not isinstance(state, dict):
@@ -152,9 +166,12 @@ class FrozenDinoSegmenter(nn.Module):
         if pad_h:
             value = F.pad(value, (0, 0, 0, pad_h),
                           mode="reflect" if pad_h < height else "replicate")
-        with torch.set_grad_enabled(bool(self.lora_blocks) and torch.is_grad_enabled()):
-            features = self.backbone.get_intermediate_layers(
-                value, n=self.intermediate_layers, reshape=True)
+        if self.patch_adapters is not None:
+            features = self.patch_adapters(self.backbone, value, self.intermediate_layers)
+        else:
+            with torch.set_grad_enabled(bool(self.lora_blocks) and torch.is_grad_enabled()):
+                features = self.backbone.get_intermediate_layers(
+                    value, n=self.intermediate_layers, reshape=True)
         expected_shape = (rgb.shape[0], int(self.backbone.embed_dim),
                           value.shape[-2] // self.patch_size,
                           value.shape[-1] // self.patch_size)

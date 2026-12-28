@@ -93,13 +93,14 @@ def bernoulli_entropy(probability):
 
 
 def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, head_checkpoint=None,
-                 allow_source_change=False):
+                 allow_source_change=False, allow_maskclip=False):
     if type(allow_source_change) is not bool:
         raise ValueError("allow_source_change must be boolean")
     root = Path(training_run).expanduser().resolve()
     head = Path(head_checkpoint).expanduser().resolve() if head_checkpoint is not None else root / "best.pth"
     record = read_json(root / "run.json")
-    if (record.get("kind") != "dino_semantic_training"
+    clip = allow_maskclip and record.get("kind") == "maskclip_semantic_training"
+    if ((not clip and record.get("kind") != "dino_semantic_training")
             or record.get("status") not in {"completed_exploratory", "completed_smoke"}):
         raise ValueError("Evaluation requires a completed semantic training run; active runs are not loaded")
     artifacts = record.get("artifact_sha256", {})
@@ -109,16 +110,18 @@ def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, he
     config = read_json(root / "config.json")
     if config != record.get("config"):
         raise ValueError("Training run/config mismatch")
+    if clip != ("maskclip" in config) or clip != (saved_recipe(config)["head"] == "maskclip_ft"):
+        raise ValueError("Training run kind and model architecture disagree")
     provenance = record.get("model", {})
     sources, weights = provenance.get("sources", {}), provenance.get("checkpoint", {})
     source = source_root if source_root is not None else config["source_root"]
     backbone = backbone_checkpoint if backbone_checkpoint is not None else config["checkpoint"]
     if (not sources.get("python_tree_sha256") or not weights.get("sha256")
             or sha256(Path(backbone).expanduser().resolve()) != weights["sha256"]):
-        raise ValueError("Frozen DINO source/checkpoint fingerprint differs from training")
+        raise ValueError("Semantic source/checkpoint fingerprint differs from training")
     actual_source = _source_provenance(source)["python_tree_sha256"]
     if not allow_source_change and actual_source != sources["python_tree_sha256"]:
-        raise ValueError("Frozen DINO source/checkpoint fingerprint differs from training")
+        raise ValueError("Semantic source/checkpoint fingerprint differs from training")
     snapshot, identity = checkpoint_snapshot(head, artifacts.get("best.pth"))
     saved = torch.load(snapshot, map_location="cpu", weights_only=True)
     summary = read_json(root / "summary.json")
@@ -128,7 +131,7 @@ def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, he
         raise ValueError("Best checkpoint contract differs from completed training record")
     version = saved.get("schema_version")
     if type(version) is not int:
-        raise ValueError("Invalid DINO semantic checkpoint version")
+        raise ValueError("Invalid semantic checkpoint version")
     if version == 1 and saved.get("kind") == "frozen_dinov2_semantic_head":
         if ("architecture" in config or "architecture" in provenance or "lora_state_dict" in saved
                 or provenance.get("lora_block_indices")
@@ -136,13 +139,13 @@ def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, he
             raise ValueError("Legacy v1 checkpoint only supports a linear head without LoRA")
         if saved.get("selection_metric", "val_facade_miou") != "val_facade_miou":
             raise ValueError("Expected a best VAL checkpoint")
-    elif version == 2 and saved.get("kind") == "dinov2_semantic":
+    elif version == 2 and saved.get("kind") == ("maskclip_semantic" if clip else "dinov2_semantic"):
         if ("architecture" not in config or saved_recipe(config) != provenance.get("architecture")
                 or saved.get("selection_metric") != "val_facade_miou"
                 or "lora_state_dict" not in saved):
             raise ValueError("Invalid v2 architecture or best VAL checkpoint")
     else:
-        raise ValueError("Unsupported DINO semantic checkpoint kind or version")
+        raise ValueError("Unsupported semantic checkpoint kind or version")
     saved["head_checkpoint"] = identity
     return root, record, config, saved
 
@@ -154,6 +157,14 @@ def _load_trained_model(saved, device, *, source_root=None, backbone_checkpoint=
 
     config, expected = saved["config"], saved["backbone_provenance"]
     recipe = saved_recipe(config)
+    if recipe["head"] == "maskclip_ft":
+        from importlib import import_module
+        clip = import_module(".2026-12-29_maskclip", __package__)
+        model, provenance = clip.load_model(config, device)
+        if any(provenance[k] != expected[k] for k in ("checkpoint", "sources", "architecture", "num_classes")):
+            raise ValueError("MaskCLIP weights, sources or classes changed since training")
+        model.restore_layers(saved)
+        return model.eval(), provenance
     options = {} if saved["schema_version"] == 1 else {
         "head": recipe["head"], "lora_rank": recipe["lora_rank"]}
     model, provenance = load_model(
@@ -219,7 +230,7 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
         raise ValueError("--splits requires --evaluation-mode originals; robustness remains VAL-only")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("Batch size must be a positive integer")
-    root, training_record, config, saved = _checked_run(training_run)
+    root, training_record, config, saved = _checked_run(training_run, allow_maskclip=True)
     data = PreparedData(config["dataset"], coco_background=config.get("coco_background", False))
     if (data.metadata["sha256"] != config["dataset_provenance"]["sha256"]
             or data.categories != config["categories"]
@@ -326,7 +337,7 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
     splits = ("val",) if splits is None else tuple(splits)
     if not splits or len(splits) != len(set(splits)) or not set(splits) <= {"train", "val", "test"}:
         raise ValueError("Request distinct nonempty train/val/test splits")
-    root, training_record, config, saved = _checked_run(training_run)
+    root, training_record, config, saved = _checked_run(training_run, allow_maskclip=True)
     background = config.get("coco_background", False)
     training_data = PreparedData(config["dataset"], coco_background=background)
     if (training_data.metadata["sha256"] != config["dataset_provenance"]["sha256"]
@@ -437,7 +448,8 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
                 all_sections.append(combined)
             values = report["primary"]
             print(f"{split.upper()} originals: mIoU={values['miou']}; Recall={values['recall']}; loss={values['loss']}", flush=True)
-        write_project_gallery(destination, title="DINOv2 — семантическая сегментация целых фотографий",
+        title = "MaskCLIP FT" if "maskclip" in config else f"DINOv2 · {saved_recipe(config)['head']}"
+        write_project_gallery(destination, title=f"{title} — семантическая сегментация целых фотографий",
                               sections=all_sections, legend=semantic_legend(training_data.categories),
                               notes=[f"Сохранённый best.pth, эпоха {saved['epoch']}; sigmoid ≥ 0.5; без повторного обучения и подбора порогов.",
                                      "GT — разметка на фото; GT MASKS — все размеченные классы. Серая клетка означает неизвестную разметку, не здоровый фон.",

@@ -63,7 +63,7 @@ COMMANDS = {
                                   "Pair, mean and ConvGRU spatial change masks", ("train",)),
         "history-models": Command("facade_change.research.2026-10-25_history_models",
                                   "Pair/pooled classifiers, GRU and temporal Transformer", ("train",)),
-        "segmentation": Command(SEGMENTATION, "Train the DINO semantic head on prepared augmentations",
+        "segmentation": Command(SEGMENTATION, "Train DINOv2 or MaskCLIP on prepared augmentations",
                                 forbidden=("--prepare-only", "--evaluate-run")),
         "msdzip": Command(CORE, "Train 9x9 MSDZip on TRAIN H0 RGB residuals",
                           ("msdzip-train", "--layout", "blocks9")),

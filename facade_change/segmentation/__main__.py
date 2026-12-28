@@ -1,10 +1,12 @@
-"""Prepare fixed crops/augmentations or train the local DINOv2 semantic head."""
+"""Prepare fixed crops or train DINOv2 and MaskCLIP segmentation variants."""
 from __future__ import annotations
 
 import argparse
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from . import HEAD_DESCRIPTIONS
 
 
 def main(argv=None):
@@ -21,9 +23,9 @@ def main(argv=None):
                         help="With --evaluation-mode originals: requested original splits; default val; TEST is explicit opt-in")
     parser.add_argument("--export-probabilities", action="store_true", help="With --evaluate-run, save class probabilities and annotated-support uncertainty diagnostics")
     parser.add_argument("--class-groups", help="Explicit semantic class-group JSON (default: repository semantic_class_groups.json)")
-    parser.add_argument("--methods-config", help="Existing methods or benchmark JSON containing DINOv2 paths")
-    parser.add_argument("--source-root", help="Local original DINOv2 repository; overrides methods config")
-    parser.add_argument("--checkpoint", help="Local dinov2_vits14_pretrain.pth; overrides methods config")
+    parser.add_argument("--methods-config", help="DINOv2 config or semantic routes JSON for MaskCLIP FT")
+    parser.add_argument("--source-root", help="Local DINOv2 or stock LPOSS source root")
+    parser.add_argument("--checkpoint", help="Local DINOv2 or OpenCLIP weights")
     parser.add_argument("--trust-checkpoint", action="store_true", help="Allow legacy pickle for explicitly trusted weights")
     parser.add_argument("--out", help="New run directory; never overwritten")
     parser.add_argument("--device", default="cuda:0")
@@ -32,8 +34,10 @@ def main(argv=None):
                         help="Full original TRAIN evaluation every ceil(epochs*fraction) epochs and at the end; default 0.2 (4,8,12,16,20 for 20 epochs). VAL and online TRAIN metrics run every epoch")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
-    parser.add_argument("--head", choices=("linear", "cnn"), default="linear",
-                        help="Training head on the final four DINO maps (default: linear)")
+    parser.add_argument("--head", choices=tuple(HEAD_DESCRIPTIONS), default="linear",
+                        help="DINOv2 probe, token adapter or supervised MaskCLIP projection")
+    parser.add_argument("--coco-background", action="store_true",
+                        help="Use the current prepared snapshot with valid unmarked pixels as background")
     parser.add_argument("--lora-rank", type=int, default=0,
                         help="Q/V LoRA rank for the linear head (0 disables it, S1.3 uses 8)")
     parser.add_argument("--seed", type=int, default=42)
@@ -44,8 +48,15 @@ def main(argv=None):
     arguments = vars(parser.parse_args(argv))
     if arguments["out"] is None:
         tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        suffix = (("-semantic-originals" if arguments["evaluation_mode"] == "originals" else "-semantic-robustness") if arguments["evaluate_run"] else "-semantic-augmentations"
-                  if arguments["prepare_only"] else "-dino-seg" + ("-smoke" if arguments["smoke"] else ""))
+        if arguments["evaluate_run"]:
+            suffix = "-semantic-" + arguments["evaluation_mode"]
+        elif arguments["prepare_only"]:
+            suffix = "-semantic-augmentations"
+        else:
+            head = arguments["head"]
+            suffix = "-dino-seg" if head in ("linear", "cnn") else f"-{head}-seg"
+            if arguments["smoke"]:
+                suffix += "-smoke"
         arguments["out"] = str(Path("runs") / (tag + suffix))
     try:
         prepare_only = arguments.pop("prepare_only")
@@ -84,7 +95,7 @@ def main(argv=None):
             if arguments["smoke"] or arguments["augmentations"]:
                 parser.error("--prepare-only creates a complete snapshot; do not combine with --smoke/--augmentations")
             for value in argv:
-                if value.split("=", 1)[0] in {"--train-eval-fraction", "--head", "--lora-rank"}:
+                if value.split("=", 1)[0] in {"--train-eval-fraction", "--head", "--lora-rank", "--coco-background"}:
                     parser.error(f"{value} applies to training only")
             from .prepared import prepare_augmentations
             result = prepare_augmentations(arguments["dataset"], arguments["out"], seed=arguments["seed"],
@@ -100,7 +111,7 @@ def main(argv=None):
         from .train import train
         result = train(**arguments)
     except (ImportError, ModuleNotFoundError) as error:
-        parser.exit(2, f"Missing training dependency: {error}\nUse the existing DINO environment and install pycocotools==2.0.11 if missing.\n")
+        parser.exit(2, f"Missing segmentation dependency: {error}\n")
     except (ValueError, RuntimeError, FileNotFoundError) as error:
         parser.exit(2, f"Segmentation training stopped: {error}\n")
     print(f"\nГотово: {result['out']}\nЛучший VAL mIoU: {result['best_val_miou']:.2%}; эпоха {result['best_epoch']}", flush=True)
