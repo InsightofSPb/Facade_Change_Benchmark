@@ -379,7 +379,7 @@ def _allocate(groups, budget):
     return allocation
 
 
-def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked):
+def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked, *, draws=1):
     groups = defaultdict(list)
     shared = parent["kind"] == "shared_cd_augmentations"
     selected = [case for case in cases if case["split"] == part]
@@ -408,6 +408,14 @@ def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked):
         _, checked[relative] = _checked(root, parent, relative, expected)
         support = eligible(case)
         groups[case["building_id"], case["scenario_id"]].append({**case, "capacity": int(support.sum()) * 3})
+    if draws > 1:
+        # Reserve enough distinct positions for every epoch whenever the data allow it.
+        rows = [row for group in groups.values() for row in group]
+        available = sum(row["capacity"] for row in rows)
+        if sum(row["capacity"] // draws for row in rows) >= budget:
+            for row in rows:
+                row["capacity"] //= draws
+        print(f"MSDZip TRAIN · доступно {available:,} байт · {draws} выборок до {budget:,}", flush=True)
     allocation = _allocate(groups, budget)
     if shared and part == "val" and not any(allocation.values()):
         raise ValueError("MSDZip needs VAL pixels labelled stable by the COCO masks")
@@ -416,23 +424,37 @@ def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked):
         count = allocation[case["case_id"]]
         if not count:
             continue
-        support = eligible(case)
-        candidates = np.flatnonzero(np.repeat(support.reshape(-1), 3))
-        rng = np.random.default_rng(int(_digest([seed, part, case["case_id"]])[:16], 16))
-        positions = np.sort(rng.choice(candidates, size=count, replace=False)).tolist()
-        manifest.append({"case_id": case["case_id"], "base_id": case["base_id"], "building_id": case["building_id"],
-                         "scenario_id": case["scenario_id"], "split": part, "target_byte_offsets": positions})
+        item = {key: case[key] for key in ("case_id", "base_id", "building_id", "scenario_id", "split")}
+        if draws > 1:
+            item["bytes_per_epoch"] = count
+        else:
+            item["target_byte_offsets"] = _draw_offsets(eligible(case), item, count, seed).tolist()
+        manifest.append(item)
     return manifest
 
 
-def _samples(root, parent, bases, cases, manifest, representation, timesteps, checked, layout="rows"):
+def _draw_offsets(support, item, count, seed, epoch=1, draws=1):
+    """Reconstruct one slice of a per-case random order, independent of model and resume step."""
+    candidates = np.flatnonzero(np.repeat(support.ravel(), 3))
+    rng = np.random.default_rng(int(_digest([seed, item["split"], item["case_id"]])[:16], 16))
+    order = rng.choice(candidates, size=min(count * draws, len(candidates)), replace=False)
+    start = (epoch - 1) * count
+    # Tiny datasets may exhaust their available positions. Wrap only after using all of them.
+    return np.sort(order.take(np.arange(start, start + count), mode="wrap"))
+
+
+def _samples(root, parent, bases, cases, manifest, representation, timesteps, checked, layout="rows",
+             *, seed=None, epoch=1, draws=1):
     by_base = {base["base_id"]: base for base in bases}
     by_case = {case["case_id"]: case for case in cases}
     windows, labels, indices = [], [], []
     for sample in manifest:
         case = by_case[sample["case_id"]]
         reference, source, support = _rgb_inputs(root, parent, by_base[case["base_id"]], case, checked)
-        positions = np.asarray(sample["target_byte_offsets"], np.int64)
+        if "bytes_per_epoch" in sample:
+            positions = _draw_offsets(support, sample, sample["bytes_per_epoch"], seed, epoch, draws)
+        else:
+            positions = np.asarray(sample["target_byte_offsets"], np.int64)
         extract = blocks.windows if layout == "blocks9" else _windows
         contexts, targets = extract(residual_bytes(reference, source, representation), support, positions, timesteps)
         windows.append(contexts)
@@ -594,7 +616,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                     timesteps=None, hidden_dim=256, ffn_dim=4096, vocab_dim=16, lr=.001,
                     seed=42, max_bases_per_split=0, trust_checkpoint=False, window_groups=16,
                     resume=False, checkpoint_every_steps=100, max_steps_per_call=0, layout="rows",
-                    on_epoch=None, timing_sample=False):
+                    on_epoch=None, timing_sample=False, resample_train=False):
     """Fit H0 predictors, with exact compatible resume from committed steps.
 
     History datasets use clean-arm adjacent observed RGB pairs. Existing damage
@@ -652,7 +674,9 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
         signatures = {(state, scenario["id"]) for state in parent["config"]["states"] for scenario in parent["config"]["scenarios"]}
         bases, cases = _select(index, split, max_bases_per_split, signatures, training=True)
     checked = {}
-    plans = {part: _sampling_plan(root, parent, bases, cases, part, budget, seed, checked)
+    draws = epochs if resample_train else 1
+    plans = {part: _sampling_plan(root, parent, bases, cases, part, budget, seed, checked,
+                                  draws=draws if part == "train" else 1)
              for part, budget in (("train", max_train_bytes), ("val", max_val_bytes))}
     # Fingerprint all selected model inputs before accepting a resume or a GPU.
     selected_ids = {item["case_id"] for plan in plans.values() for item in plan}
@@ -665,8 +689,13 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 checked[case[key]] = digest
     sampling = {"algorithm": "equal building/scenario cells, then cases; redistribute exhausted capacities; sample without replacement",
                 "seed": seed, "requested_bytes": {"train": max_train_bytes, "val": max_val_bytes},
-                "selected_bytes": {part: sum(len(item["target_byte_offsets"]) for item in plan) for part, plan in plans.items()},
+                "selected_bytes": {part: sum(item["bytes_per_epoch"] if "bytes_per_epoch" in item
+                                             else len(item["target_byte_offsets"]) for item in plan)
+                                   for part, plan in plans.items()},
                 "same_target_identities_across_representations": True, "partitions": plans}
+    if draws > 1:
+        sampling["train_draws"] = draws
+        sampling["algorithm"] += "; per-case TRAIN permutation sliced by epoch, wrap only on exhaustion; fixed VAL"
     sampling_digest = _digest(sampling)
     config = {"dataset_run": str(root), "input_sha256": fingerprints, "representations": list(representations),
               "model_args": args, "epochs": epochs, "lr": lr, "seed": seed, "device": str(torch.device(device)),
@@ -748,7 +777,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 run.event("representation_reuse", representation=representation)
                 continue
             samples = {part: _samples(root, parent, bases, cases, plan, representation, timesteps, checked, layout)
-                       for part, plan in plans.items()}
+                       for part, plan in plans.items() if part == "val" or draws == 1}
             torch.manual_seed(seed)
             random.seed(seed)
             np.random.seed(seed % 2**32)
@@ -806,6 +835,15 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 print(f"MSDZip {representation}: epoch {epoch}/{epochs}; resume batch={state['progress'].get('step', 0)}", flush=True)
                 prior_train_seconds = state["train_seconds"]
                 started = time.perf_counter()
+                if draws > 1:
+                    samples.pop("train", None)
+                    samples["train"] = _samples(root, parent, bases, cases, plans["train"], representation,
+                                                timesteps, checked, layout, seed=seed, epoch=epoch, draws=draws)
+                    offsets_sha = hashlib.sha256(samples["train"][2]).hexdigest()
+                    if state["progress"].setdefault("train_offsets_sha256", offsets_sha) != offsets_sha:
+                        raise ValueError("MSDZip TRAIN byte positions changed during resume")
+                    print(f"TRAIN {len(samples['train'][1]):,} · VAL {len(samples['val'][1]):,} · "
+                          f"TRAIN SHA-256 {offsets_sha[:12]}", flush=True)
                 train_bpb = _epoch(model, samples["train"], target_device, window_groups, optimizer,
                                    np.random.default_rng(seed + epoch), f"MSDZip {representation} train {epoch}/{epochs}",
                                    progress_state=state["progress"], step_callback=after_step, layout=layout)
@@ -824,6 +862,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                                          "train_seconds": train_seconds, "val_seconds": val_seconds,
                                          "train_bytes_per_second": len(samples["train"][1]) / max(train_seconds, 1e-9),
                                          "val_bytes_per_second": len(samples["val"][1]) / max(val_seconds, 1e-9)})
+                if draws > 1:
+                    state["history"][-1]["train_offsets_sha256"] = offsets_sha
                 if state["best"] is None or val_bpb < state["best"]["metadata"]["best_val_bpb"]:
                     state["best"] = {"metadata": {**metadata, "best_epoch": epoch, "best_val_bpb": val_bpb},
                                      "state_dict": {key: tensor.detach().cpu().clone() for key, tensor in model.state_dict().items()}}

@@ -32,7 +32,7 @@ JOBS = {
 }
 DEFAULT_JOBS = {name: job for name, job in JOBS.items() if name not in cd.OPT_IN}
 BATCH = 4
-TRAIN_BYTES, VAL_BYTES = 2_000_000, 200_000
+TRAIN_BYTES, VAL_BYTES = 10_000_000, 1_000_000
 
 
 def prepare_pairs(crops, targets, out, policy):
@@ -225,6 +225,7 @@ def run_msd(crops, folder, timer):
     pairs = crops.parent / "cd/training/shared/pairs"
     config = read_json(folder / CONFIG)
     train_bytes, val_bytes = config["msdzip_bytes"]
+    resample_train = config.get("msdzip_resample_train", False)
     reps = [rep for rep in REPS if "msdzip_" + rep in timer.jobs]
     out = folder / "msdzip-9x9"
     record = read_json(out / "run.json") if out.is_dir() else {}
@@ -235,6 +236,7 @@ def run_msd(crops, folder, timer):
         cd.check(summary["input_sha256"]["parent_run"] == sha256(pairs / "run.json")
                  and params["epochs"] == timer.jobs[MSD[0]]["epochs"] and params["seed"] == 42
                  and params["representations"] == reps
+                 and sampling.get("train_draws", 1) == (params["epochs"] if resample_train else 1)
                  and sampling["requested_bytes"] == {"train": train_bytes, "val": val_bytes}
                  and summary["protocol"] == msd.BLOCK_PROTOCOL, f"Другое обучение MSDZip · {out}")
     else:
@@ -244,7 +246,7 @@ def run_msd(crops, folder, timer):
         summary = msd.train_msdzip_h0(
             pairs, out, representations=reps, layout="blocks9", device=timer.device,
             epochs=timer.jobs[MSD[0]]["epochs"], max_train_bytes=train_bytes, max_val_bytes=val_bytes,
-            timing_sample=config.get("smoke_epoch", False),
+            timing_sample=config.get("smoke_epoch", False), resample_train=resample_train,
             resume=bool(record), checkpoint_every_steps=record.get("config", {}).get("checkpoint_every_steps", 1000),
             on_epoch=update)
     for rep in reps:
@@ -383,6 +385,8 @@ def launch(root, folder, options, driver, device, smoke_epoch=False, *, jobs=DEF
     if smoke_epoch:
         config.update(smoke_epoch=True, data_root=str(crops.parent), msdzip_bytes=[100_000, 10_000],
                       crop_limits=clock.LIMITS)
+    else:
+        config["msdzip_resample_train"] = True
     cd.write_settings(folder / CONFIG, config)
     print("Python для обучения", driver, "\nРезультаты", folder, flush=True)
     # Deferral changes only the schedule. The same config and checkpoints serve both runs.
@@ -462,6 +466,8 @@ def main(argv=None):
             print(f"[{i}/{len(active)}] {name:24} {1 if args.smoke_epoch else spec['epochs']:2} эпох · {spec['metric']}")
     if args.smoke_epoch:
         print("Замер · до 64 оригиналов TRAIN с аугментациями и 32 оригиналов VAL · MSDZip 100 000 / 10 000 байт")
+    elif not args.prepare_only:
+        print(f"MSDZip · до {TRAIN_BYTES:,} новых позиций TRAIN за эпоху · до {VAL_BYTES:,} фиксированных на VAL")
     print("TRAIN · оригинал и две фиксированные аугментации · seed 42. VAL · только оригиналы.")
     print("COCO · на валидной области отсутствие полигонов означает отсутствие всех целевых классов.")
     if args.plan_only:

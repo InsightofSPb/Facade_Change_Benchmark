@@ -175,7 +175,8 @@ def run(root, args):
             stage["timing"] = clock.duration(wall)
             if smoke:
                 try:
-                    if name in previous and previous[name]["folder"] == stage["folder"]:
+                    # Recompute the base forecast from saved epochs and the current full byte budgets.
+                    if name != "cd-base" and name in previous and previous[name]["folder"] == stage["folder"]:
                         entry.update(previous[name])
                         entry["reused_timing"] = True
                     else:
