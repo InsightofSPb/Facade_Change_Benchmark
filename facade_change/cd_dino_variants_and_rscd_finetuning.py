@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from .history_features import cache_lock
-from .io import load_rgb, read_json, sha256, write_json
+from .io import finish_record, load_rgb, new_directory, read_json, run_record, sha256, write_json
 
 cd = importlib.import_module(".2026-12-28_cd_all", __package__)
 clock = importlib.import_module(".2026-12-28_training_time", __package__)
@@ -31,9 +31,55 @@ BATCH = 4
 TRAIN_BYTES, VAL_BYTES = 2_000_000, 200_000
 
 
+def prepare_pairs(crops, targets, out, policy):
+    """Freeze real RSCD pairs and same-anchor H0 views using the same TRAIN draws."""
+    import numpy as np
+    from tqdm import tqdm
+
+    from .augmentations import training_variants, transform_training_crop
+    from .crop_benchmark import ExportCrops
+
+    data = ExportCrops(crops, targets, ("train", "val"), 0)
+    out = new_directory(out)
+    (out / "samples").mkdir()
+    write_json(out / "split.json", data.split)
+    write_json(out / "config.json", policy)
+    inputs = dict(crops=sha256(crops / "run.json"), targets=sha256(targets / "run.json"),
+                  config=sha256(out / "config.json"))
+    run = run_record("shared_cd_augmentations", dict(input_sha256=inputs, policy=policy))
+    cases = []
+    usable = dict(train=0, val=0)
+    for case in tqdm(data.cases, desc="Общие пары MSDZip и RSCD", unit="пар"):
+        key, part = case["parent_dataset_crop_id"], case["split"]
+        row = data.pairs[key]
+        before, after, support, target, _ = data.inputs(case)
+        recipes = [None]
+        if part == "train":
+            recipes += training_variants(policy, row["source_image_sha256"]["reference"],
+                                         *row["bbox_canvas_xyxy"][:2])
+        for variant, recipe in enumerate(recipes):
+            if recipe is None:
+                a, b, visible, labels = before, after, support, target
+                extra = {}
+            else:
+                a, h0, b, visible, labels = transform_training_crop(before, support, target, recipe, later=after)
+                extra = dict(h0=h0)
+            path = f"samples/{len(cases):06d}.npz"
+            np.savez_compressed(out / path, before=a, after=b, support=visible, target=labels, **extra)
+            usable[part] += int(np.any(labels != 255))
+            cases.append(dict(base_id=key, case_id=f"{key}/{variant}", split=part, building_id=case["building_id"],
+                              variant=variant, recipe=recipe, path=path,
+                              scenario_id=recipe["scenario"]["id"] if recipe else "clean"))
+    data.fp.verify()
+    write_json(out / "index.json", dict(cases=cases, split=data.split))
+    write_json(out / "summary.json", dict(case_count=len(cases), index_path="index.json",
+                                          rscd_pairs=usable, original_coverage=data.coverage))
+    finish_record(out, run, "completed")
+
+
 def prepare(base, folder, driver):
-    """Reuse the reviewed export and create only the three shared training inputs."""
-    from .hypothesis_dataset import prepare_hypothesis_dataset
+    """Share the reviewed labels and freeze TRAIN views once for all seven jobs."""
+    from .augmentations import training_policy
     from .segmentation.data import PreparedData
     from .segmentation.prepared import PreparedAugmentations, prepare_augmentations
 
@@ -41,34 +87,44 @@ def prepare(base, folder, driver):
     rows = cd.crops_all.crop_rows(base, cd.crops_all.full_selection(base, None))
     parts = ["train", "val"]
     rows = [r for r in rows if r["split"] in parts]
-    cd.prepare_cd(base, rows, driver, parts, folder / "targets", [])
+    targets = cd.prepare_cd(base, rows, driver, parts, folder.parent / "targets", [])
     data = PreparedData(crops)
-    h0, aug = folder.parent / "h0", folder / "augmentations"
+    policy = training_policy(read_json(H0)["scenarios"])
+    pairs, aug = folder / "pairs", folder / "augmentations"
     # Publish only complete exports. Failed preparations leave the original data intact.
     with tempfile.TemporaryDirectory(dir=folder, prefix=".2026-12-28-") as temp:
-        if not h0.exists():
-            staged = Path(temp) / h0.name
-            prepare_hypothesis_dataset(crops, H0, staged)
-            staged.rename(h0)
-        inputs = read_json(h0 / "run.json")["config"]["input_sha256"]
-        cd.check(inputs["parent_run"] == sha256(crops / "run.json") and inputs["config"] == sha256(H0),
-                 f"H0 не соответствует текущей нарезке или настройкам · {h0}")
+        if not pairs.exists():
+            staged = Path(temp) / pairs.name
+            prepare_pairs(crops, targets, staged, policy)
+            staged.rename(pairs)
+        record = read_json(pairs / "run.json")
+        inputs = record["config"]["input_sha256"]
+        cd.check(record.get("status") == "completed" and record["config"]["policy"] == policy
+                 and inputs["crops"] == sha256(crops / "run.json")
+                 and inputs["targets"] == sha256(targets / "run.json"),
+                 f"Изменились входы или аугментации · {pairs}")
+        counts = read_json(cd.artifact(pairs, record, "summary.json", {}))["rscd_pairs"]
         if not aug.exists():
             staged = Path(temp) / aug.name
-            summary = prepare_augmentations(data, staged)
+            summary = prepare_augmentations(data, staged, shared=policy)
             write_json(staged / "summary.json", dict(summary, out=str(aug)))
             record = read_json(staged / "run.json")
             record["artifact_sha256"]["summary.json"] = sha256(staged / "summary.json")
             write_json(staged / "run.json", record)
             staged.rename(aug)
     prepared = PreparedAugmentations(aug, data)
+    cd.check(prepared.config["policy"].get("shared") == policy, f"Другие аугментации DINOv2 · {aug}")
     cd.write_settings(folder / "2026-12-28-inputs.json", {
         str(path.relative_to(folder.parent)): sha256(path / "run.json")
-        for path in (h0, aug, folder / "targets")})
-    return rows, data, prepared
+        for path in (pairs, aug, targets)})
+    stats = read_json(aug / "summary.json")
+    print(f"DINOv2 · TRAIN {stats['train_originals']} исходных + {stats['train_augmented']} с аугментациями "
+          f"· VAL {stats['val_originals']} исходных", flush=True)
+    print("RSCD · пары с разметкой", counts, flush=True)
+    return counts, data, prepared
 
 
-def forecast(timer, options, rows, data, prepared):
+def forecast(timer, options, counts, data, prepared):
     """Use actual batch shapes, then substitute measured epoch times as they arrive."""
     import torch
 
@@ -116,7 +172,7 @@ def forecast(timer, options, rows, data, prepared):
         model = wrapped.module.to(device)
         model.upsample.size = (224, 224)
         pair = torch.rand(2, BATCH, 3, 224, 224, device=device)
-        steps = [math.ceil(sum(r["split"] == s for r in rows) / BATCH) for s in ("train", "val")]
+        steps = [math.ceil(counts[s] / BATCH) for s in ("train", "val")]
         estimate = clock.measure(device, model, lambda m: m(*pair), *steps)
         for name in pending.intersection(RSCD):
             timer.rows[name]["probe_epoch_seconds"] = estimate
@@ -153,13 +209,13 @@ def inference_speed(crops, checkpoint, rep, device):
 
 
 def run_msd(crops, folder, timer):
-    out = folder.parent / "msdzip-9x9"
+    out = folder / "msdzip-9x9"
     record = read_json(out / "run.json") if out.is_dir() else {}
     if record.get("status") == "completed_exploratory":
         summary = record["summary"]
         params = record["config"]
         sampling = read_json(cd.artifact(out, record, "2026-10-04_sampling.json", {}))
-        cd.check(summary["input_sha256"]["parent_run"] == sha256(folder.parent / "h0/run.json")
+        cd.check(summary["input_sha256"]["parent_run"] == sha256(folder / "pairs/run.json")
                  and params["epochs"] == JOBS[MSD[0]]["epochs"] and params["seed"] == 42
                  and params["representations"] == list(REPS)
                  and sampling["requested_bytes"] == {"train": TRAIN_BYTES, "val": VAL_BYTES}
@@ -169,7 +225,7 @@ def run_msd(crops, folder, timer):
             timer.epoch("msdzip_" + rep, history, size)
 
         summary = msd.train_msdzip_h0(
-            folder.parent / "h0", out, representations=REPS, layout="blocks9", device=timer.device,
+            folder / "pairs", out, representations=REPS, layout="blocks9", device=timer.device,
             epochs=JOBS[MSD[0]]["epochs"], max_train_bytes=TRAIN_BYTES, max_val_bytes=VAL_BYTES,
             resume=bool(record), checkpoint_every_steps=record.get("config", {}).get("checkpoint_every_steps", 1000),
             on_epoch=update)
@@ -203,7 +259,7 @@ def run_network(name, crops, folder, timer, options):
                   source_root=options["dino_root"], checkpoint=options["dino_checkpoint"], resume=True, **args)
         else:
             rscd = importlib.import_module(".2026-12-28_rscd_training", __package__)
-            rscd.train(crops, folder / "targets", out, options, transfer=RSCD[name], **args)
+            rscd.train(crops, folder / "pairs", out, options, transfer=RSCD[name], **args)
         record = read_json(out / "run.json")
     summary = read_json(cd.artifact(out, record, "summary.json", {}))
     checkpoint = cd.artifact(out, record, "best.pth", {})
@@ -227,13 +283,13 @@ def worker(folder, stage):
     config = read_json(folder / CONFIG)
     for path, digest in config["input_sha256"].items():
         cd.check(sha256(path) == digest, f"Изменён вход во время обучения · {path}")
-    base = folder.parent.parent
+    base = folder.parents[2]
     timer = clock.Timing(folder, JOBS, config["device"])
     options = config["paths"]
     if stage == "prepare":
         timer.data["gpu"] = gpu_preflight(timer.device)["name"]
-        rows, data, prepared = prepare(base, folder, sys.executable)
-        forecast(timer, options, rows, data, prepared)
+        counts, data, prepared = prepare(base, folder, sys.executable)
+        forecast(timer, options, counts, data, prepared)
         timer.show()
         return
     torch.cuda.set_device(timer.device)
@@ -301,6 +357,7 @@ def main(argv=None):
         cli.error("Обучение требует GPU, например --device cuda:0")
     root = args.root.expanduser().resolve()
     print(f"Очередь · {args.device} · один запуск на модель · TRAIN → VAL")
+    print("TRAIN · оригинал и две фиксированные аугментации · seed 42. VAL · только оригиналы.")
     for i, (name, spec) in enumerate(JOBS.items(), 1):
         print(f"[{i}/7] {name:24} {spec['epochs']:2} эпох · {spec['metric']}")
     if args.plan_only:
@@ -314,7 +371,7 @@ def main(argv=None):
              f"_local_imports({opt['source_root']!r}, {opt['py_utils_root']!r}); "
              f"torch.cuda.set_device({args.device!r})")
     driver = cd.choose_python([opt.get("worker_python"), *cd.workers(), sys.executable], probe)
-    with cache_lock(root / "pipeline_full/cd/training") as folder:
+    with cache_lock(root / "pipeline_full/cd/training/shared") as folder:
         launch(root, folder, opt, driver, args.device)
     return 0
 

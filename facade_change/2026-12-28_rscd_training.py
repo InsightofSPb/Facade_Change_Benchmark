@@ -12,7 +12,7 @@ import torch
 from torch.nn import functional as F
 from tqdm import tqdm
 
-from .crop_benchmark import ExportCrops
+from .alignment_session import artifact
 from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
 from .methods.rscd import build_rscd
 from .segmentation.train import gpu_preflight
@@ -21,34 +21,41 @@ checkpoints = importlib.import_module(".2026-10-04_msdzip_h0", __package__)
 
 
 def samples(crops, targets):
-    """Reuse the benchmark geometry, class mapping and 0/1/unknown target contract."""
-    data = ExportCrops(crops, targets, ("train", "val"), 0)
+    """Both initializations use exactly the same precomputed views and labels."""
+    run = read_json(targets / "run.json")
+    if (run.get("kind") != "shared_cd_augmentations" or run.get("status") != "completed"
+            or run["config"]["input_sha256"]["crops"] != sha256(crops / "run.json")):
+        raise ValueError("RSCD needs the shared TRAIN/VAL pairs from this crop export")
+    index = read_json(artifact(targets, run, "index.json", {}))
+    summary = read_json(artifact(targets, run, "summary.json", {}))
+    if index["split"] != read_json(crops / "split.json"):
+        raise ValueError("RSCD split differs from the reviewed crop split")
     rows = {"train": [], "val": []}
     counts = np.zeros(2, dtype=np.int64)
-    for case in tqdm(data.cases, desc="RSCD · RGB и маски", unit="пар"):
-        before, after, support, target, _ = data.inputs(case)
-        known = support & (target != 255)
-        if not known.any():
-            continue
-        if target.shape != (224, 224):
-            raise ValueError("RSCD Facade expects 224×224 crop pairs")
-        if case["split"] == "train":
-            counts += np.bincount(target[known], minlength=2)
-        rows[case["split"]].append((before, after, target, case["building_id"]))
+    for case in tqdm(index["cases"], desc="RSCD · RGB и маски", unit="пар"):
+        part = case["split"]
+        if (part not in rows or index["split"]["building_assignments"][case["building_id"]] != part
+                or (part == "val" and case["variant"])):
+            raise ValueError("Invalid split or augmented VAL pair")
+        with np.load(artifact(targets, run, case["path"], {}), allow_pickle=False) as arrays:
+            target = arrays["target"]
+            known = target != 255
+            if not known.any():
+                continue
+            if target.shape != (224, 224):
+                raise ValueError("RSCD Facade expects 224×224 crop pairs")
+            if part == "train":
+                counts += np.bincount(target[known], minlength=2)
+            rows[part].append((arrays["before"], arrays["after"], target, case["building_id"]))
     if not counts.all() or not rows["val"]:
         raise ValueError("RSCD needs both classes on TRAIN and known VAL pixels")
-    data.fp.verify()
-    return rows, counts.tolist(), data.coverage
+    return rows, counts.tolist(), summary["original_coverage"]
 
 
-def batch(items, device, rng=None):
+def batch(items, device):
     before, after, labels, buildings = zip(*items)
     x = torch.from_numpy(np.stack((before, after))).to(device=device, dtype=torch.float32)
     y = torch.from_numpy(np.stack(labels)).to(device=device, dtype=torch.long)
-    if rng is not None:
-        flip = torch.as_tensor(rng.random(len(items)) < .5, device=device)
-        x = torch.where(flip[None, :, None, None, None], x.flip(3), x)
-        y = torch.where(flip[:, None, None], y.flip(2), y)
     return x.permute(0, 1, 4, 2, 3) / 255., y, buildings
 
 
@@ -66,7 +73,7 @@ def run_epoch(model, rows, weight, device, batch_size, epoch, epochs, optimizer=
             total=len(rows), desc=f"RSCD {phase} {epoch}/{epochs}", unit="пар") as bar:
         for i in range(0, len(rows), batch_size):
             items = [rows[j] for j in order[i:i + batch_size]]
-            rgb, y, buildings = batch(items, device, rng)
+            rgb, y, buildings = batch(items, device)
             if training:
                 optimizer.zero_grad(set_to_none=True)
             logits = model(rgb[0], rgb[1])
@@ -115,9 +122,9 @@ def train(crops, targets, out, options, *, transfer, device, epochs=10, batch_si
         raise ValueError("RSCD must have a frozen DINO backbone and a trainable head")
     rows, counts, coverage = samples(crops, targets)
     config = dict(initialization="PSCD" if transfer else "random", model=info,
-                  crops_sha256=sha256(crops / "run.json"), targets_sha256=sha256(targets / "run.json"),
+                  crops_sha256=sha256(crops / "run.json"), pairs_sha256=sha256(targets / "run.json"),
                   split_sha256=sha256(crops / "split.json"), seed=seed, epochs=epochs, device=str(device),
-                  batch_size=batch_size, learning_rate=learning_rate, optimizer="Adam", horizontal_flip=.5,
+                  batch_size=batch_size, learning_rate=learning_rate, optimizer="Adam",
                   train_pixel_counts=counts, loss="TRAIN inverse-frequency cross entropy, ignore 255",
                   selection="VAL mean of defined building F1 at argmax, earliest tie",
                   target="annotation-derived change", source_sha256=sha256(__file__))

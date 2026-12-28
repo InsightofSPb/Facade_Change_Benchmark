@@ -217,8 +217,9 @@ def _parent(dataset_run):
     record = read_json(root / "run.json")
     if record.get("kind") == "history_dataset":
         return _history_parent(root, record)
-    if record.get("kind") != "hypothesis_dataset" or record.get("status") != "completed_needs_review":
-        raise ValueError("MSDZip H0 training requires a completed procedural hypothesis dataset")
+    expected = {"hypothesis_dataset": "completed_needs_review", "shared_cd_augmentations": "completed"}
+    if record.get("kind") not in expected or record.get("status") != expected[record["kind"]]:
+        raise ValueError("MSDZip H0 training requires a completed procedural or shared CD dataset")
     summary_path, summary_hash = _checked(root, record, "summary.json")
     summary = read_json(summary_path)
     index_path, index_hash = _checked(root, record, summary["index_path"])
@@ -305,6 +306,16 @@ def _history_parent(root, record):
 
 
 def _rgb_inputs(root, parent, base, case, selected_hashes):
+    if parent["kind"] == "shared_cd_augmentations":
+        path, digest = _checked(root, parent, case["path"])
+        selected_hashes[case["path"]] = digest
+        with np.load(path, allow_pickle=False) as arrays:
+            reference = arrays["before"]
+            if case["split"] == "train":
+                source = arrays["h0"] if case["variant"] else reference
+            else:
+                source = arrays["after"]
+            return reference, source, arrays["support"]
     paths = {}
     if case.get("history_clean_pair"):
         for key in ("reference_rgb", "source_rgb", "reference_support", "source_support"):
@@ -370,27 +381,42 @@ def _allocate(groups, budget):
 
 def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked):
     groups = defaultdict(list)
-    selected = sorted((case for case in cases if case["split"] == part and case["state"] == "unchanged"
-                       and case["hypothesis"] == "H0" and not case["sham_self_paste"]), key=lambda case: case["case_id"])
+    shared = parent["kind"] == "shared_cd_augmentations"
+    selected = [case for case in cases if case["split"] == part]
+    if not shared:
+        selected = [c for c in selected if c["state"] == "unchanged" and c["hypothesis"] == "H0"
+                    and not c["sham_self_paste"]]
+    selected.sort(key=lambda case: case["case_id"])
     if not selected:
         raise ValueError(f"MSDZip needs non-sham unchanged H0 cases in {part}")
-    # Read support only for planning. Test and H1 RGB are never opened.
-    for case in selected:
-        path, digest = _checked(root, parent, case["reference_support"], case["artifact_sha256"]["reference_support"])
-        checked[case["reference_support"]] = digest
+
+    def eligible(case):
+        if shared:
+            path = _inside(root, case["path"])
+            with np.load(path, allow_pickle=False) as arrays:
+                # COCO stability only selects VAL offsets. Byte contexts use geometry.
+                support = arrays["support"]
+                return support if part == "train" else support & (arrays["target"] == 0)
+        path = _inside(root, case["reference_support"])
         with Image.open(path) as image:
             shape = np.asarray(image).shape
-        support = _mask(path, shape)
+        return _mask(path, shape)
+
+    for case in selected:
+        relative = case["path"] if shared else case["reference_support"]
+        expected = None if shared else case["artifact_sha256"]["reference_support"]
+        _, checked[relative] = _checked(root, parent, relative, expected)
+        support = eligible(case)
         groups[case["building_id"], case["scenario_id"]].append({**case, "capacity": int(support.sum()) * 3})
     allocation = _allocate(groups, budget)
+    if shared and part == "val" and not any(allocation.values()):
+        raise ValueError("MSDZip needs VAL pixels labelled stable by the COCO masks")
     manifest = []
     for case in selected:
         count = allocation[case["case_id"]]
         if not count:
             continue
-        support_path = _inside(root, case["reference_support"])
-        with Image.open(support_path) as image:
-            support = np.asarray(image) == 255
+        support = eligible(case)
         candidates = np.flatnonzero(np.repeat(support.reshape(-1), 3))
         rng = np.random.default_rng(int(_digest([seed, part, case["case_id"]])[:16], 16))
         positions = np.sort(rng.choice(candidates, size=count, replace=False)).tolist()
@@ -599,7 +625,17 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
         raise ValueError("Vendored original MSDZip source hash disagrees with pinned upstream")
     torch = _torch()
     root, parent, index, split, fingerprints = _parent(dataset_run)
-    if parent["kind"] == "history_dataset":
+    if parent["kind"] == "shared_cd_augmentations":
+        cases = index["cases"]
+        if max_bases_per_split:
+            raise ValueError("The shared CD queue uses the full frozen TRAIN/VAL export")
+        for case in cases:
+            part = case["split"]
+            if (part not in {"train", "val"} or split["building_assignments"].get(case["building_id"]) != part
+                    or case["variant"] not in ((0, 1, 2) if part == "train" else (0,))):
+                raise ValueError("Invalid shared CD split or augmented VAL pair")
+        bases = cases
+    elif parent["kind"] == "history_dataset":
         bases = []
         for part in ("train", "val"):
             candidates = sorted((base for base in index["bases"] if base["split"] == part),
@@ -640,6 +676,9 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
               "training_dataset_kind": parent["kind"],
               "pair_policy": "adjacent observed clean-arm frames" if parent["kind"] == "history_dataset" else "unchanged non-sham H0 cases",
               "execution_backend": "torch.vmap" if hasattr(torch, "vmap") else "serial original forwards"}
+    if parent["kind"] == "shared_cd_augmentations":
+        config["pair_policy"] = ("TRAIN same-anchor H0, original + two fixed views, excluding occlusions. "
+                                 "VAL original pairs, COCO-stable target offsets only.")
     if layout == "blocks9":
         config["execution_backend"] = "vectorized MSDZip lane and token batches"
         config["adapter_source_sha256"][Path(blocks.__file__).name] = sha256(blocks.__file__)
@@ -722,6 +761,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                         "lr": lr, "seed": seed, "epochs_requested": epochs,
                         "window_groups": window_groups, "execution_backend": config["execution_backend"],
                         "maximum_optimizer_targets": model_batch_size * window_groups}
+            if parent["kind"] == "shared_cd_augmentations":
+                metadata["selection"] = "minimum VAL NLL on COCO-stable offsets of real unaugmented pairs"
             state = {"epoch": 1, "global_step": 0, "progress": {}, "history": [], "best": None,
                      "train_seconds": 0., "status": "running"}
             if saved is not None:

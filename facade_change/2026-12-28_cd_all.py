@@ -149,7 +149,10 @@ def msdzip_options(name, opt, data, smoke):
     rep = name.removeprefix("msdzip_")
     filename = f"2026-12-28_msdzip_9x9_h0_{rep}.pt"
     configured = Path(opt.get("checkpoint_path") or "")
-    trained = data / "pipeline_full/cd/msdzip-9x9" / filename
+    cd = data / "pipeline_full/cd"
+    trained = cd / "training/shared/msdzip-9x9" / filename
+    if not trained.parent.exists():
+        trained = cd / "msdzip-9x9" / filename
     if configured.is_file() and (opt.get("layout") == "blocks9" or configured.name == filename):
         trained = configured
     elif trained.is_file() and (trained.parent / "run.json").is_file():

@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image, __version__ as pillow_version
 from tqdm import tqdm
 
+from ..augmentations import training_variants, transform_training_crop
 from ..io import finish_record, new_directory, read_json, run_record, sha256, write_json
 from ..semantic_training import audit_semantic_leakage
 from .data import PreparedData, augment_crop, cutmix_crop, cutout_crop
@@ -131,11 +132,15 @@ def _record(data, image_id, crop, source, variant, policy):
     key = _crop_key(source, crop)
     sample_id = _digest({"crop_key": key, "variant": variant,
                          "policy": _digest(policy) if variant else "original-v1"})
+    recipe = None
+    if variant and "shared" in policy:
+        recipe = training_variants(policy["shared"], source["image_sha256"], crop["x"], crop["y"])[variant - 1]
     return {"image_id": image_id, "crop_id": crop["crop_id"], "crop_key": key,
             "sample_id": sample_id, "split": data.images[image_id]["split"], "variant": variant,
             "source": source, "crop": {name: crop[name] for name in _COORDS},
             "category_mapping": data.metadata["category_to_channel"],
-            "transform_seed": int(sample_id[:16], 16) if variant else None,
+            "transform_seed": recipe["seed"] if recipe else (int(sample_id[:16], 16) if variant else None),
+            "recipe": recipe,
             "donor": None, "cutmix_applied": False, "cutout_applied": False,
             "rgb": f"samples/{sample_id}.png", "labels": f"samples/{sample_id}.npz"}
 
@@ -186,12 +191,16 @@ def _check_history(data, previous):
         raise ValueError(f"Historical split ownership conflict; cannot reuse augmentations: {audit['violations']}")
 
 
-def prepare_augmentations(dataset, out, seed=42, cutmix_prob=.25, cutout_prob=.125, reuse=None):
+def prepare_augmentations(dataset, out, seed=42, cutmix_prob=.25, cutout_prob=.125, reuse=None, *, shared=None):
     """Store every TRAIN crop as original+two variants, VAL as original only."""
     data = dataset if isinstance(dataset, PreparedData) else PreparedData(dataset)
     if set(data.splits) != {"train", "val"}:
         raise ValueError("Fixed preparation requires the complete TRAIN and VAL dataset")
-    policy = _policy(seed, cutmix_prob, cutout_prob)
+    if shared is None:
+        policy = _policy(seed, cutmix_prob, cutout_prob)
+    else:
+        policy = _policy(shared["seed"], 0, 0)
+        policy.update(shared=shared, transforms="shared_geometry_and_observation")
     dataset_history, history_hash = _dataset_history(data)
     previous = _Artifacts(reuse) if reuse is not None else None
     if previous is not None:
@@ -241,12 +250,21 @@ def prepare_augmentations(dataset, out, seed=42, cutmix_prob=.25, cutout_prob=.1
         scratch = _Artifacts.__new__(_Artifacts)
         scratch.path, scratch.config, scratch._verified = out, config, {}
         train = sorted((row for row in records if row["split"] == "train"), key=lambda row: row["crop_key"])
+        if shared is not None:
+            train.sort(key=lambda row: row["image_id"])  # Reuse decoded alpha for adjacent windows.
         policy_matches = previous is not None and previous.config["policy"] == policy
         with tqdm(total=2 * len(train), desc="Prepare fixed TRAIN augmentations",
                   unit="sample", dynamic_ncols=True) as progress:
             for original in train:
                 receiver = scratch.load(original)
-                candidates = [row for row in train if row["source"]["image_sha256"] != original["source"]["image_sha256"]]
+                if shared is None:
+                    candidates = [row for row in train
+                                  if row["source"]["image_sha256"] != original["source"]["image_sha256"]]
+                else:
+                    opaque = data.load_image(original["image_id"])[2]
+                    x, y, w, h = (original["crop"][k] for k in ("x", "y", "width", "height"))
+                    support = np.zeros_like(receiver[2])
+                    support[:h, :w] = opaque[y:y+h, x:x+w]
                 for variant in (1, 2):
                     crop = {**original["crop"], "crop_id": original["crop_id"]}
                     record = _record(data, original["image_id"], crop, original["source"], variant, policy)
@@ -261,6 +279,10 @@ def prepare_augmentations(dataset, out, seed=42, cutmix_prob=.25, cutout_prob=.1
                         if record["donor"]:
                             record["donor"] = {key: old_donor[key] for key in ("crop_key", "source", "image_id", "crop_id")}
                         reused += 1
+                    elif shared is not None:
+                        _, rgb, _, _, labels = transform_training_crop(
+                            receiver[0], support, receiver[1], record["recipe"])
+                        _write_sample(out, record, (rgb, labels, labels.any(axis=0)))
                     else:
                         rng = np.random.default_rng(record["transform_seed"])
                         arrays = augment_crop(*receiver, rng)
@@ -313,8 +335,10 @@ class PreparedAugmentations(_Artifacts):
                     key = (reference["crop_key"], variant)
                     expected.add(key)
                     row = self.by_sample.get(key)
-                    if row is None or any(row[name] != reference[name] for name in
-                            ("image_id", "crop_id", "split", "sample_id", "source", "crop", "category_mapping", "transform_seed")):
+                    fields = ("image_id", "crop_id", "split", "sample_id", "source", "crop",
+                              "category_mapping", "transform_seed")
+                    if (row is None or row.get("recipe") != reference["recipe"]
+                            or any(row[name] != reference[name] for name in fields)):
                         raise ValueError("Prepared crop identity/completeness mismatch")
                     if variant == 0:
                         self._originals[image_id, crop["crop_id"]] = row

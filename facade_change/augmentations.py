@@ -343,3 +343,64 @@ def apply_nuisance(rgb, support, spec):
     if kind in {"identity", "shadow", "occlusion"}:
         result["intensity"] = alpha * spec["strength"] if kind == "shadow" else alpha.copy()
     return result
+
+
+def training_policy(scenarios, seed=42):
+    """Freeze the common TRAIN recipe, independent of image order and labels."""
+    import cv2
+    from .io import sha256
+
+    specs = [s for s in validate_scenarios(scenarios) if s["kind"] != "identity"]
+    if len(specs) < 2:
+        raise ValueError("Two distinct TRAIN nuisance scenarios are required")
+    return dict(seed=seed, scenarios=specs, flip_probability=.5, max_degrees=5.,
+                scale_range=[.95, 1.05], max_shift=.03, variants=2,
+                numpy=np.__version__, opencv=cv2.__version__, source_sha256=sha256(__file__))
+
+
+def training_variants(policy, image_sha256, x, y):
+    """Match the two draws across tasks for the same photograph and window."""
+    key = f"{policy['seed']}/{image_sha256}/{x}/{y}".encode()
+    seed = int(hashlib.sha256(key).hexdigest()[:16], 16)
+    rng = np.random.default_rng(seed)
+    specs = policy["scenarios"]
+    choices = rng.choice(len(specs), size=policy["variants"], replace=False)
+    angle, shift = policy["max_degrees"], policy["max_shift"]
+    return [dict(seed=seed, scenario=specs[i], flip=bool(rng.random() < policy["flip_probability"]),
+                 degrees=rng.uniform(-angle, angle), scale=rng.uniform(*policy["scale_range"]),
+                 shift=rng.uniform(-shift, shift, size=2).tolist()) for i in choices]
+
+
+def transform_training_crop(rgb, support, labels, recipe, *, later=None):
+    """Warp one grid. Return clean and perturbed reference, optional later RGB and supervision."""
+    import cv2
+
+    h, w = support.shape
+    matrix = cv2.getRotationMatrix2D(((w - 1) / 2, (h - 1) / 2), recipe["degrees"], recipe["scale"])
+    if recipe["flip"]:
+        matrix[:, 2] += matrix[:, 0] * (w - 1)
+        matrix[:, 0] *= -1
+    matrix[:, 2] += np.asarray(recipe["shift"]) * [w, h]
+
+    def warp(array, mode=cv2.INTER_LINEAR):
+        return cv2.warpAffine(array, matrix, (w, h), flags=mode)
+
+    # Valid RGB requires the entire bilinear footprint. Semantic masks never
+    # affect photometry, even when JPEG or blur fills holes before filtering.
+    geometry = warp(support.astype(np.float32)) >= 1 - 1e-6
+    clean = warp(rgb)
+    changed = clean
+    visible = geometry
+    if geometry.any():
+        nuisance = apply_nuisance(clean, geometry, recipe["scenario"])
+        changed, visible = nuisance["rgb"], nuisance["true_visibility"]
+    if later is None:
+        target = np.stack([warp(channel.astype(np.uint8), cv2.INTER_NEAREST) for channel in labels])
+        target = target.astype(bool) & visible[None]
+    else:
+        later = warp(later)
+        if geometry.any():
+            later = apply_nuisance(later, geometry, recipe["scenario"])["rgb"]
+        target = warp(labels, cv2.INTER_NEAREST)
+        target[~visible] = 255
+    return clean, changed, later, visible, target

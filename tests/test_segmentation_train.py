@@ -250,6 +250,38 @@ class TrainingIntegrationTests(unittest.TestCase):
         return dict(dataset=self.dataset, augmentations=augmentations, device="cpu",
                     source_root=self.source, checkpoint=self.weights, smoke=True, batch_size=2)
 
+    def test_cd_shared_geometry_matches_multilabel_and_pair_masks(self):
+        from facade_change.augmentations import training_policy, training_variants, transform_training_crop
+
+        policy = training_policy([dict(id="light", kind="exposure"), dict(id="hide", kind="occlusion")])
+        out = self.root / "shared"
+        data = segmentation_data.PreparedData(self.dataset)
+        summary = prepare_augmentations(data, out, shared=policy)
+        self.assertEqual(summary["train_augmented"], 2 * summary["train_originals"])
+        self.assertEqual(summary["cutmix_samples"] + summary["cutout_samples"], 0)
+        prepared = PreparedAugmentations(out, data)
+        for row in prepared.records:
+            if not row["variant"]:
+                continue
+            self.assertEqual(row["split"], "train")
+            crop = row["crop"]
+            recipes = training_variants(policy, row["source"]["image_sha256"], crop["x"], crop["y"])
+            self.assertEqual(row["recipe"], recipes[row["variant"] - 1])
+            rgb, targets, valid = prepared.load(row)
+            self.assertTrue(np.array_equal(valid, targets.any(axis=0)))
+        # A flip must move the same marker in both RGB images and both label formats.
+        recipe = dict(flip=True, degrees=0., scale=1., shift=[0., 0.], scenario=policy["scenarios"][0])
+        mask = np.zeros((16, 16), bool)
+        mask[6, 2] = True
+        image = np.repeat(mask[..., None], 3, axis=2).astype(np.uint8) * 100
+        support = np.ones_like(mask)
+        _, rgb, _, _, labels = transform_training_crop(image, support, np.stack([mask, mask]), recipe)
+        a, h0, b, _, y = transform_training_crop(image, support, mask.astype(np.uint8), recipe, later=image)
+        np.testing.assert_array_equal(rgb, h0)
+        np.testing.assert_array_equal(b, h0)
+        for grid in (a[..., 0] > 0, b[..., 0] > 0, *labels, y):
+            np.testing.assert_array_equal(grid, mask[:, ::-1])
+
     def test_cd_queue_resumes_dino_after_an_epoch_without_changing_weights(self):
         options = dict(self._tiny_run_inputs(), smoke=False, resume=True, epochs=2, lora_rank=2)
         out = self.root / "resumed"
