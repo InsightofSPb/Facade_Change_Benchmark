@@ -14,11 +14,11 @@
    настоящий SIFT/SSIM/LZMA, история и HTML:
 
    ```bash
-   python -m facade_change workflow agentic smoke --kind cpu --out runs/2026-11-17-cpu-001
+   python -m facade_change workflow agentic smoke --kind cpu --out runs/cpu-001
    ```
 
    Для метрик RGB-DIFF/SSIM на подготовленном контролируемом наборе:
-   `python -m facade_change workflow benchmark synthetic --dataset-run /absolute/path/to/h0h1-run --methods rgb_diff ssim --out runs/2026-11-17-baseline-001`.
+   `python -m facade_change workflow benchmark synthetic --dataset-run /absolute/path/to/h0h1-run --methods rgb_diff ssim --out runs/baseline-001`.
    [Подготовка и ожидаемые артефакты](docs/2026-10-24-main-workflow.md#rgb-baseline).
 
 2. **Подготовить данные или обучить сегментацию.**
@@ -38,12 +38,12 @@
 4. **Проверить агентские инструменты и показ evidence.**
    `python -m facade_change workflow agentic --help` объединяет существующие
    pair, QA, WWW и inspection-команды. Полный офлайн-пример с подставной
-   моделью: `python -m facade_change workflow agentic www demo --out runs/2026-11-17-www-demo-001`.
+   моделью: `python -m facade_change workflow agentic www demo --out runs/www-demo-001`.
    [Инструменты, поиск и ответы](docs/2026-10-24-main-workflow.md#агентские-сценарии).
 
 5. **Построить отчёт по сохранённому запуску.**
    `python -m facade_change workflow gallery --help`.
-   Для истории: `python -m facade_change workflow gallery real --run /absolute/path/to/history-run --out runs/2026-11-17-report-001`.
+   Для истории: `python -m facade_change workflow gallery real --run /absolute/path/to/history-run --out runs/report-001`.
    Отчёты и анализ используют явный исходный run.
 
 `facade workflow ...` после установки эквивалентно `python -m facade_change workflow ...`.
@@ -94,7 +94,7 @@ python -s -m facade_change workflow prepare align-all \
 ```bash
 python -s -m facade_change workflow prepare align-all \
   --from-run ~/Facade_Change_Benchmark/pipeline_full/alignment/current \
-  --review-file /mnt/d/2026-12-28-review.json
+  --review-file /mnt/d/review.json
 ```
 
 Для нарезки кропов используются только подтверждённые совмещения.
@@ -133,7 +133,7 @@ python -s -u -m facade_change workflow prepare crops-all
 
 ### Обучение семи моделей
 
-После нарезки запустите обучение на полном наборе.
+После нарезки запустите [скрипт обучения](facade_change/cd_dino_variants_and_rscd_finetuning.py) на полном наборе.
 
 ```bash
 python -s -u -m facade_change workflow train cd-base
@@ -156,8 +156,8 @@ python -s -u -m facade_change workflow benchmark cd-all --no-training \
   --exclude-methods 'jpegls_*' h264_rgb 'msdzip_*' geoscd anychange
 ```
 
-Сводная таблица и ссылки на галереи появятся в
-`pipeline_full_tests/cd/2026-12-28-report.html`.
+Откройте HTML-отчёт по пути из строки `Отчёт` в консоли.
+В нём собраны сводная таблица и ссылки на галереи.
 Команда оставляет все пары кропов с опорным снимком и истории от трёх лет.
 Пороги выбираются на VAL и фиксируются для TEST. Чтобы дополнить таблицу,
 замените `--exclude-methods …` на `--methods geoscd` или другой список.
@@ -182,6 +182,6 @@ python -s -u -m facade_change workflow benchmark cd-all --methods 'msdzip_*'
 CPU fixtures проверяют исполнение и контракты; качество моделей на реальных
 зданиях требует отдельного эксперимента.
 
-[Аудит и проверка dev_late от 2026-11-17](docs/2026-11-17-dev-late-audit.md)
+[Аудит и проверка dev_late](docs/2026-11-17-dev-late-audit.md)
 фиксирует исходные SHA, переносы и ограничения. Исторические документы сохраняют
 протоколы своих запусков; текущие маршруты выбираются через указатель компонентов.
