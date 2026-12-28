@@ -9,6 +9,7 @@ configs/local*.json
 configs/*.local.json
 runs/
 pipeline_full_tests/
+pipeline_full/
 data/
 datasets/
 weights/

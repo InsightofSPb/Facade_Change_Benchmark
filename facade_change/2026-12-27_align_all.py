@@ -190,7 +190,7 @@ def matcher_sources():
         sys.path.remove(str(cache))
 
 
-def dense_rows(args, manifest, out, pairs, vggt):
+def dense_rows(args, manifest, out, pairs, vggt, *, partial=False):
     """Run the existing VGGT entry point in its own Python environment after the batch."""
     import torch
 
@@ -198,10 +198,15 @@ def dense_rows(args, manifest, out, pairs, vggt):
     torch.cuda.empty_cache()
     dense = out / "dense"
     command = [str(args.geoscd_python), "-s", "-B", "-u", "-m", "facade_change", "geoscd",
-               "--manifest", str(manifest), "--comparison-run", str(out / "homographies"),
+               "--manifest", str(manifest),
                "--checkpoint", str(vggt), "--geoscd-root", str(args.geoscd_root),
                "--split", args.split, "--limit", str(args.limit), "--device", args.device,
                "--out", str(dense)]
+    if partial:
+        for pair in pairs:
+            command.extend(["--pair", f"{pair['reference_id']}:{pair['source_id']}"])
+    else:
+        command.extend(["--comparison-run", str(out / "homographies")])
     try:
         if not vggt.is_file() or not (args.geoscd_root / "src/pixel_match.py").is_file():
             raise FileNotFoundError(f"Check --vggt-checkpoint {vggt} and --geoscd-root {args.geoscd_root}")
@@ -230,7 +235,7 @@ def dense_rows(args, manifest, out, pairs, vggt):
 def prepare_gallery(root, out, pairs, images, rows, config, index):
     """Render saved warps in a common frame, optionally measuring their quality."""
     evaluator = importlib.import_module(".2026-12-21_alignment_evaluation", __package__)
-    (out / "previews").mkdir()
+    (out / "previews").mkdir(exist_ok=True)
     date = datetime.now().date().isoformat()
     by_id = {r["image_id"]: r["sha256"] for r in images}
     lookup = {(r["pair_id"], r["method"]): r for r in rows}
@@ -244,12 +249,13 @@ def prepare_gallery(root, out, pairs, images, rows, config, index):
         if not selected:
             continue
         expected = tuple(by_id[pair[role + "_id"]] for role in ("reference", "source"))
-        for method, (overlay, residual) in evaluator.reference_previews(root, selected, index, expected):
+        render = {m: r for m, r in selected.items() if not r.get("preview_prefix")}
+        for method, (overlay, residual) in evaluator.reference_previews(root, render, index, expected):
             prefix = f"previews/{date}-{pair['pair_id']}-{method}"
             overlay.save(out / f"{prefix}-overlay.jpg", quality=92)
             residual.save(out / f"{prefix}-residual.jpg", quality=92)
             selected[method].update(preview_prefix=prefix, preview_size=overlay.size)
-        if config.get("review_only"):
+        if config.get("review_only") or all("quality" in r for r in selected.values()):
             continue
         scores = evaluator.alignment_scores(root, selected, index, expected)
         for method, row in selected.items():
@@ -364,7 +370,7 @@ def publish(root, out, record, pairs, images, rows, index, *, initial_review=Non
     catalog = review.candidates(pairs, rows, index, config["manifest_sha256"])
     if initial_review is not None:
         decisions = review.validate_review(catalog, initial_review)
-        catalog.update(initial_decisions=decisions, review_sha256=config["review_sha256"])
+        catalog.update(initial_decisions=decisions, review_sha256=config.get("review_sha256") or record["review_sha256"])
         chosen = sum(d["selected"] is not None for d in decisions.values())
         print(f"Loaded review: {chosen}/{len(pairs)} chosen. You can edit these decisions in the gallery.")
     counts = comparison_counts(pairs, review.HOMOGRAPHIES, rows)["method_counts"]
@@ -394,6 +400,14 @@ def publish(root, out, record, pairs, images, rows, index, *, initial_review=Non
     return 2 if issues and not config.get("review_only") else 0
 
 
+def saved_quality(item):
+    quality = {k: float(item[k]) if item[k] else None for k in (*METRICS, "common_fraction")}
+    quality.update(common_pixels=int(item["common_pixels"]), compared_methods=int(item["compared_methods"]))
+    if item["score_note"]:
+        quality["score_note"] = item["score_note"]
+    return quality
+
+
 def score_saved(args):
     """Read only a finished align-all run. Never replace its indexed artifacts."""
     root = args.from_run.resolve()
@@ -413,6 +427,11 @@ def score_saved(args):
         if not isinstance(payload, dict):
             raise ValueError("Expected an exported review JSON object")
         legacy = apply_review and old_run and payload.get("schema") == review.LEGACY_SCHEMA
+    elif args.review_only and original.get("review_sha256"):
+        carried, = root.glob("*-carried-review.json")
+        payload, review_digest = read_json_snapshot(carried)
+        if review_digest != original["review_sha256"]:
+            raise ValueError("Carried review changed")
     index = original["artifact_sha256"]
     manifest, = root.glob("*-manifest.json")
     require_digest(manifest, config["manifest_sha256"], "Saved manifest")
@@ -428,7 +447,9 @@ def score_saved(args):
                 continue
             if row["path"]:
                 expected = ("dense/geoscd" if row["method"] == DENSE else "homographies/" + row["method"])
-                if row["path"] != f"{expected}/pair-{row['pair_id']}":
+                if row["path"] != f"{expected}/pair-{row['pair_id']}" and not (
+                        config.get("prepared_split_sha256") and
+                        row["path"] == f"reused/{row['method']}/pair-{row['pair_id']}"):
                     raise ValueError("Unexpected saved pair directory")
             if review.available(row["method"], row["status"]):
                 for name in ("run.json", "diagnostics.json", "overlay_preview.jpg", "residual_preview.jpg",
@@ -437,11 +458,7 @@ def score_saved(args):
                     require_digest(root / filename, index[filename], "Saved alignment")
                 row["diagnostics"] = read_json(root / row["path"] / "diagnostics.json")
             if reuse_scores and review.available(row["method"], row["status"]):
-                quality = {k: float(item[k]) if item[k] else None for k in (*METRICS, "common_fraction")}
-                quality.update(common_pixels=int(item["common_pixels"]), compared_methods=int(item["compared_methods"]))
-                if item["score_note"]:
-                    quality["score_note"] = item["score_note"]
-                row["quality"] = quality
+                row["quality"] = saved_quality(item)
             rows.append(row)
     suffix = "reviewed" if apply_review else "review" if args.review_only else "quality"
     target = args.out or root.parent / (datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-") + suffix)
@@ -455,7 +472,7 @@ def score_saved(args):
                                                                  review_key=catalog["key"]))
     elif args.review_only:
         gallery = dict(source, review_only=True, methods=list(review.LABELS), device=config["device"])
-        if args.review_file:
+        if payload is not None:
             gallery["review_sha256"] = review_digest
         if reuse_scores:
             gallery.update(quality=QUALITY_PROTOCOL, suggestions=review.SUGGESTION_PROTOCOL)
@@ -464,6 +481,9 @@ def score_saved(args):
         record = run_record("alignment_quality", dict(config, **source, methods=list(review.LABELS),
                                                      quality=QUALITY_PROTOCOL,
                                                      suggestions=review.SUGGESTION_PROTOCOL))
+    if apply_review and not args.out and config.get("prepared_split_sha256"):
+        cache = importlib.import_module(".2026-12-28_alignment_cache", __package__)
+        return cache.select_review(root, record, manifest, data, pairs, rows, catalog, payload)
     out = new_directory(target)
     write_json(out / "run.json", record)
     try:
@@ -530,6 +550,13 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input-dir", type=Path, help="Contains train/, val/, test/ and *-selection.csv")
     source.add_argument("--from-run", type=Path, help="Score or review a completed align-all run without inference")
+    source.add_argument("--inspect-split", type=Path, help="Inspect a prepared dataset and compare local manifests")
+    source.add_argument("--prepared", type=Path, help="Align a frozen prepared dataset incrementally")
+    parser.add_argument("--workspace", type=Path, help="Parent of data, pipeline_full_tests and pipeline_full")
+    parser.add_argument("--freeze-split", type=Path, help="Save a reviewed building split exported by --inspect-split")
+    parser.add_argument("--expect-split-sha256", help="Check the exact source split before opening it")
+    parser.add_argument("--reuse-session", type=Path, help="Reuse compatible results from a reviewed pilot")
+    parser.add_argument("--plan-only", action="store_true", help="Print missing work for --prepared without inference")
     parser.add_argument("--review-only", action="store_true", help="Rebuild previews and reuse saved scores")
     parser.add_argument("--review-file", type=Path,
                         help="With --review-only, preload decisions for editing. Alone, create a reviewed session.")
@@ -552,6 +579,20 @@ def main(argv=None):
                         default=sibling if sibling.is_file() else Path(sys.executable))
     argv = sys.argv[1:] if argv is None else argv
     args = parser.parse_args(argv)
+    if args.inspect_split:
+        if not args.workspace:
+            parser.error("--inspect-split requires --workspace")
+        allowed = {"--inspect-split", "--workspace", "--freeze-split", "--expect-split-sha256"}
+        if any(a.split("=")[0] not in allowed for a in argv if a.startswith("--")):
+            parser.error("Split review does not take alignment options")
+    elif args.freeze_split or args.workspace:
+        parser.error("--freeze-split and --workspace require --inspect-split")
+    if (args.plan_only or args.reuse_session) and not args.prepared:
+        parser.error("--plan-only and --reuse-session require --prepared")
+    if args.expect_split_sha256 and not (args.inspect_split or args.prepared):
+        parser.error("--expect-split-sha256 requires --inspect-split or --prepared")
+    if args.prepared and (args.catalog or args.limit or args.split != "all" or args.pair_policy != "first-anchor"):
+        parser.error("--prepared uses all first-anchor pairs from the reviewed manifest")
     if (args.review_only or args.review_file) and not args.from_run:
         parser.error("--review-only and --review-file require --from-run")
     allowed = ("--from-run", "--out", "--review-only", "--review-file")
@@ -563,6 +604,10 @@ def main(argv=None):
         if isinstance(value, Path):
             setattr(args, key, value.expanduser().absolute())
     try:
+        if args.inspect_split:
+            return importlib.import_module(".2026-12-28_split_review", __package__).inspect_split(args)
+        if args.prepared:
+            return importlib.import_module(".2026-12-28_alignment_cache", __package__).align_prepared(args)
         return score_saved(args) if args.from_run else compare(args)
     except KeyboardInterrupt:
         print("Alignment interrupted by user.", file=sys.stderr)

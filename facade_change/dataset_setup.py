@@ -52,8 +52,14 @@ def _semantic_history(path, visited=None):
     if path in visited:
         raise ValueError(f"Cyclic semantic preparation history: {path}")
     visited.add(path)
-    split = _validate_previous(path)
+    preparation = read_json(path.with_name("run.json"))
+    split = _validate_previous(path, record=preparation)
     history = _history_union(split["historical_cohort"], split["gold_cohort"])
+    if preparation["config"].get("partition_review_sha256"):
+        review = path.with_name(preparation["config"]["partition_review_file"])
+        if sha256(review) != preparation["artifact_sha256"].get(review.name):
+            raise ValueError("Frozen partition review changed")
+        return _history_union(history, read_json(review)["semantic_history"])
     outer = path.parent.parent
     record_path = outer / "run.json"
     if path.parent.name != "prepared" or not record_path.is_file():

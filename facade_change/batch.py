@@ -332,7 +332,7 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               min_inliers=30, min_inlier_ratio=.2, min_hull_fraction=.1, min_overlap_fraction=.2,
               crops=False, tile_size=256, stride=128, min_valid_fraction=.8,
               controls=0, crop_method=None, *, lightglue_config=None,
-              geo_pairs=None, media_root=None, judgments=None, preload_matchers=False):
+              geo_pairs=None, media_root=None, judgments=None, preload_matchers=False, pending_methods=None):
     methods = list(methods or ["sift", "loftr", "cascade"])
     if len(set(methods)) != len(methods) or not set(methods) <= set(ALIGNMENT_METHODS):
         raise ValueError(f"Expected unique methods from {ALIGNMENT_METHODS}")
@@ -378,6 +378,11 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
               "methods": methods, "pairs": selected, "alignment": options, "crops": crops,
               "tile_size": tile_size, "stride": stride, "min_valid_fraction": min_valid_fraction,
               "controls_per_pair": controls, "crop_method": crop_method}
+    if pending_methods is not None:
+        if (geo_pairs or crops or set(pending_methods) != {p["pair_id"] for p in selected}
+                or not all(names and set(names) <= set(methods) for names in pending_methods.values())):
+            raise ValueError("Expected missing methods for each selected temporal pair")
+        config["pending_methods"] = pending_methods
     if judgments is not None:
         config["judgments_path"] = str(judgments)
     if preload_matchers:
@@ -417,6 +422,8 @@ def run_batch(manifest_path, out, methods=None, pairs=None, limit=3, split="all"
                          if geo_pairs is None else {"_candidate": pair})
             pair_results = {}
             for method in methods:
+                if pending_methods is not None and method not in pending_methods[pair["pair_id"]]:
+                    continue
                 relative = f"{method}/pair-{suffix}"
                 row = {"pair_id": pair["pair_id"], "method": method, "path": relative}
                 issued = {}

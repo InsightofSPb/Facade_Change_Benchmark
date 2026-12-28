@@ -23,7 +23,7 @@ TIEBREAK = {"ssim": "max", "rgb_diff": "min", "coverage": "max"}
 SUGGESTION_PROTOCOL = dict(version=2, structure=STRUCTURE, minimum_metrics=2, decimals=4,
                            candidates="all completed warps, including gate warnings",
                            ranking="lowest sum of dense ranks on common pixels within each pair",
-                           tiebreak=list(TIEBREAK.items()), acceptance="explicit manual choice only")
+                           tiebreak=[list(item) for item in TIEBREAK.items()], acceptance="explicit manual choice only")
 
 
 def available(method, status):
@@ -201,7 +201,7 @@ def validate_review(catalog, payload):
     return decisions
 
 
-def save_session(root, out, record, manifest, data, pairs, rows, catalog, payload):
+def save_session(root, out, record, manifest, data, pairs, rows, catalog, payload, *, quiet=False):
     """Export a native session. No automatic fallback for unreviewed or excluded pairs."""
     decisions = validate_review(catalog, payload)
     images = {r["image_id"]: r for r in data["images"]}
@@ -257,6 +257,8 @@ def save_session(root, out, record, manifest, data, pairs, rows, catalog, payloa
     require_digest(root / "run.json", config["source_run_sha256"], "Saved comparison record")
     finish_record(out, record, "completed")
     session = load_session(out)
+    if quiet:
+        return 0
     print(f"Reviewed session: {out}\n{len(session.selected)}/{len(pairs)} chosen, "
           f"{counts['excluded']} excluded, {counts['pending']} pending. Only chosen pairs are used.")
     if audit:

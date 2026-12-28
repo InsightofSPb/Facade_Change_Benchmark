@@ -6,6 +6,7 @@ import csv
 import random
 import re
 from collections import Counter, defaultdict
+from datetime import date
 from itertools import combinations, product
 from pathlib import Path
 
@@ -458,7 +459,7 @@ def temporal_pairs(eligible, pair_policy):
 def prepare_dataset(manifest_path, out, overrides=None, split_mode="dev",
                     pair_policy="first-anchor", seed=42, val_fraction=.10, test_fraction=.20,
                     assets_config=None, previous_split=None, balance_unit="images",
-                    crop_size=512, crop_stride=448, split_policy="legacy") -> dict:
+                    crop_size=512, crop_stride=448, split_policy="legacy", *, reviewed_partition=None) -> dict:
     """Prepare metadata without opening source photographs or rasterizing COCO.
 
     ``dev`` puts all usable observations in one exploratory partition. ``reviewed``
@@ -532,6 +533,13 @@ def prepare_dataset(manifest_path, out, overrides=None, split_mode="dev",
               "previous_split_path": str(previous_path) if previous_path else None,
               "previous_split_sha256": previous_hash,
               "source_images_revalidated": False}
+    if reviewed_partition is not None:
+        if (previous or split_mode != "reviewed" or split_policy != "facades-v4"
+                or reviewed_partition["manifest_sha256"] != original_hash):
+            raise ValueError("An explicit new partition requires its original facades-v4 manifest")
+        config["partition_review_file"] = f"{date.today()}-partition-review.json"
+        config["partition_review_sha256"] = reviewed_partition["review_sha256"]
+        config["source_split_sha256"] = reviewed_partition["split_sha256"]
     out = new_directory(out)
     record = run_record("dataset_preparation", config)
     write_json(out / "run.json", record)
@@ -539,6 +547,8 @@ def prepare_dataset(manifest_path, out, overrides=None, split_mode="dev",
         eligible = []
         for row in images:
             row.update(changes.get(str(row["image_id"]), {}))
+            if reviewed_partition is not None and row.get("image_path") and not Path(row["image_path"]).is_absolute():
+                row["image_path"] = str((manifest_path.parent / row["image_path"]).resolve())
             reasons = []
             if row.get("image_status") != "ready":
                 reasons.append("image_" + str(row.get("image_status", "unknown")))
@@ -568,8 +578,16 @@ def prepare_dataset(manifest_path, out, overrides=None, split_mode="dev",
         gold_cohort, historical_cohort, extended_cohort = [], [], []
         if split_mode == "reviewed":
             fixed = previous["building_assignments"] if previous else {}
+            if reviewed_partition is not None:
+                fixed = reviewed_partition["assignments"]
+                if not {row["building_id"] for row in eligible}.issubset(fixed):
+                    raise ValueError("Missing assignment for a reviewed building")
+                write_json(out / config["partition_review_file"], reviewed_partition)
             assignments, split_balance = split_reviewed_buildings(
                 eligible, val_fraction, test_fraction, seed, fixed, balance_unit, crop_size, crop_stride, split_policy)
+            if reviewed_partition is not None:
+                split_balance.update(method="manual_building_review", hard=reviewed_partition["hard"],
+                                     note="Manual building assignments take precedence over automatic series targets.")
             for row in eligible:
                 row["split"] = assignments[row["building_id"]]
             validate_partitions(images, allow_missing_views=split_policy != "legacy")

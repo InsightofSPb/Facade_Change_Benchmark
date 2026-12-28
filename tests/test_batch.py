@@ -146,6 +146,124 @@ class AlignAllTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main([*self.args[:-4], "--device", "cpu"])
 
+    def test_prepared_comparison_only_computes_missing_methods_and_retains_review(self):
+        from facade_change.alignment_session import load_session
+        from facade_change.geoscd import GEOSCD_COMMIT, run_geoscd
+        from facade_change.preparation import prepare_dataset
+
+        cache = importlib.import_module("facade_change.2026-12-28_alignment_cache")
+        rows = self.module.folder_manifest(self.root, self.catalog, "first-anchor")["images"]
+        source = self.root / "2026-12-28-inventory.json"
+        prepared = self.root / "prepared"
+        write_json(source, dict(images=rows))
+        options = dict(split_mode="reviewed", balance_unit="buildings", split_policy="facades-v4")
+        prepare_dataset(source, prepared, **options)
+        ckpt = self.root / "dummy.pt"
+        ckpt.write_bytes(b"synthetic only")
+        dense = self.module.DENSE
+        weights = {"sift": None, "loftr": "one", "superpoint_lightglue": ["sp", "lg"], dense: sha256(ckpt)}
+        models = (ckpt, self.catalog, ckpt)
+        calls = []
+
+        def matcher(name, device, *_):
+            calls.append(name)
+            pts = np.mgrid[20:440:56, 20:370:56].reshape(2, -1).T.astype(float)
+            metadata = dict(id=name, forward_device=device, checkpoint_sha256=weights["loftr"],
+                            detector={"sha256": "sp"}, matcher={"sha256": "lg"})
+            return SimpleNamespace(match=lambda *args: Matches(pts, pts + [64., 0.], metadata))
+
+        def project(*_):
+            calls.append(dense)
+            yy, xx = np.mgrid[:518, :518]
+            grid = np.stack((xx, yy), axis=-1).astype(np.float32)
+            return dict(reference_to_source=grid, source_to_reference=grid,
+                        reference_projected_z=np.ones((518, 518)), source_projected_z=np.ones((518, 518)),
+                        reference_occlusion=np.zeros((518, 518), bool), source_occlusion=np.zeros((518, 518), bool),
+                        forward_device="cuda:1")
+
+        def dense_rows(args, manifest, out, pairs, vggt, *, partial=False):
+            run_geoscd(manifest, out / "dense", self.root, vggt, device=args.device,
+                       pairs=[p["pair_id"].replace("-", ":") for p in pairs], limit=0, _backend=project)
+            return [dict(row, path="dense/" + row["path"]) for row in read_json(out / "dense/results.json")]
+
+        args = [*self.args[:3], "--prepared", str(prepared), "--device", "cuda:1", "--out", str(self.out)]
+        current = self.out / "current"
+        with patch.object(cache, "_weights", return_value=(models, weights)), \
+                patch.object(self.module, "check_cuda", return_value={}) as cuda, \
+                patch("facade_change.pipeline._matcher", side_effect=matcher), \
+                patch("facade_change.geoscd.source_provenance", return_value={"commit": GEOSCD_COMMIT}), \
+                patch.object(self.module, "dense_rows", side_effect=dense_rows):
+            self.assertEqual(main([*args, "--plan-only"]), 0)
+            cuda.assert_not_called()
+            self.assertFalse(self.out.exists())
+            self.assertEqual(main(args), 0)
+            self.assertCountEqual(calls, list(weights))
+            first = current.resolve()
+            calls.clear()
+            self.assertEqual(main(args), 0)
+            self.assertEqual(current.resolve(), first)
+            self.assertEqual(calls, [])
+            decision = dict(selected=dense, excluded=False, usable=["sift"], rejected=["loftr"], note="checked")
+            export = self.root / "2026-12-28-decisions.json"
+            write_json(export, dict(schema=self.module.review.SCHEMA, key=read_json(current / "summary.json")["review_key"],
+                                    decisions={"0-1": decision}))
+            select = [*args[:3], "--from-run", str(current), "--review-file", str(export)]
+            self.assertEqual(main(select), 0)
+            self.assertEqual(main(select), 0)
+            self.assertEqual(load_session(self.out / "selected").selected["0-1"]["method"], "geoscd")
+            full = self.root / "pipeline_full/alignment"
+            self.assertEqual(main([*args[:-1], str(full), "--reuse-session", str(self.out / "selected")]), 0)
+            self.assertEqual(calls, [])
+            pilot_choice, = (full / "current").glob("*-carried-review.json")
+            self.assertEqual(read_json(pilot_choice)["decisions"]["0-1"], decision)
+            preview, = first.glob("previews/*-0-1-sift-overlay.jpg")
+            self.assertTrue(preview.samefile(full / "current/previews" / preview.name))
+            weights["loftr"] = "two"
+            self.assertEqual(main(args), 0)
+            self.assertEqual(calls, ["loftr"])
+            self.assertTrue((first / "dense/geoscd/pair-0-1/source_rgb.png").samefile(
+                current / "reused/geoscd_geometry/pair-0-1/source_rgb.png"))
+            carried, = current.glob("*-carried-review.json")
+            self.assertEqual(read_json(carried)["decisions"]["0-1"], dict(decision, rejected=[]))
+            self.assertEqual(main([*select[:-1], str(carried)]), 0)
+            self.assertEqual(load_session(self.out / "selected").selected["0-1"]["method"], "geoscd")
+            calls.clear()
+            old_path = Path(rows[1]["image_path"])
+            new_path = old_path.rename(self.root / "renamed.png")
+            rows[1].update(image_id=99, file_name=new_path.name, image_path=str(new_path))
+            write_json(source, dict(images=rows))
+            more = self.root / "updated"
+            prepare_dataset(source, more, previous_split=prepared / "split.json", **options)
+            args[4] = str(more)
+            self.assertEqual(main(args), 0)
+            self.assertEqual(calls, [])
+            carried, = current.glob("*-carried-review.json")
+            self.assertEqual(read_json(carried)["decisions"]["0-99"]["selected"], dense)
+            third = self.root / "2026-12-28-new.png"
+            with Image.open(new_path) as image:
+                Image.fromarray(np.roll(np.asarray(image), 3, axis=1)).save(third)
+            rows.append(dict(rows[1], image_id=100, file_name=third.name, image_path=str(third),
+                             year=2025, sha256=sha256(third)))
+            write_json(source, dict(images=rows))
+            expanded = self.root / "expanded"
+            prepare_dataset(source, expanded, previous_split=more / "split.json", **options)
+            args[4] = str(expanded)
+            self.assertEqual(main(args), 0)
+            self.assertCountEqual(calls, list(weights))
+            calls.clear()
+            carried, = current.glob("*-carried-review.json")
+            self.assertEqual(read_json(carried)["decisions"]["0-99"]["selected"], dense)
+            self.assertIsNone(read_json(carried)["decisions"]["0-100"]["selected"])
+            self.assertEqual(main([*select[:-1], str(carried)]), 0)
+            session = load_session(self.out / "selected")
+            self.assertEqual(session.selected["0-99"]["method"], "geoscd")
+            self.assertEqual(read_json(session.path / "summary.json")["pending"], 1)
+            active = current.resolve()
+            new_path.write_bytes(b"substitution")
+            self.assertEqual(main(args), 1)
+            self.assertEqual(current.resolve(), active)
+            self.assertEqual(calls, [])
+
     def test_complementary_gates_and_dense_candidates_are_separate(self):
         review = self.module.review
         dense, sp = review.DENSE, "superpoint_lightglue"

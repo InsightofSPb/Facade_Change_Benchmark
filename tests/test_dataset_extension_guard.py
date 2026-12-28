@@ -67,6 +67,60 @@ class SemanticExtensionGuardTests(unittest.TestCase):
         self.assertEqual(extended["gold_cohort"], original["gold_cohort"])
         self.assertEqual(read_json(second / "leakage_check.json")["status"], "passed")
 
+    def test_alignment_partition_inspection_and_frozen_extension(self):
+        from facade_change.cli import main
+        from facade_change.dataset_setup import _semantic_history, _validate_previous
+        from facade_change.io import sha256
+
+        for group in (0, 1):
+            for year in range(2015, 2020):
+                self.image(f"front_{group}_{year}.png", f"house_{group}")
+        source = self.prepare("base") / "prepared"
+        original = sha256(source / "split.json")
+        previous = self.root / "data/histories"
+        previous.mkdir(parents=True)
+        write_json(previous / "manifest.json", dict(kind="canonical_crop_histories",
+                   views=[dict(building_id="house_0", split="test")]))
+        args = ["workflow", "prepare", "align-all", "--inspect-split", str(source),
+                "--workspace", str(self.root), "--expect-split-sha256", original]
+        self.assertEqual(main(args), 0)
+        full = self.root / "pipeline_full"
+        page, = full.glob("*-split-review.html")
+        self.assertIn("histories/manifest.json", page.read_text())
+        self.assertIn("data:image/jpeg", page.read_text())
+        self.assertEqual(main(args), 0)
+        self.assertEqual(list(full.glob("*-split-review.html")), [page])
+        for root in (full, self.root / "pipeline_full_tests"):
+            for name in ("alignment", "crops", "change_detection", "segmentation", "rag"):
+                self.assertTrue((root / name).is_dir())
+        target = full / "prepared"
+        self.assertFalse(target.exists())
+        owners = dict(_validate_previous(source / "split.json")["building_assignments"])
+        val = next(k for k, v in owners.items() if v == "val")
+        payload = dict(schema="facade-building-review-v1", split_sha256=original,
+                       manifest_sha256=sha256(source / "manifest.json"), assignments=owners, hard=["house_1", val])
+        handoff = self.root / "2026-12-28-facade-split.json"
+        freeze = [*args, "--freeze-split", str(handoff)]
+        write_json(handoff, payload)
+        self.assertEqual(main(freeze), 1)  # Long series missing in TEST.
+        owners["house_0"] = "test"
+        write_json(handoff, dict(payload, manifest_sha256="wrong"))
+        self.assertEqual(main(freeze), 1)
+        self.assertFalse(target.exists())
+        write_json(handoff, payload)
+        self.assertEqual(main(freeze), 0)
+        self.assertEqual(main(freeze), 0)
+        self.assertEqual(sha256(source / "split.json"), original)
+        frozen = _validate_previous(target / "split.json")
+        self.assertEqual(frozen["building_assignments"], owners)
+        self.assertTrue(any(not r.get("building_id") for r in _semantic_history(target / "split.json")))
+        self.image("front_0_2025.png", "house_0")
+        extended = self.prepare("more", previous_split=target / "split.json")
+        self.assertEqual(read_json(extended / "prepared/split.json")["building_assignments"], owners)
+        self.assertEqual(read_json(extended / "leakage_check.json")["status"], "passed")
+        self.assertEqual(len(read_json(extended / "prepared/manifest.json")["pairs"]),
+                         len(read_json(target / "manifest.json")["pairs"]) + 1)
+
     def test_omitted_auxiliary_photo_readded_and_recognized_forces_whole_building_train(self):
         first = self.prepare("first")
         old_sha = next(row["sha256"] for row in read_json(first / "semantic_manifest.json")["images"]

@@ -61,7 +61,127 @@ backend; проверка данных и моделей выполняется 
 
 ## Совмещение фасадов в WSL
 
-### Новый прогон на GPU
+### Проверка разбивки перед полным прогоном
+
+Начните с уже подготовленного набора `facades-v4` с парами `first-anchor`.
+Команда проверит `prepared/split.json` и `prepared/manifest.json`, поищет в
+`data/` старые манифесты и откроет одну локальную страницу с фотографиями.
+Можно дополнительно передать известный SHA-256 исходного `split.json` через
+`--expect-split-sha256`. Модели при просмотре и фиксации не запускаются.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && (
+  root="$HOME/Facade_Change_Benchmark"
+  read -r -p 'Путь WSL к исходной папке prepared > ' prepared
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --workspace "$root" --inspect-split "$prepared" && \
+  explorer.exe "$(wslpath -w "$root"/pipeline_full/*-split-review.html)"
+)
+```
+
+В `pipeline_full_tests/` и `pipeline_full/` создаются одинаковые каталоги
+`alignment/`, `crops/`, `segmentation/`, `change_detection/` и `rag/`.
+Оригиналы остаются на месте. Повторный просмотр обновляет страницу.
+
+1. Выберите старый манифест в списке и включите фильтр «Расхождения с архивом».
+   «Перенести совпадения» меняет черновик только для совпавших `building_id`.
+   Архив историй может содержать лишь часть зданий. Проверьте числа совпадений
+   и расхождений. Отсутствующие здания сохраняют текущую часть.
+2. Проверьте распределение зданий, фотографий и пар. Все даты и ракурсы
+   здания назначаются вместе. Длинная серия по определению `facades-v4`
+   охватывает хотя бы восемь разных лет одного ракурса. Оставьте хотя бы
+   одну такую серию в TRAIN и одну в TEST. Это осознанное исключение
+   из автоматического правила `facades-v4`, которое отправляет новые длинные серии в TRAIN.
+3. По фотографиям отметьте «Сложный случай» хотя бы для одного здания
+   в TRAIN и одного в VAL. Учитывайте ракурс, перекрытия и освещение.
+   Подбирайте состав до сравнения моделей. Перенос в VAL или TEST здания,
+   на котором модель училась, требует обучить её заново без этих данных.
+4. Нажмите «Скачать итоговую разбивку». Для фиксации укажите исходный
+   `prepared` и скачанный JSON. Используйте пути WSL без кавычек, например
+   через `/mnt/c/` для файла из загрузок Windows.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && (
+  root="$HOME/Facade_Change_Benchmark"
+  read -r -p 'Исходная папка prepared > ' prepared
+  read -r -p 'Путь WSL к файлу *-facade-split.json > ' decision
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --workspace "$root" --inspect-split "$prepared" --freeze-split "$decision"
+)
+```
+
+Команда создаёт в `pipeline_full/prepared/` проверенные `split.json`,
+`manifest.json`, список пар и журнал ручных изменений. Она сверяет
+исходные хеши, проверяет изоляцию зданий, ракурсов и снимков и сохраняет
+состав пар. Повторная фиксация того же решения безопасна. Другую разбивку
+поверх утверждённой записать нельзя. Исходная подготовка остаётся целой.
+
+### Полный набор и добавление фотографий
+
+Сначала посмотрите, сколько решений пилота можно перенести и сколько
+результатов потребуется вычислить для каждого метода. План проверяет
+снимки и локальные веса, запуск CUDA для него не требуется.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && (
+  root="$HOME/Facade_Change_Benchmark"
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --prepared "$root/pipeline_full/prepared" --reuse-session "$root/pipeline_full_tests/alignment/selected" \
+    --device cuda:0 --plan-only
+)
+```
+
+После утверждения состава запустите полный набор. Если пилота нет,
+опустите `--reuse-session` в обеих командах.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && (
+  root="$HOME/Facade_Change_Benchmark"
+  rc=0
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --prepared "$root/pipeline_full/prepared" --out "$root/pipeline_full/alignment" \
+    --reuse-session "$root/pipeline_full_tests/alignment/selected" --setup-matchers --device cuda:0 || rc=$?
+  (( rc == 0 || rc == 2 )) || exit "$rc"
+  explorer.exe "$(wslpath -w "$(realpath "$root/pipeline_full/alignment/current/comparison.html")")"
+)
+```
+
+Код 2 при готовой галерее означает, что часть методов не дала результата.
+Проверьте перенесённые решения, просмотрите оставшиеся пары и нажмите
+**Export review**. Следующая команда сохранит выбор в `alignment/selected`.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && (
+  root="$HOME/Facade_Change_Benchmark"
+  read -r -p 'Путь WSL к JSON из Export review > ' review
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --from-run "$root/pipeline_full/alignment/current" --review-file "$review"
+)
+```
+
+- Активные пути — `alignment/current` и `alignment/selected`. Передавайте
+  `selected` в `--alignment-session`, а соответствующий `prepared/split.json`
+  в `--split-file`. После обновления галереи импортируйте выбор для неё.
+  В работу попадают только явно подтверждённые пары.
+- Повторный запуск с теми же данными и настройками использует готовый отчёт.
+  Изменённые версии сохраняются в `alignment/.versions/` для проверки
+  происхождения результатов. Неизменившиеся файлы совмещения связаны
+  жёсткими ссылками. Храните оба набора на одной файловой системе WSL
+  и не редактируйте артефакты на месте.
+- Совпасть должны хеши снимков, здание, ракурс, годы, размеры, часть
+  выборки, параметры метода, используемый код, библиотеки и веса.
+  Имя файла и числовой COCO ID могут измениться. Смена части выборки
+  приведёт к пересчёту пары и новой проверке. Для изменённого метода
+  прежняя оценка не переносится. Предложения по метрикам требуют проверки.
+- При пополнении используйте `workflow prepare dataset` с полным обновлённым
+  COCO и фото, `--split-policy facades-v4` и явным `--previous-split` от
+  последней принятой версии. Для первого расширения это
+  `"$HOME/Facade_Change_Benchmark/pipeline_full/prepared/split.json"`.
+  Укажите новую папку `prepared` в командах плана и запуска, сохранив
+  `--out "$HOME/Facade_Change_Benchmark/pipeline_full/alignment"` в обеих.
+  После первого переноса из пилота достаточно текущего полного набора.
+
+### Новый прогон на GPU для пилота
 
 Пример для ветки `dev_late_cuda_inference` и готовой среды `facade-geoscd`.
 Исходные снимки лежат в `pipeline_full_tests/{train,val,test}`. Проверьте
