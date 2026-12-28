@@ -46,6 +46,40 @@ def project_masks(packed, matrix, bbox, support):
     return result
 
 
+def check_history_geometry(alignment, fp):
+    """Validate the saved inverse field once per source, also on cache hits."""
+    dense = alignment.get("dense_geometry")
+    if dense is None:
+        matrix = np.asarray(alignment.get("matrix"), dtype=float)
+        if (alignment.get("method") == "geoscd" or matrix.shape != (3, 3)
+                or not np.isfinite(matrix).all() or abs(np.linalg.det(matrix)) < 1e-12):
+            raise ValueError("Invalid source-to-earliest-anchor matrix")
+        return
+    if (alignment.get("method") != "geoscd" or alignment.get("review") != "accept"
+            or "matrix" in alignment or dense.get("type") != "dense_reference_grid"
+            or dense.get("model_grid") != [518, 518]):
+        raise ValueError("Expected reviewed GeoSCD geometry on the earliest reference grid")
+    path = Path(dense["path"]).resolve()
+    if str(path) not in fp.files:
+        fp.add(path, dense["sha256"])
+    elif fp.files[str(path)] != dense["sha256"]:
+        raise ValueError("Conflicting saved dense geometry hashes")
+
+
+def project_history_masks(packed, alignment, bbox, support, samplers):
+    """Reuse the frame's RGB coordinates, with nearest sampling for COCO bitsets."""
+    if "dense_geometry" not in alignment:
+        return project_masks(packed, alignment["matrix"], bbox, support)
+    from .saved_geometry import FrameSampler
+    dense = alignment["dense_geometry"]
+    key = (dense["sha256"], tuple(dense["reference_shape"]), tuple(dense["source_shape"]))
+    if key not in samplers:
+        samplers[key] = FrameSampler(alignment)
+    labels = samplers[key].warp(packed, bbox, nearest=True)
+    labels[~support] = 0
+    return labels
+
+
 def year_consensus(observations):
     """All alternatives must annotate and agree; disagreement is unknown, never a new date."""
     first = observations[0]

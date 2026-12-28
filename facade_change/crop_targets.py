@@ -14,6 +14,7 @@ import uuid
 import numpy as np
 from PIL import Image
 
+from .crop_dataset import crop_files
 from .annotation_targets import SCOPE, event_target, load_annotation_source, project_masks
 from .history_features import Fingerprints, _inside, _npz, digest, progress
 from .io import read_json, sha256, write_json
@@ -155,14 +156,16 @@ def load_crops(path, splits, annotation_manifest=None, selection_plan=None):
     if not rows:
         raise ValueError("No pairwise crops in the requested splits")
     for row in progress(rows, "Validate saved crop geometry"):
-        directory = _inside(root, row["path"])
-        metadata_path = _parent_file(root, parent, (directory / "crop.json").relative_to(root).as_posix(), fp)
-        metadata = read_json(metadata_path)
-        for key in ("crop_id", "building_id", "view_id", "split", "reference_id", "source_id",
-                    "valid_fraction", "bbox_canvas_xyxy", "tile_shape", "reference_to_crop",
-                    "source_to_crop", "dense_geometry", "source_image_sha256", "artifact_sha256"):
-            if metadata.get(key) != row.get(key):
-                raise ValueError(f"Crop index disagrees with saved crop.json: {key}")
+        files = crop_files(row, parent)
+        if "geometric_overlap" in files:
+            directory = _inside(root, row["path"])
+            metadata_path = _parent_file(root, parent, (directory / "crop.json").relative_to(root).as_posix(), fp)
+            metadata = read_json(metadata_path)
+            for key in ("crop_id", "building_id", "view_id", "split", "reference_id", "source_id",
+                        "valid_fraction", "bbox_canvas_xyxy", "tile_shape", "reference_to_crop",
+                        "source_to_crop", "dense_geometry", "source_image_sha256", "artifact_sha256"):
+                if metadata.get(key) != row.get(key):
+                    raise ValueError(f"Crop index disagrees with saved crop.json: {key}")
         shape = row["tile_shape"]
         if len(shape) != 2 or any(type(n) is not int or n < 1 for n in shape):
             raise ValueError("Invalid crop dimensions")
@@ -183,13 +186,13 @@ def load_crops(path, splits, annotation_manifest=None, selection_plan=None):
         track_id = "pair-" + digest(row["dataset_crop_id"])[:32]
         observations = []
         for role in ("reference", "source"):
-            rgb_relative = (directory / f"{role}_rgb.png").relative_to(root).as_posix()
+            rgb_relative = files[role + "_rgb"]
             if row[role + "_rgb"] != rgb_relative:
                 raise ValueError("Indexed crop RGB path disagrees with its directory")
             rgb_hash = row["artifact_sha256"][f"{role}_rgb.png"]
             if parent["artifact_sha256"].get(rgb_relative) != rgb_hash:
                 raise ValueError("Indexed RGB hash disagrees with its crop parent")
-            support_relative = (directory / f"{role}_support.png").relative_to(root).as_posix()
+            support_relative = files[role + "_support"]
             support_hash = row["artifact_sha256"][f"{role}_support.png"]
             _parent_file(root, parent, support_relative, fp, support_hash)
             image_hash = row["source_image_sha256"][role]
@@ -209,8 +212,8 @@ def load_crops(path, splits, annotation_manifest=None, selection_plan=None):
                                  "year": row[role + "_year"], "image_sha256": image_hash,
                                  "rgb": rgb_relative, "rgb_sha256": rgb_hash,
                                  "support": support_relative, "support_sha256": support_hash})
-        overlap = (directory / "geometric_overlap.png").relative_to(root).as_posix()
-        _parent_file(root, parent, overlap, fp, row["artifact_sha256"]["geometric_overlap.png"])
+        if "geometric_overlap" in files:
+            _parent_file(root, parent, files["geometric_overlap"], fp, row["artifact_sha256"]["geometric_overlap.png"])
         tracks[track_id] = {"track_id": track_id, "observations": observations, "crop": row}
     coverage = {"candidate_crops": len(index["crops"]), "selected_crops": len(rows),
                 "buildings": len({r["building_id"] for r in rows}), "splits": list(splits),
@@ -315,8 +318,10 @@ def export_crop_targets(args):
             for observation in track["observations"]:
                 with np.load(store.out / observations[observation["observation_id"]]["artifact_path"], allow_pickle=False) as arrays:
                     states.append({name: arrays[name].copy() for name in ("packed", "support")})
-            overlap_path = _inside(data.history_root, crop["path"]) / "geometric_overlap.png"
-            overlap = _support(overlap_path, crop["tile_shape"])
+            overlap = states[0]["support"] & states[1]["support"]
+            if "path" in crop:
+                overlap_path = _inside(data.history_root, crop["path"]) / "geometric_overlap.png"
+                overlap = _support(overlap_path, crop["tile_shape"])
             if (not np.array_equal(overlap, states[0]["support"] & states[1]["support"])
                     or not np.isclose(overlap.mean(), crop["valid_fraction"])):
                 raise ValueError("Saved crop overlap disagrees with its observation supports")

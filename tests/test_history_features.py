@@ -160,6 +160,41 @@ class HistoryFeaturesTest(unittest.TestCase):
         self.assertEqual(len(track["year_groups"][-1]["observations"]), 2)
         self.assertEqual(summary["exclusion_reasons"]["same_year_anchor_alternative_without_geometry"], 1)
 
+    def test_alignment_reference_beats_same_year_id_order(self):
+        extra = self.fixture.add(2009, 28, 84, alternative=True)
+        extra["image_id"] = "0"
+        self.fixture.save()
+        self.prepare()
+        view = read_json(self.out / "manifest.json")["views"][0]
+        self.assertEqual(view["anchor"]["image_id"], "1")
+        self.assertEqual(sum(f["status"] == "exported" for f in view["frames"]), 3)
+
+    def test_low_joint_coverage_is_measured_without_dropping_pairs(self):
+        for i, row in enumerate(self.fixture.images[1:]):
+            path = Path(row["image_path"])
+            with Image.open(path) as image:
+                rgb = np.asarray(image).copy()
+            alpha = np.full(rgb.shape[:2], 255, np.uint8)
+            start = (14, 28 + 23)[i]
+            alpha[:, start:start+5] = 0
+            Image.fromarray(np.dstack((rgb, alpha))).save(path)
+            row["sha256"] = sha256(path)
+            run = self.root / ("alignment-" + row["image_id"]) / "run.json"
+            record = read_json(run)
+            record["observations"]["source"] = row
+            write_json(run, record)
+        self.fixture.save()
+        summary = hf.prepare_histories(self.fixture.session, self.out, tile_size=28, stride=28)
+        track = next(t for t in read_json(self.out / "manifest.json")["tracks"]
+                     if t["bbox_xywh"][:2] == [0, 0])
+        self.assertEqual(len(track["pairs"]), 3)
+        self.assertAlmostEqual(track["pairs"][-1]["joint_fraction"], 18/28)
+        self.assertGreater(summary["by_split"]["train"]["joint_coverage"]["below_80"], 0)
+        with (self.out / "pairs.csv").open() as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), summary["by_split"]["all"]["pairs"])
+        self.assertEqual(summary["by_split"]["all"]["photos_with_crops"], 3)
+        self.assertIn("Общая площадь", (self.out / "gallery.html").read_text())
+
     def test_new_earlier_year_requires_new_anchor_geometry(self):
         self.prepare()
         old = read_json(self.out / "manifest.json")

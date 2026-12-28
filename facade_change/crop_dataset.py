@@ -1,4 +1,4 @@
-"""Export one crop dataset from existing, accepted homography pair runs."""
+"""Index canonical histories for paired and semantic consumers, and read older exports."""
 from __future__ import annotations
 
 import csv
@@ -13,6 +13,139 @@ from .derived import build_crops, controlled_examples
 from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
 from .pipeline import select_pair
 from .preparation import validate_partitions
+
+
+def history_inputs(session, audit, fingerprints):
+    """Bind the complete reviewed dataset behind an align-all temporal subset."""
+    manifest = session.manifest_path
+    prep = session.manifest.get("preparation", {})
+    split_file = manifest.parent / "split.json"
+    if prep.get("mode") == "prepared":
+        manifest, split_file = Path(prep["manifest"]).resolve(), Path(prep["split_file"]).resolve()
+        fingerprints.add(manifest, prep["catalog_sha256"])
+        fingerprints.add(split_file, prep["split_sha256"])
+        if manifest.with_name("split.json") != split_file:
+            raise ValueError("Frozen manifest and split come from different preparations")
+    elif prep.get("mode") == "folder_diagnostic" or not split_file.is_file():
+        return None
+    fingerprints.add(split_file)
+    split = read_json(split_file)
+    if (split.get("mode") != "reviewed" or split.get("development_only") is not False
+            or any(split["building_assignments"].get(b) != part
+                   for b, part in audit["building_assignments"].items())):
+        raise ValueError("Alignment and reviewed building assignments disagree")
+    return {"manifest": str(manifest), "split": str(split_file)}
+
+
+def semantic_index(inputs, out, fp):
+    """Reindex original photographs, including assigned images without temporal pairs."""
+    from .dataset_setup import _crop_index, _semantic_history
+    from .semantic_training import audit_semantic_leakage, include_auxiliary_training
+
+    path = Path(inputs["manifest"])
+    data, split = read_json(path), read_json(inputs["split"])
+    source = data.get("source", {})
+    if not source.get("coco_json") or not split.get("crop_geometry"):
+        return None
+    record = path.with_name("run.json")
+    if record.is_file() and read_json(record).get("kind") == "dataset_preparation":
+        fp.add(record)
+        config = read_json(record)["config"]
+        if config.get("partition_review_file"):
+            fp.add(path.with_name(config["partition_review_file"]))
+        owners = _semantic_history(inputs["split"])
+        previous = {r["sha256"] for r in owners if r.get("training_role") == "auxiliary_semantic_train"
+                    and r.get("split") == "train"}
+        split = dict(split, historical_cohort=owners)
+        if previous:
+            data, _ = include_auxiliary_training(data, split, True, allowed_hashes=previous)
+    audit = audit_semantic_leakage(data, split)
+    if audit["status"] != "passed":
+        raise ValueError(f"The frozen manifest failed the semantic split audit: {audit['violations'][:3]}")
+    coco = (path.parent / source["coco_json"]).resolve()
+    fp.add(coco, source["coco_sha256"])
+    geometry = split["crop_geometry"]
+    size, stride = geometry["crop_size"], geometry["crop_stride"]
+    for row in data["images"]:
+        if row.get("image_path"):
+            row["image_path"] = str((path.parent / row["image_path"]).resolve())
+    write_json(out / "semantic_manifest.json", data)
+    counts = _crop_index(out, data["images"], size, stride)
+    scope = ("reviewed_building_split" if audit["physical_disjointness_verified"]
+             else "exploratory_until_training_building_membership_is_resolved")
+    return dict(schema_version=1, kind="semantic_crop_index", manifest=str(out / "semantic_manifest.json"),
+                split=str(out / "split.json"), evaluation_scope=scope,
+                reviewed_manifest=str(path), source_coco=str(coco), source_coco_sha256=source["coco_sha256"],
+                categories=data["categories"], crop_size=size, stride=stride, crop_splits=counts,
+                crops=str(out / "semantic_crops.jsonl"), split_policy=split.get("split_policy"),
+                physical_disjointness_verified=audit["physical_disjointness_verified"],
+                coordinate_frame="native_stored_RGB_no_EXIF_rotation")
+
+
+def anchor_crops(tracks):
+    """Expose the selected first-anchor pairs to pair benchmarks without copying pixels."""
+    import numpy as np
+
+    for track in tracks:
+        x, y, w, h = track["bbox_xywh"]
+        shift = np.array([[1., 0, -x], [0, 1., -y], [0, 0, 1.]])
+        for pair in track["pairs"]:
+            if not pair["first_anchor"]:
+                continue
+            ref, src = (track["observations"][pair[key]] for key in ("earlier", "later"))
+            align = src["alignment"]
+            pid, cid = align["pair_id"], track["track_id"]
+            row = dict(dataset_crop_id=f"{pid}/{cid}", crop_id=cid, pair_id=pid,
+                       building_id=track["building_id"], view_id=track["view_id"], split=track["split"],
+                       alignment_method=align["method"], alignment_selection=align,
+                       tile_shape=[h, w], valid_fraction=pair["joint_fraction"],
+                       reference_fraction=ref["valid_fraction"], source_fraction=src["valid_fraction"],
+                       joint_fraction=pair["joint_fraction"],
+                       bbox_canvas_xyxy=[x, y, x + w, y + h], reference_to_crop=shift.tolist(),
+                       source_to_crop=(shift @ align["matrix"]).tolist() if "matrix" in align else None,
+                       dense_geometry=align.get("dense_geometry"), source_image_sha256={}, artifact_sha256={})
+            for role, observation in (("reference", ref), ("source", src)):
+                row[role + "_id"] = observation["image_id"]
+                row[role + "_year"] = observation["year"]
+                row["original_" + role + "_path"] = observation["original_image_path"]
+                row[role + "_file_name"] = Path(observation["original_image_path"]).name
+                row["source_image_sha256"][role] = observation["image_sha256"]
+                for key in ("rgb", "support"):
+                    name = role + "_" + key
+                    row[name] = observation[key]
+                    row["artifact_sha256"][name + ".png"] = observation[key + "_sha256"]
+            yield row
+
+
+def write_pair_index(root, report, document, summary, inputs):
+    """Only metadata is exported. Each pair reads the two existing support PNGs."""
+    manifest, split = read_json(inputs["manifest"]), read_json(inputs["split"])
+    rows = list(anchor_crops(document["tracks"]))
+    methods = {r["pair_id"]: r["alignment_method"] for r in rows}
+    name = (report / "pair-index.json").relative_to(root).as_posix()
+    summary.update(index_path=name, crop_count=len(rows), pair_method_counts=dict(Counter(methods.values())),
+                   derivative_failures=summary["frame_statuses"].get("error", 0))
+    write_json(report / "pair-index.json", dict(schema_version=1, crops=rows, split=split,
+               categories=manifest.get("categories", []), source_annotations=manifest.get("source", {}),
+               image_selection="first-anchor observations in the same canonical window"))
+    write_json(report / "split.json", split)
+    config = dict(manifest_path=inputs["manifest"], input_sha256=document["input_sha256"],
+                  alignment_session=summary["alignment_session"], quality_report=summary["quality_report"],
+                  alignment_session_completion=document["alignment_session_completion"])
+    record = run_record("crop_dataset", config)
+    artifacts = {r[k]: r["artifact_sha256"][k + ".png"] for r in rows
+                 for k in ("reference_rgb", "source_rgb", "reference_support", "source_support")}
+    artifacts.update({name: sha256(root / name), "split.json": sha256(report / "split.json")})
+    record.update(layout="canonical_histories", artifact_sha256=artifacts)
+    return record
+
+
+def crop_files(row, parent):
+    """Resolve the four shared PNGs or an archived, materialized pair directory."""
+    if parent.get("layout") == "canonical_histories":
+        return {key: row[key] for key in ("reference_rgb", "source_rgb", "reference_support", "source_support")}
+    return {key: row["path"] + "/" + key + ".png" for key in
+            ("reference_rgb", "source_rgb", "reference_support", "source_support", "geometric_overlap")}
 
 
 def _checked_pair_run(batch_run, batch_record, row, reference, source, manifest_hash):

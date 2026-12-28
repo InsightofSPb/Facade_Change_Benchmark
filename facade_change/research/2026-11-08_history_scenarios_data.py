@@ -79,6 +79,9 @@ def audit_causal_geometry(canonical):
     never used to resample or mask the past input features. Cohort eligibility
     remains retrospective and is reported rather than confused with causality.
     """
+    from ..annotation_targets import check_history_geometry
+    from ..history_features import SELECTION
+
     path = canonical.history_root / "manifest.json"
     document = read_json(path)
     expected = canonical.index["history_manifest_sha256"]
@@ -87,7 +90,7 @@ def audit_causal_geometry(canonical):
     canonical.fp.add(path, expected)
     options = document.get("options", {})
     if (options.get("grid") != "native anchor (0,0); fixed integer multiples of stride, including negative coordinates"
-            or options.get("selection") != "saved session selection; direct earliest-anchor homographies only"):
+            or options.get("selection") not in (SELECTION, "saved session selection; direct earliest-anchor homographies only")):
         raise ValueError("Forecast cache lacks a verified past-defined fixed grid and direct-anchor geometry; "
                          "re-export canonical histories using workflow prepare crop-histories")
     views = {(v["building_id"], v["view_id"]): v for v in document["views"]}
@@ -98,9 +101,11 @@ def audit_causal_geometry(canonical):
         if any(r["year"] < view["anchor"]["year"] for r in track["observations"]):
             raise ValueError("A future observation defines the forecast coordinate frame")
         for row in track["observations"]:
-            matrix = np.asarray(row["alignment"]["matrix"], np.float64)
-            if matrix.shape != (3, 3) or not np.isfinite(matrix).all() or abs(np.linalg.det(matrix)) < 1e-12:
-                raise ValueError("Invalid source-to-earliest-anchor matrix")
+            check_history_geometry(row["alignment"], canonical.fp)
+            if "dense_geometry" in row["alignment"]:
+                pair_id = f"{view['anchor']['image_id']}-{row['image_id']}"
+                if options["selection"] != SELECTION or row["alignment"]["pair_id"] != pair_id:
+                    raise ValueError("Dense forecast observation must reference the saved earliest anchor")
     return dict(status="passed", history_manifest_sha256=expected,
                 coordinates="native earliest-anchor grid; per-observation direct source_to_anchor",
                 encoder="independent observation only; fixed ImageNet preprocessing",

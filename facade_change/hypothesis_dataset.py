@@ -10,6 +10,8 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
+
+from .crop_dataset import crop_files
 from PIL import Image
 from tqdm import tqdm
 
@@ -113,29 +115,42 @@ def _selection(rows, split, selection):
 
 
 def _checked_crop(root, record, row):
-    directory = _inside(root, row["path"])
-    metadata_relative = (directory / "crop.json").relative_to(root).as_posix()
-    metadata_path, metadata_hash = _check_parent_file(root, record, metadata_relative)
-    metadata = read_json(metadata_path)
-    for key in ("crop_id", "building_id", "view_id", "split", "reference_id", "source_id", "valid_fraction",
-                "bbox_canvas_xyxy", "tile_shape", "reference_to_crop", "source_to_crop", "source_image_sha256", "artifact_sha256"):
-        if metadata.get(key) != row.get(key):
-            raise ValueError(f"Indexed crop metadata disagrees with crop.json: {key}")
-    checked = {metadata_relative: metadata_hash}
-    for name, expected in row["artifact_sha256"].items():
-        relative = (directory / name).relative_to(root).as_posix()
-        path, digest = _check_parent_file(root, record, relative)
-        if digest != expected:
-            raise ValueError(f"Indexed crop image hash disagrees: {relative}")
-        checked[relative] = digest
-    for key in ("reference_rgb", "source_rgb", "geometric_overlap", "not_comparable"):
-        if _inside(root, row[key]) != directory / (key + ".png"):
-            raise ValueError(f"Indexed crop artifact path disagrees: {key}")
-    rgb, opaque = load_rgb(directory / "reference_rgb.png")
-    with Image.open(directory / "reference_support.png") as image:
+    files = crop_files(row, record)
+    if "geometric_overlap" not in files:
+        checked = {}
+        for name, relative in files.items():
+            _, actual = _check_parent_file(root, record, relative)
+            if actual != row["artifact_sha256"][name + ".png"]:
+                raise ValueError(f"Changed history crop: {relative}")
+            checked[relative] = actual
+    else:
+        directory = _inside(root, row["path"])
+        metadata_relative = (directory / "crop.json").relative_to(root).as_posix()
+        metadata_path, metadata_hash = _check_parent_file(root, record, metadata_relative)
+        metadata = read_json(metadata_path)
+        for key in ("crop_id", "building_id", "view_id", "split", "reference_id", "source_id", "valid_fraction",
+                    "bbox_canvas_xyxy", "tile_shape", "reference_to_crop", "source_to_crop", "source_image_sha256", "artifact_sha256"):
+            if metadata.get(key) != row.get(key):
+                raise ValueError(f"Indexed crop metadata disagrees with crop.json: {key}")
+        checked = {metadata_relative: metadata_hash}
+        for name, expected in row["artifact_sha256"].items():
+            relative = (directory / name).relative_to(root).as_posix()
+            path, digest = _check_parent_file(root, record, relative)
+            if digest != expected:
+                raise ValueError(f"Indexed crop image hash disagrees: {relative}")
+            checked[relative] = digest
+        for key in ("reference_rgb", "source_rgb", "geometric_overlap", "not_comparable"):
+            if _inside(root, row[key]) != directory / (key + ".png"):
+                raise ValueError(f"Indexed crop artifact path disagrees: {key}")
+    rgb, opaque = load_rgb(root / files["reference_rgb"])
+    with Image.open(root / files["reference_support"]) as image:
         support = np.asarray(image) == 255
-    with Image.open(directory / "geometric_overlap.png") as image:
-        overlap = np.asarray(image) == 255
+    if "geometric_overlap" in files:
+        with Image.open(root / files["geometric_overlap"]) as image:
+            overlap = np.asarray(image) == 255
+    else:
+        with Image.open(root / files["source_support"]) as image:
+            overlap = support & (np.asarray(image) == 255)
     if support.shape != rgb.shape[:2] or overlap.shape != support.shape or list(support.shape) != row["tile_shape"]:
         raise ValueError("Selected crop support/dimensions disagree")
     if not np.isclose(overlap.mean(), row["valid_fraction"]) or np.any(overlap & ~support) or np.any(support & ~opaque):
@@ -478,9 +493,9 @@ def prepare_hypothesis_dataset(crop_run, config_path, out, statistics_run=None,
                                    row["artifact_sha256"]["reference_support.png"]])[:24]
             base_relative = Path("bases") / base_id
             base = new_directory(out / base_relative)
-            original = _inside(crop_run, row["path"])
-            for filename in ("reference_rgb.png", "reference_support.png"):
-                shutil.copyfile(original / filename, base / filename)
+            files = crop_files(row, parent)
+            for name in ("reference_rgb", "reference_support"):
+                shutil.copyfile(crop_run / files[name], base / (name + ".png"))
             write_json(base / "geometry.json", {"reference_to_source": IDENTITY, "source_to_reference": IDENTITY,
                                                "scope": "same native crop grid; no geometric augmentation"})
             write_json(base / "metadata.json", {"parent_crop": row, "parent_artifact_sha256": checked,
@@ -635,20 +650,26 @@ def _prepare_real_pairs(out, crop_run, parent, rows, scenarios, details):
     for row in tqdm(rows, desc="Prepare real RGB pairs", unit="pair", dynamic_ncols=True):
         reference, reference_support, checked = _checked_crop(crop_run, parent, row)
         checked_inputs.update(checked)
-        original = _inside(crop_run, row["path"])
-        source, opaque = load_rgb(original / "source_rgb.png")
-        with Image.open(original / "source_support.png") as image:
+        files = crop_files(row, parent)
+        source, opaque = load_rgb(crop_run / files["source_rgb"])
+        with Image.open(crop_run / files["source_support"]) as image:
             source_support = np.asarray(image) == 255
-        with Image.open(original / "geometric_overlap.png") as image:
-            overlap = np.asarray(image) == 255
+        overlap = reference_support & source_support
+        if "geometric_overlap" in files:
+            with Image.open(crop_run / files["geometric_overlap"]) as image:
+                overlap = np.asarray(image) == 255
         if (source.shape != reference.shape or source_support.shape != reference_support.shape
                 or np.any(source_support & ~opaque)
                 or not np.array_equal(overlap, reference_support & source_support)):
             raise ValueError("Real-pair RGB/supports disagree with the saved native crop grid")
         pair_key = _digest([row["building_id"], row["dataset_crop_id"]])[:24]
         base = new_directory(root / "bases" / pair_key)
-        for name in ("reference_rgb.png", "reference_support.png", "source_support.png", "geometric_overlap.png"):
-            shutil.copyfile(original / name, base / name)
+        for name in ("reference_rgb", "reference_support", "source_support"):
+            shutil.copyfile(crop_run / files[name], base / (name + ".png"))
+        if "geometric_overlap" in files:
+            shutil.copyfile(crop_run / files["geometric_overlap"], base / "geometric_overlap.png")
+        else:
+            _save(base / "geometric_overlap.png", overlap.astype(np.uint8) * 255)
         write_json(base / "metadata.json", dict(parent_crop=row, selection_diagnostics=details[row["dataset_crop_id"]],
                    label_scope="original annotation diagnostics retained; no natural event/pixel labels generated"))
         for scenario in scenarios:

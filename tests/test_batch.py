@@ -211,6 +211,20 @@ class AlignAllTests(unittest.TestCase):
             self.assertEqual(main(select), 0)
             self.assertEqual(main(select), 0)
             self.assertEqual(load_session(self.out / "selected").selected["0-1"]["method"], "geoscd")
+            (self.root / "alignment").symlink_to(self.out, target_is_directory=True)
+            crop_args = ["workflow", "prepare", "crop-histories", "--pipeline", str(self.root)]
+            self.assertEqual(main(crop_args), 0)
+            crops = self.root / "crops"
+            histories = read_json(crops / "manifest.json")
+            self.assertEqual(histories["options"]["stride"], 192)
+            self.assertEqual(histories["options"]["tile_size"], 224)
+            self.assertEqual(histories["options"]["min_valid_fraction"], .8)
+            self.assertEqual(histories["annotation_manifest"], str(prepared / "manifest.json"))
+            self.assertEqual(read_json(crops / "summary.json")["pair_method_counts"], {"geoscd": 1})
+            self.assertEqual(main(crop_args), 0)
+            self.assertEqual(read_json(crops / "summary.json")["reused_frames"], 2)
+            self.assertNotEqual(main([*crop_args, "--stride", "112"]), 0)
+            self.assertEqual(calls, [])
             full = self.root / "pipeline_full/alignment"
             self.assertEqual(main([*args[:-1], str(full), "--reuse-session", str(self.out / "selected")]), 0)
             self.assertEqual(calls, [])
@@ -559,6 +573,14 @@ class AlignAllTests(unittest.TestCase):
                 self.assertEqual(list(session.selected), ["0-1"] if selected else [])
                 if selected:
                     self.assertEqual(session.selected["0-1"]["selection"]["review"], "accept")
+                else:
+                    from facade_change.history_features import prepare_histories
+                    if status == "pending":
+                        with self.assertRaisesRegex(ValueError, "0 pending"):
+                            prepare_histories(target, self.root / "crops")
+                    else:
+                        result = prepare_histories(target, self.root / "crops")
+                        self.assertEqual(result["exclusion_reasons"]["excluded_by_review"], 1)
                 self.assertEqual(read_json(target / "summary.json")[status], 1)
             choice = dict(selected="sift", excluded=False, usable=[], rejected=[], note="check </script> карниз")
             payload = dict(schema=self.module.review.SCHEMA, key=key, decisions={"0-1": choice})

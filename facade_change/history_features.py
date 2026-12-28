@@ -8,8 +8,8 @@ The existing temporal RunStore owns the append-only attempt/event records.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
-import html
 import importlib
 import json
 import math
@@ -29,11 +29,14 @@ from PIL import Image
 
 from .geometry import expanded_canvas, image_edges, transform_points
 from .io import load_rgb, read_json, sha256, sync_directory, write_json
+from .saved_geometry import FrameSampler
 
 
 SCHEMA = 1
 ROOT = Path(__file__).resolve().parents[1]
 SPLITS = {"train", "val", "test"}
+TILE_SIZE, STRIDE, MIN_COVERAGE = 224, 192, .8
+SELECTION = "saved session selection; direct earliest-anchor homographies or reviewed dense fields"
 
 
 def digest(value):
@@ -188,6 +191,8 @@ def read_session(session, fingerprints, quality_report=None):
     pairs = {(str(pair["reference_id"]), str(pair["source_id"])): pair for pair in loaded.pairs}
     if len(pairs) != len(loaded.pairs):
         raise ValueError("Duplicate observation pair in the alignment session")
+    if any(p.get("review_status") == "pending" for p in loaded.pairs):
+        raise ValueError("Finish the alignment review and import its JSON (0 pending) before cutting crops")
     return loaded, lookup, pairs, audit
 
 
@@ -196,13 +201,15 @@ def checked_alignment(session, pair, fingerprints):
     from .saved_geometry import frame_geometry
     method = pair.get("selected_method")
     if method is None:
+        if pair.get("review_status") == "excluded":
+            return None, "excluded_by_review"
         return None, "unresolved_session_selection"
-    if method == "geoscd":
-        return None, "selected_dense_geometry_requires_separate_atlas_adapter"
     match = session.selected[pair["pair_id"]]
     frame = frame_geometry(match, fingerprints.files)
     selection, record = match["selection"], match["record"]
-    return {"matrix": frame["source_to_reference"], "pair_id": pair["pair_id"], "method": method,
+    geometry = ({"dense_geometry": frame["dense_geometry"]} if "dense_geometry" in frame
+                else {"matrix": frame["source_to_reference"]})
+    return {**geometry, "pair_id": pair["pair_id"], "method": method,
             "alignment_run": frame["alignment_run"],
             "alignment_run_sha256": selection["alignment_run_sha256"],
             "geometry_sha256": frame["geometry_sha256"], "review": selection["review"],
@@ -221,9 +228,13 @@ def _previous_anchors(root):
 
 
 def plan_histories(session, root, fingerprints, limit_views=0, quality_report=None):
+    from .crop_dataset import history_inputs
     session, images, pairs, audit = read_session(session, fingerprints, quality_report)
+    dataset = history_inputs(session, audit, fingerprints)
     pinned = _previous_anchors(root)
-    groups = defaultdict(list)
+    groups, references = defaultdict(list), defaultdict(set)
+    for (reference, _), pair in pairs.items():
+        references[(pair["building_id"], pair["view_id"])].add(reference)
     for row in images.values():
         groups[(row["building_id"], row["view_id"])].append(row)
     selected = sorted(groups)
@@ -234,7 +245,10 @@ def plan_histories(session, root, fingerprints, limit_views=0, quality_report=No
         observations = sorted(groups[key], key=lambda row: (row["year"], str(row["image_id"])))
         first_year = observations[0]["year"]
         earliest = [row for row in observations if row["year"] == first_year]
-        anchor = next((row for row in earliest if row["sha256"] == pinned.get(key)), earliest[0])
+        saved = [row for row in earliest if str(row["image_id"]) in references[key]]
+        if len(saved) > 1:
+            raise ValueError(f"Conflicting earliest references for {key}")
+        anchor = saved[0] if saved else next((r for r in earliest if r["sha256"] == pinned.get(key)), earliest[0])
         frames = []
         for row in observations:
             entry = {"image": row}
@@ -265,6 +279,7 @@ def plan_histories(session, root, fingerprints, limit_views=0, quality_report=No
     return views, audit, {"candidate_views": len(groups), "selected_views": len(views),
                           "candidate_images": len(images), "limited": bool(limit_views),
                           "alignment_session": str(session.path), "alignment_session_completion": session.completion,
+                          "manifest_path": str(session.manifest_path), "dataset": dataset,
                           "quality_report": session.quality_report}
 
 
@@ -273,7 +288,8 @@ def _frame_signature(anchor, frame, options, rendering):
             "anchor_shape": [anchor["height"], anchor["width"]],
             "image_sha256": frame["image"]["sha256"],
             "image_shape": [frame["image"]["height"], frame["image"]["width"]],
-            "source_to_anchor": frame["alignment"]["matrix"],
+            "source_to_anchor": (frame["alignment"].get("matrix") or
+                                 {"dense_sha256": frame["alignment"]["dense_geometry"]["sha256"]}),
             "options": options, "rendering": rendering}
 
 
@@ -298,7 +314,6 @@ def _checked_frame_cache(root, signature):
 
 def render_observation(root, anchor, frame, options, rendering, fingerprints):
     """Render once from original RGB; stable grid origin is anchor (0, 0)."""
-    import cv2
     signature = _frame_signature(anchor, frame, options, rendering)
     image = frame["image"]
     fingerprints.add(image["image_path"], image["sha256"])
@@ -309,18 +324,27 @@ def render_observation(root, anchor, frame, options, rendering, fingerprints):
     if rgb.shape[:2] != (image["height"], image["width"]):
         raise ValueError("Decoded native dimensions disagree with metadata")
     fingerprints.add(image["image_path"], image["sha256"])
-    matrix = np.asarray(frame["alignment"]["matrix"], dtype=np.float64)
-    canvas = expanded_canvas((anchor["height"], anchor["width"]), rgb.shape[:2], matrix,
-                             max_pixels=options["max_canvas_pixels"], max_side=options["max_canvas_side"])
-    transform = canvas.reference_to_canvas @ matrix
-    size = (canvas.width, canvas.height)
-    warped = cv2.warpPerspective(rgb, transform, size, flags=cv2.INTER_LINEAR,
-                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    coverage = cv2.warpPerspective(opaque.astype(np.float32), transform, size,
-                                    flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-    support = coverage >= 1 - 1e-6
-    low = np.rint(-canvas.reference_to_canvas[:2, 2]).astype(int)
-    footprint = transform_points(image_edges(rgb.shape[:2]), matrix)
+    alignment = frame["alignment"]
+    anchor_shape = (anchor["height"], anchor["width"])
+    if "dense_geometry" in alignment:
+        # A dense inverse field is defined only inside the native reference.
+        height, width = anchor_shape
+        if max(anchor_shape) > options["max_canvas_side"] or width * height > options["max_canvas_pixels"]:
+            raise ValueError("Dense reference exceeds the configured canvas bounds")
+        low = np.zeros(2, dtype=int)
+        footprint = image_edges(anchor_shape)
+        sampler = FrameSampler(alignment)
+    else:
+        matrix = np.asarray(alignment["matrix"], dtype=np.float64)
+        canvas = expanded_canvas(anchor_shape, rgb.shape[:2], matrix,
+                                 max_pixels=options["max_canvas_pixels"], max_side=options["max_canvas_side"])
+        width, height = canvas.width, canvas.height
+        low = np.rint(-canvas.reference_to_canvas[:2, 2]).astype(int)
+        footprint = transform_points(image_edges(rgb.shape[:2]), matrix)
+        sampler = FrameSampler({"source_to_reference": matrix})
+    box = (*low, width, height)
+    warped = sampler.warp(rgb, box)
+    support = sampler.support(opaque, box)
     bounds_low = np.floor(footprint.min(axis=0) + .5 + 1e-9).astype(int)
     bounds_high = np.ceil(footprint.max(axis=0) + .5 - 1e-9).astype(int)
     tile, stride = options["tile_size"], options["stride"]
@@ -338,7 +362,7 @@ def render_observation(root, anchor, frame, options, rendering, fingerprints):
             for x in range(int(start[0]), int(end[0]), stride):
                 left, top = x - int(low[0]), y - int(low[1])
                 xa, ya = max(0, left), max(0, top)
-                xb, yb = min(canvas.width, left + tile), min(canvas.height, top + tile)
+                xb, yb = min(width, left + tile), min(height, top + tile)
                 if xa >= xb or ya >= yb:
                     continue
                 piece_support = support[ya:yb, xa:xb]
@@ -363,7 +387,7 @@ def render_observation(root, anchor, frame, options, rendering, fingerprints):
                     last = time.monotonic()
         fingerprints.add(image["image_path"], image["sha256"])
         record = {"schema_version": SCHEMA, "signature": signature, "cache_key": key,
-                  "source_to_anchor": matrix.tolist(), "native_footprint": footprint.tolist(),
+                  "source_to_anchor": signature["source_to_anchor"], "native_footprint": footprint.tolist(),
                   "canvas_origin_anchor_xy": low.tolist(), "crops": crops}
         record["payload_sha256"] = digest(record)
         _write(temporary / "observation.json", record)
@@ -416,6 +440,90 @@ def assemble_tracks(views):
     return sorted(result, key=lambda row: (row["building_id"], row["view_id"], row["bbox_xywh"]))
 
 
+def measure_pairs(root, tracks, path):
+    """Compare support within one track. Never intersect unrelated years or filter pairs."""
+    fields = ("split", "building_id", "view_id", "track_id", "reference_id", "source_id",
+              "reference_year", "source_year", "reference_fraction", "source_fraction",
+              "joint_fraction", "joint_pixels", "first_anchor")
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(fields)
+        for track in progress(tracks, "Measure shared area"):
+            previous = []
+            track["pairs"] = []
+            for row in track["observations"]:
+                with Image.open(_inside(root, row["support"])) as image:
+                    pixels = np.asarray(image)
+                if pixels.dtype != np.uint8 or not ((pixels == 0) | (pixels == 255)).all():
+                    raise ValueError(f"Invalid binary support for {row['observation_id']}")
+                mask = pixels == 255
+                if list(mask.shape[::-1]) != track["bbox_xywh"][2:] or not np.isclose(mask.mean(), row["valid_fraction"]):
+                    raise ValueError(f"Invalid saved coverage for {row['observation_id']}")
+                for i, (other, prior) in enumerate(previous):
+                    if other["year"] == row["year"]:
+                        continue
+                    shared = int(np.count_nonzero(prior & mask))
+                    joint = shared / mask.size
+                    anchor = other["image_sha256"] == track["anchor_sha256"]
+                    track["pairs"].append(dict(earlier=i, later=len(previous), joint_pixels=shared,
+                                               joint_fraction=joint, first_anchor=anchor))
+                    writer.writerow([track["split"], track["building_id"], track["view_id"], track["track_id"],
+                                     other["image_id"], row["image_id"], other["year"], row["year"],
+                                     other["valid_fraction"], row["valid_fraction"], joint, shared, int(anchor)])
+                previous.append((row, mask))
+
+
+def coverage_statistics(values):
+    if not values:
+        return {"count": 0}
+    p10, median, p90 = np.percentile(values, [10, 50, 90])
+    return dict(count=len(values), minimum=min(values), p10=float(p10), median=float(median),
+                p90=float(p90), maximum=max(values), below_80=sum(v < .8 for v in values))
+
+
+def split_statistics(views, tracks):
+    totals = {}
+    for part in ("train", "val", "test", "all"):
+        frames = [f for v in views if part in ("all", v["split"]) for f in v["frames"]]
+        selected = [t for t in tracks if part in ("all", t["split"])]
+        crops = [r for t in selected for r in t["observations"]]
+        pairs = [p for t in selected for p in t["pairs"]]
+        used = {r["image_id"] for r in crops}
+        skipped = Counter(f.get("reason", "no_eligible_windows") for f in frames if f["image"]["image_id"] not in used)
+        totals[part] = dict(buildings=len({t["building_id"] for t in selected}), photos=len(frames),
+                            photos_with_crops=len(used), photos_without_crops=sum(skipped.values()),
+                            exclusions=dict(skipped), crops=len(crops), tracks=len(selected),
+                            single_year=sum(t["distinct_years"] == 1 for t in selected),
+                            histories={str(k): sum(t["distinct_years"] >= k for t in selected) for k in (2, 3, 5)},
+                            pairs=len(pairs), anchor_pairs=sum(p["first_anchor"] for p in pairs),
+                            coverage=coverage_statistics([r["valid_fraction"] for r in crops]),
+                            joint_coverage=coverage_statistics([p["joint_fraction"] for p in pairs]))
+    return totals
+
+
+def print_statistics(summary):
+    print("Кропы и истории по числу разных лет. Пары считаются внутри каждого участка.")
+    print("Часть   Снимки   Кропы  1 год    ≥2    ≥3    ≥5    Пары  С опорой  Общее*")
+    for name, row in summary["by_split"].items():
+        years = row["histories"]
+        photos = f"{row['photos_with_crops']}/{row['photos']}"
+        joint = row["joint_coverage"]
+        median = f"{joint['median']:.1%}" if joint["count"] else "—"
+        print(f"{name:<6} {photos:>7} {row['crops']:7} {row['single_year']:6} "
+              f"{years['2']:5} {years['3']:5} {years['5']:5} {row['pairs']:7} {row['anchor_pairs']:9} {median:>7}")
+    print("* Медиана общей площади. Дополнительного порога для пары нет.")
+    print(f"Снимков из кэша {summary['reused_frames']}, обработано {summary['computed_frames']}.")
+    if "semantic_crops" in summary:
+        print("Кропы сегментации на исходных снимках", summary["semantic_crops"])
+    for reason, count in summary["by_split"]["all"]["exclusions"].items():
+        print(f"Без кропов · {reason} · {count}")
+    if summary["failures"]:
+        print("Ошибка экспорта. Предыдущий индекс сохранён.", summary["report"])
+        return
+    print("Галерея", summary["gallery"])
+    print("Индекс", summary["manifest"])
+
+
 def history_summary(views, tracks, inventory):
     frames = [frame for view in views for frame in view["frames"]]
     summary = {**inventory, "kind": "canonical_crop_histories", "tracks": len(tracks),
@@ -427,7 +535,8 @@ def history_summary(views, tracks, inventory):
                "same_year_alternative_groups": sum(len(g["observations"]) > 1 for t in tracks for g in t["year_groups"]),
                "single_year_tracks_preserved": sum(t["distinct_years"] == 1 for t in tracks),
                "event_labels_created": False, "interpretation": "geometric crop tracks; review alignment and physical visibility"}
-    for minimum in (2, 3, 4):
+    summary["by_split"] = split_statistics(views, tracks)
+    for minimum in (2, 3, 4, 5):
         subset = [t for t in tracks if t["distinct_years"] >= minimum]
         summary[f"histories_ge_{minimum}_years"] = {
             "tracks": len(subset), "buildings": len({t["building_id"] for t in subset}),
@@ -436,47 +545,112 @@ def history_summary(views, tracks, inventory):
     return summary
 
 
-def _gallery(path, tracks, summary, root, limit=60):
-    groups = defaultdict(list)
+def _gallery(path, tracks, summary, root):
+    """Page through every track locally without loading every PNG at startup."""
+    prefix = os.path.relpath(root, path.parent).replace(os.sep, "/") + "/"
+    labels = {"identity": "Опора", "geoscd": "GeoSCD", "loftr": "LoFTR",
+              "sift": "SIFT", "superpoint_lightglue": "SP + LightGlue"}
+    items = []
     for track in tracks:
-        if track["distinct_years"] >= 2:
-            groups[track["building_id"]].append(track)
-    for group in groups.values():
-        group.sort(key=lambda t: (-t["distinct_years"], t["track_id"]))
-    selected = []
-    while groups and len(selected) < limit:
-        for building in sorted(list(groups)):
-            selected.append(groups[building].pop(0))
-            if not groups[building]:
-                del groups[building]
-            if len(selected) >= limit:
-                break
-    parts = ['<!doctype html><html lang="en"><meta charset="utf-8">',
-             '<title>Facade crop histories</title><style>body{font:15px system-ui;margin:24px}',
-             '.row{display:flex;gap:8px;overflow:auto}figure{margin:0;min-width:150px}',
-             'img{width:150px;height:150px;object-fit:contain}section{margin:28px 0}',
-             'figcaption{font-size:12px;max-width:150px}pre{white-space:pre-wrap}</style>',
-             '<h1>Canonical crop histories</h1><p>Original RGB; no augmentation. ',
-             'Support is geometric availability, not an occlusion mask. Same-year images are alternatives.</p>',
-             '<pre>' + html.escape(json.dumps(summary, ensure_ascii=False, indent=2)) + '</pre>']
-    for track in selected:
-        title = f"{track['building_id']} / {track['view_id']} / {track['bbox_xywh']} / {track['split']}"
-        parts.append('<section><h2>' + html.escape(title) + '</h2><div class="row">')
-        for row in track["observations"]:
-            src = os.path.relpath(_inside(root, row["rgb"]), path.parent)
-            mask = os.path.relpath(_inside(root, row["support"]), path.parent)
-            caption = f"{row['year']} · image {row['image_id']} · support {row['valid_fraction']:.1%}"
-            parts.append('<figure><a href="' + html.escape(src, quote=True) + '"><img loading="lazy" src="'
-                         + html.escape(src, quote=True) + '"></a><figcaption>' + html.escape(caption)
-                         + '<br><a href="' + html.escape(mask, quote=True) + '">support</a></figcaption></figure>')
-        parts.append('</div></section>')
-    parts.append('</html>')
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(''.join(parts), encoding="utf-8")
+        frames = []
+        for r in track["observations"]:
+            method = r["alignment"]["method"]
+            frames.append([r["year"], str(r["image_id"]), labels.get(method, method), r["valid_fraction"],
+                           prefix + r["rgb"], prefix + r["support"]])
+        items.append(dict(building=track["building_id"], view=track["view_id"], part=track["split"],
+                          years=track["distinct_years"], xy=track["bbox_xywh"][:2], frames=frames,
+                          pairs=[[p["earlier"], p["later"], p["joint_fraction"]] for p in track["pairs"]]))
+    items.sort(key=lambda t: (t["building"], t["view"], -t["years"], *reversed(t["xy"])))
+    rows = []
+    for part, counts in summary["by_split"].items():
+        years = counts["histories"]
+        joint = counts["joint_coverage"]
+        values = [part.upper(), f'{counts["photos_with_crops"]}/{counts["photos"]}', counts["crops"],
+                  counts["single_year"], years["2"], years["3"], years["5"], counts["pairs"],
+                  f'{joint["median"]:.1%}' if joint["count"] else "—"]
+        rows.append("<tr>" + "".join(f"<td>{value}</td>" for value in values) + "</tr>")
+    page = """<!doctype html><html lang="ru"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Истории фасадов</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:20px;max-width:1460px;background:#f1f5f6;
+font:15px/1.45 system-ui;color:#143442}h1{font-size:25px;margin:0}h2{font-size:17px;margin:0}
+header,section{background:white;border:1px solid #d5e0e5;border-radius:10px;padding:16px;margin-bottom:12px}
+a{color:#006958}table{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}
+th,td{text-align:right;padding:5px 12px;white-space:nowrap}th:first-child,td:first-child{text-align:left}
+th{background:#163b49;color:white}tr:last-child{font-weight:bold;background:#e6f4f0}
+nav,.strip{display:flex;gap:10px}nav{align-items:center;flex-wrap:wrap;position:sticky;top:0;z-index:1;
+padding:10px 0;background:#f1f5f6}input,select,button{padding:7px;border:1px solid #acbfc6;border-radius:5px;
+font:inherit;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}
+.strip,.scroll{overflow-x:auto}.strip{padding-top:10px}figure{padding:6px;border:2px solid transparent;
+margin:0;border-radius:7px}figure.active{border-color:#008776;background:#edf9f4}
+figure button{width:100%;margin-top:5px;font-size:13px}img{display:block;width:224px;height:224px;object-fit:contain;
+background:#212934}small,p{color:#48616b}p{margin:6px 0 10px}#count{margin-left:auto}
+</style><header><h1>Истории участков фасада</h1>
+<p>Снимки с кропами / всего. Длина истории считается по разным годам. Пары включают все сочетания разных лет.
+Общая площадь показана по медиане пар.</p>
+<div class="scroll"><table><thead><tr><th>Часть</th><th>Снимки</th><th>Кропы</th><th>1 год</th>
+<th>≥ 2</th><th>≥ 3</th><th>≥ 5</th><th>Пары</th><th>Общая площадь</th></tr></thead>
+<tbody>""" + "".join(rows) + """</tbody></table></div>
+<p>Выберите дату под снимком для сравнения площади. Белое на маске обозначает доступные пиксели.
+Машины, деревья и другие перекрытия остаются в кадре.</p>
+<a href="pairs.csv">Все пары · CSV</a>　<a href="summary.json">Статистика · JSON</a></header>
+<nav><input id="query" type="search" placeholder="Здание, ракурс или ID фото">
+<select id="part"><option value="">Все части</option><option>train</option><option>val</option><option>test</option></select>
+<select id="years"><option value="0">Все истории</option><option value="1">Один год</option>
+<option value="2">От 2 лет</option><option value="3">От 3 лет</option><option value="5">От 5 лет</option></select>
+<label><input id="dense" type="checkbox"> GeoSCD</label><label><input id="mask" type="checkbox"> Маски</label>
+<span id="count"></span><button id="prev">Назад</button><button id="next">Далее</button></nav>
+<main id="cards"></main><script>
+const data=""" + json.dumps(items, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c") + """;
+const el=id=>document.getElementById(id), step=12;
+let offset=0, shown=data;
+function append(parent,tag,value){
+  const node=document.createElement(tag);node.textContent=value;parent.append(node);return node
+}
+function show(){
+  el("cards").replaceChildren();
+  el("prev").disabled=!offset;el("next").disabled=offset+step>=shown.length;
+  el("count").textContent=shown.length?(offset+1)+"–"+Math.min(offset+step,shown.length)+" из "+shown.length:"Нет историй";
+  for(const t of shown.slice(offset,offset+step)){
+    const card=append(el("cards"),"section","");
+    append(card,"h2",t.building+" · "+t.part.toUpperCase()+" · "+t.xy.join(", "));
+    append(card,"small",t.view+" · Разных лет "+t.years);
+    const strip=append(card,"div","");strip.className="strip";
+    const percent=x=>(100*x).toFixed(1)+"%";
+    const select=i=>Array.from(strip.children).forEach((box,j)=>{
+      box.classList.toggle("active",i===j);
+      const p=t.pairs.find(([a,b])=>(a===i&&b===j)||(a===j&&b===i));
+      box.lastChild.textContent=i===j?"Выбрано для сравнения":p?"Общая площадь "+percent(p[2]):"Тот же год";
+    });
+    t.frames.forEach(([year,id,method,fraction,rgb,mask],i)=>{
+      const box=append(strip,"figure","");
+      append(box,"b",year+" · "+method);
+      const link=append(box,"a","");link.href=el("mask").checked?mask:rgb;link.target="_blank";
+      const image=append(link,"img","");image.loading="lazy";image.alt=t.view+" "+year;image.src=link.href;
+      append(box,"small","№ "+id+" · Покрытие "+percent(fraction));
+      append(box,"button","").onclick=()=>select(i)
+    });
+    select(0)
+  }
+}
+function filter(){
+  const q=el("query").value.trim().toLowerCase(), n=+el("years").value;
+  shown=data.filter(t=>(!el("part").value||t.part===el("part").value)&&(n===1?t.years===1:t.years>=n)
+    &&(!el("dense").checked||t.frames.some(f=>f[2]==="GeoSCD"))
+    &&((t.building+" "+t.view).toLowerCase().includes(q)||t.frames.some(f=>f[1]===q)));
+  offset=0;show()
+}
+for(const id of ["query","part","years","dense"])el(id).oninput=filter;
+el("mask").onchange=show;
+for(const [id,d] of [["prev",-1],["next",1]])el(id).onclick=()=>{offset+=step*d;show();el("cards").scrollIntoView()};
+filter()
+</script></html>"""
+    temporary = path.with_suffix(".html.tmp")
+    temporary.write_text(page, encoding="utf-8")
     os.replace(temporary, path)
 
 
-def prepare_histories(session, out, tile_size=224, stride=112, min_valid_fraction=.8,
+def prepare_histories(session, out, tile_size=TILE_SIZE, stride=STRIDE, min_valid_fraction=MIN_COVERAGE,
                       max_canvas_pixels=50_000_000, max_canvas_side=16000,
                       limit_views=0, plan_only=False, quality_report=None):
     if type(tile_size) is not int or tile_size < 14 or tile_size % 14:
@@ -488,15 +662,19 @@ def prepare_histories(session, out, tile_size=224, stride=112, min_valid_fractio
     options = {"tile_size": tile_size, "stride": stride, "min_valid_fraction": min_valid_fraction,
                "max_canvas_pixels": max_canvas_pixels, "max_canvas_side": max_canvas_side,
                "grid": "native anchor (0,0); fixed integer multiples of stride, including negative coordinates",
-               "selection": "saved session selection; direct earliest-anchor homographies only"}
+               "selection": SELECTION}
     with cache_lock(out) as root:
         fingerprints = Fingerprints()
+        if (root / "run.json").exists() and read_json(root / "run.json").get("layout") != "canonical_histories":
+            raise ValueError(f"Unrelated existing run in {root}")
         config = {"session": str(Path(session).expanduser().resolve()), "options": options,
                   "limit_views": limit_views, "plan_only": plan_only, "module_sha256": sha256(__file__),
                   "quality_report": str(Path(quality_report).expanduser().resolve()) if quality_report else None}
         store = _attempt(root, "prepare", config)
         try:
             views, audit, inventory = plan_histories(session, root, fingerprints, limit_views, quality_report)
+            if not plan_only and (root / "run.json").exists() and not inventory["dataset"]:
+                raise ValueError("A session without a reviewed split cannot replace the existing pair index")
             _write(store.out / "plan.json", {"views": views, "inventory": inventory, "audit": audit})
             if plan_only:
                 summary = {**inventory, "registered_frames": sum(f["status"] == "registered" for v in views for f in v["frames"]),
@@ -511,6 +689,8 @@ def prepare_histories(session, out, tile_size=224, stride=112, min_valid_fractio
                          "module_sha256": sha256(__file__),
                          "geometry_sha256": sha256(Path(__file__).with_name("geometry.py")),
                          "io_sha256": sha256(Path(__file__).with_name("io.py"))}
+            from . import geoscd, saved_geometry
+            rendering.update(sampler_sha256=sha256(saved_geometry.__file__), geoscd_sha256=sha256(geoscd.__file__))
             jobs = [(view, frame) for view in views for frame in view["frames"] if frame["status"] == "registered"]
             for view, frame in progress(jobs, "Export canonical observations"):
                 try:
@@ -523,7 +703,14 @@ def prepare_histories(session, out, tile_size=224, stride=112, min_valid_fractio
                     frame.update(status="error", reason=f"{type(exc).__name__}: {exc}")
                     store.event("observation_failed", image_id=frame["image"]["image_id"], reason=frame["reason"])
             tracks = assemble_tracks(views)
+            measure_pairs(root, tracks, store.out / "pairs.csv")
             summary = history_summary(views, tracks, inventory)
+            summary["failures"] = [{"image_id": f["image"]["image_id"], "reason": f["reason"]}
+                                   for v in views for f in v["frames"] if f["status"] == "error"]
+            if summary["failures"]:
+                _write(store.out / "summary.json", summary)
+                store.finish("failed", summary=summary)
+                return {**summary, "report": str(store.out)}
             compact_views = [{**view, "frames": [{k: v for k, v in frame.items() if k != "cache"}
                                                 for frame in view["frames"]]} for view in views]
             document = {"schema_version": SCHEMA, "kind": "canonical_crop_histories",
@@ -534,16 +721,44 @@ def prepare_histories(session, out, tile_size=224, stride=112, min_valid_fractio
                         "quality_report": inventory["quality_report"],
                         "alignment_session_completion": inventory["alignment_session_completion"],
                         "label_scope": "unlabelled real RGB; existing annotations/reviews must be joined separately"}
+            pairs_record = semantic = None
+            dataset = inventory["dataset"]
+            if dataset:
+                from .crop_dataset import semantic_index, write_pair_index
+                document["annotation_manifest"] = dataset["manifest"]
+                semantic = semantic_index(dataset, store.out, fingerprints)
+                if not semantic and (root / "dataset.json").exists():
+                    raise ValueError("Missing COCO or geometry for the existing semantic index")
+                if semantic:
+                    _write(store.out / "dataset.json", semantic)
+                    summary["semantic_crops"] = semantic["crop_splits"]
+                    summary["semantic_scope"] = semantic["evaluation_scope"]
+                pairs_record = write_pair_index(root, store.out, document, summary, dataset)
             _write(store.out / "manifest.json", document)
             _write(store.out / "summary.json", summary)
             _write(store.out / "leakage_check.json", audit)
             _gallery(store.out / "gallery.html", tracks, summary, root)
             fingerprints.verify()
             status = "completed_with_issues" if any(f["status"] != "exported" for v in views for f in v["frames"]) else "completed_needs_review"
-            store.finish(status, manifest_sha256=sha256(store.out / "manifest.json"), summary=summary)
+            outputs = {p.name: sha256(p) for p in store.out.iterdir()
+                       if p.is_file() and p.name not in ("run.json", "events.jsonl", ".lock")}
+            store.finish(status, manifest_sha256=outputs["manifest.json"], summary=summary, output_sha256=outputs)
             # Public indexes are replaceable pointers; immutable reports and pixels remain.
-            _write(root / "summary.json", summary)
             _gallery(root / "gallery.html", tracks, summary, root)
+            for name in ("summary.json", "pairs.csv", "dataset.json", "split.json"):
+                if name in outputs:
+                    temporary = root / (name + ".tmp")
+                    shutil.copyfile(store.out / name, temporary)
+                    os.replace(temporary, root / name)
+            if pairs_record:
+                pairs_record["artifact_sha256"].update({k: v for k, v in outputs.items()
+                                                       if k in ("summary.json", "manifest.json", "dataset.json", "pairs.csv")})
+                if semantic:
+                    for field in ("crops", "manifest", "split"):
+                        path = Path(semantic[field])
+                        pairs_record["artifact_sha256"][path.relative_to(root).as_posix()] = outputs[path.name]
+                pairs_record["status"] = status
+                _write(root / "run.json", pairs_record)
             _write(root / "manifest.json", document)
             return {**summary, "manifest": str(root / "manifest.json"), "gallery": str(root / "gallery.html")}
         except BaseException as exc:
@@ -927,12 +1142,14 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("prepare", help="Reuse direct saved alignments to build canonical RGB crop histories")
-    prepare.add_argument("--alignment-session", "--session", dest="session", required=True, type=Path)
+    source = prepare.add_mutually_exclusive_group(required=True)
+    source.add_argument("--alignment-session", "--session", dest="session", type=Path)
+    source.add_argument("--pipeline", type=Path, help="Use alignment/selected, prepared and crops under one root")
     prepare.add_argument("--quality-report", type=Path, help="Exact completed quality rerun for a stopped/failed parent session")
-    prepare.add_argument("--out", type=Path, default=ROOT / "data" / "histories")
-    prepare.add_argument("--tile-size", type=int, default=224)
-    prepare.add_argument("--stride", type=int, default=112)
-    prepare.add_argument("--min-valid-fraction", type=float, default=.8)
+    prepare.add_argument("--out", type=Path)
+    prepare.add_argument("--tile-size", type=int, default=TILE_SIZE)
+    prepare.add_argument("--stride", type=int, default=STRIDE)
+    prepare.add_argument("--min-valid-fraction", type=float, default=MIN_COVERAGE)
     prepare.add_argument("--max-canvas-pixels", type=int, default=50_000_000)
     prepare.add_argument("--max-canvas-side", type=int, default=16000)
     prepare.add_argument("--limit-views", type=int, default=0, help="Smoke-test subset; use a separate output root")
@@ -956,7 +1173,27 @@ def main(argv=None):
     args = parser().parse_args(arguments)
     try:
         if args.command == "prepare":
-            summary = prepare_histories(**{k: v for k, v in vars(args).items() if k != "command"})
+            if args.pipeline:
+                base = args.pipeline.expanduser().resolve()
+                if (args.tile_size, args.stride, args.min_valid_fraction) != (TILE_SIZE, STRIDE, MIN_COVERAGE):
+                    raise ValueError("--pipeline uses 224 px, stride 192 and 80% support per observation")
+                if args.limit_views and not args.plan_only:
+                    raise ValueError("Use --plan-only for a partial inspection of --pipeline")
+                args.session = base / "alignment/selected"
+                if not (args.session / "run.json").is_file():
+                    raise ValueError("Import the manual review JSON first. Missing alignment/selected")
+                record = read_json(args.session / "run.json")
+                current = (base / "alignment/current").resolve()
+                if (record.get("kind") != "reviewed_alignment_selection"
+                        or Path(record["config"]["source_run"]).resolve() != current
+                        or sha256(current / "run.json") != record["config"]["source_run_sha256"]):
+                    raise ValueError("The selection is not bound to alignment/current. Import the current review JSON")
+                meta = read_json(args.session / "inputs.json")["preparation"]
+                if meta.get("mode") == "prepared" and Path(meta["manifest"]).resolve() != (base / "prepared/manifest.json").resolve():
+                    raise ValueError("Selected alignments refer to a different pipeline's prepared manifest")
+                args.out = args.out or base / "crops"
+            args.out = args.out or ROOT / "data" / "histories"
+            summary = prepare_histories(**{k: v for k, v in vars(args).items() if k not in ("command", "pipeline")})
         else:
             settings = read_dino_config(args.methods_config, args.worker_python, args.trust_checkpoint)
             if not args.worker:
@@ -976,7 +1213,12 @@ def main(argv=None):
                 return subprocess.run(command, cwd=ROOT).returncode
             summary = extract_features(args.histories, args.out or args.histories / "features", settings,
                                        args.device, args.batch_size, args.min_years, args.save_patch_tokens)
-        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+        if args.command == "prepare" and not args.plan_only:
+            print_statistics(summary)
+            if summary["failures"]:
+                return 2
+        else:
+            print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
         return 0
     except KeyboardInterrupt:
         print("Interrupted; committed observations/features are retained for the next invocation.", file=sys.stderr)

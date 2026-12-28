@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from ..annotation_targets import load_annotation_source, project_masks, resolve_path, target_difference
+from ..annotation_targets import (check_history_geometry, load_annotation_source, project_history_masks,
+                                  resolve_path, target_difference)
 from ..history_features import Fingerprints, _history_document, _inside, digest, progress
 from ..io import environment, load_rgb, read_json, sha256, write_json
 
@@ -22,6 +23,9 @@ Store = importlib.import_module("facade_change.2026-10-14_temporal_experiment").
 def source_annotations(document, fingerprints, override=None):
     if override:
         path = Path(override).expanduser().resolve()
+    elif document.get("annotation_manifest"):
+        path = Path(document["annotation_manifest"])
+        fingerprints.add(path, document["input_sha256"][str(path)])
     else:
         diagnostics = document.get("alignment_diagnostics_root")
         if not diagnostics:
@@ -125,6 +129,7 @@ def prepare(args):
         if track["bbox_xywh"][2:] != [224, 224]:
             raise ValueError("Track geometry does not match the declared 224-pixel grid")
         for row in track["observations"]:
+            check_history_geometry(row["alignment"], fp)
             for field in ("rgb", "support"):
                 fp.add(_inside(root, row[field]), row[field + "_sha256"])
             jobs[row["image_sha256"]].append((track, row))
@@ -151,6 +156,7 @@ def prepare(args):
         for image_hash, items in progress(sorted(jobs.items()), "Project selected observation masks"):
             image = source["images"].get(image_hash)
             packed = None
+            samplers = {}
             if image is not None:
                 coco_image = source["coco_images"].get(str(image["image_id"]))
                 if coco_image is None or any(coco_image[k] != image[k] for k in ("height", "width")):
@@ -174,7 +180,7 @@ def prepare(args):
                     if packed is None:
                         packed = rasterize_annotations(source["annotations"].get(str(image["image_id"]), []),
                             image["height"], image["width"], source["channel_map"])
-                    labels = project_masks(packed, row["alignment"]["matrix"], track["bbox_xywh"], support)
+                    labels = project_history_masks(packed, row["alignment"], track["bbox_xywh"], support, samplers)
                     reason = "projected" if labels.any() else "unannotated_crop"
                 projected[row["observation_id"]] = store.save_unit(
                     dict(unit_id=identifier, observation_id=row["observation_id"], reason=reason),

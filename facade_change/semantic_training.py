@@ -117,11 +117,12 @@ def audit_semantic_leakage(manifest: dict, split: dict | None = None) -> dict:
             "identity_comparison": "trimmed case-insensitive exact identifiers; no fuzzy address inference"}
 
 
-def include_auxiliary_training(prepared: dict, split: dict, enabled: bool):
+def include_auxiliary_training(prepared: dict, split: dict, enabled: bool, *, allowed_hashes=None):
     """Preserve reviewed ownership while including usable unresolved TRAIN images.
 
     This does not establish physical-building disjointness for auxiliary images.
     Known holdout identities are blocked, including absent historical owners.
+    A frozen review may restrict reuse to previously assigned TRAIN hashes.
     No identities, temporal pairs, or metadata confirmations are manufactured.
     """
     manifest = copy.deepcopy(prepared)
@@ -147,7 +148,8 @@ def include_auxiliary_training(prepared: dict, split: dict, enabled: bool):
             continue
         reasons = set(row.get("preparation_exclusion_reasons", []))
         if (not enabled or row.get("split") != "excluded" or row.get("image_status") != "ready"
-                or not row.get("sha256") or not reasons or not reasons <= allowed_reasons):
+                or not row.get("sha256") or not reasons or not reasons <= allowed_reasons
+                or (allowed_hashes is not None and row["sha256"] not in allowed_hashes)):
             continue
         identity = {key: row.get(key) for key in ("image_id", "file_name", "sha256")}
         overlaps = [key for key, values in holdout.items() if row.get(key) and row[key] in values]

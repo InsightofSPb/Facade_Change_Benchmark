@@ -138,13 +138,110 @@ class AlignmentSessionTests(unittest.TestCase):
     def rehash(self):
         finish_record(self.session, read_json(self.session / "run.json"), "completed_needs_review")
 
+    def test_frozen_semantic_index_keeps_only_prior_auxiliary_train_owners(self):
+        from facade_change.crop_dataset import semantic_index
+        from facade_change.history_features import Fingerprints
+        from facade_change.preparation import prepare_dataset
+
+        dataset = self.data["dataset"]
+        coco = dataset / "coco.json"
+        data = read_json(dataset / "manifest.json")
+        data["source"] = dict(coco_json=str(coco), coco_sha256=sha256(coco))
+        for row in data["images"][-2:]:
+            row.update(building_id=None, view_id=None, metadata_status="inferred")
+        inventory = self.root / "2026-12-28-inventory.json"
+        write_json(inventory, data)
+        assignments = read_json(dataset / "split.json")["building_assignments"]
+        history = [dict(data["images"][-1], split="train", training_role="auxiliary_semantic_train")]
+        review = dict(manifest_sha256=sha256(inventory), split_sha256=sha256(dataset / "split.json"),
+                      review_sha256="1"*64, assignments=assignments, hard=[], semantic_history=history)
+        prepared = self.root / "prepared"
+        prepare_dataset(inventory, prepared, split_mode="reviewed", balance_unit="buildings",
+                        split_policy="facades-v4", reviewed_partition=review)
+        inputs = dict(manifest=str(prepared / "manifest.json"), split=str(prepared / "split.json"))
+        report = self.root / "report"
+        report.mkdir()
+        config = semantic_index(inputs, report, Fingerprints())
+        self.assertFalse(config["physical_disjointness_verified"])
+        images = read_json(config["manifest"])["images"]
+        self.assertEqual([r["split"] for r in images[-2:]], ["excluded", "train"])
+        self.assertFalse(images[-1]["temporal_eligible"])
+        self.assertEqual(read_json(inputs["manifest"])["images"][-1]["split"], "excluded")
+
+    def test_histories_keep_dense_masks_and_original_semantic_index(self):
+        from types import SimpleNamespace
+
+        from facade_change import history_features as hf
+        from facade_change.annotation_targets import project_history_masks
+        from facade_change.crop_benchmark import ExportCrops
+        from facade_change.segmentation.data import PreparedData
+
+        dataset = self.data["dataset"]
+        frozen = dataset / "manifest.json"
+        full = read_json(frozen)
+        coco = dataset / "coco.json"
+        full["source"] = dict(coco_json=str(coco), coco_sha256=sha256(coco))
+        full["images"][-1]["temporal_eligible"] = False
+        full["pairs"] = full["pairs"][:-1]
+        write_json(frozen, full)
+        split_path = dataset / "split.json"
+        split = read_json(split_path)
+        split["crop_geometry"] = dict(crop_size=24, crop_stride=20)
+        write_json(split_path, split)
+        prep = dict(mode="prepared", manifest=str(frozen), catalog_sha256=sha256(frozen),
+                    split_file=str(split_path), split_sha256=sha256(split_path))
+        manifest = self.root / "temporal.json"
+        images = full["images"][:-1]
+        pairs = read_json(self.session / "pairs.json")[:-1]
+        write_json(manifest, dict(images=images, pairs=pairs, preparation=prep))
+        write_json(self.session / "inputs.json", dict(images=images, manifest=str(manifest),
+                   manifest_sha256=sha256(manifest), preparation=prep))
+        write_json(self.session / "pairs.json", pairs)
+        run = read_json(self.session / "run.json")
+        run["config"]["manifest_sha256"] = sha256(manifest)
+        finish_record(self.session, run, "completed_needs_review")
+        out = self.root / "crops"
+        summary = hf.prepare_histories(self.session, out, tile_size=14, stride=14)
+        self.assertEqual(summary["frame_statuses"], {"exported": 11})
+        self.assertEqual(summary["pair_method_counts"], {"sift": 4, "geoscd": 3})
+        self.assertEqual(summary["by_split"]["all"]["pairs"], 10)
+        self.assertEqual(len(list(out.rglob("*_support.png"))), 11)
+        self.assertFalse(list(out.rglob("reference_rgb.png")))
+        original = PreparedData(out, splits=("train", "val", "test"), allow_test=True)
+        self.assertEqual(len(original.images), 12)
+        self.assertEqual(original.load_image(12)[0].shape, (16, 24, 3))
+        histories = read_json(out / "manifest.json")
+        self.assertEqual(histories["annotation_manifest"], str(frozen))
+        scenarios = importlib.import_module("facade_change.research.2026-11-08_history_scenarios_data")
+        digest = sha256(out / "manifest.json")
+        canonical = SimpleNamespace(history_root=out, index={"history_manifest_sha256": digest},
+                                    fp=hf.Fingerprints(), tracks={t["track_id"]: t for t in histories["tracks"]})
+        self.assertEqual(scenarios.audit_causal_geometry(canonical)["history_manifest_sha256"], digest)
+        dense = next(r for t in histories["tracks"] for r in t["observations"]
+                     if r["alignment"]["method"] == "geoscd")
+        labels = np.arange(16*24, dtype=np.uint16).reshape(16, 24)
+        result = project_history_masks(labels, dense["alignment"], [0, 0, 14, 14],
+                                       np.ones((14, 14), bool), {})
+        np.testing.assert_array_equal(result, labels[:14, :14])
+        target = self.root / "targets"
+        self.assertEqual(cli.main(["workflow", "prepare", "targets", "--crops", str(out),
+                                  "--out", str(target), "--gallery-limit", "0"]), 0)
+        reader = ExportCrops(out, target, ["train", "val"], 0)
+        for case in reader.cases:
+            a, b, joint, *_ = reader.inputs(case)
+            self.assertEqual(a.shape, b.shape)
+            self.assertTrue(joint.all())
+        split_path.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Hash mismatch"):
+            hf.prepare_histories(self.session, out, tile_size=14, stride=14)
+
     def test_mixed_session_to_crops_synthetic_benchmark_without_rematching(self):
         before = {p: sha256(p) for p in self.root.rglob("*") if p.is_file()}
         out = self.root / "crops"
         with patch("facade_change.pipeline.SIFTMatcher", side_effect=AssertionError("rematching")), \
                 patch("facade_change.geoscd.OfficialGeometry", side_effect=AssertionError("model loaded")):
-            self.assertEqual(cli.main(["workflow", "prepare", "crops", "--alignment-session", str(self.root / "aligned"),
-                                       "--tile-size", "16", "--stride", "16", "--out", str(out)]), 0)
+            self.assertEqual(cli.main(["workflow", "prepare", "crop-histories", "--alignment-session", str(self.root / "aligned"),
+                                       "--tile-size", "14", "--stride", "14", "--out", str(out)]), 0)
         summary = read_json(out / "summary.json")
         self.assertEqual(summary["pair_method_counts"], {"sift": 4, "geoscd": 4})
         self.assertEqual(summary["derivative_failures"], 0)
@@ -288,9 +385,9 @@ class AlignmentSessionTests(unittest.TestCase):
         out = self.root / "recovered-crops"
         with patch("facade_change.pipeline.SIFTMatcher", side_effect=AssertionError("rematching")), \
                 patch("facade_change.geoscd.OfficialGeometry", side_effect=AssertionError("model loaded")):
-            self.assertEqual(cli.main(["workflow", "prepare", "crops", "--alignment-session", str(self.session),
-                                       "--quality-report", str(quality / "quality_report.html"), "--tile-size", "16",
-                                       "--stride", "16", "--out", str(out)]), 0)
+            self.assertEqual(cli.main(["workflow", "prepare", "crop-histories", "--alignment-session", str(self.session),
+                                       "--quality-report", str(quality / "quality_report.html"), "--tile-size", "14",
+                                       "--stride", "14", "--out", str(out)]), 0)
         summary = read_json(out / "summary.json")
         self.assertEqual(summary["pair_method_counts"], {"sift": 4, "geoscd": 4})
         config = read_json(out / "run.json")["config"]

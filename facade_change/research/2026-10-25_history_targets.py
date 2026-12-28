@@ -18,6 +18,7 @@ from PIL import Image
 
 from ..history_features import _inside, _npz, progress
 from ..annotation_targets import (SCOPE, PALETTE, resolve_path, load_annotation_source,
+                                  check_history_geometry, project_history_masks,
                                   project_masks, year_consensus, target_difference,
                                   event_target, _thumbnail, mask_rgb)
 from ..io import read_json, sha256, write_json
@@ -40,6 +41,9 @@ def annotation_source(data, override=None):
     if override:
         manifest_path = Path(override).expanduser().resolve()
         fp.add(manifest_path)
+    elif document.get("annotation_manifest"):
+        manifest_path = Path(document["annotation_manifest"])
+        fp.add(manifest_path, document["input_sha256"][str(manifest_path)])
     else:
         diagnostics = document.get("alignment_diagnostics_root")
         if not diagnostics:
@@ -122,6 +126,7 @@ def export_targets(args):
     for key in sorted(used_tracks):
         track = data.tracks[key]
         for observation in track["observations"]:
+            check_history_geometry(observation["alignment"], data.fingerprints)
             jobs[observation["image_sha256"]].append((track, observation))
     # Check identities before any rasterization; no holdout pixels are decoded.
     for image_hash, items in jobs.items():
@@ -162,6 +167,7 @@ def export_targets(args):
             if image is not None:
                 data.fingerprints.add(items[0][1]["original_image_path"], image_hash)
             packed = None
+            samplers = {}
             for track, observation in items:
                 unit_id = "annotation-" + observation["observation_id"]
                 support_path = _inside(data.history_root, observation["support"])
@@ -188,7 +194,8 @@ def export_targets(args):
                         packed = rasterize_annotations(source["annotations"].get(str(image["image_id"]), []),
                                                        image["height"], image["width"], source["channel_map"])
                         status_counts["rasterized_images"] += 1
-                    labels = project_masks(packed, observation["alignment"]["matrix"], track["bbox_xywh"], support)
+                    labels = project_history_masks(packed, observation["alignment"], track["bbox_xywh"],
+                                                   support, samplers)
                     state = "projected" if labels.any() else "unannotated_crop"
                 record = {"unit_id": unit_id, "observation_id": observation["observation_id"],
                           "track_id": track["track_id"], "image_sha256": image_hash,

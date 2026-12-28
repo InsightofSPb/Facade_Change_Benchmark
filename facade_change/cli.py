@@ -74,36 +74,7 @@ def parser():
     batch.add_argument("--pair", action="append", dest="pairs", help="REFERENCE_ID:SOURCE_ID; repeat for explicit pairs")
     batch.add_argument("--limit", type=int, default=3, help="Pair limit; 0 means all selected pairs")
     batch.add_argument("--split", choices=["all", "dev", "train", "val", "test"], default="all")
-    batch.add_argument("--crops", action="store_true")
-    batch.add_argument("--tile-size", type=int, default=256)
-    batch.add_argument("--stride", type=int, default=128)
-    batch.add_argument("--min-valid-fraction", type=float, default=.8)
-    batch.add_argument("--controls", type=int, default=0, help="Source crops per pair for small factorial/sham examples")
-    batch.add_argument("--crop-method", choices=["sift", "loftr", "cascade"])
     alignment_options(batch)
-    crop = sub.add_parser("crops", help="Warp crop windows directly from original RGB")
-    crop.add_argument("--pair-run", required=True)
-    crop.add_argument("--out", required=True)
-    crop.add_argument("--tile-size", type=int, default=256)
-    crop.add_argument("--stride", type=int, default=128)
-    crop.add_argument("--min-valid-fraction", type=float, default=.8)
-    crop.add_argument("--split", choices=["dev", "train", "val", "test"], default="dev")
-    crop.add_argument("--group-id")
-    dataset_crops = sub.add_parser("crop-dataset", help="Export accepted existing batch geometry; preserve prepared splits")
-    crop_input = dataset_crops.add_mutually_exclusive_group(required=True)
-    crop_input.add_argument("--batch-run")
-    crop_input.add_argument("--alignment-session", help="Completed dataset_statistics session (or an unambiguous cache root)")
-    dataset_crops.add_argument("--quality-report", help="Explicit completed quality report for a separate evaluation or interrupted preparation")
-    dataset_crops.add_argument("--split-file", help="Existing reviewed split.json if not beside the alignment manifest")
-    dataset_crops.add_argument("--out", required=True)
-    dataset_crops.add_argument("--methods", nargs="+", choices=["loftr", "sift", "cascade"],
-                               help="Batch priority (default loftr sift); omit for authoritative session selections")
-    dataset_crops.add_argument("--tile-size", type=int, default=256)
-    dataset_crops.add_argument("--stride", type=int, default=128)
-    dataset_crops.add_argument("--min-valid-fraction", type=float, default=.8)
-    dataset_crops.add_argument("--controls", type=int, default=0,
-                               help="Total source crops for procedural controls across the dataset")
-    dataset_crops.add_argument("--seed", type=int, default=42)
     hypotheses = sub.add_parser("h0h1", help="Deterministic state edits and observation nuisances from reviewed crops")
     hypotheses.add_argument("--crop-run", required=True)
     hypotheses.add_argument("--config", required=True, dest="config_path")
@@ -327,12 +298,6 @@ def main(argv=None):
         elif command == "batch":
             from .batch import run_batch
             result = run_batch(**args)
-        elif command == "crops":
-            from .derived import build_crops
-            result = build_crops(**args)
-        elif command == "crop-dataset":
-            from .crop_dataset import prepare_crop_dataset
-            result = prepare_crop_dataset(**args)
         elif command == "h0h1":
             from .hypothesis_dataset import prepare_hypothesis_dataset
             result = prepare_hypothesis_dataset(**args)
@@ -397,8 +362,6 @@ def main(argv=None):
                 "failed_runs", "unavailable_runs", "rejected_runs", "derivative_failures")):
             return 2
         if command in ("geoscd", "geoscd-full") and result["failed_runs"]:
-            return 2
-        if command == "crop-dataset" and result.get("derivative_failures", 0):
             return 2
         if command == "temporal-experiment" and (result.get("status") == "completed_with_failures"
                 or any(item.get("status") == "failed" for item in result.get("methods", {}).values())

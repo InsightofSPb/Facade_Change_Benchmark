@@ -20,6 +20,8 @@ import time
 
 import numpy as np
 
+from .crop_dataset import crop_files
+
 from .annotation_targets import _thumbnail
 from .benchmark_config import load_method_options
 from .history_features import Fingerprints, digest, progress
@@ -309,13 +311,15 @@ class ExportCrops(FrozenCrops):
         self.cases, self.events, self.target_root, self.target_record = [], {}, None, None
         self.categories = []
         for key, row in self.pairs.items():
-            directory = _inside(self.root, row["path"])
-            metadata = read_json(self.file((directory / "crop.json").relative_to(self.root).as_posix()))
-            for name in ("crop_id", "building_id", "view_id", "split", "reference_id", "source_id", "valid_fraction",
-                         "bbox_canvas_xyxy", "tile_shape", "reference_to_crop", "source_to_crop", "dense_geometry",
-                         "source_image_sha256", "artifact_sha256"):
-                if metadata.get(name) != row.get(name):
-                    raise ValueError(f"Crop index differs from saved crop.json: {name}")
+            files = crop_files(row, self.parent)
+            if "geometric_overlap" in files:
+                directory = _inside(self.root, row["path"])
+                metadata = read_json(self.file((directory / "crop.json").relative_to(self.root).as_posix()))
+                for name in ("crop_id", "building_id", "view_id", "split", "reference_id", "source_id", "valid_fraction",
+                             "bbox_canvas_xyxy", "tile_shape", "reference_to_crop", "source_to_crop", "dense_geometry",
+                             "source_image_sha256", "artifact_sha256"):
+                    if metadata.get(name) != row.get(name):
+                        raise ValueError(f"Crop index differs from saved crop.json: {name}")
             shape, bbox = row["tile_shape"], row["bbox_canvas_xyxy"]
             if (len(shape) != 2 or any(type(n) is not int or n < 8 for n in shape)
                     or len(bbox) != 4 or any(type(n) is not int for n in bbox)
@@ -325,8 +329,7 @@ class ExportCrops(FrozenCrops):
             if (row["pair_id"] != f"{row['reference_id']}-{row['source_id']}"
                     or key != row["pair_id"] + "/" + row["crop_id"]):
                 raise ValueError("Crop identity differs from its observations")
-            for name in ("reference_rgb", "source_rgb", "reference_support", "source_support", "geometric_overlap"):
-                relative = (directory / (name + ".png")).relative_to(self.root).as_posix()
+            for name, relative in files.items():
                 if name in row and row[name] != relative:
                     raise ValueError(f"Indexed crop artifact path disagrees: {name}")
                 self.file(relative, row["artifact_sha256"][name + ".png"])
@@ -361,17 +364,15 @@ class ExportCrops(FrozenCrops):
 
     def inputs(self, case):
         row = self.pairs[case["parent_dataset_crop_id"]]
-        directory = _inside(self.root, row["path"])
-        paths = {name: self.file((directory / (name + ".png")).relative_to(self.root).as_posix(),
-                                row["artifact_sha256"][name + ".png"])
-                 for name in ("reference_rgb", "source_rgb", "reference_support", "source_support", "geometric_overlap")}
+        paths = {name: self.file(path, row["artifact_sha256"][name + ".png"])
+                 for name, path in crop_files(row, self.parent).items()}
         reference, opaque_a = load_rgb(paths["reference_rgb"])
         source, opaque_b = load_rgb(paths["source_rgb"])
         shape = tuple(row["tile_shape"])
         if reference.shape != (*shape, 3) or source.shape != reference.shape:
             raise ValueError("Crop RGB differs from the native grid")
-        a, b, support = (_mask(paths[name], shape) for name in
-                         ("reference_support", "source_support", "geometric_overlap"))
+        a, b = (_mask(paths[name], shape) for name in ("reference_support", "source_support"))
+        support = _mask(paths["geometric_overlap"], shape) if "geometric_overlap" in paths else a & b
         if (not np.array_equal(support, a & b) or np.any(support & ~(opaque_a & opaque_b))
                 or not np.isclose(support.mean(), row["valid_fraction"])):
             raise ValueError("Crop geometry, alpha and valid_fraction disagree")
