@@ -2,19 +2,55 @@
 
 ## Все методы одним запуском на GPU · 2026-12-28
 
-[Команды для WSL](../README.md#совмещение-фасадов-в-wsl) запускают все методы
-с проверенным манифестом, открывают галерею нового прогона и позволяют применить
-экспортированный JSON. Короткий пример ниже подходит для выборки с одним
-`*-selection.csv`.
+[Быстрый старт в WSL](../README.md#совмещение-фасадов-в-wsl) описывает запуск
+на подготовленном наборе, проверку в галерее и сохранение выбранных совмещений.
 
-Из корня актуального checkout используйте Python из готовой среды
-[`facade-geoscd`](2026-10-04_geoscd_and_crop_preparation.md) с CUDA PyTorch и Kornia.
+### Подготовка разбивки
+
+Укажите в `--prepared` папку готового набора `facades-v4` с парами
+`first-anchor`. Если разбивка уже утверждена, этот шаг можно пропустить.
+Для первой проверки укажите каталог исходного набора из `workflow prepare dataset`.
 
 ```bash
-"$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
-  --input-dir "$HOME/Facade_Change_Benchmark/pipeline_full_tests" \
-  --setup-matchers --pair-policy first-anchor --device cuda:0
+python -s -m facade_change workflow prepare align-all \
+  --workspace ~/Facade_Change_Benchmark \
+  --inspect-split ~/Facade_Change_Benchmark/runs/20261011T175248818684449-dataset-402/prepared
 ```
+
+Откройте страницу из строки `Split review`. Можно сравнить назначения со старыми
+манифестами из `data/`. Все ракурсы одного здания переходят вместе.
+
+1. Оставьте в TRAIN и TEST хотя бы по одной длинной серии. Для этого нужны
+   снимки одного ракурса за восемь или более разных лет.
+2. Отметьте хотя бы один **Сложный случай** в TRAIN и один в VAL.
+3. Нажмите **Скачать итоговую разбивку**. Повторите команду с дополнительным
+   аргументом `--freeze-split /mnt/d/2026-12-28-facade-split.json`, подставив путь к экспорту.
+
+Команда проверит состав пар и изоляцию зданий, ракурсов и фотографий.
+Она запишет результат в `pipeline_full/prepared/` и сохранит исходную разбивку.
+Если в VAL или TEST перенесено здание, на котором модель обучалась,
+перед оценкой переобучите её без этого здания.
+
+При добавлении снимков передайте в `workflow prepare dataset` последний
+утверждённый `split.json` через `--previous-split`. В команде совмещения
+укажите новый каталог `--prepared` и прежний
+`--out ~/Facade_Change_Benchmark/pipeline_full/alignment`.
+При смене части выборки потребуется повторная проверка пары.
+
+### Среда и локальные веса
+
+Выполняйте команды из корня проекта в среде
+[`facade-geoscd`](2026-10-04_geoscd_and_crop_preparation.md) с CUDA PyTorch и Kornia.
+Перед запуском проверьте свободную память через `nvidia-smi`.
+
+Веса ищутся в `--weights-dir`, соседнем с выборкой каталоге `models/`,
+`/mnt/d/FacadeModels/weights` и в кеше Torch. Для SuperPoint и LightGlue
+действуют проверенные хеши версии `v0.1_arxiv`. Свои пути можно задать
+через `--checkpoint` (LoFTR), `--lightglue-config` и `--vggt-checkpoint`.
+Для [GeoSCD](2026-10-04_geoscd_and_crop_preparation.md) используются
+`~/GeoSCD-facade` и соседняя среда Conda `facade-geoscd`, а при её отсутствии
+текущий Python. Пути меняются через `--geoscd-root` и `--geoscd-python`.
+Автозагрузки весов нет. При отсутствии CUDA команда завершается до расчётов.
 
 Параметр `--setup-matchers` проверяет импорт Kornia. Если в среде отсутствует
 [нужная версия CVG LightGlue](https://github.com/cvg/LightGlue/tree/5a650c444718caffc2669dc0094cde908f42dd73),
@@ -26,6 +62,17 @@
 модели, а `forward on cuda:0` подтверждает устройство по выходным тензорам.
 Без этого флага команда работает с установленными пакетами и сохраняет
 частичные результаты при недоступности метода.
+
+### Запуск из каталогов с фотографиями
+
+Для набора с папками `train/`, `val/`, `test/` и одним `*-selection.csv`
+в корне укажите его путь через `--input-dir`.
+
+```bash
+python -s -m facade_change workflow prepare align-all \
+  --input-dir /path/to/photos \
+  --setup-matchers --pair-policy first-anchor --device cuda:0
+```
 
 Команда читает фотографии из текущих каталогов `train/`, `val/` и `test/`.
 Идентификаторы здания, вида, снимка и год определяются по SHA-256 из единственного
@@ -48,15 +95,6 @@
 | LoFTR | CUDA |
 | SuperPoint + LightGlue | Обе модели на CUDA |
 | GeoSCD geometry | VGGT на CUDA в отдельном процессе, без SAM |
-
-Веса ищутся в `--weights-dir`, соседнем с выборкой каталоге `models/`,
-`/mnt/d/FacadeModels/weights` и в кеше Torch. Для SuperPoint и LightGlue
-действуют проверенные хеши версии `v0.1_arxiv`. Свои пути можно задать
-через `--checkpoint` (LoFTR), `--lightglue-config` и `--vggt-checkpoint`.
-Для [GeoSCD](2026-10-04_geoscd_and_crop_preparation.md) используются
-`~/GeoSCD-facade` и соседняя среда Conda `facade-geoscd`, а при её отсутствии
-текущий Python. Пути меняются через `--geoscd-root` и `--geoscd-python`.
-Автозагрузки весов нет. При отсутствии CUDA команда завершается до расчётов.
 
 Результат появляется в новом каталоге `alignment/<дата-время>/` внутри выборки
 или по явному пути `--out`. Для просмотра наложений и разностей открывайте
@@ -123,7 +161,7 @@ OpenCV USAC_MAGSAC оценивает гомографию в исходных �
 не запускает модели и не пересчитывает метрики.
 
 ```bash
-"$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+python -s -m facade_change workflow prepare align-all \
   --from-run "/path/to/original-alignment-run" --review-only
 ```
 
@@ -204,12 +242,17 @@ suggestion** — пары, где выбранный метод отличает
 или `/mnt/d/`, если он сохранён в Windows.
 
 ```bash
-"$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+python -s -m facade_change workflow prepare align-all \
   --from-run "/path/to/original-alignment-run" --review-file "/path/to/exported-review.json"
 ```
 
-Команда создаёт соседнюю папку `-reviewed`. В `pairs.json` и `review.csv` остаётся
-история всех пар, включая исключённые и ожидающие решения. В выборку попадают
+Для `--prepared` используйте `--from-run` с каталогом `alignment/current`.
+Без явного `--out` сессия будет доступна через `alignment/selected`.
+Обе ссылки ведут в `alignment/.versions/`, где хранятся исходные результаты.
+Для `--input-dir` по умолчанию создаётся соседний каталог `-reviewed`.
+
+В `pairs.json` и `review.csv` остаётся история всех пар, включая исключённые
+и ожидающие решения. В выборку попадают
 только явно выбранные результаты. Подстановки метода по умолчанию нет.
 При переносе папок относительно исходного разбиения сохраняется диагностический
 статус. Для экспорта кропов по-прежнему требуется согласованный `--split-file`.
@@ -218,7 +261,7 @@ suggestion** — пары, где выбранный метод отличает
 галереи `--review-only` или сессии `--review-file` команда возвращает 0
 даже при наличии пропусков у исходных методов.
 
-Сводка `gate_audit` в `summary.json` и консоли группирует ручные оценки
+Сводка `gate_audit` в `summary.json` группирует ручные оценки
 по методу и исходному статусу проверки. `rejected` вместе с `usable` означает,
 что пороги отсекли бы пригодное совмещение. `passed` вместе с `unusable`
 показывает обратный случай. В `review.csv` поле `manual_quality` хранит
@@ -240,8 +283,8 @@ suggestion** — пары, где выбранный метод отличает
 путь к его каталогу, содержащему `run.json`, `results.csv` и `homographies/`.
 
 ```bash
-"$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
-  --from-run "/path/to/pipeline_full_tests/alignment/2026-12-27-HHMMSS-ffffff"
+python -s -m facade_change workflow prepare align-all \
+  --from-run /path/to/original-alignment-run
 ```
 
 Этот режим читает сохранённые RGB, маски перекрытия и геометрию, сверяет
