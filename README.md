@@ -30,8 +30,8 @@ D — данные, X — внешний перенос, V — визуальн�
 2. **Подготовить данные или обучить сегментацию.**
    `python -m facade_change workflow prepare --help` и
    `python -m facade_change workflow train segmentation --help`.
-   Для [сравнения всех пяти способов совмещения](docs/2026-10-03_alignment_comparison.md)
-   выполните `python -m facade_change workflow prepare align-all --input-dir pipeline_full_tests`.
+   [Сравнение пяти методов и ручной отбор в галерее](#совмещение-фасадов-в-wsl).
+   [Метрики и параметры совмещения](docs/2026-10-03_alignment_comparison.md).
    [Данные, split и сегментация](docs/2026-10-24-main-workflow.md#данные-и-сегментация).
    Обучение — отдельный явный шаг.
 
@@ -58,6 +58,73 @@ backend; проверка данных и моделей выполняется 
 валидацией перед исполнением. Это просмотр команды, не подтверждение готовности.
 Каждому новому запуску нужен новый `--out`; resume доступен лишь у поддерживающего
 его backend. Полного автоматического `workflow run` нет.
+
+## Совмещение фасадов в WSL
+
+### Новый прогон на GPU
+
+Пример для ветки `dev_late_cuda_inference` и готовой среды `facade-geoscd`.
+Исходные снимки лежат в `pipeline_full_tests/{train,val,test}`. Проверьте
+свободную память и процессы через `nvidia-smi`. Если найдено несколько
+манифестов набора из 402 фото или нет ни одного, укажите по запросу
+полный путь WSL к проверенному `prepared/manifest.json` без кавычек.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && \
+git pull --ff-only origin dev_late_cuda_inference && (
+  root="$HOME/Facade_Change_Benchmark"
+  manifests=("$root"/runs/*-dataset-402/prepared/manifest.json)
+  if [[ ${#manifests[@]} == 1 && -f "${manifests[0]}" ]]; then
+    catalog="${manifests[0]}"
+  else
+    read -r -p 'Путь WSL к manifest.json: ' catalog
+  fi
+  out="$root/pipeline_full_tests/alignment/$(date +%Y-%m-%d-%H%M%S)-all"
+  rc=0
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --input-dir "$root/pipeline_full_tests" --catalog "$catalog" \
+    --setup-matchers --pair-policy first-anchor --device cuda:0 \
+    --out "$out" || rc=$?
+  (( rc == 0 || rc == 2 )) || exit "$rc"
+  explorer.exe "$(wslpath -w "$out/comparison.html")"
+)
+```
+
+Каждый поздний снимок совмещается с самым ранним для того же вида фасада.
+Скрипт сравнивает SIFT, LoFTR, каскад SIFT → LoFTR, SuperPoint + LightGlue
+и геометрию GeoSCD. Нейросети работают на CUDA, SIFT на CPU. Метрики и
+рекомендации рассчитываются в этом же прогоне.
+
+### Галерея и ручной отбор
+
+Сохраните путь из строки `Run:`. Галерея открывается и при коде 2, когда
+часть пар отклонена или отдельные методы завершились с ошибкой. Если браузер
+не открылся, откройте файл из строки `Comparison:`. В новом прогоне это
+`<Run>/comparison.html`. Суффикс `-quality` по умолчанию получает отдельный
+[пересчёт метрик без запуска моделей](docs/2026-10-03_alignment_comparison.md#таблица-качества-для-всех-пяти-методов).
+
+1. Нажмите **Go to manual review**. В **Open details** проверьте контуры окон и карнизов.
+2. **Confirm** подтверждает рекомендацию, **Use this** выбирает вариант вручную.
+   **Reject** отклоняет один результат, **Exclude pair** исключает всю пару.
+3. Нажмите **Export review** и сохраните JSON. Для продолжения в браузере
+   есть **Import review**. Сохраняйте исходную папку `Run` вместе с геометрией.
+
+Чтобы создать сессию из выбранных совмещений без повторного расчёта,
+выполните команду и вставьте оба пути WSL без кавычек. Файл из Windows
+укажите через `/mnt/c/…` или `/mnt/d/…`.
+
+```bash
+cd "$HOME/Facade-VAL-CUDA" && (
+  read -r -p 'Папка из строки Run: ' run
+  read -r -p 'Путь WSL к файлу Export review (.json): ' review
+  "$HOME/miniconda3/envs/facade-geoscd/bin/python" -s -B -u -m facade_change workflow prepare align-all \
+    --from-run "$run" --review-file "$review"
+)
+```
+
+Путь из строки `Reviewed session:` можно передать в `--alignment-session`.
+В выборку входят только явно одобренные варианты. Для экспорта кропов
+сохраняются [требования к разбиению по зданиям](docs/2026-10-03_alignment_comparison.md#применение-ручного-отбора).
 
 ## Работа с кодом
 
