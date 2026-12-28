@@ -28,6 +28,7 @@ from .history_features import Fingerprints, digest, progress
 from .hypothesis_benchmark import _case_inputs, _counts, _inside, _mask, _threshold_grid
 from .io import environment, load_rgb, read_json, sha256, write_json
 from .methods.registry import ALL_METHODS, EXTERNAL_METHODS
+from .methods.dinov2 import LAYER_MAPS
 from .methods.remote import AUXILIARY_ARRAY_NAMES, RemotePool, RemoteScorer, validate_auxiliary_arrays
 from .scorers import make_scorer
 from scripts.real_eval.real_gt_metrics import evaluate_mask
@@ -39,8 +40,8 @@ METRICS = ("f1", "iou", "precision", "recall", "fpr")
 FIELDS = ("method", "branch", "case_id", "dataset_crop_id", "building_id", "view_id", "split",
           "scenario_id", "nuisance_kind", "state", "hypothesis", "sham_self_paste", "target_type", "category_id", "category",
           "target_origin", "threshold", "tp", "fp", "fn", "tn", "valid_pixels", "ignored_pixels",
-          "positive_pixels", "negative_pixels", *METRICS, "scoring_seconds", "score_path", "score_sha256")
-IMMUTABLE_METADATA = ("method", "output_kind", "checkpoint", "checkpoints", "weights", "source", "sources",
+          "positive_pixels", "negative_pixels", *METRICS, "scoring_seconds", "score_path", "score_sha256", "score_key")
+IMMUTABLE_METADATA = ("layer_comparison", "method", "output_kind", "checkpoint", "checkpoints", "weights", "source", "sources",
                       "backbone", "package", "normalization", "settings", "author_settings", "checkpoint_model_args",
                       "device", "worker_python", "worker_environment", "codec", "implementation_version",
                       "representation", "tile_size", "stride", "score_formula", "category_to_channel",
@@ -549,6 +550,9 @@ def run(args):
             or not args.branches or set(args.branches)-{"synthetic", "real"} or len(set(args.branches)) != len(args.branches)
             or args.max_pairs_per_split < 0 or args.gallery_limit < 0):
         raise ValueError("Invalid methods, branches or subset/gallery budget")
+    layer_mode = getattr(args, "dino_layers", False)
+    if layer_mode and (not raw_export or "dinov2" not in args.methods):
+        raise ValueError("--dino-layers requires --crops and --methods dinov2")
     if raw_export:
         if args.branches != ["real"]:
             raise ValueError("--crops evaluates original real pairs only; use --branches real")
@@ -584,6 +588,9 @@ def run(args):
                Path(__file__).with_name("2026-10-14_temporal_experiment.py"),
                Path(__file__).with_name("2026-10-04_msdzip_h0.py"),
                Path(__file__).parent.parent / "scripts/real_eval/real_gt_metrics.py"]
+    if layer_mode:
+        modules.extend(Path(__file__).parent.parent / "scripts/real_eval" / filename
+                       for filename in ("robustness_run.py", "robustness_report.py"))
     modules += sorted((Path(__file__).parent / "methods").glob("*.py"))
     source_hashes = {p.relative_to(Path(__file__).parent.parent).as_posix(): sha256(p) for p in modules}
     for path in modules:
@@ -623,6 +630,10 @@ def run(args):
                 writers[key].writeheader()
             for method in args.methods:
                 settings = {"device": args.device, "trust_checkpoint": args.trust_checkpoint, **options.get(method, {})}
+                variants = {method: "scores"}
+                if method == "dinov2" and layer_mode:
+                    settings["export_layers"] = True
+                    variants.update({key: key for key in LAYER_MAPS})
                 if method in {"geoscd", "semantic_dino"}:
                     settings.pop("trust_checkpoint", None)
                 if raw_export and method.startswith("msdzip_"):
@@ -702,38 +713,43 @@ def run(args):
                 for case in progress([c for c in data.cases if c["split"] == "train" and c["nuisance_kind"] == "identity"],
                                      f"{method}: clean TRAIN"):
                     record, arrays, _, _, labels, _ = score_case(case)
-                    calibration[case["branch"]].append((case, _counts(arrays["scores"], labels, grid)))
-                thresholds[method] = {branch: dict(threshold=.5, criterion="author native binary mask; no calibration",
-                    selection_split=None, selection_scenario=None) if native else _calibrate(calibration[branch], grid)
-                    for branch in args.branches}
+                    for variant, score_key in variants.items():
+                        counts = _counts(arrays[score_key], labels, grid)
+                        calibration[variant, case["branch"]].append((case, counts))
+                for variant in variants:
+                    thresholds[variant] = {branch: dict(threshold=.5, criterion="author native binary mask; no calibration",
+                        selection_split=None, selection_scenario=None) if native else _calibrate(calibration[variant, branch], grid)
+                        for branch in args.branches}
+                    store.event("thresholds_frozen", method=variant,
+                                thresholds={b: t["threshold"] for b, t in thresholds[variant].items()})
                 write_json(out / "threshold_selection.json", dict(protocol=protocol, methods=thresholds))
-                store.event("thresholds_frozen", method=method, thresholds={b: t["threshold"] for b, t in thresholds[method].items()})
                 for case in progress(data.cases, f"{method}: frozen thresholds"):
                     record, arrays, reference, source, target, layers = score_case(case)
-                    threshold = thresholds[method][case["branch"]]["threshold"]
-                    prediction = arrays["native_prediction"].copy() if native else arrays["scores"] > np.float32(threshold)
-                    common = dict(method=method, branch=case["branch"], case_id=case["case_id"],
-                        dataset_crop_id=case["parent_dataset_crop_id"], building_id=case["building_id"],
-                        view_id=case["view_id"], split=case["split"], scenario_id=case["scenario_id"],
-                        nuisance_kind=case["nuisance_kind"], state=case.get("state", "real_observation"),
-                        hypothesis=case.get("hypothesis", ""),
-                        sham_self_paste=case.get("sham_self_paste", False), threshold=threshold,
-                        target_origin="procedural" if case["branch"] == "synthetic" else "annotation_derived",
-                        scoring_seconds=record["scoring_seconds"], score_path=record["artifact_path"], score_sha256=record["artifact_sha256"])
-                    targets = [("event", None, "all_selected_targets", target)]
-                    if layers is not None:
-                        targets += [("class", c["id"], c["name"], layer) for c, layer in zip(data.categories, layers)]
-                    for kind, cid, category, labels in targets:
-                        row = dict(common, target_type=kind, category_id=cid, category=category, **evaluate_mask(prediction, labels))
-                        if row["positive_pixels"] == 0:
-                            # A stable/unknown ROI has no positive-change localization
-                            # task. Its false signals remain in counts and FPR.
-                            row.update(f1=None, iou=None, precision=None, recall=None)
-                        writers[kind].writerow(row)
-                        macro.add(row)
-                    processed += 1
-                    if (case["branch"], case["case_id"]) in gallery_ids:
-                        html_rows.append(_gallery_row(case, method, reference, source, target, arrays["scores"], prediction))
+                    for variant, score_key in variants.items():
+                        threshold = thresholds[variant][case["branch"]]["threshold"]
+                        prediction = arrays["native_prediction"].copy() if native else arrays[score_key] > np.float32(threshold)
+                        common = dict(method=variant, score_key=score_key, branch=case["branch"], case_id=case["case_id"],
+                            dataset_crop_id=case["parent_dataset_crop_id"], building_id=case["building_id"],
+                            view_id=case["view_id"], split=case["split"], scenario_id=case["scenario_id"],
+                            nuisance_kind=case["nuisance_kind"], state=case.get("state", "real_observation"),
+                            hypothesis=case.get("hypothesis", ""),
+                            sham_self_paste=case.get("sham_self_paste", False), threshold=threshold,
+                            target_origin="procedural" if case["branch"] == "synthetic" else "annotation_derived",
+                            scoring_seconds=record["scoring_seconds"], score_path=record["artifact_path"], score_sha256=record["artifact_sha256"])
+                        targets = [("event", None, "all_selected_targets", target)]
+                        if layers is not None:
+                            targets += [("class", c["id"], c["name"], layer) for c, layer in zip(data.categories, layers)]
+                        for kind, cid, category, labels in targets:
+                            row = dict(common, target_type=kind, category_id=cid, category=category, **evaluate_mask(prediction, labels))
+                            if row["positive_pixels"] == 0:
+                                # A stable/unknown ROI has no positive-change localization
+                                # task. Its false signals remain in counts and FPR.
+                                row.update(f1=None, iou=None, precision=None, recall=None)
+                            writers[kind].writerow(row)
+                            macro.add(row)
+                        processed += 1
+                        if (case["branch"], case["case_id"]) in gallery_ids:
+                            html_rows.append(_gallery_row(case, variant, reference, source, target, arrays[score_key], prediction))
                 if hasattr(scorer, "close"):
                     scorer.close()
                 pool.release()
@@ -756,7 +772,7 @@ def run(args):
         (out / "gallery.html").write_text('\n'.join(page), encoding="utf-8")
         data.fp.verify()
         summary = dict(kind=run_kind, status="completed", protocol=protocol,
-            selected_pair_count=data.selection["selected_pair_count"], methods=args.methods,
+            selected_pair_count=data.selection["selected_pair_count"], methods=list(thresholds),
             cases_by_branch=dict(Counter(c["branch"] for c in data.cases)),
             case_method_evaluations=processed, computed_maps=computed, reused_map_reads=reused,
             threshold_split="clean TRAIN", evaluation_split=("; ".join("TRAIN diagnostics" if part == "train" else part.upper() + " evaluation"
@@ -799,6 +815,8 @@ def parser():
     cli.add_argument("--splits", nargs="+", choices=("train", "val", "test"),
                      help="With --crops: default train val test; train is required for calibration")
     cli.add_argument("--methods", nargs="+", choices=ALL_METHODS, default=["rgb_diff", "ssim"])
+    cli.add_argument("--dino-layers", action="store_true", default=argparse.SUPPRESS,
+                     help="Add blocks 2/5/8, mean, fixed weights and diagnostic head. dinov2 is block 11.")
     cli.add_argument("--methods-config", help="Existing local source/weights/worker-Python method options")
     cli.add_argument("--max-pairs-per-split", type=int, default=0, help="SHA-ranked smoke subset; 0 uses all pairs in the input protocol")
     cli.add_argument("--device", default="cpu")

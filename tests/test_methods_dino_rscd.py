@@ -120,6 +120,28 @@ class DinoLayerTests(unittest.TestCase):
         np.testing.assert_array_equal(final, standalone)
         np.testing.assert_allclose(maps[11], standalone, atol=1e-6)
 
+    def test_crop_layers_one_pass_and_auxiliary_contract(self):
+        from facade_change.methods.dinov2 import LAYER_MAPS
+        from facade_change.methods.remote import validate_auxiliary_arrays
+
+        model = make_method("dinov2", _fixture_backbone=self.model, export_layers=True)
+        self.addCleanup(model.close)
+        final = model(*self.inputs)
+        self.assertEqual(len(self.model.calls), 2)
+        extras = model.auxiliary_arrays
+        self.assertEqual(tuple(extras), LAYER_MAPS)
+        validate_auxiliary_arrays(extras, self.support, model.metadata)
+        maps = [extras[k] for k in LAYER_MAPS[:3]] + [final]
+        np.testing.assert_allclose(extras["dinov2_mean"], np.mean(maps, axis=0), atol=1e-6)
+        np.testing.assert_allclose(extras["dinov2_weighted"],
+                                   np.average(maps, axis=0, weights=[1, 1, 2, 4]), atol=1e-6)
+        np.testing.assert_array_equal(final, self.scorer(*self.inputs))
+        with self.assertRaisesRegex(ValueError, "complete DINOv2"):
+            validate_auxiliary_arrays({}, self.support, model.metadata)
+        extras["dinov2_mean"][8, 11] = 0
+        with self.assertRaisesRegex(ValueError, "native-grid"):
+            validate_auxiliary_arrays(extras, self.support, model.metadata)
+
     def test_invalid_indices_identity_order_and_token_grid(self):
         for indices in ((2, 5, 8), (5, 2, 8, 11), (2, 2, 8, 11), (-1, 5, 8, 11),
                         (2, 5, 8, 12), (2, 5, 8, 10), (True, 5, 8, 11)):

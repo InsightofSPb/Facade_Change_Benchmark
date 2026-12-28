@@ -1602,16 +1602,20 @@ def _check_layer_inputs(sources, row, support):
 
 
 def _head_scores(sources, row, support, head):
-    import torch
-
     _check_layer_inputs(sources, row, support)
     if any(row.get(k) != v for k, v in _head_spec().items()):
         raise ValueError("Diagnostic head specification changed")
+    return _apply_head([scores for _, scores in sources], support, head, row["parameter_sha256"])
+
+
+def _apply_head(maps, support, head, expected_sha):
+    import torch
+
     state = {k: v.cpu() for k, v in head.state_dict().items()}
-    if _head_parameter_sha256(state) != row["parameter_sha256"]:
+    if _head_parameter_sha256(state) != expected_sha:
         raise RuntimeError("Diagnostic head parameters changed")
     # Zero the border only in the copy, preserving the source maps and their hashes.
-    stack = np.stack([scores for _, scores in sources])
+    stack = np.stack(maps)
     stack[:, ~support] = 0
     with torch.inference_mode():
         device = next(head.parameters()).device
@@ -1634,8 +1638,12 @@ def _mean_scores(sources, row, support):
         weights = row["weights"]
         if any(row.get(k) != v for k, v in _weighted_spec(weights).items()):
             raise ValueError("Weighted input specification changed")
-    total = np.zeros(support.shape, dtype=np.float64)
-    for i, (_, scores) in enumerate(sources):
+    return _combine_layers([scores for _, scores in sources], weights)
+
+
+def _combine_layers(maps, weights=None):
+    total = np.zeros(maps[0].shape, dtype=np.float64)
+    for i, scores in enumerate(maps):
         if weights is None:
             total += scores
         else:
@@ -1644,6 +1652,21 @@ def _mean_scores(sources, row, support):
     if weights is None:
         total /= 4
     return total.astype(np.float32)
+
+
+def crop_layer_scores(scorer, head, reference, source, support):
+    """Same seven outputs as the robustness diagnostic, on the crop's native grid."""
+    from .robustness_report import final_layer_parity
+
+    layers, final = scorer.compare_layers(reference, source, support)
+    if tuple(layers) != _MEAN_BLOCKS or not final_layer_parity(layers[11], final, support, 1e-6)["passed"]:
+        raise ValueError("DINOv2 layer order or final-layer parity failed")
+    maps = list(layers.values())
+    extras = {f"dinov2_block_{i}": layers[i] for i in _MEAN_BLOCKS[:-1]}
+    extras.update(dinov2_mean=_combine_layers(maps),
+                  dinov2_weighted=_combine_layers(maps, _BATCH_WEIGHTS),
+                  dinov2_head=_apply_head(maps, support, head, _head_spec()["parameter_sha256"]))
+    return final, extras
 
 
 def _layer_operating_point(row, point):

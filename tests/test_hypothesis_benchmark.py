@@ -748,6 +748,45 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with (self.root / "run/classes.csv").open() as stream:
             self.assertEqual(len(list(csv.DictReader(stream))), 36)
 
+    def test_crop_layers_share_one_archive_and_calibrate_separately(self):
+        calls = []
+        rgb = benchmark.make_scorer("rgb_diff")
+
+        class Pool:
+            stderr_path = None
+
+            def __init__(self, **kwargs):
+                pass
+
+            def activate(self, method, settings):
+                return dict(method=method, output_kind="score", layer_comparison=settings["export_layers"])
+
+            def score(self, method, settings, reference, source, support):
+                calls.append(method)
+                scores = rgb(reference, source, support)
+                extra = {key: scores * np.float32((i + 1) / 8) for i, key in enumerate(benchmark.LAYER_MAPS)}
+                return dict(scores=scores, auxiliary_arrays=extra, metadata=self.activate(method, settings))
+
+            def release(self):
+                pass
+
+        with patch.object(benchmark, "RemotePool", Pool):
+            result = benchmark.run(self.args("--methods", "dinov2", "--dino-layers"))
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(result["methods"], ["dinov2", *benchmark.LAYER_MAPS])
+        self.assertEqual(result["case_method_evaluations"], 9 * 7)
+        run = self.root / "run"
+        thresholds = read_json(run / "threshold_selection.json")["methods"]
+        self.assertTrue(all(v["real"]["selection_split"] == "train" for v in thresholds.values()))
+        self.assertGreater(len({v["real"]["threshold"] for v in thresholds.values()}), 1)
+        with (run / "cases.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 63)
+        self.assertEqual(len({r["score_path"] for r in rows}), 9)
+        with np.load(run / rows[0]["score_path"], allow_pickle=False) as archive:
+            self.assertEqual(set(archive.files), {r["score_key"] for r in rows})
+            np.testing.assert_array_equal(archive["dinov2_block_2"], archive["scores"] / 8)
+
     def test_msdzip_uses_configured_worker_and_current_evaluation_split(self):
         methods = ["msdzip_abs", "msdzip_mod256"]
         config = self.root / "methods.json"

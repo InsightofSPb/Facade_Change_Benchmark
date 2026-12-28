@@ -20,6 +20,8 @@ from .base import (file_provenance, mask_scores, pad_rgb_pair, restore_map,
 
 
 COMPARISON_BLOCKS = (2, 5, 8, 11)
+LAYER_MAPS = ("dinov2_block_2", "dinov2_block_5", "dinov2_block_8", "dinov2_mean",
+              "dinov2_weighted", "dinov2_head")
 
 
 def _source_provenance(root):
@@ -165,7 +167,23 @@ class DINOv2Scorer:
             "weights_frozen": True, "downloads": False, **provenance,
         }
 
+        self.auxiliary_arrays = {}
+        self.layer_head = None
+        if options.get("export_layers"):
+            from scripts.real_eval import robustness_run as layers
+            self.layer_head = layers._diagnostic_head().to(self.device)
+            self.metadata["layer_comparison"] = dict(
+                blocks=list(COMPARISON_BLOCKS), last="dinov2", mean=layers._mean_spec(),
+                weighted=layers._weighted_spec(layers._BATCH_WEIGHTS), head=layers._head_spec())
+
     def __call__(self, reference, source, support):
+        if self.layer_head is None:
+            return self._final(reference, source, support)
+        from scripts.real_eval.robustness_run import crop_layer_scores
+        final, self.auxiliary_arrays = crop_layer_scores(self, self.layer_head, reference, source, support)
+        return final
+
+    def _final(self, reference, source, support):
         import torch
         import torch.nn.functional as functional
 
@@ -238,7 +256,7 @@ class DINOv2Scorer:
         with torch.inference_mode(), ExitStack() as stack:
             for block in blocks:
                 stack.enter_context(block.register_forward_hook(capture))
-            final = self(reference, source, support)
+            final = self._final(reference, source, support)
             if len(seen) != 2 * len(blocks):
                 raise RuntimeError("Expected two complete DINOv2 block sequences")
             padding = self.metadata["last_padding"]
@@ -261,6 +279,8 @@ class DINOv2Scorer:
         return maps, final
 
     def close(self):
+        self.layer_head = None
+        self.auxiliary_arrays = {}
         self.model = None
         self.raw_scores = None
         self.native_prediction = None

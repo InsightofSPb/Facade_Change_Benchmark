@@ -14,9 +14,11 @@ from pathlib import Path
 import numpy as np
 
 from .base import validate_rgb_inputs
+from .dinov2 import LAYER_MAPS
 
 
 AUXILIARY_ARRAY_NAMES = frozenset({
+    *LAYER_MAPS,
     "semantic_delta", "uncertainty_reference", "uncertainty_source",
     "probabilities_reference", "probabilities_source",
 })
@@ -26,6 +28,15 @@ def validate_auxiliary_arrays(arrays, support, metadata):
     """Explicit numeric protocol; no pickle, arbitrary names, or ambiguous grids."""
     if not isinstance(arrays, dict) or set(arrays) - AUXILIARY_ARRAY_NAMES:
         raise ValueError("Unexpected auxiliary output arrays")
+    if metadata.get("layer_comparison") or set(arrays).intersection(LAYER_MAPS):
+        if metadata.get("method") != "dinov2" or not metadata.get("layer_comparison") or set(arrays) != set(LAYER_MAPS):
+            raise ValueError("Expected the complete DINOv2 layer map set")
+        for name, value in arrays.items():
+            if (not isinstance(value, np.ndarray) or value.shape != support.shape or value.dtype != np.float32
+                    or not np.isnan(value[~support]).all() or not np.isfinite(value[support]).all()
+                    or np.any(value[support] < 0) or np.any(value[support] > 1)):
+                raise ValueError(f"Invalid native-grid layer score: {name}")
+        return
     if not arrays:
         return
     mapping = metadata.get("category_to_channel")
