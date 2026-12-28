@@ -286,7 +286,7 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
     return result
 
 
-def history_steps(cd, parts, smoke=False):
+def history_steps(cd, parts, smoke=False, no_training=False):
     """Dependency order for the public history commands. Each owns its checkpoints."""
     crops = (cd.parent.parent if smoke else cd.parent) / "crops"
     subset = ["--smoke-histories"] if smoke else []
@@ -306,7 +306,7 @@ def history_steps(cd, parts, smoke=False):
     yield "history", ("prepared",), wf, [
         "workflow", "benchmark", *action, "--prepared", cd / "prepared", "--methods", *canonical.METHODS,
         "--methods-config", model_config, *gpu]
-    if not smoke:
+    if not smoke and not no_training:
         yield "fusion", ("history",), analysis, [
             "history-fusion", "--run", cd / "history", "--all-pairs", "--semantic-device", DEVICE]
     yield "features", (), wf, ["workflow", "prepare", "history-features", "--histories", crops,
@@ -316,6 +316,11 @@ def history_steps(cd, parts, smoke=False):
     yield "labels", ("features",), wf, ["workflow", "prepare", "history-targets", *feature_input, *splits,
                                       "--annotation-manifest", read_json(crops / "run.json")["config"]["manifest_path"]]
     if smoke:
+        return
+    if no_training:
+        # A fixed-only result cannot serve as the trained fusion required by memory.
+        yield "fusion-fixed", ("history",), analysis, [
+            "history-fusion", "--run", cd / "history", "--all-pairs", "--fixed-only"]
         return
     yield "classifiers", ("labels",), wf, [
         "workflow", "train", "history-models", *derived, "--models", "pair", "pooled", "gru",
@@ -469,7 +474,7 @@ def print_metrics(cd, stages, results, smoke=False):
     print("— метрика не определена. FPR — доля ложных срабатываний среди отрицательных пикселей.")
 
 
-def report(cd, stages, results, total, covered, count, smoke=False):
+def report(cd, stages, results, total, covered, count, smoke=False, no_training=False):
     """A single view over the native reports, kept separate by evaluation protocol."""
     esc = html.escape
     page = ['<!doctype html><html lang="ru"><meta charset="utf-8"><title>Изменения фасадов</title>',
@@ -479,6 +484,8 @@ def report(cd, stages, results, total, covered, count, smoke=False):
             'color:white}a{color:#03636e}tr.failed,tr.blocked{background:#fff1df}td.num{text-align:right;'
             'font-variant-numeric:tabular-nums}p{line-height:1.55}</style>',
             '<h1>Диагностика изменений фасадов</h1>',
+            '<p><b>Без обучения моделей.</b> Объединение карт по фиксированным правилам.</p>'
+            if no_training and not smoke else '',
             (f'<p><b>Проверка запуска на {count} парах кропов TRAIN.</b> Порог 0,5 для просмотра. '
              'По этим метрикам нельзя сравнивать качество моделей.</p>' if smoke else
              f'<p>Пары с общими кропами <b>{covered}/{total}</b> · Пар кропов <b>{count}</b></p>'
@@ -525,10 +532,11 @@ def report(cd, stages, results, total, covered, count, smoke=False):
     tmp.write_text("\n".join(page), encoding="utf-8")
     tmp.replace(cd / "2026-12-28-report.html")
     write_json(cd / "2026-12-28-status.json", dict(total_pairs=total, covered_pairs=covered,
-               crop_pairs=count, stages=stages, diagnostic_only=True, smoke_only=bool(smoke)))
+               crop_pairs=count, stages=stages, diagnostic_only=True, smoke_only=bool(smoke),
+               no_training=bool(no_training or smoke)))
 
 
-def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False):
+def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False, no_training=False):
     small, base = root / "pipeline_full_tests", root / "pipeline_full"
     cd = small / "cd"
     full = crops_all.full_selection(base, None)
@@ -551,12 +559,15 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
     parts = [part for part in PARTS if any(row["split"] == part for row in rows)]
     check("train" in parts, "Нет TRAIN для калибровки порогов парных методов.")
     names = methods()
-    history = list(history_steps(cd, parts, smoke=bool(limit)))
+    history = list(history_steps(cd, parts, smoke=bool(limit), no_training=no_training))
     print(f"Парные методы ({len(names)})", ", ".join(names))
     print("Для DINOv2 также считаются", ", ".join(LAYER_MAPS))
     print("Этапы истории", ", ".join(step[0] for step in history) or "пропущены")
     if limit:
         print("Две истории (TRAIN и VAL) · PREVIOUS, EARLIEST, HISTORY · без обучения и калибровки")
+    elif no_training:
+        print(f"Без обучения · {len(rows)} пар кропов · все истории от трёх лет · PREVIOUS, EARLIEST, HISTORY")
+        print("Подбор порогов для пар на TRAIN, для историй на VAL. Объединение карт по фиксированным правилам.")
     print("За пределами протокола --crops", ", ".join(sorted(UNSUPPORTED)))
     print("Диагностический запуск. Старые веса могли видеть часть зданий.")
     if plan_only:
@@ -586,7 +597,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
             missing = [k for k in requires if stages[k]["status"] != "completed"]
             row = stages[name] = dict(folder=folder, status="running", detail="")
             print(f"\n[{len(stages)}/{1+len(names)+len(history)}] {name}", flush=True)
-            report(cd, stages, results, len(selected.selected), len(covered), len(rows), smoke_pairs)
+            report(cd, stages, results, len(selected.selected), len(covered), len(rows), smoke_pairs, no_training)
             try:
                 if missing:
                     row.update(status="blocked", detail="Не завершено · " + ", ".join(missing))
@@ -600,7 +611,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
                 row.update(status="failed", detail=str(exc))
             finally:
                 print(name, row["status"], row["detail"], flush=True)
-                report(cd, stages, results, len(selected.selected), len(covered), len(rows), smoke_pairs)
+                report(cd, stages, results, len(selected.selected), len(covered), len(rows), smoke_pairs, no_training)
 
         def pair(name):
             result = evaluate(small, rows, driver, parts, cd / "targets", name, sources, limit)
@@ -635,6 +646,8 @@ def main(argv=None):
     cli.add_argument("--root", type=Path, default=crops_all.DEFAULT_ROOT)
     cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
     cli.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
+    cli.add_argument("--no-training", action="store_true",
+                     help="Evaluate all crop pairs and histories with frozen models, calibrated thresholds and fixed fusion")
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
     mode.add_argument("--check-rscd", action="store_true", help="Locate local RSCD files only, no GPU or network")
@@ -645,7 +658,7 @@ def main(argv=None):
         if args.check_rscd:
             sources = config_sources(root, args.methods_config)
             return int(bool(rscd.prepare(sources, REPO, PRIOR, DRIVE, checkpoint)))
-        return run(root, args.methods_config, args.plan_only, args.smoke_pairs, args.setup_rscd)
+        return run(root, args.methods_config, args.plan_only, args.smoke_pairs, args.setup_rscd, args.no_training)
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         print(f"CD остановлен · {exc}", file=sys.stderr)
         return 1

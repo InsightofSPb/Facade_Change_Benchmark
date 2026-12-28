@@ -136,12 +136,14 @@ python -s -u -m facade_change workflow prepare crops-all
 `python -s -m pip install --only-binary=:all: --no-deps openzl==0.3.0`.
 
 ```bash
-python -s -u -m facade_change workflow benchmark cd-all
+python -s -u -m facade_change workflow benchmark cd-all --no-training
 ```
 
 Сводная таблица и ссылки на галереи появятся в
 `pipeline_full_tests/cd/2026-12-28-report.html`.
-Повторите команду, чтобы продолжить после остановки.
+Команда обрабатывает все пары кропов с опорным снимком и истории от трёх лет.
+Повторите её, чтобы продолжить после остановки. Уберите `--no-training`,
+если нужно также обучить модели.
 [Методы, локальные веса и ограничения](docs/2026-10-24-main-workflow.md#сравнение-методов-cd).
 
 ## Работа с кодом

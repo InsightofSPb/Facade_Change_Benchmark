@@ -27,7 +27,8 @@ training = importlib.import_module("data_analysis.2026-11-08_fusion_training")
 class Source:
     """Read-only source maps, labels and RGB with their original fingerprints."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, fixed_only=False):
+        self.fixed_only = fixed_only
         self.root = Path(path).expanduser().resolve()
         self.record = read_json(self.root / "run.json")
         if (self.record.get("kind") != "canonical_history_benchmark"
@@ -85,6 +86,8 @@ class Source:
                 values, support = reader(row)
                 arrays.append(values)
                 available = support.copy() if available is None else available & support
+            if self.fixed_only:
+                return np.stack(arrays), available
             observations = self.data.tracks[row["track_id"]]["observations"]
             first, previous, current = [semantic(observations[i]["observation_id"])
                                         for i in (0, row["frame"] - 1, row["frame"])]
@@ -93,7 +96,7 @@ class Source:
                 available &= reference["support"] & current["support"]
             return np.stack(arrays), available
 
-        flags = self.native + [False] * (2 * len(self.data.categories))
+        flags = self.native if self.fixed_only else self.native + [False] * (2 * len(self.data.categories))
         yield from metrics.merged_blocks(self.data, samples, prediction, flags)
 
 
@@ -197,7 +200,9 @@ def training_sample(source, store, limit, seed, context=None):
             labels.append(chosen_y[order])
             buildings.extend([building] * len(order))
             print(f"TRAIN sample: {building}, {len(order)} unique pixels", flush=True)
-    if not labels or len(np.unique(np.concatenate(labels))) != 2:
+    if not labels:
+        raise ValueError("No known TRAIN pixels for score normalization")
+    if not getattr(source, "fixed_only", False) and len(np.unique(np.concatenate(labels))) != 2:
         raise ValueError("TRAIN sampling needs both changed and stable annotated pixels")
     arrays = dict(x=np.concatenate(rows), y=np.concatenate(labels), buildings=np.array(buildings))
     store.save_unit(dict(unit_id=unit_id, kind="training_sample", split="train",
@@ -292,9 +297,8 @@ def variants(source, all_pairs=False):
     return result
 
 
-def fit_models(source, store, specifications, sample, l2):
-    class_index = {c["name"]: i for i, c in enumerate(source.data.categories)}
-    groups = [[class_index[name] for name in group["categories"]] for group in source.data.groups]
+def score_normalizer(source, sample):
+    """Fixed TRAIN quantiles for mean_scaled and the trainable variants."""
     raw = sample["x"][:, :len(source.columns)]
     # A single column at a time also bounds the quantile workspace for memmaps.
     low, high = np.array([np.quantile(raw[:, i], [.01, .99])
@@ -302,10 +306,16 @@ def fit_models(source, store, specifications, sample, l2):
     for i, native in enumerate(source.native):
         if native:
             low[i], high[i] = 0, 1
-    normalizer = dict(low=low, high=high)
+    return dict(low=low, high=high)
+
+
+def fit_models(source, store, specifications, sample, l2):
+    class_index = {c["name"]: i for i, c in enumerate(source.data.categories)}
+    groups = [[class_index[name] for name in group["categories"]] for group in source.data.groups]
+    normalizer = score_normalizer(source, sample)
     streaming = "ranges" in sample
     if not streaming:
-        normalized = normalize(raw, normalizer)
+        normalized = normalize(sample["x"][:, :len(source.columns)], normalizer)
         context = sample["x"][:, len(source.columns):]
         unique, counts = np.unique(sample["buildings"], return_counts=True)
         weights = {b: 1 / n for b, n in zip(unique, counts)}
@@ -542,6 +552,8 @@ def comparisons(aggregates, rows, seed):
                  for kind in ("stack", "stack_groups", "stack_classes"))
     output = []
     for candidate, reference, reason in pairs:
+        if candidate not in identities or reference not in identities:
+            continue
         for split in SPLITS:
             selected = [r for r in rows if r["split"] == split and r["slice_type"] == "overall"]
             left = {r["building_id"]: r["f1"] for r in selected
@@ -564,7 +576,7 @@ def comparisons(aggregates, rows, seed):
     return output, dict(method=baseline[0], mode=baseline[1], selected_on="VAL")
 
 
-def write_outputs(store, aggregates, rows, deltas, baseline, selection, operating):
+def write_outputs(store, aggregates, rows, deltas, baseline, selection, operating, *, fixed_only=False):
     import csv
 
     for name, data in (("metrics", aggregates), ("per_building", rows), ("comparisons", deltas),
@@ -577,10 +589,12 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
     def value(v):
         return "NA" if v is None else f"{100 * v:.2f}"
     lines = ["S192 FUSION: TRAIN / VAL / TEST",
-             "Fit: TRAIN; output thresholds: VAL; all TEST results are reported.",
+             ("Fixed fusion, TRAIN quantiles for mean_scaled, VAL thresholds, all TEST results reported."
+              if fixed_only else "Fit on TRAIN, output thresholds on VAL, all TEST results reported."),
              "Scores below are percentages, equal building weights; AP is binned.",
              "Classes/groups: annotation-conditioned change localisation, not semantic mIoU.",
-             "Semantic routing: predicted sigmoid context; no GT class enters prediction.",
+             ("Saved maps only. No training or additional semantic inference." if fixed_only else
+              "Semantic routing uses predicted sigmoid context. No GT class enters prediction."),
              f"VAL-selected single baseline: {baseline['method']} / {baseline['mode']}",
              f"VAL-selected fusion: {selection['method']} / {selection['mode']}",
              "Bootstrap intervals are exploratory and not corrected for multiple comparisons.", ""]
@@ -602,16 +616,24 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
                   "Their actual TRAIN/TEST FPR is reported; the budget is not imposed using TEST labels."])
     text = "\n".join(lines) + "\n"
     (store.out / (PREFIX + "report.txt")).write_text(text, encoding="utf-8")
-    print(text, flush=True)
+    if fixed_only:
+        print(f"Fixed fusion · {selection['method']} / {selection['mode']} (VAL) · "
+              f"{store.out / (PREFIX + 'report.txt')}", flush=True)
+    else:
+        print(text, flush=True)
 
 
 def run(args):
-    try:
-        import scipy
-        from scipy.optimize import minimize  # Validate dependency before GPU work.
-    except ImportError as exc:
-        raise ValueError("SciPy is required; run in the existing research Python environment") from exc
-    source = Source(args.run)
+    fixed_only = getattr(args, "fixed_only", False)
+    numeric_environment = dict(numpy=np.__version__)
+    if not fixed_only:
+        try:
+            import scipy
+            from scipy.optimize import minimize  # Validate dependency before GPU work.
+        except ImportError as exc:
+            raise ValueError("SciPy is required; run in the existing research Python environment") from exc
+        numeric_environment["scipy"] = scipy.__version__
+    source = Source(args.run, fixed_only=fixed_only)
     out = Path(args.out).expanduser().resolve()
     if out == source.root or out in source.root.parents or source.root in out.parents:
         raise ValueError("Output must be separate from the original run")
@@ -622,8 +644,10 @@ def run(args):
     config = dict(source=str(source.root), source_sha256=source.hashes,
         seed=args.seed, sample_per_building=args.sample_per_building, l2=args.l2,
         semantic_device=args.semantic_device, all_pairs=args.all_pairs)
+    if fixed_only:
+        config["fixed_only"] = True
     cached_context = None
-    if getattr(args, "semantic_cache", None):
+    if not fixed_only and getattr(args, "semantic_cache", None):
         cached_context = training.SemanticCache(args.semantic_cache, source)
         if out == cached_context.out or out in cached_context.out.parents or cached_context.out in out.parents:
             raise ValueError("Output must be separate from the read-only semantic cache")
@@ -641,27 +665,36 @@ def run(args):
     write_json(out / "run.json", store.record)
     try:
         specifications = variants(source, args.all_pairs)
+        if fixed_only:
+            allowed = {"single", "and", "or", "mean", "mean_scaled"}
+            specifications = [v for v in specifications if v["kind"] in allowed]
+        fit_split = None if fixed_only else "train"
         print(f"Fusion variants: {len(specifications)}; semantic observations: "
-              f"{len(source.data.observations)}; TRAIN/VAL/TEST buildings: "
+              f"{0 if fixed_only else len(source.data.observations)}; TRAIN/VAL/TEST buildings: "
               f"{[sum(p == split for p in source.assignments.values()) for split in SPLITS]}", flush=True)
         semantic_file = Path(benchmark.__file__).parents[1] / "methods/2026-10-14_semantic_dino.py"
         store.contract(dict(protocol="canonical-history-fusion-v1", config=config,
             prepared_sha256=source.data.fp.files[str(source.data.root / "index.json")],
             code={Path(__file__).name: sha256(__file__), Path(metrics.__file__).name: sha256(metrics.__file__),
                   semantic_file.name: sha256(semantic_file), Path(training.__file__).name: sha256(training.__file__)},
-            numeric_environment=dict(numpy=np.__version__, scipy=scipy.__version__),
-            variants=specifications, fit_split="train", threshold_split="val",
+            numeric_environment=numeric_environment, variants=specifications,
+            fit_split=fit_split, normalization_split="train", threshold_split="val",
             test_previously_inspected=True, checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
-            semantic_input="max endpoint sigmoid; EARLIEST uses first/current, others previous/current",
+            semantic_input=None if fixed_only else "max endpoint sigmoid; EARLIEST uses first/current, others previous/current",
             test_used_for_fit=False, target_scope=source.summary["target_scope"]))
-        if cached_context:
+        if fixed_only:
+            context = None
+        elif cached_context:
             context = dict(observations=len(source.data.observations), events=len(source.data.samples),
                            newly_computed=0, target_labels_used=False, reused_from=str(cached_context.out))
         else:
             context = semantic_context(source, store, args.semantic_device)
         context_reader = cached_context or store
         sample = training_sample(source, store, args.sample_per_building, args.seed, context_reader)
-        normalizer, groups, models = fit_models(source, store, specifications, sample, args.l2)
+        if fixed_only:
+            normalizer, groups, models = score_normalizer(source, sample), [], {}
+        else:
+            normalizer, groups, models = fit_models(source, store, specifications, sample, args.l2)
         write_json(out / (PREFIX + "normalizer.json"),
                    {k: v.tolist() for k, v in normalizer.items()})
         val_units, overall = building_histograms(
@@ -693,12 +726,12 @@ def run(args):
         summary = dict(kind="canonical_history_fusion", status="completed",
             source=str(source.root), source_sha256=source.hashes, variants=len(specifications),
             rows=len(aggregates), context=context, selection=selection, baseline=baseline,
-            baseline_parity_rows=parity, fit_split="train", threshold_split="val",
+            baseline_parity_rows=parity, fit_split=fit_split, normalization_split="train", threshold_split="val",
             checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
             independent_event_labels=False, test_previously_inspected=True,
             results=aggregates, comparisons=deltas, fpr05=operating)
         write_json(out / (PREFIX + "summary.json"), summary)
-        write_outputs(store, aggregates, rows, deltas, baseline, selection, operating)
+        write_outputs(store, aggregates, rows, deltas, baseline, selection, operating, fixed_only=fixed_only)
         store.finish("completed", summary_sha256=sha256(out / (PREFIX + "summary.json")),
                      variants=len(specifications), rows=len(aggregates), baseline_parity_rows=parity)
         return summary
@@ -720,6 +753,7 @@ def main(argv=None):
     parser.add_argument("--l2", type=float, default=.01, help="Fixed TRAIN ridge penalty, not TEST tuned")
     parser.add_argument("--seed", type=int, default=13)
     parser.add_argument("--all-pairs", action="store_true", help="Add every unordered pair of seven methods")
+    parser.add_argument("--fixed-only", action="store_true", help="Use saved maps without fitting any model")
     args = parser.parse_args(argv)
     try:
         run(args)

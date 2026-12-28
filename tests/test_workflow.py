@@ -72,6 +72,25 @@ class WorkflowCLITests(unittest.TestCase):
                 done.add(name)
         self.assertTrue({"history", "fusion", "classifiers-eval", "spatial-eval", "scenarios"} <= done)
 
+    def test_cd_all_no_training_keeps_full_pairs_and_all_frozen_history_methods(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        root = Path("subset/cd")
+        with patch.object(cd, "read_json", return_value={"config": {"manifest_path": "manifest.json"}}):
+            steps = list(cd.history_steps(root, cd.PARTS, no_training=True))
+            limited = list(cd.history_steps(root, cd.PARTS, smoke=True, no_training=True))
+        commands = {name: args for name, _, _, args in steps}
+        self.assertEqual(set(commands), {"prepared", "history", "features", "history-scores", "labels", "fusion-fixed"})
+        self.assertEqual(commands["history"][:3], ["workflow", "benchmark", "real"])
+        self.assertTrue(set(cd.canonical.METHODS).issubset(commands["history"]))
+        self.assertTrue(set(cd.PARTS).issubset(commands["history-scores"]))
+        self.assertEqual(commands["fusion-fixed"],
+                         ["history-fusion", "--run", root / "history", "--all-pairs", "--fixed-only"])
+        self.assertFalse(any("--smoke-histories" in args for args in commands.values()))
+        self.assertFalse(any(s[0] == "fusion-fixed" for s in limited))
+        with patch.object(cd, "run", return_value=0) as run:
+            self.assertEqual(cli.main(["workflow", "benchmark", "cd-all", "--no-training"]), 0)
+        run.assert_called_once_with(cd.crops_all.DEFAULT_ROOT.expanduser().resolve(), None, False, None, False, True)
+
     def test_cd_all_local_rscd_precedes_setup_and_lists_missing_head(self):
         cd = importlib.import_module("facade_change.2026-12-28_cd_all")
         rs = cd.rscd

@@ -63,7 +63,8 @@ def all_pixels(source, store, context):
         if sha256(path) != record["pixels_sha256"]:
             raise ValueError("All-pixel TRAIN cache is corrupt")
     else:
-        width = len(source.columns) + 2 * len(source.data.categories) + 2
+        context_width = 0 if getattr(source, "fixed_only", False) else 2 * len(source.data.categories)
+        width = len(source.columns) + context_width + 2
         path = store.out / (identifier + ".f32")
         temporary = path.with_suffix(".partial")
         buildings, ranges, count = [], [], 0
@@ -92,7 +93,7 @@ def all_pixels(source, store, context):
             buildings=buildings, ranges=ranges,
             sampling="all known TRAIN pixels after spatial overlap merge"), {})
     matrix = np.memmap(path, mode="r", dtype=np.float32, shape=tuple(record["shape"]))
-    if set(np.unique(matrix[:, -2])) != {0, 1}:
+    if not getattr(source, "fixed_only", False) and set(np.unique(matrix[:, -2])) != {0, 1}:
         raise ValueError("TRAIN needs both changed and stable annotated pixels")
     return dict(x=matrix[:, :-2], y=matrix[:, -2], buildings=matrix[:, -1],
                 ranges=record["ranges"], pixels_sha256=record["pixels_sha256"])

@@ -126,6 +126,29 @@ class FusionTests(unittest.TestCase):
         np.testing.assert_allclose(block[2][0], 1)
         np.testing.assert_allclose(block[2][1], .5)
 
+    def test_fixed_fusion_uses_saved_maps_and_no_model_fit(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            benchmark.data_module.prepare(original.fixture(root))
+            with mock.patch.object(benchmark, "RemoteScorer", SemanticFake), mock.patch.object(
+                    benchmark, "make_scorer", SemanticFake):
+                benchmark.run(original.arguments(root, methods=list(fusion.METHODS)))
+            out = root / "fusion-fixed"
+            args = ["--run", str(root / "full"), "--out", str(out), "--fixed-only", "--all-pairs"]
+            with mock.patch.object(fusion, "fit_models", side_effect=AssertionError("model training")), \
+                    mock.patch.object(fusion, "semantic_context", side_effect=AssertionError("inference")):
+                fusion.main(args)
+                fusion.main(args)
+            result = read_json(out / (fusion.PREFIX + "summary.json"))
+            self.assertIsNone(result["fit_split"])
+            self.assertIsNone(result["context"])
+            self.assertEqual(result["threshold_split"], "val")
+            self.assertEqual(result["variants"], 3 * (7 + 4 * (21 + 3)))
+            self.assertEqual(result["baseline_parity_rows"], 10 * 3 * 3 * 4)
+            self.assertFalse(any(r["method"].startswith("stack") for r in result["results"]))
+            self.assertEqual({r["mode"] for r in result["results"]}, set(fusion.MODES))
+            self.assertEqual({r["split"] for r in result["results"]}, set(fusion.SPLITS))
+
     def test_full_pipeline_parity_predicted_context_resume_and_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
