@@ -4,6 +4,7 @@ import csv
 import importlib
 import io
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -223,11 +224,9 @@ class CropTargetPipelineTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("torch"), "semantic validation ownership requires torch")
     def test_class_balance_follows_saved_masks_and_native_ownership(self):
         from facade_change import cd_dino_variants_and_rscd_finetuning as queue
-        from facade_change.augmentations import training_policy
         from facade_change.crop_dataset import semantic_index
         from facade_change.history_features import Fingerprints
-        from facade_change.segmentation.data import PreparedData
-        from facade_change.segmentation.prepared import prepare_augmentations
+        from facade_change.segmentation import prepared
 
         base = self.root / "pipeline_full"
         shared = base / "cd/training/shared"
@@ -247,7 +246,8 @@ class CropTargetPipelineTests(unittest.TestCase):
 
         # An interrupted legacy run has no inputs.json. Preview the new masks in isolation.
         args = ["gallery", "class-balance", "--root", str(self.root)]
-        write_json(shared / queue.CONFIG, {"legacy": True})
+        legacy = dict(jobs=queue.JOBS, input_sha256={str(self.crops / "run.json"): sha256(self.crops / "run.json")})
+        write_json(shared / queue.CONFIG, legacy)
         session = queue.cd.load_session(parent["config"]["alignment_session"])
         with mock.patch.object(queue.cd.crops_all, "full_selection", return_value=session), \
                 mock.patch.object(queue, "launch") as launch, contextlib.redirect_stdout(io.StringIO()), \
@@ -256,22 +256,45 @@ class CropTargetPipelineTests(unittest.TestCase):
                 workflow.main(args)
             self.assertEqual(workflow.main([*args, "--from-crops"]), 0)
             launch.assert_not_called()
-        self.assertEqual(read_json(shared / queue.CONFIG), {"legacy": True})
+        self.assertEqual(read_json(shared / queue.CONFIG), legacy)
         self.assertEqual(set(shared.parent.rglob("*")), {shared, shared / queue.CONFIG})
         self.assertFalse(list(base.glob(".*-balance-*")))
         preview = {p.name: p.read_bytes() for p in base.glob("*.csv")}
         self.assertEqual(len(preview), 2)
 
         targets = shared.parent / "targets"
-        self.export("--coco-background", "--splits", "train", "val", "--out", str(targets), "--gallery-limit", "0")
-        policy = training_policy(read_json(queue.H0)["scenarios"])
+        self.export("--splits", "train", "val", "--out", str(targets), "--gallery-limit", "0")
+        previous = sha256(targets / "run.json")
+        command = ["train", "cd-base", "--root", str(self.root), "--prepare-only", "--replace-old-labels"]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            stack.enter_context(mock.patch.object(queue.cd.crops_all, "full_selection", return_value=session))
+            stack.enter_context(mock.patch.object(queue.cd, "choose_python", return_value=sys.executable))
+            for module, name in ((queue, "launch"), (queue, "forecast"), (queue.cd.rscd, "prepare")):
+                stack.enter_context(mock.patch.object(module, name, side_effect=AssertionError(name)))
+            for path in base.glob("*.csv"):
+                path.unlink()
+            self.assertEqual(workflow.main(command), 0)
+            self.assertEqual({p.name: p.read_bytes() for p in base.glob("*.csv")}, preview)
+            self.assertNotEqual(sha256(targets / "run.json"), previous)
+            hashes = read_json(shared / queue.INPUTS)
+            self.assertEqual(set(hashes), {"targets", "shared/pairs", "shared/augmentations"})
+            # The next preparation or training start cannot regenerate any of the three exports.
+            for module, name in ((queue, "prepare_pairs"), (prepared, "prepare_augmentations"),
+                                 (queue.subprocess, "Popen")):
+                stack.enter_context(mock.patch.object(module, name, side_effect=AssertionError(name)))
+            self.assertEqual(workflow.main(command), 0)
+            counts, _, views = queue.prepare(base, shared, sys.executable)
+            self.assertEqual(len(views.records), 6 * 2 * 3 + 3 * 2)
+            self.assertEqual(counts, {"train": 24, "val": 4})
+            run = shared / "augmentations/run.json"
+            original = run.read_bytes()
+            run.unlink()
+            with self.assertRaisesRegex(ValueError, "Подготовленные данные"):
+                queue.prepare(base, shared, sys.executable)
+            run.write_bytes(original)
         pairs = shared / "pairs"
-        queue.prepare_pairs(self.crops, targets, pairs, policy)
-        data = PreparedData(self.crops, coco_background=True)
-        prepare_augmentations(data, shared / "augmentations", shared=policy)
-        hashes = {str(p.relative_to(shared.parent)): sha256(p / "run.json")
-                  for p in (pairs, shared / "augmentations", targets)}
-        write_json(shared / "2026-12-28-inputs.json", hashes)
 
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(workflow.main(args), 0)

@@ -19,6 +19,7 @@ clock = importlib.import_module(".2026-12-28_training_time", __package__)
 msd = importlib.import_module(".2026-10-04_msdzip_h0", __package__)
 H0 = cd.REPO / "configs/2026-12-28_msdzip_h0.json"
 CONFIG = "2026-12-28-config.json"
+INPUTS = "2026-12-28-inputs.json"
 DINO = {"dino_linear": ("linear", 0), "dino_cnn": ("cnn", 0), "dino_lora": ("linear", 8)}
 RSCD = {"rscd_facade": False, "rscd_facade_finetuned": True}
 REPS = ("abs", "mod256")
@@ -88,10 +89,21 @@ def prepare(base, folder, driver):
     rows = cd.crops_all.crop_rows(base, cd.crops_all.full_selection(base, None))
     parts = ["train", "val"]
     rows = [r for r in rows if r["split"] in parts]
-    targets = cd.prepare_cd(base, rows, driver, parts, folder.parent / "targets", [])
+    targets = folder.parent / "targets"
+    pairs, aug = folder / "pairs", folder / "augmentations"
+    snapshots = {str(p.relative_to(folder.parent)): p / "run.json" for p in (pairs, aug, targets)}
+    manifest = folder / INPUTS
+    if manifest.is_file():
+        # A published set must be reused intact, even if a directory went missing.
+        saved = read_json(manifest)
+        for key, path in snapshots.items():
+            cd.check(path.is_file() and sha256(path) == saved.get(key)
+                     and read_json(path).get("status") == "completed",
+                     f"Подготовленные данные отсутствуют или изменились · {path}")
+        print("Используем сохранённые маски, пары и аугментации TRAIN/VAL.", flush=True)
+    cd.prepare_cd(base, rows, driver, parts, targets, [])
     data = PreparedData(crops, coco_background=True)
     policy = training_policy(read_json(H0)["scenarios"])
-    pairs, aug = folder / "pairs", folder / "augmentations"
     # Publish only complete exports. Failed preparations leave the original data intact.
     with tempfile.TemporaryDirectory(dir=folder, prefix=".2026-12-28-") as temp:
         if not pairs.exists():
@@ -115,9 +127,7 @@ def prepare(base, folder, driver):
             staged.rename(aug)
     prepared = PreparedAugmentations(aug, data)
     cd.check(prepared.config["policy"].get("shared") == policy, f"Другие аугментации DINOv2 · {aug}")
-    cd.write_settings(folder / "2026-12-28-inputs.json", {
-        str(path.relative_to(folder.parent)): sha256(path / "run.json")
-        for path in (pairs, aug, targets)})
+    cd.write_settings(manifest, {key: sha256(path) for key, path in snapshots.items()})
     stats = read_json(aug / "summary.json")
     print(f"DINOv2 · TRAIN {stats['train_originals']} исходных + {stats['train_augmented']} с аугментациями "
           f"· VAL {stats['val_originals']} исходных", flush=True)
@@ -277,6 +287,14 @@ def run_network(name, crops, folder, timer, options):
 
 def worker(folder, stage):
     """One fresh interpreter per stage releases CUDA state before the next job."""
+    base = folder.parents[2]
+    if stage == "prepare-only":
+        balance = importlib.import_module(".2026-12-28_class_balance", __package__)
+        prepare(base, folder, sys.executable)
+        balance.report(base, *balance.collect(base))
+        print("Данные и статистика готовы. Для обучения запустите workflow train cd-base.", flush=True)
+        return
+
     import torch
 
     from .segmentation.train import gpu_preflight
@@ -284,7 +302,6 @@ def worker(folder, stage):
     config = read_json(folder / CONFIG)
     for path, digest in config["input_sha256"].items():
         cd.check(sha256(path) == digest, f"Изменён вход во время обучения · {path}")
-    base = folder.parents[2]
     timer = clock.Timing(folder, JOBS, config["device"])
     options = config["paths"]
     if stage == "prepare":
@@ -314,7 +331,7 @@ def replace_old_labels(root, folder):
              and config.get("jobs") == JOBS and "coco_background" not in config
              and config.get("input_sha256", {}).get(str(crops / "run.json")) == sha256(crops / "run.json"),
              f"Не удалось подтвердить старый запуск для этой нарезки · {folder}")
-    inputs = folder / "2026-12-28-inputs.json"
+    inputs = folder / INPUTS
     directories = [folder / name for name in ("pairs", "augmentations", "msdzip-9x9", *DINO, *RSCD)]
     reports = [folder / (clock.REPORT + ext) for ext in (".json", ".csv", ".html")]
     if targets.exists():
@@ -347,12 +364,6 @@ def launch(root, folder, options, driver, device):
                   dino={k: list(v) for k, v in DINO.items()}, rscd_transfer=RSCD,
                   msdzip_bytes=[TRAIN_BYTES, VAL_BYTES], coco_background=True,
                   input_sha256={str(p): sha256(p) for p in files})
-    if (folder / CONFIG).is_file():
-        cd.check(read_json(folder / CONFIG).get("coco_background") is True,
-                 "Обнаружена старая разметка CD. Для замены результатов укажите --replace-old-labels.")
-    else:
-        cd.check(not any((folder / m).exists() for m in (*DINO, *RSCD)),
-                 f"Есть результаты без конфигурации очереди · {folder}")
     cd.write_settings(folder / CONFIG, config)
     print("Python для обучения", driver, "\nРезультаты", folder, flush=True)
     for stage in ("prepare", "msdzip", *DINO, *RSCD):
@@ -372,7 +383,7 @@ def launch(root, folder, options, driver, device):
                 print("Уже обучено, веса проверены.", flush=True)
                 continue
         else:
-            print("Подготовка TRAIN и VAL · полный набор", flush=True)
+            print("Проверка TRAIN и VAL" if (folder / INPUTS).is_file() else "Подготовка TRAIN и VAL", flush=True)
         started = time.monotonic()
         try:
             subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name, "--worker", str(folder), stage],
@@ -395,30 +406,52 @@ def main(argv=None):
     cli.add_argument("--methods-config", type=Path)
     cli.add_argument("--replace-old-labels", action="store_true",
                      help="Remove this queue's legacy targets and training outputs once, preserving current runs")
-    cli.add_argument("--plan-only", action="store_true", help="Print the queue without loading data or weights")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--plan-only", action="store_true", help="Print the queue without loading data or weights")
+    mode.add_argument("--prepare-only", action="store_true",
+                      help="Сохранить данные TRAIN/VAL, вывести баланс классов и остановиться до обучения")
     args = cli.parse_args(argv)
     if not args.device.startswith("cuda:") or not args.device[5:].isdigit():
         cli.error("Обучение требует GPU, например --device cuda:0")
     root = args.root.expanduser().resolve()
-    print(f"Очередь · {args.device} · один запуск на модель · TRAIN → VAL")
+    if args.prepare_only:
+        print("Подготовка TRAIN и VAL и расчёт баланса классов без обучения")
+    else:
+        print(f"Очередь · {args.device} · один запуск на модель · TRAIN → VAL")
+        for i, (name, spec) in enumerate(JOBS.items(), 1):
+            print(f"[{i}/7] {name:24} {spec['epochs']:2} эпох · {spec['metric']}")
     print("TRAIN · оригинал и две фиксированные аугментации · seed 42. VAL · только оригиналы.")
     print("COCO · на валидной области отсутствие полигонов означает отсутствие всех целевых классов.")
-    for i, (name, spec) in enumerate(JOBS.items(), 1):
-        print(f"[{i}/7] {name:24} {spec['epochs']:2} эпох · {spec['metric']}")
     if args.plan_only:
         return 0
     sources = cd.config_sources(root, args.methods_config)
-    missing = cd.rscd.prepare(sources, cd.REPO, cd.PRIOR, cd.DRIVE, cd.checkpoint, methods=["rscd_pscd"])
-    cd.check(not missing, "Не найдены локальные файлы RSCD PSCD или DINOv2. Проверьте --methods-config.")
-    opt = sources[0]["rscd_pscd"]
-    probe = ("import cv2, pycocotools.mask, torch, tqdm, PIL, facade_change.crop_benchmark; "
-             "from facade_change.methods.rscd import _local_imports; "
-             f"_local_imports({opt['source_root']!r}, {opt['py_utils_root']!r}); "
-             f"torch.cuda.set_device({args.device!r})")
+    probe = "import cv2, pycocotools.mask, torch, tqdm, PIL, facade_change.crop_benchmark"
+    if args.prepare_only:
+        opt = sources[0].get("rscd_pscd", {})
+    else:
+        missing = cd.rscd.prepare(sources, cd.REPO, cd.PRIOR, cd.DRIVE, cd.checkpoint, methods=["rscd_pscd"])
+        cd.check(not missing, "Не найдены локальные файлы RSCD PSCD или DINOv2. Проверьте --methods-config.")
+        opt = sources[0]["rscd_pscd"]
+        probe += ("; from facade_change.methods.rscd import _local_imports; "
+                  f"_local_imports({opt['source_root']!r}, {opt['py_utils_root']!r}); "
+                  f"torch.cuda.set_device({args.device!r})")
     driver = cd.choose_python([opt.get("worker_python"), *cd.workers(), sys.executable], probe)
     with cache_lock(root / "pipeline_full/cd/training/shared") as folder:
         if args.replace_old_labels:
             replace_old_labels(root, folder)
+        if (folder / CONFIG).is_file():
+            cd.check(read_json(folder / CONFIG).get("coco_background") is True,
+                     "Обнаружена старая разметка CD. Для замены результатов укажите --replace-old-labels.")
+        else:
+            cd.check(not any((folder / m).exists() for m in (*DINO, *RSCD, "msdzip-9x9")),
+                     f"Есть результаты без конфигурации очереди · {folder}")
+        if args.prepare_only:
+            if driver == sys.executable:
+                worker(folder, "prepare-only")
+            else:
+                subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name,
+                                "--worker", str(folder), "prepare-only"], cwd=cd.REPO, check=True)
+            return 0
         launch(root, folder, opt, driver, args.device)
     return 0
 
