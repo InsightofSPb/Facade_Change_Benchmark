@@ -20,6 +20,61 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkflowCLITests(unittest.TestCase):
+    def test_cd_history_reuses_full_token_cache_without_dino_config(self):
+        task = importlib.import_module(workflow.COMMANDS["train"]["cd-history"].module)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(task.cd, "run_history") as launch:
+            out = Path(tmp) / "cd"
+            features = out / "features"
+            (features / "report").mkdir(parents=True)
+            crops = out.parent / "crops"
+            crops.mkdir()
+            task.cd.write_json(crops / "manifest.json", {"tracks": [
+                dict(track_id="a", distinct_years=3), dict(track_id="b", distinct_years=2)]})
+            index = dict(report="report", sequences=[dict(track_id="a")],
+                         history_manifest_sha256=task.sha256(crops / "manifest.json"),
+                         encoder=dict(backbone="dinov2_vits14", weights_frozen=True, save_patch_tokens=True))
+            for tokens in (True, False):
+                index["encoder"]["save_patch_tokens"] = tokens
+                task.cd.write_json(features / "index.json", index)
+                task.cd.write_json(features / "report/run.json",
+                                   dict(status="completed", index_sha256=task.sha256(features / "index.json")))
+                if tokens:
+                    task.history_stage(out, "features", "facade_change", [], None)
+                else:
+                    with self.assertRaisesRegex(ValueError, "save-patch-tokens"):
+                        task.history_stage(out, "features", "facade_change", [], None)
+            launch.assert_not_called()
+
+    def test_cd_history_full_queue_keeps_independent_jobs_and_excludes_test(self):
+        task = importlib.import_module(workflow.COMMANDS["train"]["cd-history"].module)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(task.cd.crops_all, "full_selection"), \
+                patch.object(task.cd.crops_all, "crop_rows"), patch.object(task.base, "main", return_value=0) as train, \
+                patch.object(task, "history_stage") as stage, contextlib.redirect_stderr(io.StringIO()):
+            root = Path(tmp).resolve()
+            full = root / "pipeline_full"
+            (full / "crops").mkdir(parents=True)
+            task.cd.write_json(full / "crops/run.json", {"config": {"manifest_path": "manifest.json"}})
+            folder = full / "cd/training/shared"
+            folder.mkdir(parents=True)
+
+            def execute(out, name, module, args, explicit):
+                self.assertEqual(out, full / "cd")
+                self.assertNotIn("test", args)
+                if name == "labels":
+                    self.assertIn("--coco-background", args)
+                    self.assertEqual(args[args.index("--splits") + 1:][:2], ["train", "val"])
+                if name == "classifiers":
+                    self.assertEqual(len(args[args.index("--models") + 1:]), 6)
+                    raise ValueError("missing stable class")
+                if name == "spatial":
+                    (folder / task.base.INPUTS).touch()
+
+            stage.side_effect = execute
+            self.assertEqual(workflow.main(["train", "cd-history", "--with-base", "--root", tmp]), 1)
+            self.assertEqual([c.args[1] for c in stage.call_args_list],
+                             ["features", "labels", "classifiers", "spatial"])
+            train.assert_called_once_with(["--root", str(root), "--device", "cuda:0"])
+
     def test_cd_base_plan_is_gpu_only_and_excludes_comparisons(self):
         module = importlib.import_module(workflow.COMMANDS["train"]["cd-base"].module)
         with patch.object(module, "launch") as launch, contextlib.redirect_stdout(io.StringIO()) as output:
