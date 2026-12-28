@@ -97,8 +97,7 @@ python -s -m facade_change workflow prepare align-all \
   --review-file /mnt/d/2026-12-28-review.json
 ```
 
-Когда в сводке **0 pending**, все пары проверены. Для нарезки кропов
-используются только подтверждённые совмещения.
+Для нарезки кропов используются только подтверждённые совмещения.
 
 ### Результаты
 
@@ -109,7 +108,25 @@ python -s -m facade_change workflow prepare align-all \
 | `current/comparison.html` | Галерея совмещений |
 | `current/results.csv` | Метрики по парам и методам |
 | `selected/review.csv` | Решения по всем парам |
-| `selected/` | Сессия для нарезки кропов через `--alignment-session` |
+| `selected/` | Подтверждённые совмещения для нарезки кропов |
+
+## Нарезка кропов
+
+Когда в сводке **0 pending**, запустите нарезку в той же среде.
+
+```bash
+python -s -m facade_change workflow prepare crop-histories \
+  --pipeline ~/Facade_Change_Benchmark/pipeline_full
+```
+
+Для всех дат используется сетка опорного снимка. Размер кропа 224×224,
+шаг 192. Сохраняются кропы с покрытием от 80% на каждом отдельном снимке,
+включая участки с одним годом наблюдений. Общая площадь пары нужна для
+статистики. При следующем запуске скрипт использует готовые кропы.
+
+Откройте `pipeline_full/crops/gallery.html` для просмотра историй и масок.
+Рядом лежат сводка `summary.json` и таблица пар `pairs.csv`.
+[Как устроены данные](docs/2026-10-25_history_features.md).
 
 ## Работа с кодом
 

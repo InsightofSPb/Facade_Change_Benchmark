@@ -15,7 +15,7 @@
 | Направление / операция | Канонический владелец и потребители | Команда / конфигурация | Проверки | Подробная инструкция |
 | --- | --- | --- | --- | --- |
 | D: COCO, идентичность, split | `data.py` читает COCO; `dataset_setup.py` и `preparation.py` готовят manifest/split; потребители — semantic dataset и crop export | `workflow prepare dataset`; `configs/2026-10-03_dataset.example.json`, `2026-10-03_metadata_rules.json` | `test_dataset_setup.py`, `test_facade_split_v4.py`, `test_semantic_leakage.py`, `test_dataset_extension_guard.py` | [Подготовка](2026-10-11_two_path_dataset_preparation.md) |
-| D: геометрия и исходный RGB | `alignment.py`, `geometry.py`, `alignment_session.py`; потребители — batch, crop/history export, agentic pipeline | `workflow prepare align/crops`; параметры выбранной сессии, `--alignment-session` | `test_alignment_session.py`, `test_batch.py`, `test_crop_dataset.py`, `test_core.py` | [RGB ниже](#rgb-baseline), [истории](2026-10-25_history_features.md) |
+| D: геометрия и исходный RGB | `alignment.py`, `geometry.py`, `alignment_session.py`, `saved_geometry.py` | `workflow prepare align-all` → `workflow prepare crop-histories --pipeline …` | `test_alignment_session.py`, `test_batch.py`, `test_crop_dataset.py`, `test_core.py` | [RGB ниже](#rgb-baseline), [истории](2026-10-25_history_features.md) |
 | D/V: истории и признаки | `history_features.py`; потребители — history models, spatial change, agentic history | `workflow prepare crop-histories/history-features`; `configs/methods.example.json` | `test_history_features.py`, `test_temporal_inputs.py` | [Контракт истории](2026-10-25_history_features.md) |
 | D/X: входы пар и целевые маски | `annotation_targets.py`, `crop_benchmark.FrozenCrops/ExportCrops`; потребители — crop benchmark и history targets | `workflow prepare targets`, `workflow benchmark crops`; `--targets-run`, `--branches`, явный источник | `test_2026-10-25_history_targets.py`, `test_hypothesis_dataset.py`, `test_alignment_session.py` | [Цели](2026-10-25_history_targets.md), [парный протокол](2026-10-25-crop-benchmark.md) |
 | V: детекторы и модели | `methods/registry.py`, `methods/base.py`, `methods/remote.py`; потребители — benchmark, real history и `agentic/pipeline.py` | `workflow benchmark synthetic`; `configs/methods.example.json`, `benchmark.example.json` | `test_method_registry.py`, `test_method_workers.py`, `test_common_runner.py` | [Общий runner](2026-10-04_common_runner.md) |
@@ -57,11 +57,12 @@ report-командой для сокращённого RGB/SSIM запуска.
 
 ## Данные и сегментация
 
-`prepare dataset` принимает COCO и RGB. `prepare align` читает явный manifest;
-`prepare crops --alignment-session …` импортирует завершённую сохранённую сессию.
-Он проверяет hashes/review/split и не выбирает самый новый каталог.
-`--quality-report` допускается только по проверяемому контракту импорта;
-его наличие не переписывает статус исходного preparation.
+`prepare dataset` принимает COCO и RGB. После [проверки совмещений](../README.md#совмещение-фасадов-в-wsl)
+`prepare crop-histories --pipeline …` читает решения из `alignment/selected` и проверяет
+их связь с текущим запуском и зафиксированной разбивкой. Для истории используйте
+`--histories …/crops`, для парных экспериментов — `--crops …/crops`. Сегментация
+по `…/crops/dataset.json` использует исходные RGB и параметры из `prepared/split.json`.
+Для сохранённой сессии вне стандартной структуры есть `--alignment-session … --out …`.
 
 `data/dataset_statistics.py` — недоступная Cloud локальная разработка владельца.
 Её старая версия из `b5bdb7b8` не переносится. Активный код читает формат сессии,
