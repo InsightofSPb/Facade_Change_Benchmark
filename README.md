@@ -153,6 +153,16 @@ python -s -u -m facade_change workflow train cd-base
 Графики, скорость и веса сохраняются в `pipeline_full/cd/training/shared`.
 [Параметры и пути к весам](docs/2026-10-24-main-workflow.md#обучение-семи-моделей).
 
+Чтобы сравнить баланс классов на исходных данных и кропах с аугментациями,
+выполните команду до удаления `pipeline_full/cd/training`.
+
+```bash
+python -s -u -m facade_change workflow gallery class-balance
+```
+
+Две таблицы CSV сохраняются в `pipeline_full`. В «Эпоху» входят оригиналы
+TRAIN и две аугментации каждого кропа с пригодной разметкой. На VAL аугментаций нет.
+
 ### Сравнение методов
 
 После сверки запустите сравнение на готовых кропах 51 пары.

@@ -101,6 +101,8 @@ COMMANDS = {
                                       "Cache-only raw-pair or directed-delta event fusion"),
     },
     "gallery": {
+        "class-balance": Command("facade_change.2026-12-28_class_balance",
+                                 "Report TRAIN/VAL class balance before and after the saved cd-base augmentations"),
         "agentic": Command("facade_change.agentic.cli", "Saved image evidence, tool trace and costs", ("report",)),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",
                                   "Rebuild spatial comparisons from saved maps", ("gallery",)),

@@ -220,6 +220,71 @@ class CropTargetPipelineTests(unittest.TestCase):
                 "--out", str(self.root / "cli-targets"), "--gallery-limit", "0"]]), 0)
         self.assertEqual(read_json(self.root / "cli-targets/summary.json")["kind"], "crop_annotation_targets")
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "semantic validation ownership requires torch")
+    def test_class_balance_follows_saved_masks_and_native_ownership(self):
+        from facade_change import cd_dino_variants_and_rscd_finetuning as queue
+        from facade_change.augmentations import training_policy
+        from facade_change.crop_dataset import semantic_index
+        from facade_change.history_features import Fingerprints
+        from facade_change.segmentation.data import PreparedData
+        from facade_change.segmentation.prepared import prepare_augmentations
+
+        base = self.root / "pipeline_full"
+        shared = base / "cd/training/shared"
+        shared.mkdir(parents=True)
+        self.crops = self.crops.rename(base / "crops")
+        split = read_json(self.crops / "split.json")
+        split["crop_geometry"] = dict(crop_size=16, crop_stride=8)
+        write_json(self.root / "2026-12-28-split.json", split)
+        source = dict(manifest=str(self.annotation_manifest), split=str(self.root / "2026-12-28-split.json"))
+        config = semantic_index(source, self.crops, Fingerprints())
+        write_json(self.crops / "dataset.json", config)
+        self.repin("dataset.json", "semantic_manifest.json", "semantic_crops.jsonl")
+        targets = shared.parent / "targets"
+        self.export("--coco-background", "--out", str(targets), "--gallery-limit", "0")
+        policy = training_policy([dict(id="light", kind="exposure"), dict(id="hide", kind="occlusion")])
+        pairs = shared / "pairs"
+        queue.prepare_pairs(self.crops, targets, pairs, policy)
+        data = PreparedData(self.crops, coco_background=True)
+        prepare_augmentations(data, shared / "augmentations", shared=policy)
+        hashes = {str(p.relative_to(shared.parent)): sha256(p / "run.json")
+                  for p in (pairs, shared / "augmentations", targets)}
+        write_json(shared / "2026-12-28-inputs.json", hashes)
+
+        args = ["gallery", "class-balance", "--root", str(self.root)]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(workflow.main(args), 0)
+            self.assertEqual(workflow.main(args), 0)
+        self.assertEqual(len(list(base.glob("*.csv"))), 2)
+        with next(base.glob("*-segmentation.csv")).open(encoding="utf-8-sig") as stream:
+            sem = {(r["split"], r["stage"], r["name"]): r for r in csv.DictReader(stream)}
+        with next(base.glob("*-cd.csv")).open(encoding="utf-8-sig") as stream:
+            cd = {(r["split"], r["stage"]): r for r in csv.DictReader(stream)}
+        native = sem["train", "native", "Фон"]
+        self.assertEqual((native["valid_pixels"], native["positive_pixels"]), ("2304", "768"))
+        self.assertEqual(float(sem["train", "original", "Фон"]["pixel_pct"]), 25)
+        self.assertEqual(sem["train", "epoch", "Фон"]["samples"], "36")
+        self.assertNotIn(("val", "augmented", "Фон"), sem)
+        self.assertEqual(sem["train", "native", "CRACK"]["positive_pixels"], "192")
+        for name in ("Фон", "CRACK", "WALL"):
+            for key in ("positive_pixels", "valid_pixels"):
+                self.assertEqual(int(sem["train", "epoch", name][key]),
+                                 sum(int(sem["train", s, name][key]) for s in ("original", "augmented")))
+        self.assertEqual(float(cd["train", "original"]["changed_pct"]), 12.5)
+        self.assertEqual(float(cd["val", "validation"]["changed_known_pct"]), 6.25)
+        epoch = cd["train", "epoch"]
+        self.assertGreater(int(epoch["unknown_pixels"]), 0)
+        changed = int(epoch["changed_pixels"])
+        self.assertAlmostEqual(float(epoch["changed_known_pct"]), 100 * changed / (changed + int(epoch["stable_pixels"])))
+        self.assertNotIn("test", {key[0] for key in (*sem, *cd)})
+        self.assertEqual(hashes, {name: sha256(shared.parent / name / "run.json") for name in hashes})
+
+        # A previous dataset's report must not conceal a stale cache.
+        (pairs / read_json(pairs / "index.json")["cases"][0]["path"]).write_bytes(b"changed")
+        report = importlib.import_module(workflow.COMMANDS["gallery"]["class-balance"].module)
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            report.collect(base)
+
     def test_mixed_geometry_masks_match_exact_saved_rgb_crop_grid(self):
         before = {p: sha256(p) for p in self.crops.rglob("*") if p.is_file()}
         summary = self.export()
