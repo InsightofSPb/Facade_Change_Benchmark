@@ -200,6 +200,21 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(read_json(self.root / "full/summary.json")["results"],
                          read_json(self.root / "reuse/summary.json")["results"])
 
+    def test_combine_filtered_history_runs_reuses_each_verified_map(self):
+        args = arguments(self.root)
+        parts = []
+        for method in args.methods:
+            part = arguments(self.root, methods=[method])
+            part.out = str(self.root / method)
+            self.run_quiet(part, fake=True)
+            parts.append(part.out)
+        args.reuse_method_runs = parts
+        before = FakeScorer.calls
+        self.run_quiet(args, fake=True)
+        self.assertEqual(before, FakeScorer.calls)
+        expected = [r for p in parts for r in read_json(Path(p) / "summary.json")["results"]]
+        self.assertEqual(expected, read_json(self.root / "full/summary.json")["results"])
+
     def test_modified_inputs_rejected_before_inference(self):
         index = read_json(self.root / "prepared/index.json")
         row = index["tracks"][0]["observations"][0]

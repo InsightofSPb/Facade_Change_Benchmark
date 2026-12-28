@@ -80,6 +80,8 @@ def main(argv=None):
                              help='Canonical pilot: столько полных историй на TRAIN и VAL')
         command.add_argument('--geoscd-run', help='Дополнительный кэш готовых пар GeoSCD')
         command.add_argument('--reuse-run', help='Переиспользовать проверенные парные карты отдельного pilot')
+        command.add_argument('--reuse-method-runs', nargs='+', default=argparse.SUPPRESS,
+                             help='Завершённые расчёты отдельных методов канонических историй')
         command.add_argument('--resume', action='store_true')
         command.add_argument('--retry-failed', action='store_true')
         command.add_argument('--max-hours', type=float, help='Мягкий лимит: остановка между единицами работы')
@@ -120,6 +122,8 @@ def main(argv=None):
         path = Path(args.run).expanduser() / 'run.json'
         if path.exists() and json.loads(path.read_text()).get('kind') == 'canonical_history_benchmark':
             canonical = 'report'
+    if getattr(args, 'reuse_method_runs', None) and (canonical != 'run' or args.reuse_run):
+        parser.error('--reuse-method-runs requires canonical histories and cannot be combined with --reuse-run')
     if canonical:
         module = importlib.import_module('facade_change.research.2026-11-04_history_benchmark' +
                                          ('_data' if canonical == 'prepare' else ''))

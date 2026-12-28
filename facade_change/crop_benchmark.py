@@ -1,8 +1,7 @@
 """Benchmark frozen crop controls or a complete aligned RGB crop export.
 
-Fit thresholds on clean TRAIN only, keep them for every evaluation split, and
-retain raw RGB as the scorer input. Full exports include explicit TEST results;
-the existing augmented development protocol remains TRAIN/VAL only.
+Calibrate on clean VAL for exported pairs and freeze thresholds before TEST.
+The separate augmented development protocol retains its original TRAIN fit.
 """
 from __future__ import annotations
 
@@ -37,7 +36,8 @@ from scripts.real_eval.real_gt_metrics import evaluate_mask
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
 EXPORT_METHODS = (*ALL_METHODS, *compression.METHODS)
 PROTOCOL = "crop-development-clean-train-v1"
-FULL_PROTOCOL = "crop-export-clean-train-v1"
+FULL_PROTOCOL = "crop-export-clean-val-v2"
+SMOKE_PROTOCOL = "crop-export-smoke-v1"
 METRICS = ("f1", "iou", "precision", "recall", "fpr")
 FIELDS = ("method", "branch", "case_id", "dataset_crop_id", "building_id", "view_id", "split",
           "scenario_id", "nuisance_kind", "state", "hypothesis", "sham_self_paste", "target_type", "category_id", "category",
@@ -264,10 +264,12 @@ class ExportCrops(FrozenCrops):
     protocol = FULL_PROTOCOL
     kind = "crop_export_benchmark"
 
-    def __init__(self, crops, targets_run, splits, max_pairs_per_split):
+    def __init__(self, crops, targets_run, splits, max_pairs_per_split, *, smoke=False):
+        if smoke:
+            self.protocol = SMOKE_PROTOCOL
         if (not splits or len(set(splits)) != len(splits)
-                or set(splits) - {"train", "val", "test"} or "train" not in splits):
-            raise ValueError("Full crop evaluation needs unique --splits including train for threshold calibration")
+                or set(splits) - {"train", "val", "test"} or (not smoke and "val" not in splits)):
+            raise ValueError("Full crop evaluation needs unique --splits including val for threshold calibration")
         self.root = Path(crops).expanduser().resolve()
         self.fp = Fingerprints()
         self.fp.add(self.root / "run.json")
@@ -454,12 +456,14 @@ def _gpu_report(device):
     return result
 
 
-def _calibrate(rows, grid):
-    """Building macro over clean TRAIN ROIs; no VAL or nuisance-specific fitting."""
+def _calibrate(rows, grid, *, split="train"):
+    """Building macro over clean ROIs from the protocol's calibration split."""
+    if split not in {"train", "val"}:
+        raise ValueError("Calibration split must be train or val")
     positive, negative = defaultdict(list), defaultdict(list)
     for case, counts in rows:
-        if case["split"] != "train" or case["nuisance_kind"] != "identity":
-            raise ValueError("Calibration accepts clean TRAIN only")
+        if case["split"] != split or case["nuisance_kind"] != "identity":
+            raise ValueError(f"Calibration accepts clean {split.upper()} only")
         if case.get("sham_self_paste"):
             continue
         tp, fp, fn, tn = counts
@@ -468,13 +472,13 @@ def _calibrate(rows, grid):
         if np.any(fp+tn > 0):
             negative[case["building_id"]].append(fp/np.maximum(fp+tn, 1))
     if not positive or not negative:
-        raise ValueError("Clean TRAIN needs known positive and negative pixels; increase the explicit smoke subset or inspect masks")
+        raise ValueError(f"Clean {split.upper()} needs known positive and negative pixels. Check the subset and masks.")
     f1 = np.mean([np.mean(v, axis=0) for v in positive.values()], axis=0)
     fpr = np.mean([np.mean(v, axis=0) for v in negative.values()], axis=0)
     tied = np.flatnonzero(np.isclose(f1, f1.max(), rtol=0, atol=1e-12))
     tied = tied[np.isclose(fpr[tied], fpr[tied].min(), rtol=0, atol=1e-12)]
     selected = int(tied[-1])
-    return dict(threshold=float(grid[selected]), selection_split="train", selection_scenario="identity",
+    return dict(threshold=float(grid[selected]), selection_split=split, selection_scenario="identity",
                 criterion="max building-macro positive-ROI F1; then min building-macro known-negative FPR; then highest threshold",
                 prediction_rule="float32 score > threshold", positive_buildings=len(positive), negative_buildings=len(negative),
                 curve=[dict(threshold=float(t), f1=float(f1[i]), fpr=float(fpr[i])) for i, t in enumerate(grid)])
@@ -566,7 +570,8 @@ def run(args):
         if args.branches != ["real"]:
             raise ValueError("--crops evaluates original real pairs only; use --branches real")
         args.splits = args.splits or ["train", "val", "test"]
-        data = ExportCrops(args.crops, args.targets_run, args.splits, smoke or args.max_pairs_per_split)
+        data = ExportCrops(args.crops, args.targets_run, args.splits, smoke or args.max_pairs_per_split,
+                           smoke=bool(smoke))
         if smoke and len(data.cases) != smoke:
             raise ValueError("Not enough TRAIN crop pairs for requested smoke check")
     else:
@@ -574,6 +579,8 @@ def run(args):
             raise ValueError("--splits belongs to --crops; augmented development data retain TRAIN/VAL")
         data = FrozenCrops(args.dataset_run, args.targets_run, args.branches, args.max_pairs_per_split)
     protocol, run_kind = data.protocol, data.kind
+    calibration_split = "val" if raw_export else "train"
+    calibration_label = f"clean {calibration_split.upper()}"
     actual_splits = sorted({case["split"] for case in data.cases})
     out = Path(args.out).expanduser().resolve()
     for root in (data.root, data.target_root):
@@ -631,11 +638,12 @@ def run(args):
                           "procedural edit GT and separate annotation-derived real changes; unknown pixels ignored"),
             inference_inputs="RGB pair and original geometry only; no target masks or artificial visibility",
             calibration=("smoke check only, fixed 0.5 for previews" if smoke else
-                         "clean TRAIN only, one threshold per method/branch; sham excluded; fixed for all evaluation cases"),
+                         f"{calibration_label} only, one threshold per method/branch; sham excluded; fixed for all evaluation cases"),
             statistical_unit=("building; overlapping crops are correlated; means over exported crop pairs, not whole-facade IoU"
                               if raw_export else "building; selected overlapping crops are correlated; exploratory development cohort; no TEST"),
-            split_roles=(dict(train="calibration and in-sample diagnostics; checkpoints may have seen these images",
-                              val="separate validation", test="separate frozen-threshold evaluation",
+            split_roles=(dict(train="smoke diagnostics only") if smoke else
+                         dict(train="model training and in-sample diagnostics",
+                              val="threshold and hyperparameter selection", test="separate frozen-threshold evaluation",
                               checkpoint_independence="not established by this crop split; retain checkpoint provenance")
                          if raw_export else dict(train="calibration and diagnostics", val="development evaluation"))))
         write_json(out / "selection.json", data.selection)
@@ -738,8 +746,8 @@ def run(args):
                     return record, arrays, reference, source, target, layers
 
                 calibration = defaultdict(list)
-                train_cases = [c for c in data.cases if c["split"] == "train" and c["nuisance_kind"] == "identity"]
-                for case in (() if smoke else progress(train_cases, f"{method}: clean TRAIN")):
+                clean_cases = [c for c in data.cases if c["split"] == calibration_split and c["nuisance_kind"] == "identity"]
+                for case in (() if smoke or native else progress(clean_cases, f"{method}: {calibration_label}")):
                     record, arrays, _, _, labels, _ = score_case(case)
                     for variant, score_key in variants.items():
                         counts = _counts(arrays[score_key], labels, grid)
@@ -752,7 +760,7 @@ def run(args):
                             thresholds[variant][branch] = dict(threshold=.5, criterion=criterion,
                                                                selection_split=None, selection_scenario=None)
                         else:
-                            thresholds[variant][branch] = _calibrate(calibration[variant, branch], grid)
+                            thresholds[variant][branch] = _calibrate(calibration[variant, branch], grid, split=calibration_split)
                     store.event("thresholds_frozen", method=variant,
                                 thresholds={b: t["threshold"] for b, t in thresholds[variant].items()})
                 write_json(out / "threshold_selection.json", dict(protocol=protocol, methods=thresholds))
@@ -800,7 +808,7 @@ def run(args):
                 '<style>body{font:16px system-ui;margin:24px}td{padding:6px;vertical-align:top}</style>',
                 '<h1>Frozen crop comparisons</h1><p>Reference / source / target (gray unknown) / score / prediction on known support.</p>',
                 ('<p>Smoke check only. Fixed preview threshold 0.5. No calibration or model ranking.</p>' if smoke else
-                 '<p>Clean TRAIN thresholds; unchanged across evaluation splits. TRAIN is in-sample diagnostics. '
+                 f'<p>Score thresholds selected on {calibration_label}. Native masks are unchanged. TRAIN is diagnostic. '
                  'Real targets are annotation-derived; checkpoint independence requires its own provenance.</p>'),
                 *exposure_notes, '<table>', *html_rows, '</table>']
         (out / "gallery.html").write_text('\n'.join(page), encoding="utf-8")
@@ -809,8 +817,8 @@ def run(args):
             selected_pair_count=data.selection["selected_pair_count"], methods=list(thresholds),
             cases_by_branch=dict(Counter(c["branch"] for c in data.cases)),
             case_method_evaluations=processed, computed_maps=computed, reused_map_reads=reused,
-            threshold_split=None if smoke else "clean TRAIN",
-            evaluation_split=("; ".join("TRAIN diagnostics" if part == "train" else part.upper() + " evaluation"
+            threshold_split=calibration_label if any(t["selection_split"] for v in thresholds.values() for t in v.values()) else None,
+            evaluation_split=("; ".join({"train": "TRAIN diagnostics", "val": "VAL calibration", "test": "TEST evaluation"}[part]
                                         for part in args.splits) if raw_export else "VAL; TRAIN diagnostics also saved"),
             test_used="test" in actual_splits,
             checkpoint_exposure=checkpoint_exposure,
@@ -847,7 +855,7 @@ def parser():
     cli.add_argument("--branches", nargs="+", choices=("synthetic", "real"),
                      help="Default: both augmented branches, or real only for --crops")
     cli.add_argument("--splits", nargs="+", choices=("train", "val", "test"),
-                     help="With --crops: default train val test; train is required for calibration")
+                     help="With --crops: default train val test. VAL is required except for --smoke-pairs.")
     cli.add_argument("--methods", nargs="+", choices=EXPORT_METHODS, default=["rgb_diff", "ssim"])
     cli.add_argument("--component-runs", default=argparse.SUPPRESS,
                      help="Directory of completed per-method runs for cached OpenZL fusions on --crops")

@@ -68,8 +68,8 @@ COMMANDS = {
     "benchmark": {
         "agentic": Command("facade_change.agentic.cli", "New RGB pairs, persistent regions and bounded Qwen tools", ("run",)),
         "cd-all": Command("facade_change.2026-12-28_cd_all",
-                          "Run pair CD and histories on the synchronized subset. Use --no-training for frozen models."),
-        "crops": Command("facade_change.crop_benchmark", "Selected controls or full RGB export; TRAIN thresholds and separate split/class metrics"),
+                          "Pair CD and histories. Filter with --methods or --exclude-methods. Use --pairs-only to skip histories."),
+        "crops": Command("facade_change.crop_benchmark", "RGB exports with VAL calibration or archived augmented controls"),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",
                                   "Shared spatial evaluation with DINO and AnyChange baselines", ("evaluate",)),
         "history-scores": Command("facade_change.research.2026-10-25_history_models",

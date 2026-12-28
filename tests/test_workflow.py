@@ -89,7 +89,33 @@ class WorkflowCLITests(unittest.TestCase):
         self.assertFalse(any(s[0] == "fusion-fixed" for s in limited))
         with patch.object(cd, "run", return_value=0) as run:
             self.assertEqual(cli.main(["workflow", "benchmark", "cd-all", "--no-training"]), 0)
-        run.assert_called_once_with(cd.crops_all.DEFAULT_ROOT.expanduser().resolve(), None, False, None, False, True)
+        self.assertTrue(run.call_args.kwargs["no_training"])
+
+    def test_cd_all_filters_methods_dependencies_and_history(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        selected = cd.methods(exclude=["jpegls_*", "h264_rgb", "msdzip_*", "geoscd", "anychange"])
+        self.assertEqual(len(selected), 15)
+        self.assertNotIn("b11_msdzip_openzl", selected)
+        self.assertIn("b11_openzl", selected)
+        self.assertEqual(cd.methods(["b11_openzl"]), ["dinov2", "openzl_separate", "b11_openzl"])
+        self.assertEqual(cd.methods(["ssim", "rgb_diff", "ssim"]), ["rgb_diff", "ssim"])
+        self.assertEqual(cd.methods(["dinov2_block_*", "dinov2_mean"]), ["dinov2"])
+        with self.assertRaises(ValueError):
+            cd.methods(["does_not_exist"])
+        with self.assertRaises(ValueError):
+            cd.methods(exclude=["*"])
+        with patch.object(cd, "read_json", return_value={"config": {"manifest_path": "manifest.json"}}):
+            steps = list(cd.history_steps(Path("subset/cd"), cd.PARTS, selected=selected))
+            single = list(cd.history_steps(Path("subset/cd"), cd.PARTS, selected=["ssim"]))
+            self.assertEqual(list(cd.history_steps(Path("subset/cd"), cd.PARTS, selected=["h264_rgb"])), [])
+        self.assertEqual([s[0] for s in single], ["prepared", "history-parts/ssim"])
+        self.assertEqual(single[1][3][single[1][3].index("--methods") + 1], "ssim")
+        self.assertEqual({name for name, *_ in steps}, {"prepared", "features", "history-scores", "labels"} |
+                         {"history-parts/" + m for m in cd.canonical.METHODS if m in selected})
+        with patch.object(cd, "run", return_value=0) as run:
+            self.assertEqual(cli.main(["workflow", "benchmark", "cd-all", "--methods", "ssim", "--pairs-only"]), 0)
+        self.assertEqual(run.call_args.kwargs["include"], ["ssim"])
+        self.assertTrue(run.call_args.kwargs["pairs_only"])
 
     def test_cd_all_local_rscd_precedes_setup_and_lists_missing_head(self):
         cd = importlib.import_module("facade_change.2026-12-28_cd_all")
@@ -151,6 +177,14 @@ class WorkflowCLITests(unittest.TestCase):
             self.assertEqual(next(line.split() for line in lines if line.startswith("example ")),
                              ["example", "val", "0.0000", "—", "0.4000"])
             self.assertNotIn("0.9300", (folder / "2026-12-28-report.html").read_text(encoding="utf-8"))
+            part = folder / "history-parts/ssim"
+            part.mkdir(parents=True)
+            (part / "metrics.csv").write_text(
+                "method,mode,split,slice_type,buildings,f1,iou,precision,recall,fpr\n"
+                "ssim,history,val,overall,1,0.5,0.4,1,0.25,0\n", encoding="utf-8")
+            stages["history-parts/ssim"] = dict(folder="history-parts/ssim", status="completed", detail="")
+            self.assertCountEqual([row["method"] for row in cd._history_rows(folder, stages)],
+                                  ["example", "example", "ssim"])
 
     def test_agentic_route_keeps_backend_arguments_and_exit_status(self):
         backend = Mock()

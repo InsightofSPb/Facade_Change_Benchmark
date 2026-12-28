@@ -381,6 +381,20 @@ def run(args):
         record = read_json(reuse / "run.json")
         if record.get("kind") != "canonical_history_benchmark" or record.get("status") != "completed":
             raise ValueError("--reuse-run requires a completed canonical-history pilot/run")
+    reuse_by_method = {}
+    for folder in getattr(args, "reuse_method_runs", ()):
+        path = Path(folder).expanduser().resolve()
+        record = read_json(path / "run.json")
+        if (record.get("kind") != "canonical_history_benchmark" or record.get("status") != "completed"
+                or len(record.get("methods", ())) != 1 or record.get("pilot") != pilot
+                or record["config"]["prepared"] != str(data.root)):
+            raise ValueError(f"Expected a completed single-method run on the same histories: {path}")
+        method = record["methods"][0]
+        if method not in methods or method in reuse_by_method:
+            raise ValueError(f"Unexpected or duplicate history method: {method}")
+        reuse_by_method[method] = path
+    if reuse_by_method:
+        config["reuse_method_runs"] = {m: str(p) for m, p in reuse_by_method.items()}
     store = data_module.Store(out, config, resume=args.resume)
     store.record["kind"] = "canonical_history_benchmark"
     write_json(out / "run.json", store.record)
@@ -413,7 +427,7 @@ def run(args):
                 store.event("method_activated", method=method, cold_start_seconds=startup[method],
                             checkpoint_exposure=exposure[method])
                 signature = digest([code, method, settings, identity])
-                cache = PairCache(store, scorer, method, signature, deadline, reuse)
+                cache = PairCache(store, scorer, method, signature, deadline, reuse_by_method.get(method, reuse))
                 maps[method], thresholds[method] = {}, {}
                 for mode in MODES:
                     cache.mode = mode
@@ -472,6 +486,7 @@ def run(args):
         gallery(out, data, maps, thresholds)
         timing_report(store, data, methods, calls, startup)
         store.finish("completed", summary_sha256=sha256(out / "summary.json"),
+                     metrics_csv_sha256=sha256(out / "metrics.csv"),
                      maps_index_sha256=sha256(out / "maps_index.json"),
                      thresholds_sha256=sha256(out / "thresholds.json"), pilot=pilot,
                      counts=data.selection["counts"], methods=methods)

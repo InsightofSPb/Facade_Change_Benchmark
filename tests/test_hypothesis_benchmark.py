@@ -744,7 +744,8 @@ class FullCropBenchmarkTests(unittest.TestCase):
         self.assertEqual(len(unknown), 6)
         self.assertTrue(all(r["f1"] == "" and r["fpr"] == "" for r in unknown))
         thresholds = read_json(self.root / "run/threshold_selection.json")
-        self.assertTrue(all(m["real"]["selection_split"] == "train" for m in thresholds["methods"].values()))
+        self.assertEqual(result["threshold_split"], "clean VAL")
+        self.assertTrue(all(m["real"]["selection_split"] == "val" for m in thresholds["methods"].values()))
         with (self.root / "run/classes.csv").open() as stream:
             self.assertEqual(len(list(csv.DictReader(stream))), 36)
 
@@ -777,7 +778,7 @@ class FullCropBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["case_method_evaluations"], 9 * 7)
         run = self.root / "run"
         thresholds = read_json(run / "threshold_selection.json")["methods"]
-        self.assertTrue(all(v["real"]["selection_split"] == "train" for v in thresholds.values()))
+        self.assertTrue(all(v["real"]["selection_split"] == "val" for v in thresholds.values()))
         self.assertGreater(len({v["real"]["threshold"] for v in thresholds.values()}), 1)
         with (run / "cases.csv").open() as stream:
             rows = list(csv.DictReader(stream))
@@ -839,7 +840,7 @@ class FullCropBenchmarkTests(unittest.TestCase):
                 self.assertEqual(result["checkpoint_exposure"][name]["exploratory_splits"], ["val"])
             folder = self.root / name
             threshold = read_json(folder / "threshold_selection.json")["methods"][name]["real"]
-            self.assertEqual(threshold["selection_split"], "train")
+            self.assertEqual(threshold["selection_split"], "val")
             for unit in (folder / "units").glob("*.json"):
                 record = read_json(unit)
                 ref = np.asarray(Image.open(self.crops / record["case_id"] / "reference_rgb.png"))
@@ -1000,11 +1001,11 @@ class FullCropBenchmarkTests(unittest.TestCase):
             with np.load(path) as before, np.load(self.root / "audited/maps" / path.name) as after:
                 np.testing.assert_array_equal(before["scores"], after["scores"])
 
-    def test_test_labels_do_not_change_thresholds(self):
+    def test_train_and_test_labels_do_not_change_export_thresholds(self):
         benchmark.run(self.args())
         before = read_json(self.root / "run/threshold_selection.json")
         for event in self.events:
-            if event["split"] != "test":
+            if event["split"] == "val":
                 continue
             path = self.targets / event["target_path"]
             with np.load(path) as arrays:
@@ -1019,6 +1020,25 @@ class FullCropBenchmarkTests(unittest.TestCase):
         self.save_targets()
         benchmark.run(self.args("--out", str(self.root / "changed-test")))
         self.assertEqual(before, read_json(self.root / "changed-test/threshold_selection.json"))
+
+    def test_cd_all_reads_previous_pairs_and_refuses_changed_inputs(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        root = self.root / "cd"
+        (root / "configs").mkdir(parents=True)
+        self.targets = self.targets.rename(root / "targets")
+        for i, method in enumerate(("rgb_diff", "ssim"), start=1):
+            settings = root / "configs" / f"2026-12-28-{method}.local.json"
+            write_json(settings, dict(methods={method: {}}))
+            benchmark.run(self.args("--methods", method, "--methods-config", str(settings),
+                                    "--out", str(root / "methods" / method)))
+            with patch.object(benchmark, "make_scorer", side_effect=AssertionError("unexpected inference")):
+                stages, results = cd.previous_results(root, len(self.rows), False)
+            self.assertEqual(len(stages), i)
+            self.assertEqual(len(results), 3 * i)
+            self.assertEqual(len({(r["method"], r["split"]) for r in results}), len(results))
+        write_json(settings, dict(methods={}))
+        with self.assertRaisesRegex(ValueError, "Другой набор"):
+            cd.previous_results(root, len(self.rows), False)
 
     def test_bad_targets_and_leakage_fail_before_model(self):
         self.target_index["crop_index_sha256"] = "wrong"
@@ -1075,9 +1095,13 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed outputs"):
             benchmark.run(self.args("--resume"))
 
-    def test_explicit_train_requirement_and_smoke_selection(self):
-        with self.assertRaisesRegex(ValueError, "including train"):
-            benchmark.run(self.args("--splits", "val", "test"))
+    def test_export_requires_val_and_calibrates_before_test_without_train(self):
+        with self.assertRaisesRegex(ValueError, "including val"):
+            benchmark.run(self.args("--splits", "train", "test"))
+        with patch.object(benchmark, "_calibrate", wraps=benchmark._calibrate) as calibrate:
+            result = benchmark.run(self.args("--splits", "test", "val"))
+        self.assertEqual(result["threshold_split"], "clean VAL")
+        self.assertEqual([case["split"] for case, _ in calibrate.call_args.args[0]], ["val"] * 3)
         data = benchmark.ExportCrops(self.crops, self.targets, ["train", "val", "test"], 1)
         self.assertEqual(len(data.cases), 3)
         self.assertFalse(data.selection["complete_requested_splits"])
