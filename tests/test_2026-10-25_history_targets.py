@@ -240,9 +240,31 @@ class CropTargetPipelineTests(unittest.TestCase):
         config = semantic_index(source, self.crops, Fingerprints())
         write_json(self.crops / "dataset.json", config)
         self.repin("dataset.json", "semantic_manifest.json", "semantic_crops.jsonl")
+        parent = read_json(self.crops / "run.json")
+        parent["config"]["manifest_path"] = str(self.annotation_manifest)
+        parent["config"]["input_sha256"]["manifest"] = sha256(self.annotation_manifest)
+        write_json(self.crops / "run.json", parent)
+
+        # An interrupted legacy run has no inputs.json. Preview the new masks in isolation.
+        args = ["gallery", "class-balance", "--root", str(self.root)]
+        write_json(shared / queue.CONFIG, {"legacy": True})
+        session = queue.cd.load_session(parent["config"]["alignment_session"])
+        with mock.patch.object(queue.cd.crops_all, "full_selection", return_value=session), \
+                mock.patch.object(queue, "launch") as launch, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                workflow.main(args)
+            self.assertEqual(workflow.main([*args, "--from-crops"]), 0)
+            launch.assert_not_called()
+        self.assertEqual(read_json(shared / queue.CONFIG), {"legacy": True})
+        self.assertEqual(set(shared.parent.rglob("*")), {shared, shared / queue.CONFIG})
+        self.assertFalse(list(base.glob(".*-balance-*")))
+        preview = {p.name: p.read_bytes() for p in base.glob("*.csv")}
+        self.assertEqual(len(preview), 2)
+
         targets = shared.parent / "targets"
-        self.export("--coco-background", "--out", str(targets), "--gallery-limit", "0")
-        policy = training_policy([dict(id="light", kind="exposure"), dict(id="hide", kind="occlusion")])
+        self.export("--coco-background", "--splits", "train", "val", "--out", str(targets), "--gallery-limit", "0")
+        policy = training_policy(read_json(queue.H0)["scenarios"])
         pairs = shared / "pairs"
         queue.prepare_pairs(self.crops, targets, pairs, policy)
         data = PreparedData(self.crops, coco_background=True)
@@ -251,11 +273,9 @@ class CropTargetPipelineTests(unittest.TestCase):
                   for p in (pairs, shared / "augmentations", targets)}
         write_json(shared / "2026-12-28-inputs.json", hashes)
 
-        args = ["gallery", "class-balance", "--root", str(self.root)]
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(workflow.main(args), 0)
-            self.assertEqual(workflow.main(args), 0)
-        self.assertEqual(len(list(base.glob("*.csv"))), 2)
+        self.assertEqual({p.name: p.read_bytes() for p in base.glob("*.csv")}, preview)
         with next(base.glob("*-segmentation.csv")).open(encoding="utf-8-sig") as stream:
             sem = {(r["split"], r["stage"], r["name"]): r for r in csv.DictReader(stream)}
         with next(base.glob("*-cd.csv")).open(encoding="utf-8-sig") as stream:

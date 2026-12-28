@@ -1,8 +1,10 @@
-"""Report class balance on the frozen TRAIN and VAL masks used by cd-base."""
+"""Report TRAIN/VAL class balance using saved cd-base masks or the original crops."""
 from __future__ import annotations
 
 import argparse
 import csv
+import subprocess
+import sys
 import tempfile
 from collections import defaultdict
 from datetime import date
@@ -115,13 +117,15 @@ def pair_rows(folder, run, index, summary):
     return rows
 
 
-def collect(base):
+def collect(base, training=None):
     crops = base / "crops"
-    training = base / "cd/training"
+    if training is None:
+        training = base / "cd/training"
     shared = training / "shared"
     inputs = shared / "2026-12-28-inputs.json"
     if not inputs.is_file():
-        raise ValueError(f"Нет готовых пар и аугментаций cd-base · {inputs}")
+        raise ValueError(f"Нет готовых пар и аугментаций cd-base · {inputs}. "
+                         "Для расчёта до обучения добавьте --from-crops.")
     fp = Fingerprints()
     fp.add(inputs)
     hashes = read_json(inputs)
@@ -132,7 +136,7 @@ def collect(base):
     summary = read_json(artifact(targets, target_run, "summary.json", {}))
     if (target_run["kind"] != "crop_annotation_targets" or target_run["status"] != "completed"
             or summary.get("scope") != COCO_SCOPE):
-        raise ValueError("Требуются маски cd-base с учётом фона COCO")
+        raise ValueError("Старые маски CD. Для расчёта с учётом фона COCO добавьте --from-crops.")
 
     folder = shared / "pairs"
     run = read_json(folder / "run.json")
@@ -157,8 +161,12 @@ def collect(base):
         raise ValueError("Число пригодных пар отличается от числа пар для RSCD")
     segmentation = semantic_rows(prepared)
     fp.verify()
+    # Temporary run records include paths and timestamps. Identify the data and recipes instead.
+    inputs_hash = digest([linked["crops"], prepared.config["policy"], data.metadata["sha256"], summary["scope"],
+                          [run["artifact_sha256"][case["path"]] for case in index["cases"]],
+                          [record["labels_sha256"] for record in prepared.records]])
     return dict(cd=cd, segmentation=segmentation), dict(
-        inputs_sha256=digest(hashes), split_sha256=sha256(crops / "split.json"), script_sha256=sha256(__file__))
+        inputs_sha256=inputs_hash, split_sha256=sha256(crops / "split.json"), script_sha256=sha256(__file__))
 
 
 def pct(value):
@@ -207,8 +215,7 @@ def tables(result):
         "На VAL используются только оригиналы. Метрики сегментации на VAL учитывают каждый пиксель один раз.")
 
 
-def report(base):
-    result, metadata = collect(base)
+def report(base, result, metadata):
     for title, table, note in tables(result):
         print("\n" + title)
         widths = [max(map(len, column)) for column in zip(*table)]
@@ -234,11 +241,31 @@ def report(base):
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--root", type=Path, default=Path.home() / "Facade_Change_Benchmark")
+    cli.add_argument("--from-crops", action="store_true",
+                     help="Временно подготовить маски и аугментации из кропов без запуска обучения")
     args = cli.parse_args(argv)
-    base = args.root.expanduser().resolve() / "pipeline_full"
+    root = args.root.expanduser().resolve()
+    base = root / "pipeline_full"
     try:
-        report(base)
-    except (OSError, ValueError, KeyError) as error:
+        if args.from_crops:
+            from . import cd_dino_variants_and_rscd_finetuning as queue
+
+            driver = queue.cd.choose_python([sys.executable, *queue.cd.workers()],
+                                            "import cv2, pycocotools.mask, torch, tqdm, PIL, numpy")
+            if driver != sys.executable:
+                cmd = [driver, "-s", "-B", "-u", "-m", __spec__.name, "--root", str(root), "--from-crops"]
+                return subprocess.run(cmd, cwd=queue.cd.REPO).returncode
+            print("Расчёт из кропов · временные данные · без обучения и изменения cd/training", flush=True)
+            with tempfile.TemporaryDirectory(dir=base, prefix=".2026-12-28-balance-") as tmp:
+                training = Path(tmp)
+                shared = training / "shared"
+                shared.mkdir()
+                queue.prepare(base, shared, driver)
+                result, metadata = collect(base, training)
+        else:
+            result, metadata = collect(base)
+        report(base, result, metadata)
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
         cli.error(str(error))
     return 0
 
