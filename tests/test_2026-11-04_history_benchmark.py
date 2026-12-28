@@ -134,6 +134,19 @@ class IntegrationTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(runner, "RemoteScorer", FakeScorer))
             return runner.run(args)
 
+    def test_smoke_preparation_limits_targets_and_disallows_full_evaluation(self):
+        args = self.prepare_args
+        args.out = str(self.root / "smoke")
+        args.smoke_histories, args.expected_candidates = True, 2
+        index = data_module.prepare(args)
+        self.assertEqual([t["split"] for t in index["tracks"]], ["train", "val"])
+        self.assertEqual(len(index["events"]), 2)
+        self.assertEqual(index["full_counts"]["all"]["tracks"], 6)
+        data = data_module.Dataset(args.out, pilot=True, pilot_tracks=1)
+        self.assertEqual(len(data.tracks), 2)
+        with self.assertRaisesRegex(ValueError, "requires benchmark pilot"):
+            data_module.Dataset(args.out)
+
     def test_actual_rgb_ssim_full_pipeline_and_cpu_report(self):
         state = self.run_quiet(arguments(self.root))
         self.assertEqual(state["status"], "completed")

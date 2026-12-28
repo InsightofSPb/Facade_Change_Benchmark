@@ -218,6 +218,35 @@ class FrozenWindowTests(unittest.TestCase):
             data = b"".join(o.content.as_bytes() for o in decoded)
             self.assertEqual(data, self.tile.tobytes())
 
+    def test_crop_openzl_unavailable_never_substitutes_another_stream(self):
+        crop = importlib.import_module("facade_change.2026-12-28_crop_compression")
+        with patch.object(crop, "window_codecs", return_value=({"openzl_joint": {"reason": "missing"}}, {})):
+            with self.assertRaisesRegex(RuntimeError, "openzl==0.3.0"):
+                crop.OpenZLScorer("openzl_joint")
+
+    @unittest.skipUnless(importlib.util.find_spec("openzl"), "Optional OpenZL unavailable")
+    def test_crop_openzl_matches_diagnostic_grid_with_partial_support(self):
+        crop = importlib.import_module("facade_change.2026-12-28_crop_compression")
+        if not self.specs["openzl_joint"]["available"]:
+            self.skipTest(self.specs["openzl_joint"]["reason"])
+        ref = np.tile(self.tile, (2, 2, 1))[:53, :48]
+        src = ref[::-1].copy()
+        support = np.ones(ref.shape[:2], bool)
+        support[:32, :32] = False
+        masks = dict(support=support, synthetic_occlusion=~support, evaluable=support)
+        windows = crop._window_grid("id", "clean", None, masks, dict(size=32, stride=16))["windows"]
+        self.assertEqual(len(windows), 6)
+        specs = {k: self.specs[k] for k in crop.CODECS}
+        codecs = {k: self.codecs[k] for k in crop.CODECS}
+        expected, _ = c25.compression_maps(ref, src, support, windows, specs, codecs, lambda row: None)
+        for name in crop.CODECS:
+            scorer = crop.OpenZLScorer(name)
+            with patch.object(c25, "permute_rgb", side_effect=AssertionError("unexpected control")):
+                scores = scorer(ref, src, support)
+            np.testing.assert_array_equal(scorer.raw_scores, expected[name])
+            np.testing.assert_array_equal(scores, -np.expm1(-expected[name] / 8))
+            self.assertTrue(np.isnan(scores[~support]).all())
+
     def test_triples_one_order_for_every_representation(self):
         mask = np.ones((32, 32), bool)
         _, _, row = self.measure(self.tile, mask)

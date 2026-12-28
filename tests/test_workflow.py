@@ -23,8 +23,14 @@ class WorkflowCLITests(unittest.TestCase):
         cd = importlib.import_module("facade_change.2026-12-28_cd_all")
         from facade_change.methods.registry import ALL_METHODS
 
-        self.assertCountEqual(cd.methods(), set(ALL_METHODS) - {
-            "arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"})
+        extra = {"openzl_joint", "openzl_separate", "b11_openzl", "b11_msdzip_openzl"}
+        self.assertCountEqual(cd.methods(), (set(ALL_METHODS) - {
+            "arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"}) | extra)
+        self.assertEqual(cd.compression.FUSIONS, {
+            "b11_openzl": ("dinov2", "openzl_separate"),
+            "b11_msdzip_openzl": ("dinov2", "msdzip_abs", "openzl_separate")})
+        for name, parents in cd.compression.FUSIONS.items():
+            self.assertTrue(all(cd.methods().index(parent) < cd.methods().index(name) for parent in parents))
         self.assertEqual(len(cd.methods()), len(set(cd.methods())))
         parsed = argparse.ArgumentParser.parse_args
 
@@ -39,6 +45,17 @@ class WorkflowCLITests(unittest.TestCase):
 
         with patch.object(cd, "read_json", return_value={"config": {"manifest_path": "manifest.json"}}):
             steps = list(cd.history_steps(Path("subset/cd"), cd.PARTS))
+            smoke = list(cd.history_steps(Path("subset/cd/2026-12-28-smoke-2"), ["train"], smoke=True))
+        self.assertEqual([s[0] for s in smoke], ["prepared", "history", "features", "history-scores", "labels"])
+        self.assertIn("pilot", smoke[1][3])
+        for index in (0, 2):
+            self.assertIn("--smoke-histories", smoke[index][3])
+            self.assertIn(Path("subset/crops"), smoke[index][3])
+        for name, _, module, argv in smoke:
+            self.assertEqual(module, "facade_change")
+            self.assertIn(argv[1], ("prepare", "benchmark"))
+            with patch.object(argparse.ArgumentParser, "parse_args", verify), self.assertRaises(Parsed):
+                cli.main([*map(str, argv), "--out", str(Path("subset/cd/2026-12-28-smoke-2") / name)])
         done = set()
         for name, deps, module, argv in steps:
             with self.subTest(step=name):

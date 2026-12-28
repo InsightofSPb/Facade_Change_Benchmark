@@ -261,6 +261,8 @@ def parser():
                         help="Existing pairwise crop dataset; CPU masks only, no history features needed")
     cli.add_argument("--selection-plan", default=argparse.SUPPRESS,
                      help="With --crops: project only the frozen IDs from a selection or completed augmentation run")
+    cli.add_argument("--smoke-pairs", type=int, default=argparse.SUPPRESS,
+                     help="Project only this many SHA-ranked TRAIN pairs for cd-all smoke checks")
     cli.add_argument("--history-root")
     cli.add_argument("--annotation-manifest", help="Override with a reviewed manifest linked to exact COCO bytes")
     cli.add_argument("--out", required=True)
@@ -279,6 +281,9 @@ def parser():
 def main(argv=None):
     cli = parser()
     args = cli.parse_args(argv)
+    if hasattr(args, "smoke_pairs") and (args.smoke_pairs < 1 or not hasattr(args, "crops")
+                                         or args.splits != ["train"] or hasattr(args, "selection_plan")):
+        cli.error("--smoke-pairs requires --crops --splits train without --selection-plan")
     if (args.min_years < 2 or args.boundary_tolerance < 0 or args.min_known_pixels < 1
             or not 0 <= args.min_known_fraction <= 1 or args.min_changed_pixels < 1
             or args.gallery_limit < 0):

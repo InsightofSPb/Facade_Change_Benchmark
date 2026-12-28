@@ -10,11 +10,12 @@ import sys
 from pathlib import Path
 
 from .alignment_session import artifact, load_session
-from .history_features import cache_lock
+from .history_features import cache_lock, digest
 from .io import read_json, sha256, write_json
 from .methods.dinov2 import LAYER_MAPS
 
 crops_all = importlib.import_module(".2026-12-28_crops_all", __package__)
+compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
 canonical = importlib.import_module(".research.2026-11-04_history_benchmark", __package__)
 check = crops_all.check
 REPO = Path(__file__).resolve().parents[1]
@@ -23,7 +24,8 @@ PARTS = ("train", "val", "test")
 # benchmark crops --crops explicitly rejects transfer of these three trained codecs.
 UNSUPPORTED = {"arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"}
 SLOW = ("jpegls_abs", "jpegls_mod256", "h264_rgb")
-CLASSICAL = {"rgb_diff", "ssim", "zstd_abs", "zstd_mod256", "lzma_abs", "lzma_mod256", *SLOW}
+CLASSICAL = {"rgb_diff", "ssim", "zstd_abs", "zstd_mod256", "lzma_abs", "lzma_mod256",
+             *SLOW, *compression.METHODS}
 ENVIRONMENTS = Path.home() / "miniconda3/envs"
 DRIVE = Path("/mnt/d/FacadeModels")
 PRIOR = Path.home() / "Semantic_Change_Detection_Comparison"
@@ -33,8 +35,9 @@ DEVICE = "cuda:0"
 def methods():
     from facade_change.methods.registry import ALL_METHODS
 
-    supported = [m for m in ALL_METHODS if m not in UNSUPPORTED]
-    first = ("rgb_diff", "ssim", "lpips", "dinov2", "semantic_dino", "zstd_abs", "zstd_mod256",
+    supported = [m for m in (*ALL_METHODS, *compression.METHODS) if m not in UNSUPPORTED]
+    first = ("rgb_diff", "ssim", "lpips", "dinov2", *compression.CODECS, "b11_openzl",
+             "semantic_dino", "zstd_abs", "zstd_mod256",
              "lzma_abs", "lzma_mod256", "rscd_cmu", "rscd_diff_cmu", "rscd_pscd")
     order = [m for m in first if m in supported]
     order += [m for m in supported if m not in order and m not in SLOW]
@@ -207,28 +210,35 @@ def run_stage(driver, folder, kind, args):
     return read_json(artifact(folder, saved, "summary.json", {}))
 
 
-def prepare_cd(root, rows, driver, parts):
+def prepare_cd(root, rows, driver, parts, targets, limit):
     crops = root / "crops"
-    targets = root / "cd/targets"
     summary = run_stage(driver, targets, "crop_annotation_targets",
-                        ["prepare", "targets", "--crops", crops, "--splits", *parts])
+                        ["prepare", "targets", "--crops", crops, "--splits", *parts, *limit])
     index = read_json(artifact(targets, read_json(targets / "run.json"), "index.json", {}))
     current = crops / read_json(crops / "summary.json")["index_path"]
-    check(index["crop_index_sha256"] == sha256(current) and summary["events"] == len(rows),
+    check(index["crop_index_sha256"] == sha256(current) and summary["events"] == len(rows)
+          and {e["dataset_crop_id"] for e in index["events"]} == {r["dataset_crop_id"] for r in rows},
           "Готовые маски CD относятся к другой нарезке. Старые результаты сохранены.")
     print("Ориентировочная разметка по COCO", summary["by_split"])
     return targets
 
 
-def evaluate(root, rows, driver, parts, targets, name, sources):
+def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
     crops = root / "crops"
-    cd = root / "cd"
+    cd = targets.parent
     out = cd / "methods" / name
     config = cd / "configs" / f"2026-12-28-{name}.local.json"
     current = read_json(crops / "run.json")["config"]["manifest_path"]
     device = "cpu" if name in CLASSICAL else DEVICE
     if not (out / "run.json").exists() or read_json(out / "run.json")["status"] != "completed":
-        options = options_for(name, sources, current, driver)
+        if name in compression.CODECS:
+            try:
+                driver = choose_python([driver, sys.executable, *workers()],
+                                       "import numpy, cv2, PIL, tqdm, facade_change.crop_benchmark; "
+                                       "from openzl import ext; assert ext.LIBRARY_VERSION_NUMBER == 300")
+            except RuntimeError as exc:
+                raise RuntimeError("Установите openzl==0.3.0 в окружение CD. " + str(exc)) from exc
+        options = {} if name in compression.METHODS else options_for(name, sources, current, driver)
         config.parent.mkdir(parents=True, exist_ok=True)
         content = {"methods": {name: options}}
         if (out / "experiment_contract.json").exists():
@@ -236,14 +246,21 @@ def evaluate(root, rows, driver, parts, targets, name, sources):
         else:
             write_json(config, content)
     layers = ["--dino-layers"] if name == "dinov2" else []
+    parents = compression.FUSIONS.get(name, ())
+    components = ["--component-runs", cd / "methods"] if parents else []
     result = run_stage(driver, out, "crop_export_benchmark",
                        ["benchmark", "crops", "--crops", crops, "--targets-run", targets,
                         "--splits", *parts, "--methods", name, "--methods-config", config,
-                        "--device", device, *layers])
+                        "--device", device, *layers, *components, *limit])
     saved = read_json(out / "run.json")
+    check(saved["config"].get("smoke_pairs") == (len(rows) if limit else None),
+          f"Режим проверки {name} не совпадает с текущим запуском.")
     inputs = read_json(artifact(out, saved, "verified_inputs.json", {}))
     check(all(inputs.get(str(p)) == sha256(p) for p in (crops / "run.json", targets / "run.json", config)),
           f"Другой набор данных, масок или параметров у {name}.")
+    for parent in parents:
+        record = cd / "methods" / parent / "run.json"
+        check(inputs.get(str(record)) == sha256(record), f"Изменились исходные карты {parent} для {name}.")
     expected = [name, *LAYER_MAPS] if layers else [name]
     check(result["methods"] == expected and result["case_method_evaluations"] == len(rows) * len(expected),
           f"Неполный прогон {name}.")
@@ -252,32 +269,37 @@ def evaluate(root, rows, driver, parts, targets, name, sources):
     return result
 
 
-def history_steps(cd, parts):
+def history_steps(cd, parts, smoke=False):
     """Dependency order for the public history commands. Each owns its checkpoints."""
-    crops = cd.parent / "crops"
+    crops = (cd.parent.parent if smoke else cd.parent) / "crops"
+    subset = ["--smoke-histories"] if smoke else []
     features, labels = cd / "features", cd / "labels"
     model_config = cd / "configs/2026-12-28-history.local.json"
     dino = cd / "configs/2026-12-28-dinov2.local.json"
     scenarios = cd / "configs/2026-12-28-scenarios.local.json"
     gpu = ["--device", DEVICE]
-    splits = ["--splits", *parts]
+    splits = ["--splits", "train", "val"] if smoke else ["--splits", *parts]
     feature_input = ["--features", features]
     spatial = [*feature_input, "--targets", labels, *gpu]
     derived = [*feature_input, "--labels", labels / "labels.csv", "--allow-derived-labels", *gpu]
     wf = "facade_change"
     analysis = "data_analysis"
-    yield "prepared", (), wf, ["workflow", "prepare", "real", "--histories", crops]
+    yield "prepared", (), wf, ["workflow", "prepare", "real", "--histories", crops, *subset]
+    action = ["pilot", "--pilot-tracks", "1"] if smoke else ["real"]
     yield "history", ("prepared",), wf, [
-        "workflow", "benchmark", "real", "--prepared", cd / "prepared", "--methods", *canonical.METHODS,
+        "workflow", "benchmark", *action, "--prepared", cd / "prepared", "--methods", *canonical.METHODS,
         "--methods-config", model_config, *gpu]
-    yield "fusion", ("history",), analysis, [
-        "history-fusion", "--run", cd / "history", "--all-pairs", "--semantic-device", DEVICE]
+    if not smoke:
+        yield "fusion", ("history",), analysis, [
+            "history-fusion", "--run", cd / "history", "--all-pairs", "--semantic-device", DEVICE]
     yield "features", (), wf, ["workflow", "prepare", "history-features", "--histories", crops,
-                              "--methods-config", dino, "--save-patch-tokens", "--min-years", "3", *gpu]
+                              "--methods-config", dino, "--save-patch-tokens", "--min-years", "3", *subset, *gpu]
     yield "history-scores", ("features",), wf, [
         "workflow", "benchmark", "history-scores", *feature_input, *splits]
     yield "labels", ("features",), wf, ["workflow", "prepare", "history-targets", *feature_input, *splits,
                                       "--annotation-manifest", read_json(crops / "run.json")["config"]["manifest_path"]]
+    if smoke:
+        return
     yield "classifiers", ("labels",), wf, [
         "workflow", "train", "history-models", *derived, "--models", "pair", "pooled", "gru",
         "transformer", "pooled-gru", "pooled-transformer"]
@@ -304,11 +326,12 @@ def write_settings(path, content):
         write_json(path, content)
 
 
-def history_settings(cd, name):
+def history_settings(cd, name, methods):
     folder = cd / "configs"
     if name == "history":
         settings = {}
-        for method in canonical.METHODS:
+        check(methods, "Нет готовых парных методов для историй.")
+        for method in methods:
             file = folder / f"2026-12-28-{method}.local.json"
             check(file.exists(), f"Нет параметров {method}. Проверьте запуск этого метода.")
             settings[method] = read_json(file)["methods"][method]
@@ -323,16 +346,21 @@ def history_settings(cd, name):
         check((folder / "2026-12-28-dinov2.local.json").exists(), "Нужны локальные веса DINOv2.")
 
 
-def run_history(cd, driver, name, module, args):
+def run_history(cd, driver, name, module, args, methods=canonical.METHODS):
     from .crop_benchmark import _gpu_report
 
     out = cd / name
-    history_settings(cd, name)
+    history_settings(cd, name, methods)
+    if name == "history":
+        args = [arg for arg in args if arg not in canonical.METHODS or arg in methods]
+    if name == "features":
+        manifest = Path(args[args.index("--histories") + 1]) / "manifest.json"
     if name == "features" and (out / "index.json").exists():
         index = read_json(out / "index.json")
         rec = read_json(out / index["report"] / "run.json")
         if (rec["status"] == "completed" and rec["index_sha256"] == sha256(out / "index.json")
-                and index["history_manifest_sha256"] == sha256(cd.parent / "crops/manifest.json")):
+                and index["history_manifest_sha256"] == sha256(manifest)
+                and bool(index.get("smoke_histories")) == ("--smoke-histories" in args)):
             return "Проверен индекс признаков"
     record = out / "run.json"
     previous = read_json(record) if record.exists() else {}
@@ -366,7 +394,7 @@ def run_history(cd, driver, name, module, args):
     subprocess.run(command, cwd=REPO, check=True)
     if name == "features":
         index = read_json(out / "index.json")
-        check(index["history_manifest_sha256"] == sha256(cd.parent / "crops/manifest.json"), "Другой набор RGB")
+        check(index["history_manifest_sha256"] == sha256(manifest), "Другой набор RGB")
         return f"Историй с признаками {len(index['sequences'])}"
     saved = read_json(record)
     if name == "scenarios" and saved["status"] == "preflight_completed":
@@ -380,7 +408,7 @@ def run_history(cd, driver, name, module, args):
     return "Готово"
 
 
-def report(cd, stages, results, total, covered, count):
+def report(cd, stages, results, total, covered, count, smoke=False):
     """A single view over the native reports, kept separate by evaluation protocol."""
     esc = html.escape
     page = ['<!doctype html><html lang="ru"><meta charset="utf-8"><title>Изменения фасадов</title>',
@@ -390,10 +418,12 @@ def report(cd, stages, results, total, covered, count):
             'color:white}a{color:#03636e}tr.failed,tr.blocked{background:#fff1df}td.num{text-align:right;'
             'font-variant-numeric:tabular-nums}p{line-height:1.55}</style>',
             '<h1>Диагностика изменений фасадов</h1>',
-            f'<p>Пары с общими кропами <b>{covered}/{total}</b> · Пар кропов <b>{count}</b></p>',
-            '<p>Цели получены из разности разметки COCO. Модели могли видеть здания при обучении. '
-            'Порог парных методов выбирается на TRAIN, порог для сравнения историй на VAL. '
-            'Метрики разных протоколов показаны отдельно.</p>',
+            (f'<p><b>Проверка запуска на {count} парах кропов TRAIN.</b> Порог 0,5 для просмотра. '
+             'По этим метрикам нельзя сравнивать качество моделей.</p>' if smoke else
+             f'<p>Пары с общими кропами <b>{covered}/{total}</b> · Пар кропов <b>{count}</b></p>'
+             '<p>Цели получены из разности разметки COCO. Модели могли видеть здания при обучении. '
+             'Порог парных методов выбирается на TRAIN, порог для сравнения историй на VAL. '
+             'Метрики разных протоколов показаны отдельно.</p>'),
             '<h2>Этапы и галереи</h2><table><tr><th>Этап</th><th>Статус</th><th>Отчёт</th></tr>']
     for name, row in stages.items():
         folder = cd / row["folder"]
@@ -438,10 +468,10 @@ def report(cd, stages, results, total, covered, count):
     tmp.write_text("\n".join(page), encoding="utf-8")
     tmp.replace(cd / "2026-12-28-report.html")
     write_json(cd / "2026-12-28-status.json", dict(total_pairs=total, covered_pairs=covered,
-               crop_pairs=count, stages=stages, diagnostic_only=True))
+               crop_pairs=count, stages=stages, diagnostic_only=True, smoke_only=bool(smoke)))
 
 
-def run(root, explicit=None, plan_only=False):
+def run(root, explicit=None, plan_only=False, smoke_pairs=None):
     small, base = root / "pipeline_full_tests", root / "pipeline_full"
     cd = small / "cd"
     full = crops_all.full_selection(base, None)
@@ -452,14 +482,24 @@ def run(root, explicit=None, plan_only=False):
           "Выбор изменился. Сначала выполните prepare crops-all.")
     rows = crops_all.crop_rows(small, selected)
     crops_all.compare_crops(crops_all.crop_rows(base, full), rows, selected.selected)
+    limit = []
+    if smoke_pairs is not None:
+        train = [r for r in rows if r["split"] == "train"]
+        check(1 <= smoke_pairs <= len(train), f"--smoke-pairs от 1 до {len(train)}")
+        rows = sorted(train, key=lambda r: digest(r["dataset_crop_id"]))[:smoke_pairs]
+        limit = ["--smoke-pairs", str(smoke_pairs)]
+        cd = cd / f"2026-12-28-smoke-{smoke_pairs}"
+        print("Проверка запуска на кропах TRAIN", [r["dataset_crop_id"] for r in rows])
     covered = {r["pair_id"] for r in rows}
     parts = [part for part in PARTS if any(row["split"] == part for row in rows)]
     check("train" in parts, "Нет TRAIN для калибровки порогов парных методов.")
     names = methods()
-    history = list(history_steps(cd, parts))
+    history = list(history_steps(cd, parts, smoke=bool(limit)))
     print(f"Парные методы ({len(names)})", ", ".join(names))
     print("Для DINOv2 также считаются", ", ".join(LAYER_MAPS))
-    print("Этапы истории", ", ".join(step[0] for step in history))
+    print("Этапы истории", ", ".join(step[0] for step in history) or "пропущены")
+    if limit:
+        print("Две истории (TRAIN и VAL) · PREVIOUS, EARLIEST, HISTORY · без обучения и калибровки")
     print("За пределами протокола --crops", ", ".join(sorted(UNSUPPORTED)))
     print("Диагностический запуск. Старые веса могли видеть часть зданий.")
     if plan_only:
@@ -468,7 +508,7 @@ def run(root, explicit=None, plan_only=False):
     driver = choose_python([*workers(), sys.executable],
                            "import numpy, cv2, PIL, pycocotools.mask, tqdm, facade_change.crop_benchmark")
     print("Python для CD", driver)
-    with cache_lock(cd):
+    with cache_lock(small / "cd"):
         check((cd / "2026-12-28-inputs.json").exists() or
               not any((cd / name).exists() for name in ("targets", "methods", *(step[0] for step in history))),
               f"В {cd} уже есть другие результаты. Они сохранены.")
@@ -482,7 +522,7 @@ def run(root, explicit=None, plan_only=False):
             missing = [k for k in requires if stages[k]["status"] != "completed"]
             row = stages[name] = dict(folder=folder, status="running", detail="")
             print(f"\n[{len(stages)}/{1+len(names)+len(history)}] {name}", flush=True)
-            report(cd, stages, results, len(selected.selected), len(covered), len(rows))
+            report(cd, stages, results, len(selected.selected), len(covered), len(rows), smoke_pairs)
             try:
                 if missing:
                     row.update(status="blocked", detail="Не завершено · " + ", ".join(missing))
@@ -496,23 +536,24 @@ def run(root, explicit=None, plan_only=False):
                 row.update(status="failed", detail=str(exc))
             finally:
                 print(name, row["status"], row["detail"], flush=True)
-                report(cd, stages, results, len(selected.selected), len(covered), len(rows))
+                report(cd, stages, results, len(selected.selected), len(covered), len(rows), smoke_pairs)
 
         def pair(name):
-            result = evaluate(small, rows, driver, parts, cd / "targets", name, sources)
+            result = evaluate(small, rows, driver, parts, cd / "targets", name, sources, limit)
             for values in result["overall_by_split"].values():
                 results.extend(values)
             return f"Пар кропов {result['selected_pair_count']} · оценено карт {result['case_method_evaluations']}"
 
         def targets():
-            prepare_cd(small, rows, driver, parts)
+            prepare_cd(small, rows, driver, parts, cd / "targets", limit)
 
         step("targets", "targets", targets)
         for name in names:
             if name not in SLOW:
-                step(name, "methods/" + name, lambda: pair(name), ("targets",))
+                step(name, "methods/" + name, lambda: pair(name), ("targets", *compression.FUSIONS.get(name, ())))
+        ready = [m for m in canonical.METHODS if not limit or stages.get(m, {}).get("status") == "completed"]
         for name, required, module, args in history:
-            step(name, name, lambda: run_history(cd, driver, name, module, args), required)
+            step(name, name, lambda: run_history(cd, driver, name, module, args, ready), required)
         for name in SLOW:
             if name in names:
                 step(name, "methods/" + name, lambda: pair(name), ("targets",))
@@ -527,10 +568,11 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("--root", type=Path, default=crops_all.DEFAULT_ROOT)
     cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
+    cli.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
     cli.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
     args = cli.parse_args(argv)
     try:
-        return run(args.root.expanduser().resolve(), args.methods_config, args.plan_only)
+        return run(args.root.expanduser().resolve(), args.methods_config, args.plan_only, args.smoke_pairs)
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         print(f"CD остановлен · {exc}", file=sys.stderr)
         return 1

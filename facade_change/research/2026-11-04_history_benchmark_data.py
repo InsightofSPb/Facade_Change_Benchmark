@@ -11,7 +11,7 @@ from PIL import Image
 
 from ..annotation_targets import (check_history_geometry, load_annotation_source, project_history_masks,
                                   resolve_path, target_difference)
-from ..history_features import Fingerprints, _history_document, _inside, digest, progress
+from ..history_features import Fingerprints, _history_document, _inside, digest, progress, smoke_tracks
 from ..io import environment, load_rgb, read_json, sha256, write_json
 
 
@@ -108,7 +108,11 @@ def prepare(args):
     if preparation.get("limited"):
         raise ValueError("History export used limit_views; prepare a complete export first")
     tracks = select_tracks(document)
-    if not tracks or set(t["split"] for t in tracks) != set(SPLITS):
+    full_counts = counts(tracks)
+    smoke = getattr(args, "smoke_histories", False)
+    if smoke:
+        tracks = smoke_tracks(tracks)
+    elif not tracks or set(t["split"] for t in tracks) != set(SPLITS):
         raise ValueError("Need at least one >=3-year history in each of TRAIN/VAL/TEST")
     summary = counts(tracks)
     if args.expected_candidates is not None and summary["all"]["candidates"] != args.expected_candidates:
@@ -213,13 +217,15 @@ def prepare(args):
         fp.verify()
         index = dict(schema_version=1, kind="canonical_history_prepared", protocol=PROTOCOL,
             history_root=str(root), history_manifest_sha256=manifest_hash, tracks=tracks, events=events,
-            categories=categories, groups=groups, observations=projected, full_counts=summary,
+            categories=categories, groups=groups, observations=projected, full_counts=full_counts,
             split=dict(mode="reviewed", development_only=False, building_assignments=assignments,
                        source="saved canonical history leakage check; selected reviewed temporal images"),
             annotation_manifest=str(source["manifest_path"]), input_sha256=fp.files,
             source_exclusions=preparation.get("exclusion_reasons", {}), options=options,
             evaluation_support="first & previous & current geometry; known annotation pixels only",
             target_scope="class membership differences of selected images; annotation-derived")
+        if smoke:
+            index["smoke_histories"] = True
         write_json(out / "index.json", index)
         store.finish("completed", index_sha256=sha256(out / "index.json"), counts=summary,
                      coverage=dict(status), rgb_recomputed=False, encoder_run=False)
@@ -236,6 +242,8 @@ class Dataset:
     def __init__(self, prepared, pilot=False, pilot_tracks=3):
         self.root = Path(prepared).expanduser().resolve()
         self.index = read_json(self.root / "index.json")
+        if self.index.get("smoke_histories") and not pilot:
+            raise ValueError("A two-history smoke preparation requires benchmark pilot")
         record = read_json(self.root / "run.json")
         if (self.index.get("kind") != "canonical_history_prepared" or record.get("status") != "completed"
                 or record.get("index_sha256") != sha256(self.root / "index.json")):

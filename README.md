@@ -131,7 +131,9 @@ python -s -u -m facade_change workflow prepare crops-all
 
 ## Обнаружение изменений
 
-После успешной сверки запустите все совместимые методы на готовых кропах 51 пары.
+После сверки запустите сравнение на готовых кропах 51 пары.
+Для четырёх вариантов с OpenZL один раз выполните в окружении CD
+`python -s -m pip install --only-binary=:all: --no-deps openzl==0.3.0`.
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all

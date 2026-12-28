@@ -45,6 +45,8 @@ def main(argv=None):
     source = prepare.add_mutually_exclusive_group(required=True)
     source.add_argument('--audit')
     source.add_argument('--histories', help='Готовый canonical manifest.json, 224 px / шаг 192; RGB не пересоздаётся')
+    prepare.add_argument('--smoke-histories', action='store_true', default=argparse.SUPPRESS,
+                         help='Только две короткие истории для проверки без обучения, по одной из TRAIN и VAL')
     prepare.add_argument('--annotation-manifest', help='Reviewed manifest с source.coco_json; иначе из provenance истории')
     prepare.add_argument('--class-groups', default=str(Path(__file__).resolve().parents[2] / 'configs/semantic_class_groups.json'))
     prepare.add_argument('--expected-sha256')
@@ -100,6 +102,8 @@ def main(argv=None):
     status = commands.add_parser('status', help='Короткая сводка прогресса без запуска моделей')
     status.add_argument('--run', required=True)
     args = parser.parse_args(argv)
+    if getattr(args, 'smoke_histories', False) and not args.histories:
+        parser.error('--smoke-histories requires --histories')
     repo = Path(__file__).resolve().parents[2]
     sys.path.insert(0, str(repo))
     if args.command in ('pilot', 'run') and args.detach:

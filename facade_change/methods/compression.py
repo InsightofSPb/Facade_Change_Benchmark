@@ -270,6 +270,12 @@ def _entropy(channel):
     return float(-np.sum(probabilities * np.log2(probabilities)))
 
 
+def _encoded_sample(rgb, layout, codec):
+    if layout == "planar":
+        rgb = rgb.transpose(2, 0, 1)
+    return measure_stream(rgb.tobytes(), codec)
+
+
 def _window_signals(tile, mask, row, specs, codecs):
     pixels = tile[mask]
     reason = None
@@ -306,10 +312,8 @@ def _window_signals(tile, mask, row, specs, codecs):
                               reason=specs[name]["reason"])
                 continue
             for key, rgb in samples.items():
-                if result["representation"] == "planar":
-                    rgb = rgb.transpose(2, 0, 1)
                 try:
-                    result[key] = measure_stream(rgb.tobytes(), codecs[name])
+                    result[key] = _encoded_sample(rgb, result["representation"], codecs[name])
                 except Exception as exc:
                     raise ValueError(
                         f"{row['window_id']} {name} {key}: {exc}") from exc
@@ -323,30 +327,36 @@ def _window_signals(tile, mask, row, specs, codecs):
     return values
 
 
-def compression_maps(reference, source, visible, windows, specs, codecs, emit):
-    """Aggregate only visible RGB, including valid zero residuals."""
+def compression_maps(reference, source, visible, windows, specs, codecs, emit=None):
+    """Without a diagnostic sink, measure only original frames, skipping permutation controls."""
     residual = rgb_residual(reference, source, "abs")
     if visible.dtype != bool or visible.shape != residual.shape[:2]:
         raise ValueError("Expected native boolean visibility")
     residual[~visible] = 0
     counts = np.zeros(visible.shape, np.uint16)
-    totals = {k: np.zeros(visible.shape, np.float64)
-              for k in ("mean_abs", "entropy", *codecs)}
+    signals = ("mean_abs", "entropy", *codecs) if emit is not None else codecs
+    totals = {k: np.zeros(visible.shape, np.float64) for k in signals}
     h, w = visible.shape
     for window in windows:
         x, y, width, height = window["xywh"]
         area = np.s_[y:y + height, x:x + width]
         tile = np.zeros((C25_SIZE, C25_SIZE, 3), np.uint8)
-        mask = np.zeros(tile.shape[:2], bool)
         tile[:height, :width] = residual[area]
-        mask[:height, :width] = visible[area]
-        row = dict(window_id=window["window_id"], xywh=window["xywh"],
-                   pad_right=window["pad_right"],
-                   pad_bottom=window["pad_bottom"],
-                   padded=width < C25_SIZE or height < C25_SIZE,
-                   edge=x == 0 or y == 0 or x + width == w or y + height == h)
-        values = _window_signals(tile, mask, row, specs, codecs)
-        emit(row)
+        if emit is None:
+            if not visible[area].any():
+                continue
+            values = {name: _encoded_sample(tile, specs[name]["layout"], codec)["bits_per_input_byte"]
+                      for name, codec in codecs.items()}
+        else:
+            mask = np.zeros(tile.shape[:2], bool)
+            mask[:height, :width] = visible[area]
+            row = dict(window_id=window["window_id"], xywh=window["xywh"],
+                       pad_right=window["pad_right"],
+                       pad_bottom=window["pad_bottom"],
+                       padded=width < C25_SIZE or height < C25_SIZE,
+                       edge=x == 0 or y == 0 or x + width == w or y + height == h)
+            values = _window_signals(tile, mask, row, specs, codecs)
+            emit(row)
         counts[area] += visible[area]
         for name, value in values.items():
             totals[name][area] += value * visible[area]

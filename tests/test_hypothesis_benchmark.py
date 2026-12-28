@@ -787,6 +787,74 @@ class FullCropBenchmarkTests(unittest.TestCase):
             self.assertEqual(set(archive.files), {r["score_key"] for r in rows})
             np.testing.assert_array_equal(archive["dinov2_block_2"], archive["scores"] / 8)
 
+    def test_smoke_pairs_use_only_two_train_crops_without_calibration(self):
+        args = self.args("--splits", "train", "--smoke-pairs", "2")
+        with patch.object(benchmark, "_calibrate", side_effect=AssertionError("unexpected calibration")):
+            summary = benchmark.run(args)
+        self.assertEqual(summary["selected_by_split"], {"train": 2})
+        self.assertEqual(summary["computed_maps"], 2)
+        self.assertIsNone(summary["threshold_split"])
+        self.assertFalse(summary["complete_requested_splits"])
+        ids = read_json(self.root / "run/selection.json")["pair_ids"]
+        train = [r["dataset_crop_id"] for r in self.rows if r["split"] == "train"]
+        self.assertCountEqual(ids, sorted(train, key=benchmark.digest)[:2])
+
+    def test_openzl_fusions_join_maps_by_id_without_inference(self):
+        config = self.root / "methods.json"
+        write_json(config, {"methods": {"msdzip_abs": {"checkpoint_path": "test.pt"}}})
+
+        class Scores:
+            def __init__(self, method, *args, **kwargs):
+                self.metadata = dict(method=method, output_kind="score")
+                if method == "msdzip_abs":
+                    self.metadata["evaluation_split_audit"] = dict(exploratory_splits=["val"])
+
+            def activate(self):
+                pass
+
+            def __call__(self, reference, source, support):
+                if self.metadata["method"] == "dinov2":
+                    return np.where(support, reference[:, :, 0] / 255, np.nan).astype(np.float32)
+                raw = 2 if self.metadata["method"] == "msdzip_abs" else 6
+                self.raw_scores = np.where(support, raw, np.nan).astype(np.float32)
+                return -np.expm1(-self.raw_scores / 8)
+
+        def run(method, *args):
+            return benchmark.run(self.args("--methods", method, "--methods-config", str(config),
+                                           "--out", str(self.root / method), *args))
+
+        with patch.object(benchmark, "RemoteScorer", Scores), \
+                patch.object(benchmark, "make_scorer", Scores), \
+                patch.object(benchmark.compression, "OpenZLScorer", Scores):
+            for name in ("dinov2", "msdzip_abs", "openzl_separate"):
+                run(name)
+        components = ["--component-runs", str(self.root)]
+        for name in ("b11_openzl", "b11_msdzip_openzl"):
+            with patch.object(benchmark.RemotePool, "activate", side_effect=AssertionError("reloaded model")), \
+                    patch.object(benchmark, "make_scorer", side_effect=AssertionError("new inference")):
+                result = run(name, *components)
+            self.assertEqual(result["computed_maps"], 9)
+            triple = name == "b11_msdzip_openzl"
+            if triple:
+                self.assertEqual(result["checkpoint_exposure"][name]["exploratory_splits"], ["val"])
+            folder = self.root / name
+            threshold = read_json(folder / "threshold_selection.json")["methods"][name]["real"]
+            self.assertEqual(threshold["selection_split"], "train")
+            for unit in (folder / "units").glob("*.json"):
+                record = read_json(unit)
+                ref = np.asarray(Image.open(self.crops / record["case_id"] / "reference_rgb.png"))
+                expected = [ref[0, 0, 0] / 255, 1 - np.exp(-6 / 8)]
+                if triple:
+                    expected.append(1 - np.exp(-2 / 8))
+                with np.load(folder / record["artifact_path"]) as archive:
+                    np.testing.assert_allclose(archive["scores"][:-1], np.mean(expected), atol=1e-7)
+                    self.assertTrue(np.isnan(archive["scores"][-1]).all())
+        with self.assertRaisesRegex(ValueError, "Different crop selection"):
+            run("b11_openzl", *components, "--out", str(self.root / "subset"), "--max-pairs-per-split", "1")
+        next((self.root / "dinov2/maps").glob("*.npz")).write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            run("b11_openzl", *components, "--out", str(self.root / "corrupt"))
+
     def test_msdzip_uses_configured_worker_and_current_evaluation_split(self):
         methods = ["msdzip_abs", "msdzip_mod256"]
         config = self.root / "methods.json"

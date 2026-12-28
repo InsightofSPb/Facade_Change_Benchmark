@@ -34,6 +34,8 @@ from .scorers import make_scorer
 from scripts.real_eval.real_gt_metrics import evaluate_mask
 
 
+compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
+EXPORT_METHODS = (*ALL_METHODS, *compression.METHODS)
 PROTOCOL = "crop-development-clean-train-v1"
 FULL_PROTOCOL = "crop-export-clean-train-v1"
 METRICS = ("f1", "iou", "precision", "recall", "fpr")
@@ -545,19 +547,28 @@ def _gallery_row(case, method, reference, source, target, scores, prediction):
 
 def run(args):
     raw_export = bool(getattr(args, "crops", None))
+    smoke = getattr(args, "smoke_pairs", None)
+    if smoke is not None and (not raw_export or args.splits != ["train"] or smoke < 1 or args.max_pairs_per_split):
+        raise ValueError("--smoke-pairs requires --crops --splits train without another pair limit")
+    allowed_methods = set(EXPORT_METHODS if raw_export else ALL_METHODS)
     args.branches = args.branches or (["real"] if raw_export else ["synthetic", "real"])
-    if (not args.methods or len(set(args.methods)) != len(args.methods) or set(args.methods)-set(ALL_METHODS)
+    if (not args.methods or len(set(args.methods)) != len(args.methods) or set(args.methods)-allowed_methods
             or not args.branches or set(args.branches)-{"synthetic", "real"} or len(set(args.branches)) != len(args.branches)
             or args.max_pairs_per_split < 0 or args.gallery_limit < 0):
         raise ValueError("Invalid methods, branches or subset/gallery budget")
     layer_mode = getattr(args, "dino_layers", False)
+    fusions = [m for m in args.methods if m in compression.FUSIONS]
+    if bool(fusions) != bool(getattr(args, "component_runs", None)):
+        raise ValueError("--component-runs is required only for cached OpenZL fusions on --crops")
     if layer_mode and (not raw_export or "dinov2" not in args.methods):
         raise ValueError("--dino-layers requires --crops and --methods dinov2")
     if raw_export:
         if args.branches != ["real"]:
             raise ValueError("--crops evaluates original real pairs only; use --branches real")
         args.splits = args.splits or ["train", "val", "test"]
-        data = ExportCrops(args.crops, args.targets_run, args.splits, args.max_pairs_per_split)
+        data = ExportCrops(args.crops, args.targets_run, args.splits, smoke or args.max_pairs_per_split)
+        if smoke and len(data.cases) != smoke:
+            raise ValueError("Not enough TRAIN crop pairs for requested smoke check")
     else:
         if getattr(args, "splits", None) is not None:
             raise ValueError("--splits belongs to --crops; augmented development data retain TRAIN/VAL")
@@ -575,9 +586,11 @@ def run(args):
     options = load_method_options(args.methods_config) if args.methods_config else {}
     if args.methods_config:
         data.fp.add(args.methods_config)
-    if set(options)-set(ALL_METHODS):
+    if set(options)-allowed_methods:
         raise ValueError("Unknown method name in methods configuration")
     for method in args.methods:
+        if method in compression.METHODS and options.get(method):
+            raise ValueError(f"{method} uses fixed CD-011 settings")
         if method.startswith("msdzip_") and not options.get(method, {}).get("checkpoint_path"):
             raise ValueError(f"{method} requires checkpoint_path in --methods-config")
         if raw_export and (method.startswith("arib_bps_") or method == "bcm_net_rgb"):
@@ -588,13 +601,17 @@ def run(args):
                Path(__file__).with_name("2026-10-14_temporal_experiment.py"),
                Path(__file__).with_name("2026-10-04_msdzip_h0.py"),
                Path(__file__).parent.parent / "scripts/real_eval/real_gt_metrics.py"]
-    if layer_mode:
+    with_compression = set(args.methods).intersection(compression.METHODS)
+    if with_compression:
+        modules.extend([Path(compression.__file__), Path(__file__).with_name("alignment_session.py")])
+    if layer_mode or with_compression:
         modules.extend(Path(__file__).parent.parent / "scripts/real_eval" / filename
                        for filename in ("robustness_run.py", "robustness_report.py"))
     modules += sorted((Path(__file__).parent / "methods").glob("*.py"))
     source_hashes = {p.relative_to(Path(__file__).parent.parent).as_posix(): sha256(p) for p in modules}
     for path in modules:
         data.fp.add(path)
+    cached_fusions = {m: compression.CachedFusion(m, args.component_runs, data, out) for m in fusions}
     snapshot_hash = digest(data.fp.files)
     selection_hash = digest(data.selection)
     config = {k: v for k, v in vars(args).items() if k != "resume"}
@@ -613,7 +630,8 @@ def run(args):
             target_scope=("annotation-derived real changes; unknown pixels ignored" if raw_export else
                           "procedural edit GT and separate annotation-derived real changes; unknown pixels ignored"),
             inference_inputs="RGB pair and original geometry only; no target masks or artificial visibility",
-            calibration="clean TRAIN only, one threshold per method/branch; sham excluded; fixed for all evaluation cases",
+            calibration=("smoke check only, fixed 0.5 for previews" if smoke else
+                         "clean TRAIN only, one threshold per method/branch; sham excluded; fixed for all evaluation cases"),
             statistical_unit=("building; overlapping crops are correlated; means over exported crop pairs, not whole-facade IoU"
                               if raw_export else "building; selected overlapping crops are correlated; exploratory development cohort; no TEST"),
             split_roles=(dict(train="calibration and in-sample diagnostics; checkpoints may have seen these images",
@@ -649,10 +667,17 @@ def run(args):
                     if use_worker:
                         allowed.update(("worker_python", "worker_timeout"))
                     settings = {k: v for k, v in settings.items() if k in allowed}
+                if method in compression.METHODS:
+                    settings = {"device": "cpu"}
                 report = _gpu_report(settings.get("device"))
                 if report:
                     store.event("gpu_preflight", method=method, report=report)
-                scorer = RemoteScorer(method, settings, pool) if use_worker else make_scorer(method, **settings)
+                if method in cached_fusions:
+                    scorer = cached_fusions[method]
+                elif method in compression.CODECS:
+                    scorer = compression.OpenZLScorer(method)
+                else:
+                    scorer = RemoteScorer(method, settings, pool) if use_worker else make_scorer(method, **settings)
                 if isinstance(scorer, RemoteScorer):
                     scorer.activate()
                 identity = _identity(scorer.metadata)
@@ -690,7 +715,10 @@ def run(args):
                         reused += 1
                     else:
                         started = time.perf_counter()
-                        scores = np.asarray(scorer(reference.copy(), source.copy(), support.copy()))
+                        if method in cached_fusions:
+                            scores = scorer.score_case(case, support)
+                        else:
+                            scores = np.asarray(scorer(reference.copy(), source.copy(), support.copy()))
                         seconds = time.perf_counter()-started
                         if _identity(scorer.metadata) != identity:
                             raise ValueError("Method source/weights/worker settings changed during inference")
@@ -710,16 +738,21 @@ def run(args):
                     return record, arrays, reference, source, target, layers
 
                 calibration = defaultdict(list)
-                for case in progress([c for c in data.cases if c["split"] == "train" and c["nuisance_kind"] == "identity"],
-                                     f"{method}: clean TRAIN"):
+                train_cases = [c for c in data.cases if c["split"] == "train" and c["nuisance_kind"] == "identity"]
+                for case in (() if smoke else progress(train_cases, f"{method}: clean TRAIN")):
                     record, arrays, _, _, labels, _ = score_case(case)
                     for variant, score_key in variants.items():
                         counts = _counts(arrays[score_key], labels, grid)
                         calibration[variant, case["branch"]].append((case, counts))
                 for variant in variants:
-                    thresholds[variant] = {branch: dict(threshold=.5, criterion="author native binary mask; no calibration",
-                        selection_split=None, selection_scenario=None) if native else _calibrate(calibration[variant, branch], grid)
-                        for branch in args.branches}
+                    thresholds[variant] = {}
+                    for branch in args.branches:
+                        if smoke or native:
+                            criterion = "smoke preview only" if smoke else "author native binary mask; no calibration"
+                            thresholds[variant][branch] = dict(threshold=.5, criterion=criterion,
+                                                               selection_split=None, selection_scenario=None)
+                        else:
+                            thresholds[variant][branch] = _calibrate(calibration[variant, branch], grid)
                     store.event("thresholds_frozen", method=variant,
                                 thresholds={b: t["threshold"] for b, t in thresholds[variant].items()})
                 write_json(out / "threshold_selection.json", dict(protocol=protocol, methods=thresholds))
@@ -766,8 +799,9 @@ def run(args):
         page = ['<!doctype html><meta charset="utf-8"><title>Crop benchmark</title>',
                 '<style>body{font:16px system-ui;margin:24px}td{padding:6px;vertical-align:top}</style>',
                 '<h1>Frozen crop comparisons</h1><p>Reference / source / target (gray unknown) / score / prediction on known support.</p>',
-                '<p>Clean TRAIN thresholds; unchanged across evaluation splits. TRAIN is in-sample diagnostics. '
-                'Real targets are annotation-derived; checkpoint independence requires its own provenance.</p>',
+                ('<p>Smoke check only. Fixed preview threshold 0.5. No calibration or model ranking.</p>' if smoke else
+                 '<p>Clean TRAIN thresholds; unchanged across evaluation splits. TRAIN is in-sample diagnostics. '
+                 'Real targets are annotation-derived; checkpoint independence requires its own provenance.</p>'),
                 *exposure_notes, '<table>', *html_rows, '</table>']
         (out / "gallery.html").write_text('\n'.join(page), encoding="utf-8")
         data.fp.verify()
@@ -775,9 +809,9 @@ def run(args):
             selected_pair_count=data.selection["selected_pair_count"], methods=list(thresholds),
             cases_by_branch=dict(Counter(c["branch"] for c in data.cases)),
             case_method_evaluations=processed, computed_maps=computed, reused_map_reads=reused,
-            threshold_split="clean TRAIN", evaluation_split=("; ".join("TRAIN diagnostics" if part == "train" else part.upper() + " evaluation"
-                                                                      for part in args.splits)
-                                                            if raw_export else "VAL; TRAIN diagnostics also saved"),
+            threshold_split=None if smoke else "clean TRAIN",
+            evaluation_split=("; ".join("TRAIN diagnostics" if part == "train" else part.upper() + " evaluation"
+                                        for part in args.splits) if raw_export else "VAL; TRAIN diagnostics also saved"),
             test_used="test" in actual_splits,
             checkpoint_exposure=checkpoint_exposure,
             targets_are_annotation_derived="real" in args.branches, categories=data.categories,
@@ -814,11 +848,15 @@ def parser():
                      help="Default: both augmented branches, or real only for --crops")
     cli.add_argument("--splits", nargs="+", choices=("train", "val", "test"),
                      help="With --crops: default train val test; train is required for calibration")
-    cli.add_argument("--methods", nargs="+", choices=ALL_METHODS, default=["rgb_diff", "ssim"])
+    cli.add_argument("--methods", nargs="+", choices=EXPORT_METHODS, default=["rgb_diff", "ssim"])
+    cli.add_argument("--component-runs", default=argparse.SUPPRESS,
+                     help="Directory of completed per-method runs for cached OpenZL fusions on --crops")
     cli.add_argument("--dino-layers", action="store_true", default=argparse.SUPPRESS,
                      help="Add blocks 2/5/8, mean, fixed weights and diagnostic head. dinov2 is block 11.")
     cli.add_argument("--methods-config", help="Existing local source/weights/worker-Python method options")
     cli.add_argument("--max-pairs-per-split", type=int, default=0, help="SHA-ranked smoke subset; 0 uses all pairs in the input protocol")
+    cli.add_argument("--smoke-pairs", type=int, default=argparse.SUPPRESS,
+                     help="TRAIN-only execution check with a fixed preview threshold, even on unlabeled pairs")
     cli.add_argument("--device", default="cpu")
     cli.add_argument("--trust-checkpoint", action="store_true")
     cli.add_argument("--gallery-limit", type=int, default=48)

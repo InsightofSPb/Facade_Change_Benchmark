@@ -1030,8 +1030,19 @@ def _sequence_arrays(track, feature_by_observation, feature_root):
             "elapsed_years": unique_years - unique_years[0]}
 
 
+def smoke_tracks(tracks):
+    """Same two short histories for pixel maps and frozen feature scores, without labels."""
+    chosen = []
+    for split in ("train", "val"):
+        eligible = [t for t in tracks if t["split"] == split and t["distinct_years"] >= 3]
+        if not eligible:
+            raise ValueError(f"No history with at least three years in {split}")
+        chosen.append(min(eligible, key=lambda t: (t["distinct_years"], t["building_id"], t["track_id"])))
+    return chosen
+
+
 def extract_features(histories, out, settings, device="cpu", batch_size=32,
-                     min_years=2, save_patch_tokens=False):
+                     min_years=2, save_patch_tokens=False, smoke_histories=False):
     """Freeze each observation independently; no temporal training or event GT."""
     if batch_size < 1 or min_years < 1:
         raise ValueError("batch_size and min_years must be positive")
@@ -1043,11 +1054,15 @@ def extract_features(histories, out, settings, device="cpu", batch_size=32,
         config = {"histories": str(history_root), "settings": settings, "device": device,
                   "batch_size": batch_size, "min_years": min_years,
                   "save_patch_tokens": save_patch_tokens, "module_sha256": sha256(__file__)}
+        if smoke_histories:
+            config["smoke_histories"] = True
         store = _attempt(root, "embed", config)
         encoder = None
         try:
             document, history_sha = _history_document(history_root, fingerprints)
             tracks = [t for t in document["tracks"] if t["distinct_years"] >= min_years]
+            if smoke_histories:
+                tracks = smoke_tracks(tracks)
             if not tracks:
                 raise ValueError(f"No crop histories with at least {min_years} distinct years")
             contract = encoder_contract(settings, device, save_patch_tokens, fingerprints)
@@ -1123,6 +1138,8 @@ def extract_features(histories, out, settings, device="cpu", batch_size=32,
                      "report": store.out.relative_to(root).as_posix(),
                      "time_policy": "one L2-normalized mean per observed year; original alternatives retained; no interpolation",
                      "learning_scope": "frozen per-date z only; no learned temporal h and no event labels"}
+            if smoke_histories:
+                index["smoke_histories"] = True
             _write(store.out / "index.json", index)
             _write(store.out / "summary.json", summary)
             store.finish("completed", index_sha256=sha256(store.out / "index.json"), summary=summary)
@@ -1163,6 +1180,7 @@ def parser():
     embed.add_argument("--batch-size", type=int, default=32)
     embed.add_argument("--min-years", type=int, default=2)
     embed.add_argument("--save-patch-tokens", action="store_true")
+    embed.add_argument("--smoke-histories", action="store_true", help="One short TRAIN and one VAL history")
     embed.add_argument("--trust-checkpoint", action="store_true")
     embed.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     return result
@@ -1209,10 +1227,13 @@ def main(argv=None):
                     command.append("--trust-checkpoint")
                 if args.save_patch_tokens:
                     command.append("--save-patch-tokens")
+                if args.smoke_histories:
+                    command.append("--smoke-histories")
                 print(f"DINOv2 worker: {settings['worker_python']}", flush=True)
                 return subprocess.run(command, cwd=ROOT).returncode
             summary = extract_features(args.histories, args.out or args.histories / "features", settings,
-                                       args.device, args.batch_size, args.min_years, args.save_patch_tokens)
+                                       args.device, args.batch_size, args.min_years, args.save_patch_tokens,
+                                       smoke_histories=args.smoke_histories)
         if args.command == "prepare" and not args.plan_only:
             print_statistics(summary)
             if summary["failures"]:

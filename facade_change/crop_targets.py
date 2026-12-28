@@ -104,7 +104,7 @@ def _crop_selection(path, parent, summary, index, root, fp):
     return set(identifiers), reference
 
 
-def load_crops(path, splits, annotation_manifest=None, selection_plan=None):
+def load_crops(path, splits, annotation_manifest=None, selection_plan=None, smoke_pairs=None):
     """Check the frozen crop snapshot and selected metadata before rasterizing COCO."""
     if not splits or len(set(splits)) != len(splits) or set(splits) - {"train", "val", "test"}:
         raise ValueError("Use unique explicit train/val/test splits")
@@ -155,6 +155,10 @@ def load_crops(path, splits, annotation_manifest=None, selection_plan=None):
         rows.append(row)
     if not rows:
         raise ValueError("No pairwise crops in the requested splits")
+    if smoke_pairs is not None:
+        if not 1 <= smoke_pairs <= len(rows) or list(splits) != ["train"] or selection_plan:
+            raise ValueError("Invalid TRAIN crop count or selection for smoke check")
+        rows = sorted(rows, key=lambda row: digest(row["dataset_crop_id"]))[:smoke_pairs]
     for row in progress(rows, "Validate saved crop geometry"):
         files = crop_files(row, parent)
         if "geometric_overlap" in files:
@@ -226,7 +230,8 @@ def load_crops(path, splits, annotation_manifest=None, selection_plan=None):
 def export_crop_targets(args):
     """Rasterize each selected original once, then reuse the history target rules."""
     import cv2
-    data, source = load_crops(args.crops, args.splits, args.annotation_manifest, getattr(args, "selection_plan", None))
+    data, source = load_crops(args.crops, args.splits, args.annotation_manifest,
+                              getattr(args, "selection_plan", None), getattr(args, "smoke_pairs", None))
     names = [c["name"] for c in source["categories"]]
     if args.categories and (set(args.categories) - set(names) or len(set(args.categories)) != len(args.categories)):
         raise ValueError(f"Unknown/duplicate target categories; available: {names}")
