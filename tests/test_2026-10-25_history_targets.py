@@ -83,6 +83,28 @@ class MaskSemanticsTests(unittest.TestCase):
             self.assertEqual(row["reason"], "no_common_annotation_support")
             self.assertTrue((mask == 255).all())
 
+    def test_valid_empty_set_is_stable_and_changes_in_both_directions(self):
+        blank, marked = self.state(np.zeros((14, 14))), self.state(np.zeros((14, 14)))
+        for state in (blank, marked):
+            state["known"] = state["support"].copy()
+        marked["packed"][3:7, 3:7] = 2
+        marked["support"][0] = False
+        marked["known"][1] = False
+        stable, mask, _ = targets.event_target(blank, blank, [0, 1])
+        self.assertEqual(stable["label"], 0)
+        self.assertTrue((mask == 0).all())
+        for old, new in ((blank, marked), (marked, blank)):
+            row, mask, layers = targets.event_target(old, new, [0, 1])
+            self.assertEqual((row["label"], row["changed_pixels"], row["unknown_pixels"]), (1, 16, 28))
+            self.assertTrue((mask[:2] == 255).all())
+            self.assertTrue((layers[0, 2:] == 0).all())
+            np.testing.assert_array_equal(layers[1], mask)
+        conflict = targets.year_consensus([blank, marked])
+        self.assertFalse(conflict["known"][3, 3])
+        self.assertTrue(conflict["known"][10, 10])
+        missing = self.state(np.zeros((14, 14)))
+        self.assertEqual(targets.event_target(blank, missing, [0])[0]["known_pixels"], 0)
+
     def test_changes_and_stability_are_restricted_to_common_annotated_pixels(self):
         old, new = np.ones((14, 14), np.uint16), np.ones((14, 14), np.uint16)
         old[:, :2] = new[:, :2] = 0
@@ -272,6 +294,17 @@ class CropTargetPipelineTests(unittest.TestCase):
         result = self.export("--gallery-limit", "0")
         self.assertEqual(result["unknown"], result["events"])
         self.assertEqual(result["derived_stable"], 0)
+        out = self.root / "background"
+        result = self.export("--coco-background", "--out", str(out), "--gallery-limit", "1")
+        self.assertGreater(result["events"], 0)
+        self.assertEqual(result["derived_stable"], result["events"])
+        self.assertGreater(result["pixels_by_split"]["train"]["stable_pixels"], 0)
+        index = read_json(out / "index.json")
+        self.assertTrue(index["contract"]["coco_background"])
+        for record in index["observations"].values():
+            with np.load(out / record["artifact_path"]) as arrays:
+                self.assertFalse(arrays["packed"].any())
+                np.testing.assert_array_equal(arrays["known"], arrays["support"])
 
     def test_selected_category_changes_only_affect_requested_targets(self):
         result = self.export("--categories", "WALL", "--gallery-limit", "0")

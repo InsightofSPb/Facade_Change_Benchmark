@@ -182,6 +182,7 @@ class FrozenCrops:
         if index.get("crop_index_sha256") != expected_index:
             raise ValueError("Target masks belong to a different crop snapshot")
         contract = index["contract"]
+        self.target_scope = contract.get("target_scope", "annotation-derived real changes; unknown pixels ignored")
         channels = contract["target_channels"]
         if (not channels or any(type(c) is not int or not 0 <= c < len(contract["categories"]) for c in channels)
                 or len(set(channels)) != len(channels)):
@@ -638,7 +639,7 @@ def run(args):
         store.contract(dict(protocol=protocol, inputs=dict(data.fp.files), sources=source_hashes,
             runtime={k: runtime[k] for k in ("python", "platform", "packages")},
             selection=data.selection, categories=data.categories,
-            target_scope=("annotation-derived real changes; unknown pixels ignored" if raw_export else
+            target_scope=(data.target_scope if raw_export else
                           "procedural edit GT and separate annotation-derived real changes; unknown pixels ignored"),
             inference_inputs="RGB pair and original geometry only; no target masks or artificial visibility",
             calibration=("smoke check only, fixed 0.5 for previews" if smoke else

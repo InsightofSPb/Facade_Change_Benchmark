@@ -87,6 +87,21 @@ class PreparedDataTests(unittest.TestCase):
         self.assertTrue(np.array_equal(tile[-1, -1], rgb[-1, -1]))
 
     @unittest.skipUnless(importlib.util.find_spec("pycocotools"), "pycocotools optional dependency")
+    def test_exhaustive_masks_keep_empty_pixels_but_ignore_alpha_crowd_and_padding(self):
+        for _ in range(2):
+            data = PreparedData(self.root, coco_background=True, raster_cache_dir=self.root / "cache")
+            _, targets, valid = data.crop(1, self.crops[0])
+            self.assertTrue(valid[5, 0])
+            self.assertFalse(targets[:, 5, 0].any())
+            self.assertFalse(valid[3, 4])
+            self.assertFalse(valid[0, 0])
+            self.assertFalse(valid[6:, :].any())
+            self.assertFalse(valid[:, 7:].any())
+            _, targets, valid = data.crop(2, self.crops[1])
+            self.assertFalse(targets.any())
+            self.assertEqual(valid.sum(), 6 * 7 - 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("pycocotools"), "pycocotools optional dependency")
     def test_standard_coco_rle(self):
         from pycocotools import mask as mask_utils
         mask = np.zeros((6, 7), dtype=np.uint8)

@@ -51,6 +51,8 @@ def main(argv=None):
     prepare.add_argument('--class-groups', default=str(Path(__file__).resolve().parents[2] / 'configs/semantic_class_groups.json'))
     prepare.add_argument('--expected-sha256')
     prepare.add_argument('--expected-candidates', type=int)
+    prepare.add_argument('--coco-background', action='store_true', default=argparse.SUPPRESS,
+                         help='Учитывать пустой набор классов в валидных областях COCO для историй')
     prepare.add_argument('--boundary-tolerance', type=int, default=1)
     prepare.add_argument('--resume', action='store_true')
     prepare.add_argument('--out', required=True)
@@ -104,6 +106,8 @@ def main(argv=None):
     status = commands.add_parser('status', help='Короткая сводка прогресса без запуска моделей')
     status.add_argument('--run', required=True)
     args = parser.parse_args(argv)
+    if getattr(args, 'coco_background', False) and not args.histories:
+        raise ValueError('--coco-background requires --histories')
     if getattr(args, 'smoke_histories', False) and not args.histories:
         parser.error('--smoke-histories requires --histories')
     repo = Path(__file__).resolve().parents[2]

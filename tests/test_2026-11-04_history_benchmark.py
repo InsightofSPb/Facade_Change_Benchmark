@@ -137,8 +137,11 @@ class IntegrationTests(unittest.TestCase):
     def test_smoke_preparation_limits_targets_and_disallows_full_evaluation(self):
         args = self.prepare_args
         args.out = str(self.root / "smoke")
+        args.coco_background = True
         args.smoke_histories, args.expected_candidates = True, 2
         index = data_module.prepare(args)
+        self.assertTrue(index["coco_background"])
+        self.assertTrue(all(event["known_pixels"] == (224 - 4) * 224 for event in index["events"]))
         self.assertEqual([t["split"] for t in index["tracks"]], ["train", "val"])
         self.assertEqual(len(index["events"]), 2)
         self.assertEqual(index["full_counts"]["all"]["tracks"], 6)

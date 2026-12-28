@@ -15,10 +15,10 @@ import numpy as np
 from PIL import Image
 
 from .crop_dataset import crop_files
-from .annotation_targets import SCOPE, event_target, load_annotation_source, project_masks
+from .annotation_targets import (SCOPE, annotation_policy, annotation_raster, event_target, known_mask,
+                                 load_annotation_source, project_masks, project_observation)
 from .history_features import Fingerprints, _inside, _npz, digest, progress
 from .io import read_json, sha256, write_json
-from .segmentation.data import rasterize_annotations
 
 
 history = importlib.import_module("facade_change.research.2026-10-25_history_models")
@@ -264,6 +264,8 @@ def export_crop_targets(args):
                     "grid": "saved pairwise native canvas and exact RGB crop transforms",
                     "unknown_policy": "unannotated, unsupported and crowd remain unknown",
                     "rgb_recomputed": False, "dino_recomputed": False, "reviewed_event_gt_created": False}
+        background = getattr(args, "coco_background", False)
+        contract.update(annotation_policy(background))
         if data.selection_reference:
             contract["selection_reference"] = data.selection_reference
         store.contract(contract)
@@ -272,8 +274,8 @@ def export_crop_targets(args):
             for observation in track["observations"]:
                 jobs[observation["image_sha256"]].append((track, observation))
         for image_hash, items in progress(sorted(jobs.items()), "Project crop annotations"):
-            image, packed = source["images"].get(image_hash), None
-            dense_key, sampler = None, None
+            image, raster_data = source["images"].get(image_hash), None
+            samplers = {}
             for track, observation in items:
                 crop = track["crop"]
                 unit_id = "annotation-" + observation["observation_id"]
@@ -288,41 +290,31 @@ def export_crop_targets(args):
                     processing["reused_observations"] += 1
                     continue
                 support = _support(_inside(data.history_root, observation["support"]), crop["tile_shape"])
-                if image is None:
-                    labels = np.zeros(support.shape, dtype=np.uint16)
-                    status = "missing_annotation_image"
+                if image is not None and raster_data is None:
+                    raster_data = annotation_raster(source, image, background)
+                    processing["rasterized_images"] += 1
+                role = observation["role"]
+                if role == "source" and crop.get("dense_geometry"):
+                    alignment = {"dense_geometry": crop["dense_geometry"]}
+                    x0, y0, x1, y1 = crop["bbox_canvas_xyxy"]
+                    bbox = (x0, y0, x1 - x0, y1 - y0)
                 else:
-                    if packed is None:
-                        packed = rasterize_annotations(source["annotations"].get(str(image["image_id"]), []),
-                                                       image["height"], image["width"], source["channel_map"])
-                        processing["rasterized_images"] += 1
-                    role = observation["role"]
-                    if role == "source" and crop.get("dense_geometry"):
-                        from .saved_geometry import FrameSampler
-                        dense = crop["dense_geometry"]
-                        signature = digest(dense)
-                        if dense_key != signature:
-                            sampler = FrameSampler({"dense_geometry": dense})
-                            dense_key = signature
-                        x0, y0, x1, y1 = crop["bbox_canvas_xyxy"]
-                        labels = sampler.warp(packed, (x0, y0, x1-x0, y1-y0), nearest=True)
-                        labels[~support] = 0
-                    else:
-                        height, width = crop["tile_shape"]
-                        labels = project_masks(packed, crop[role + "_to_crop"], (0, 0, width, height), support)
-                    status = "projected" if labels.any() else "unannotated_crop"
+                    height, width = crop["tile_shape"]
+                    alignment = {"matrix": crop[role + "_to_crop"]}
+                    bbox = (0, 0, width, height)
+                arrays, status = project_observation(raster_data, alignment, bbox, support, samplers)
                 record = {"unit_id": unit_id, "observation_id": observation["observation_id"],
                           "track_id": track["track_id"], "image_sha256": image_hash,
                           "source_annotation_image_id": image["image_id"] if image else None,
-                          "status": status, "known_pixels": int((labels != 0).sum())}
-                observations[observation["observation_id"]] = store.save_unit(record, {"packed": labels, "support": support})
+                          "status": status, "known_pixels": int(known_mask(arrays).sum())}
+                observations[observation["observation_id"]] = store.save_unit(record, arrays)
                 processing["computed_observations"] += 1
         rows, class_counts = [], Counter()
         for key, track in progress(sorted(data.tracks.items()), "Derive crop target differences"):
             crop, states = track["crop"], []
             for observation in track["observations"]:
                 with np.load(store.out / observations[observation["observation_id"]]["artifact_path"], allow_pickle=False) as arrays:
-                    states.append({name: arrays[name].copy() for name in ("packed", "support")})
+                    states.append({name: arrays[name].copy() for name in arrays.files})
             overlap = states[0]["support"] & states[1]["support"]
             if "path" in crop:
                 overlap_path = _inside(data.history_root, crop["path"]) / "geometric_overlap.png"
@@ -355,7 +347,7 @@ def export_crop_targets(args):
                     "input_sha256": data.fingerprints.files})
         targets.render_audit(data, source, rows, store, observations, args.gallery_limit,
                              title="Перенос целевых масок на парные кропы")
-        summary = {"kind": "crop_annotation_targets", "scope": SCOPE, "crops": data.coverage,
+        summary = {"kind": "crop_annotation_targets", "scope": contract["target_scope"], "crops": data.coverage,
                    "events": len(rows), "derived_positive": sum(r["label"] == 1 for r in rows),
                    "derived_stable": sum(r["label"] == 0 for r in rows), "unknown": sum(r["label"] == "" for r in rows),
                    "reasons": dict(Counter(r["reason"] for r in rows)), "changes_by_category": dict(class_counts),
@@ -364,6 +356,9 @@ def export_crop_targets(args):
                    "unknown_pixels_are_negative": False, "occluder_categories_added": False,
                    "by_split": {part: dict(Counter(str(r["label"]) if r["label"] != "" else "unknown"
                                                 for r in rows if r["split"] == part)) for part in args.splits}}
+        summary["pixels_by_split"] = {
+            part: {k: sum(row[k] for row in rows if row["split"] == part)
+                   for k in ("stable_pixels", "changed_pixels", "unknown_pixels")} for part in args.splits}
         history.finish_run(store, data, summary)
         return {**summary, "out": str(store.out)}
     except BaseException as exc:

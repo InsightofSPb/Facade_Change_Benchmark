@@ -18,11 +18,11 @@ from PIL import Image
 
 from ..history_features import _inside, _npz, progress
 from ..annotation_targets import (SCOPE, PALETTE, resolve_path, load_annotation_source,
-                                  check_history_geometry, project_history_masks,
+                                  check_history_geometry, annotation_raster, annotation_policy,
+                                  project_observation, known_mask,
                                   project_masks, year_consensus, target_difference,
                                   event_target, _thumbnail, mask_rgb)
 from ..io import read_json, sha256, write_json
-from ..segmentation.data import rasterize_annotations
 from scripts.real_eval.real_gt_metrics import derive_labels
 
 
@@ -78,8 +78,8 @@ def render_audit(data, source, rows, store, observations, limit,
              'padding:18px;margin:18px 0}.frames{display:flex;flex-wrap:wrap;gap:12px}'
              'figure{margin:8px}figcaption{max-width:260px}code{overflow-wrap:anywhere}</style>',
              '<h1>' + html.escape(title) + '</h1><p>RGB сохранён целиком. Серое на масках — '
-             'неизвестно, а не здоровый фасад. На карте разницы: красное — различие целевых меток, '
-             'зелёное — совпадение на размеченной области, серое — нет основания для сравнения. '
+             'неизвестно, тёмное — нет целевых классов. На карте разницы красное — различие меток, '
+             'зелёное — совпадение меток, серое — нет основания для сравнения. '
              'Автоматические метки не подтверждают физическое событие.</p>',
              f'<p>Показано {len(selected)} из {len(rows)} событий с распределением по зданиям и статусам.</p>']
     legend = " · ".join(f'<span style="color:rgb{tuple(int(v) for v in PALETTE[i % len(PALETTE)])}">'
@@ -98,7 +98,7 @@ def render_audit(data, source, rows, store, observations, limit,
             with Image.open(rgb_path) as image:
                 rgb = np.asarray(image.convert("RGB"))
             with np.load(store.out / observations[observation["observation_id"]]["artifact_path"], allow_pickle=False) as arrays:
-                colored = mask_rgb(arrays["packed"], source["categories"])
+                colored = mask_rgb(arrays["packed"], source["categories"], arrays.get("known"))
             parts.append('<figure>' + _thumbnail(rgb) + _thumbnail(colored)
                          + f'<figcaption>{observation["year"]}: RGB / целевые маски</figcaption></figure>')
         with np.load(store.out / row["target_path"], allow_pickle=False) as arrays:
@@ -161,12 +161,14 @@ def export_targets(args):
                     "negative_policy": "same current multilabel contract: absent class is negative only inside annotated union",
                     "event_negative_policy": "no known change, no ambiguous difference, no annotated target outside comparable support",
                     "rgb_recomputed": False, "dino_recomputed": False, "reviewed_event_gt_created": False}
+        background = getattr(args, "coco_background", False)
+        contract.update(annotation_policy(background))
         store.contract(contract)
         for image_hash, items in progress(sorted(jobs.items()), "Project source annotations"):
             image = source["images"].get(image_hash)
             if image is not None:
                 data.fingerprints.add(items[0][1]["original_image_path"], image_hash)
-            packed = None
+            raster_data = None
             samplers = {}
             for track, observation in items:
                 unit_id = "annotation-" + observation["observation_id"]
@@ -186,22 +188,16 @@ def export_targets(args):
                 if raw.dtype != np.uint8 or raw.shape != (height, width) or not np.isin(raw, [0, 255]).all():
                     raise ValueError("Invalid saved crop support")
                 support = raw == 255
-                if image is None:
-                    labels = np.zeros(support.shape, dtype=np.uint16)
-                    state = "missing_annotation_image"
-                else:
-                    if packed is None:
-                        packed = rasterize_annotations(source["annotations"].get(str(image["image_id"]), []),
-                                                       image["height"], image["width"], source["channel_map"])
-                        status_counts["rasterized_images"] += 1
-                    labels = project_history_masks(packed, observation["alignment"], track["bbox_xywh"],
-                                                   support, samplers)
-                    state = "projected" if labels.any() else "unannotated_crop"
+                if image is not None and raster_data is None:
+                    raster_data = annotation_raster(source, image, background)
+                    status_counts["rasterized_images"] += 1
+                arrays, state = project_observation(raster_data, observation["alignment"], track["bbox_xywh"],
+                                                    support, samplers)
                 record = {"unit_id": unit_id, "observation_id": observation["observation_id"],
                           "track_id": track["track_id"], "image_sha256": image_hash,
                           "source_annotation_image_id": image["image_id"] if image else None,
-                          "status": state, "known_pixels": int((labels != 0).sum())}
-                saved = store.save_unit(record, {"packed": labels, "support": support})
+                          "status": state, "known_pixels": int(known_mask(arrays).sum())}
+                saved = store.save_unit(record, arrays)
                 observations[observation["observation_id"]] = saved
                 status_counts["computed_observations"] += 1
         rows, class_counts = [], Counter()
@@ -212,7 +208,7 @@ def export_targets(args):
             years = defaultdict(list)
             for observation in data.tracks[key]["observations"]:
                 with np.load(store.out / observations[observation["observation_id"]]["artifact_path"], allow_pickle=False) as arrays:
-                    years[observation["year"]].append({k: arrays[k].copy() for k in ("packed", "support")})
+                    years[observation["year"]].append({k: arrays[k].copy() for k in arrays.files})
             consensus = {year: year_consensus(arrays) for year, arrays in years.items()}
             for sample in by_track[key]:
                 result, target, layers = event_target(consensus[sample["previous_year"]], consensus[sample["current_year"]],
@@ -234,7 +230,7 @@ def export_targets(args):
                     "feature_index_sha256": sha256(data.index_path), "contract": contract,
                     "observations": observations, "events": rows, "input_sha256": data.fingerprints.files})
         render_audit(data, source, rows, store, observations, args.gallery_limit)
-        summary = {"kind": "history_annotation_targets", "scope": SCOPE, "features": data.coverage,
+        summary = {"kind": "history_annotation_targets", "scope": contract["target_scope"], "features": data.coverage,
                    "events": len(rows), "derived_positive": sum(r["label"] == 1 for r in rows),
                    "derived_stable": sum(r["label"] == 0 for r in rows),
                    "unknown": sum(r["label"] == "" for r in rows),
@@ -268,6 +264,8 @@ def parser():
     cli.add_argument("--out", required=True)
     cli.add_argument("--splits", nargs="+", choices=("train", "val", "test"), default=["train", "val"])
     cli.add_argument("--min-years", type=int, default=3)
+    cli.add_argument("--coco-background", action="store_true", default=argparse.SUPPRESS,
+                     help="Treat absent classes as negatives on valid COCO pixels, including images with no polygons")
     cli.add_argument("--categories", nargs="+", help="Exact COCO target names; default: every annotated category")
     cli.add_argument("--boundary-tolerance", type=int, default=1, help="Canonical pixels; ambiguous differences are ignored")
     cli.add_argument("--min-known-pixels", type=int, default=64)

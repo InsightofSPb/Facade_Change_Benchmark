@@ -371,7 +371,7 @@ def training_variants(policy, image_sha256, x, y):
                  shift=rng.uniform(-shift, shift, size=2).tolist()) for i in choices]
 
 
-def transform_training_crop(rgb, support, labels, recipe, *, later=None):
+def transform_training_crop(rgb, support, labels, recipe, *, later=None, valid=None):
     """Warp one grid. Return clean and perturbed reference, optional later RGB and supervision."""
     import cv2
 
@@ -395,6 +395,8 @@ def transform_training_crop(rgb, support, labels, recipe, *, later=None):
         nuisance = apply_nuisance(clean, geometry, recipe["scenario"])
         changed, visible = nuisance["rgb"], nuisance["true_visibility"]
     if later is None:
+        if valid is not None:
+            visible = visible & (warp(valid.astype(np.uint8), cv2.INTER_NEAREST) != 0)
         target = np.stack([warp(channel.astype(np.uint8), cv2.INTER_NEAREST) for channel in labels])
         target = target.astype(bool) & visible[None]
     else:

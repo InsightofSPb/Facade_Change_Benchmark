@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from ..annotation_targets import (check_history_geometry, load_annotation_source, project_history_masks,
+from ..annotation_targets import (annotation_policy, annotation_raster, check_history_geometry,
+                                  load_annotation_source, project_observation,
                                   resolve_path, target_difference)
 from ..history_features import Fingerprints, _history_document, _inside, digest, progress, smoke_tracks
 from ..io import environment, load_rgb, read_json, sha256, write_json
@@ -148,18 +149,19 @@ def prepare(args):
     write_json(out / "run.json", store.record)
     projected, events, status = {}, [], Counter()
     try:
-        from ..segmentation.data import rasterize_annotations
+        background = getattr(args, "coco_background", False)
+        policy = annotation_policy(background)
         import facade_change.annotation_targets as annotation_core
         env = {k: v for k, v in environment().items() if k not in ("git_commit", "git_dirty")}
         env["pycocotools"] = importlib.metadata.version("pycocotools")
         store.contract(dict(protocol=PROTOCOL, inputs=fp.files, source=sha256(__file__),
-            environment=env,
+            environment=env, **policy,
             annotation_core=sha256(annotation_core.__file__), categories=categories, groups=groups,
             selection="maximum valid_fraction, then string image_id, then observation_id per track/year",
             target="selected previous/current observations; annotation differences, not reviewed events"))
         for image_hash, items in progress(sorted(jobs.items()), "Project selected observation masks"):
             image = source["images"].get(image_hash)
-            packed = None
+            raster_data = None
             samplers = {}
             if image is not None:
                 coco_image = source["coco_images"].get(str(image["image_id"]))
@@ -177,18 +179,12 @@ def prepare(args):
                     projected[row["observation_id"]] = cached[0]
                     continue
                 support = support_image(root, row, (224, 224))
-                if image is None:
-                    labels = np.zeros(support.shape, np.uint16)
-                    reason = "missing_annotation_image"
-                else:
-                    if packed is None:
-                        packed = rasterize_annotations(source["annotations"].get(str(image["image_id"]), []),
-                            image["height"], image["width"], source["channel_map"])
-                    labels = project_history_masks(packed, row["alignment"], track["bbox_xywh"], support, samplers)
-                    reason = "projected" if labels.any() else "unannotated_crop"
+                if image is not None and raster_data is None:
+                    raster_data = annotation_raster(source, image, background)
+                arrays, reason = project_observation(raster_data, row["alignment"], track["bbox_xywh"], support, samplers)
                 projected[row["observation_id"]] = store.save_unit(
                     dict(unit_id=identifier, observation_id=row["observation_id"], reason=reason),
-                    dict(packed=labels, support=support))
+                    arrays)
         for track in progress(tracks, "Build matched target steps"):
             observations = []
             for row in track["observations"]:
@@ -224,6 +220,7 @@ def prepare(args):
             source_exclusions=preparation.get("exclusion_reasons", {}), options=options,
             evaluation_support="first & previous & current geometry; known annotation pixels only",
             target_scope="class membership differences of selected images; annotation-derived")
+        index.update(policy)
         if smoke:
             index["smoke_histories"] = True
         write_json(out / "index.json", index)

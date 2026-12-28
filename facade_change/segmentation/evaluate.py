@@ -220,7 +220,7 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("Batch size must be a positive integer")
     root, training_record, config, saved = _checked_run(training_run)
-    data = PreparedData(config["dataset"])
+    data = PreparedData(config["dataset"], coco_background=config.get("coco_background", False))
     if (data.metadata["sha256"] != config["dataset_provenance"]["sha256"]
             or data.categories != config["categories"]
             or data.metadata["category_to_channel"] != config["category_to_channel"]):
@@ -299,7 +299,7 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
                    "conditions": {name: report["primary"] for name, report in reports.items()},
                    "exported_crops": len(exports), "test_evaluated": False,
                    "physical_disjointness_verified": data.metadata["leakage_check"]["physical_disjointness_verified"],
-                   "scope": "VAL diagnostic, annotated support only; no new independent generalization claim"}
+                   "scope": "VAL diagnostic, " + data.metadata["supervision"]}
         write_json(destination / "summary.json", summary)
         finish_record(destination, record, summary["status"])
         return summary
@@ -315,7 +315,7 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
     TEST is opt-in through the requested split list. TRAIN/VAL RGB and targets
     come from verified cached originals; TEST is decoded from the same immutable
     dataset snapshot. All image regions receive predictions for visual review,
-    but quantitative metrics remain restricted to the original annotated union.
+    and quantitative metrics follow the checkpoint's COCO background policy.
     """
     from PIL import Image
     from .metrics import write_full_image_gallery, write_full_image_panels, semantic_legend
@@ -327,7 +327,8 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
     if not splits or len(splits) != len(set(splits)) or not set(splits) <= {"train", "val", "test"}:
         raise ValueError("Request distinct nonempty train/val/test splits")
     root, training_record, config, saved = _checked_run(training_run)
-    training_data = PreparedData(config["dataset"])
+    background = config.get("coco_background", False)
+    training_data = PreparedData(config["dataset"], coco_background=background)
     if (training_data.metadata["sha256"] != config["dataset_provenance"]["sha256"]
             or training_data.categories != config["categories"]
             or training_data.metadata["category_to_channel"] != config["category_to_channel"]):
@@ -337,7 +338,8 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
         raise ValueError("Prepared augmentation snapshot differs from training")
     # Constructing the explicit TEST reader validates labels/identities only.
     # No TEST RGB is opened unless the inference loop below requests it.
-    test_data = PreparedData(config["dataset"], splits=("test",), allow_test=True) if "test" in splits else None
+    test_data = (PreparedData(config["dataset"], splits=("test",), allow_test=True, coco_background=background)
+                 if "test" in splits else None)
     readers = {split: test_data if split == "test" else training_data for split in splits}
     ids = {}
     partial = bool(smoke or config.get("smoke"))
@@ -364,7 +366,7 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
                 "evaluation_mode": "originals", "test_requested": "test" in splits,
                 "selection": "no training, checkpoint reselection, threshold fitting or TEST tuning",
                 "prediction_grid": "native RGB; full grid, fixed midpoint ownership; all classes retained as independent bits",
-                "evaluation_scope": "annotated opaque non-crowd union only; unannotated pixels remain unknown",
+                "evaluation_scope": training_data.metadata["supervision"],
                 "gallery_scope": "whole original photos; predictions outside annotation support are unverified",
                 "unknown_train": "separate image-level diagnostics; facade disjointness unconfirmed"}
     record = run_record("semantic_original_evaluation", settings)
@@ -456,7 +458,7 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
                    "test_rgb_loaded": bool(test_data and test_data.metadata["test_rgb_loaded"]),
                    "test_annotations_rasterized": bool(test_data and test_data.metadata["test_annotations_rasterized"]),
                    "physical_disjointness_verified": training_data.metadata["leakage_check"]["physical_disjointness_verified"],
-                   "scope": "frozen-checkpoint semantic multilabel metrics on annotated union; no background or temporal-change claim"}
+                   "scope": "frozen-checkpoint semantic multilabel metrics, " + training_data.metadata["supervision"]}
         write_json(destination / "summary.json", summary)
         finish_record(destination, record, summary["status"])
         return summary

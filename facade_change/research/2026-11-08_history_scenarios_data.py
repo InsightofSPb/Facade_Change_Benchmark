@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from facade_change.annotation_targets import target_difference
+from facade_change.annotation_targets import known_mask, target_difference
 from facade_change.history_features import digest
 from facade_change.io import read_json, sha256
 
@@ -68,7 +68,7 @@ def ontology_contract(categories, semantic_contract=None):
                 probability_cache_order="canonical categories; existing semantic_context explicitly reorders source head",
                 expected_names_missing=sorted(set(EXPECTED_NAMES) - set(names)),
                 unexpected_names=sorted(set(names) - set(EXPECTED_NAMES)),
-                unknown="packed mask 0 / temporal target 255; excluded, never unchanged",
+                unknown="invalid annotation mask or temporal target 255 excluded",
                 background="no independently annotated healthy-background channel")
 
 
@@ -460,7 +460,8 @@ class ScenarioData:
         support = np.stack([v["support"] for v in values])
         labels = np.stack([(packed & (1 << channel)) != 0 for channel in range(len(self.categories))], axis=1)
         return dict(packed=packed, labels=labels, support=support[:, None],
-                    known=((packed != 0) & support)[:, None], target_type="annotation-derived semantic state")
+                    known=(np.stack([known_mask(v) for v in values]) & support)[:, None],
+                    target_type="annotation-derived semantic state")
 
     def targets(self, row):
         if not row.get("predictive_train_only"):

@@ -281,6 +281,11 @@ class TrainingIntegrationTests(unittest.TestCase):
         np.testing.assert_array_equal(b, h0)
         for grid in (a[..., 0] > 0, b[..., 0] > 0, *labels, y):
             np.testing.assert_array_equal(grid, mask[:, ::-1])
+        valid = support.copy()
+        valid[2, 1] = False
+        _, _, _, moved, labels = transform_training_crop(image, support, mask[None], recipe, valid=valid)
+        np.testing.assert_array_equal(moved, valid[:, ::-1])
+        self.assertTrue((moved & ~labels[0]).any())
 
     def test_cd_queue_resumes_dino_after_an_epoch_without_changing_weights(self):
         options = dict(self._tiny_run_inputs(), smoke=False, resume=True, epochs=2, lora_rank=2)

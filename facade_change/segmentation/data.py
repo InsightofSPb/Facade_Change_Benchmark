@@ -1,8 +1,7 @@
 """Prepared native-grid COCO crops with overlapping semantic supervision.
 
-Only annotated, opaque, non-crowd pixels are supervised. The absence of a
-category inside this support is treated as a negative for that category;
-unannotated pixels are unknown, not a healthy/background class.
+Default supervision uses the annotated union. Exhaustive COCO supervision
+also covers the empty set of classes on opaque pixels outside ignored regions.
 """
 from __future__ import annotations
 
@@ -31,7 +30,7 @@ def _integer(value, name, minimum=0):
     return value
 
 
-def rasterize_annotations(annotations, height, width, category_to_channel):
+def rasterize_annotations(annotations, height, width, category_to_channel, *, return_known=False):
     """Native-grid multilabel COCO rasterization, without decoding RGB."""
     try:
         from pycocotools import mask as mask_utils
@@ -55,11 +54,13 @@ def rasterize_annotations(annotations, height, width, category_to_channel):
         mask = mask_utils.decode(rle).astype(bool)
         if mask.shape != (height, width):
             raise ValueError(f"Decoded annotation has invalid shape: {annotation['id']}")
-        if annotation.get("iscrowd", 0):
+        if annotation.get("iscrowd", 0) or annotation.get("ignore", 0):
             crowd |= mask
         else:
             packed[mask] |= np.uint16(1 << category_to_channel[annotation["category_id"]])
     packed[crowd] = 0
+    if return_known:
+        return packed, ~crowd
     return packed
 
 
@@ -72,7 +73,8 @@ class PreparedData:
     """
 
     def __init__(self, dataset_path, splits=("train", "val"), raster_cache_dir=None,
-                 allow_test=False):
+                 allow_test=False, *, coco_background=False):
+        self.coco_background = coco_background
         path = Path(dataset_path).expanduser().resolve()
         self.dataset_path = path / "dataset.json" if path.is_dir() else path
         self.splits = tuple(splits)
@@ -181,6 +183,9 @@ class PreparedData:
                          "category_to_channel": [{"category_id": key, "channel": value}
                                                  for key, value in self.category_to_channel.items()]}
         self.provenance = self.metadata
+        if coco_background:
+            self.metadata.update(coco_background=True,
+                                 supervision="exhaustive COCO classes on opaque non-ignored pixels, including empty sets")
         self.raster_cache_dir = raster_cache_dir
         self._cache = None
         self._verified_images = {}
@@ -189,6 +194,9 @@ class PreparedData:
         return [key for key, row in self.images.items() if row["split"] == split]
 
     def load_image(self, image_id):
+        return self._load_image(image_id)[:3]
+
+    def _load_image(self, image_id):
         if image_id not in self.images:
             raise ValueError(f"Image is outside selected splits: {image_id}")
         row = self.images[image_id]
@@ -214,48 +222,59 @@ class PreparedData:
         if (h, w) != (row["height"], row["width"]):
             raise ValueError(f"Stored image dimensions differ from manifest: {path}")
         cache_path, fingerprint = None, None
+        known = None
         if self.raster_cache_dir is not None:
             directory = Path(self.raster_cache_dir)
             directory.mkdir(parents=True, exist_ok=True)
             key = {"schema": 1, "image_id": image_id, "image_sha256": row["sha256"],
                    "source_coco_sha256": self.metadata["sha256"]["source_coco"],
                    "category_ids": self.category_ids, "shape": [h, w], "crowd": "ignore_union"}
+            if self.coco_background:
+                key["coco_background"] = True
             fingerprint = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
             cache_path = directory / f"{fingerprint}.npz"
         if cache_path is not None and cache_path.is_file():
             with np.load(cache_path, allow_pickle=False) as cached:
-                if set(cached.files) != {"packed", "fingerprint"} or cached["fingerprint"].item() != fingerprint:
+                fields = {"packed", "fingerprint"} | ({"known"} if self.coco_background else set())
+                if set(cached.files) != fields or cached["fingerprint"].item() != fingerprint:
                     raise ValueError(f"Raster cache provenance mismatch: {cache_path}")
                 packed = cached["packed"]
+                if self.coco_background:
+                    known = cached["known"]
+                    if known.dtype != bool or known.shape != (h, w):
+                        raise ValueError(f"Invalid COCO supervision mask: {cache_path}")
             if packed.dtype != np.uint16 or packed.shape != (h, w):
                 raise ValueError(f"Raster cache shape/dtype mismatch: {cache_path}")
             if int(packed.max(initial=0)) >= 1 << len(self.category_ids):
                 raise ValueError(f"Raster cache contains unknown category bits: {cache_path}")
         else:
             packed = self._rasterize(image_id, h, w)
+            if self.coco_background:
+                packed, known = packed
             if cache_path is not None:
                 temporary_path = None
                 try:
                     with tempfile.NamedTemporaryFile(dir=cache_path.parent, suffix=".tmp", delete=False) as stream:
                         temporary_path = Path(stream.name)
-                        np.savez_compressed(stream, packed=packed, fingerprint=np.array(fingerprint))
+                        extra = {"known": known} if self.coco_background else {}
+                        np.savez_compressed(stream, packed=packed, fingerprint=np.array(fingerprint), **extra)
                     temporary_path.replace(cache_path)
                 finally:
                     if temporary_path is not None:
                         temporary_path.unlink(missing_ok=True)
-        self._cache = (image_id, rgb, packed, opaque)
-        return rgb, packed, opaque
+        self._cache = (image_id, rgb, packed, opaque, known)
+        return self._cache[1:]
 
     def _rasterize(self, image_id, h, w):
         if self.images[image_id]["split"] == "test":
             self.metadata["test_annotations_rasterized"] = True
         return rasterize_annotations(self.annotations_by_image.get(image_id, []), h, w,
-                                     self.category_to_channel)
+                                     self.category_to_channel, return_known=self.coco_background)
 
     def crop(self, image_id, crop_row):
         if crop_row["image_id"] != image_id:
             raise ValueError("Crop does not belong to requested image")
-        rgb, packed, opaque = self.load_image(image_id)
+        rgb, packed, opaque, known = self._load_image(image_id)
         x, y, w, h = (crop_row[key] for key in ("x", "y", "width", "height"))
         # Edge extension avoids inserting black borders into the model input;
         # labels and supervision remain invalid outside the original image.
@@ -263,7 +282,8 @@ class PreparedData:
         labels = np.zeros((self.crop_size, self.crop_size), dtype=np.uint16)
         labels[:h, :w] = packed[y:y+h, x:x+w]
         valid = np.zeros(labels.shape, dtype=bool)
-        valid[:h, :w] = opaque[y:y+h, x:x+w] & (labels[:h, :w] != 0)
+        supervised = labels[:h, :w] != 0 if known is None else known[y:y+h, x:x+w]
+        valid[:h, :w] = opaque[y:y+h, x:x+w] & supervised
         targets = (labels[None] & (np.uint16(1) << np.arange(len(self.categories), dtype=np.uint16)[:, None, None])) != 0
         targets &= valid[None]
         return tile, targets, valid
@@ -306,7 +326,6 @@ def augment_crop(rgb, targets, valid, rng):
         alpha = np.clip(.5 + (distance - rng.uniform(-.25, .25)) / rng.uniform(.08, .25), 0, 1)
         linear_rgb *= 1 - rng.uniform(.15, .45) * alpha[..., None]
     rgb = _encoded(linear_rgb)
-    valid &= targets.any(axis=0)
     targets &= valid[None]
     return np.ascontiguousarray(rgb), np.ascontiguousarray(targets), np.ascontiguousarray(valid)
 

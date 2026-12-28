@@ -31,6 +31,38 @@ class WorkflowCLITests(unittest.TestCase):
                 workflow.main(["train", "cd-base", "--device", "cpu"])
             launch.assert_not_called()
 
+    def test_cd_base_replace_only_old_outputs_for_current_crops(self):
+        module = importlib.import_module(workflow.COMMANDS["train"]["cd-base"].module)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            crops = root / "pipeline_full/crops"
+            folder = root / "pipeline_full/cd/training/shared"
+            targets = folder.parent / "targets"
+            for path in (crops, targets, folder / "pairs"):
+                path.mkdir(parents=True)
+            module.write_json(crops / "summary.json", dict(index_path="index.json"))
+            module.write_json(crops / "index.json", dict(crops=[]))
+            module.write_json(crops / "run.json", dict(kind="crop_dataset"))
+            sha = module.sha256(crops / "run.json")
+            config = dict(jobs=module.JOBS, input_sha256={str(crops / "run.json"): sha})
+            module.write_json(folder / module.CONFIG, config)
+            module.write_json(targets / "index.json", dict(contract={}, crop_index_sha256=module.sha256(crops / "index.json")))
+            module.write_json(targets / "run.json", dict(kind="crop_annotation_targets", status="completed",
+                              artifact_sha256={"index.json": module.sha256(targets / "index.json")}))
+            (folder / "augmentations").symlink_to(crops, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                module.replace_old_labels(root, folder)
+            self.assertTrue((folder / "pairs").is_dir())
+            (folder / "augmentations").unlink()
+            module.replace_old_labels(root, folder)
+            self.assertFalse(targets.exists())
+            self.assertFalse((folder / "pairs").exists())
+            self.assertEqual(module.sha256(crops / "run.json"), sha)
+            module.write_json(folder / module.CONFIG, dict(config, coco_background=True))
+            (folder / "pairs").mkdir()
+            module.replace_old_labels(root, folder)
+            self.assertTrue((folder / "pairs").exists())
+
     def test_cd_base_forecast_uses_measured_epochs_and_persists(self):
         module = importlib.import_module(workflow.COMMANDS["train"]["cd-base"].module)
         with tempfile.TemporaryDirectory() as tmp:
@@ -103,6 +135,7 @@ class WorkflowCLITests(unittest.TestCase):
             steps = list(cd.history_steps(Path("subset/cd"), cd.PARTS))
             smoke = list(cd.history_steps(Path("subset/cd/2026-12-28-smoke-2"), ["train"], smoke=True))
         self.assertEqual([s[0] for s in smoke], ["prepared", "history", "features", "history-scores", "labels"])
+        self.assertEqual([name for name, _, _, cmd in steps if "--coco-background" in cmd], ["prepared", "labels"])
         self.assertIn("pilot", smoke[1][3])
         for index in (0, 2):
             self.assertIn("--smoke-histories", smoke[index][3])

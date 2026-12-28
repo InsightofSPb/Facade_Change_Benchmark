@@ -228,10 +228,12 @@ def evaluate(model, data, ids, device, batch_size, amp=False, smoke=False, galle
                         "group_counts": group_counts.tolist(),
                         "loss_stats": merge_loss_statistics(losses)})
     report = aggregate_metrics(records, data.categories, groups=groups, allow_unknown_buildings=split == "train")
+    if data.coco_background:
+        report["evaluation_support"] = data.metadata["supervision"]
     report.update(smoke=smoke, threshold=.5, split=split, test_evaluated=split == "test",
                   prediction_source="original unaugmented crops, model.eval() after epoch",
                   crop_overlap_accounting="each native pixel once; fixed midpoint ownership",
-                  evaluation_scope="annotated opaque non-crowd union only; not full-image background evaluation",
+                  evaluation_scope=data.metadata["supervision"],
                   image_records=records)
     if preview_buffer is not None:
         preview_buffer.extend(previews)
@@ -398,7 +400,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
           checkpoint=None, device="cuda:0", epochs=20, batch_size=4,
           learning_rate=1e-3, seed=42, no_amp=False, smoke=False,
           trust_checkpoint=False, class_groups=None, train_eval_fraction=.2,
-          head="linear", lora_rank=0, resume=False, on_epoch=None):
+          head="linear", lora_rank=0, resume=False, on_epoch=None, coco_background=False):
     architecture = model_recipe(head, lora_rank)
     if min(epochs, batch_size) < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("Epochs, batch size and learning rate must be positive")
@@ -406,7 +408,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         raise ValueError("Training requires --augmentations from a completed --prepare-only run")
     train_evaluation_epochs(epochs, train_eval_fraction)
     root, weights, config_hashes = dino_paths(methods_config, source_root, checkpoint)
-    data = PreparedData(dataset)
+    data = PreparedData(dataset, coco_background=coco_background)
     prepared = PreparedAugmentations(augmentations, data)
     groups = resolve_groups(data.categories, class_groups)
     train_ids, val_ids = data.image_ids("train"), data.image_ids("val")
@@ -453,6 +455,8 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
               "unknown_train_aggregation": "separate equal-image diagnostic, never counted as known facades",
               "decision": "independent sigmoid >=0.5; primary best.pth by equal-facade VAL mIoU; diagnostic best-train.pth by scheduled original TRAIN known-facade mIoU",
               "supervision_assumption": "inside annotated union, unmarked categories are negative; outside union all categories unknown"}
+    if coco_background:
+        config.update(coco_background=True, supervision_assumption=data.metadata["supervision"])
     record = run_record("dino_semantic_training", config)
     destination = Path(out).expanduser().resolve()
     if resume and destination.exists():
@@ -637,7 +641,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                    "train_eval_epochs": train_eval_epochs,
                    "training_samples_per_epoch": len(samples),
                    "augmentations": str(prepared.path), "test_evaluated": False,
-                   "scope": "semantic multilabel metrics on annotated union; no background or temporal-change claim",
+                   "scope": "semantic multilabel metrics, " + data.metadata["supervision"],
                    "physical_disjointness_verified": data.metadata["leakage_check"]["physical_disjointness_verified"]}
         record["cost"] = _training_cost(device, started, updates)
         summary.update(trainable_parameters=record["trainable_parameters"], **record["cost"])

@@ -31,8 +31,8 @@ def _digest(value):
 def _source(data, image_id):
     image = data.images[image_id]
     # Export-generated COCO IDs and annotation ordering do not affect content.
-    annotations = [{key: row.get(key, 0 if key == "iscrowd" else None)
-                    for key in ("category_id", "segmentation", "iscrowd")}
+    annotations = [dict(category_id=row["category_id"], segmentation=row["segmentation"],
+                        iscrowd=row.get("iscrowd", 0), **({"ignore": True} if row.get("ignore") else {}))
                    for row in data.annotations_by_image.get(image_id, [])]
     annotations.sort(key=lambda row: json.dumps(row, sort_keys=True))
     return {"image_sha256": image["sha256"], "annotation_sha256": _digest(annotations),
@@ -123,7 +123,8 @@ class _Artifacts:
                 or targets.dtype != bool or targets.shape != (len(self.config["categories"]), *shape)
                 or valid.dtype != bool or valid.shape != shape
                 or int(valid.sum()) != record["valid_pixels"] or targets[:, ~valid].any()
-                or not np.array_equal(valid, targets.any(axis=0))):
+                or (not self.config["policy"].get("coco_background")
+                    and not np.array_equal(valid, targets.any(axis=0)))):
             raise ValueError("Prepared crop shape, dtype or supervision mismatch")
         return rgb, targets, valid
 
@@ -201,10 +202,14 @@ def prepare_augmentations(dataset, out, seed=42, cutmix_prob=.25, cutout_prob=.1
     else:
         policy = _policy(shared["seed"], 0, 0)
         policy.update(shared=shared, transforms="shared_geometry_and_observation")
+    if data.coco_background:
+        policy["coco_background"] = True
     dataset_history, history_hash = _dataset_history(data)
     previous = _Artifacts(reuse) if reuse is not None else None
     if previous is not None:
         _check_history(data, previous)
+        if previous.config["policy"].get("coco_background", False) != data.coco_background:
+            raise ValueError("Cannot reuse originals with a different COCO background policy")
     config = {"dataset_sha256": data.metadata["sha256"], "dataset_path": str(data.dataset_path),
               "crop_size": data.crop_size, "categories": data.categories, "policy": policy,
               "semantic_history_sha256": history_hash,
@@ -280,9 +285,9 @@ def prepare_augmentations(dataset, out, seed=42, cutmix_prob=.25, cutout_prob=.1
                             record["donor"] = {key: old_donor[key] for key in ("crop_key", "source", "image_id", "crop_id")}
                         reused += 1
                     elif shared is not None:
-                        _, rgb, _, _, labels = transform_training_crop(
-                            receiver[0], support, receiver[1], record["recipe"])
-                        _write_sample(out, record, (rgb, labels, labels.any(axis=0)))
+                        _, rgb, _, valid, labels = transform_training_crop(
+                            receiver[0], support, receiver[1], record["recipe"], valid=receiver[2])
+                        _write_sample(out, record, (rgb, labels, valid))
                     else:
                         rng = np.random.default_rng(record["transform_seed"])
                         arrays = augment_crop(*receiver, rng)
@@ -321,6 +326,7 @@ class PreparedAugmentations(_Artifacts):
     def __init__(self, path, data):
         super().__init__(path)
         if (self.config["dataset_sha256"] != data.metadata["sha256"]
+                or self.config["policy"].get("coco_background", False) != data.coco_background
                 or self.config["categories"] != data.categories or self.config["crop_size"] != data.crop_size
                 or self.config.get("semantic_history_sha256") != _dataset_history(data)[1]):
             raise ValueError("Prepared augmentations belong to a different dataset; prepare a new snapshot")

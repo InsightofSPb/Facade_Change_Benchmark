@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import math
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -88,7 +89,7 @@ def prepare(base, folder, driver):
     parts = ["train", "val"]
     rows = [r for r in rows if r["split"] in parts]
     targets = cd.prepare_cd(base, rows, driver, parts, folder.parent / "targets", [])
-    data = PreparedData(crops)
+    data = PreparedData(crops, coco_background=True)
     policy = training_policy(read_json(H0)["scenarios"])
     pairs, aug = folder / "pairs", folder / "augmentations"
     # Publish only complete exports. Failed preparations leave the original data intact.
@@ -255,7 +256,7 @@ def run_network(name, crops, folder, timer, options):
             from .segmentation.train import train
 
             head, rank = DINO[name]
-            train(crops, out, augmentations=folder / "augmentations", head=head, lora_rank=rank,
+            train(crops, out, augmentations=folder / "augmentations", head=head, lora_rank=rank, coco_background=True,
                   source_root=options["dino_root"], checkpoint=options["dino_checkpoint"], resume=True, **args)
         else:
             rscd = importlib.import_module(".2026-12-28_rscd_training", __package__)
@@ -299,6 +300,44 @@ def worker(folder, stage):
         run_network(stage, base / "crops", folder, timer, options)
 
 
+def replace_old_labels(root, folder):
+    """Under the queue lock, remove only the legacy seven-job outputs for these crops."""
+    config_path = folder / CONFIG
+    if not config_path.exists():
+        return
+    config = read_json(config_path)
+    if config.get("coco_background") is True:
+        return
+    crops = root / "pipeline_full/crops"
+    targets = folder.parent / "targets"
+    cd.check(folder.resolve() == root / "pipeline_full/cd/training/shared"
+             and config.get("jobs") == JOBS and "coco_background" not in config
+             and config.get("input_sha256", {}).get(str(crops / "run.json")) == sha256(crops / "run.json"),
+             f"Не удалось подтвердить старый запуск для этой нарезки · {folder}")
+    inputs = folder / "2026-12-28-inputs.json"
+    directories = [folder / name for name in ("pairs", "augmentations", "msdzip-9x9", *DINO, *RSCD)]
+    reports = [folder / (clock.REPORT + ext) for ext in (".json", ".csv", ".html")]
+    if targets.exists():
+        run = read_json(targets / "run.json")
+        index = read_json(cd.artifact(targets, run, "index.json", {}))
+        cd.check(run.get("kind") == "crop_annotation_targets" and run.get("status") == "completed"
+                 and not index["contract"].get("coco_background")
+                 and index["crop_index_sha256"] == sha256(crops / read_json(crops / "summary.json")["index_path"])
+                 and (not inputs.exists() or read_json(inputs)["targets"] == sha256(targets / "run.json")),
+                 f"Не удалось подтвердить старые маски CD · {targets}")
+    directories.append(targets)
+    files = [*reports, inputs, config_path]
+    cd.check(all(not path.is_symlink() and (not path.exists() or path.is_dir()) for path in directories)
+             and all(not path.is_symlink() and (not path.exists() or path.is_file()) for path in files),
+             "Неожиданный тип файла или ссылка в результатах обучения. Удаление отменено.")
+    for path in directories:
+        if path.exists():
+            shutil.rmtree(path)
+    for path in files:
+        path.unlink(missing_ok=True)
+    print("Старые маски CD и результаты очереди удалены. Нарезка сохранена.", flush=True)
+
+
 def launch(root, folder, options, driver, device):
     crops = root / "pipeline_full/crops"
     paths = {k: options[k] for k in ("checkpoint_path", "dino_checkpoint", "source_root", "py_utils_root", "dino_root")}
@@ -306,9 +345,12 @@ def launch(root, folder, options, driver, device):
     files += [H0, Path(paths["checkpoint_path"]), Path(paths["dino_checkpoint"])]
     config = dict(device=device, jobs=JOBS, batch_size=BATCH, seed=42, paths=paths, worker_python=driver,
                   dino={k: list(v) for k, v in DINO.items()}, rscd_transfer=RSCD,
-                  msdzip_bytes=[TRAIN_BYTES, VAL_BYTES],
+                  msdzip_bytes=[TRAIN_BYTES, VAL_BYTES], coco_background=True,
                   input_sha256={str(p): sha256(p) for p in files})
-    if not (folder / CONFIG).is_file():
+    if (folder / CONFIG).is_file():
+        cd.check(read_json(folder / CONFIG).get("coco_background") is True,
+                 "Обнаружена старая разметка CD. Для замены результатов укажите --replace-old-labels.")
+    else:
         cd.check(not any((folder / m).exists() for m in (*DINO, *RSCD)),
                  f"Есть результаты без конфигурации очереди · {folder}")
     cd.write_settings(folder / CONFIG, config)
@@ -351,6 +393,8 @@ def main(argv=None):
     cli.add_argument("--root", type=Path, default=Path.home() / "Facade_Change_Benchmark")
     cli.add_argument("--device", default="cuda:0", help="CUDA device, e.g. cuda:0")
     cli.add_argument("--methods-config", type=Path)
+    cli.add_argument("--replace-old-labels", action="store_true",
+                     help="Remove this queue's legacy targets and training outputs once, preserving current runs")
     cli.add_argument("--plan-only", action="store_true", help="Print the queue without loading data or weights")
     args = cli.parse_args(argv)
     if not args.device.startswith("cuda:") or not args.device[5:].isdigit():
@@ -358,6 +402,7 @@ def main(argv=None):
     root = args.root.expanduser().resolve()
     print(f"Очередь · {args.device} · один запуск на модель · TRAIN → VAL")
     print("TRAIN · оригинал и две фиксированные аугментации · seed 42. VAL · только оригиналы.")
+    print("COCO · на валидной области отсутствие полигонов означает отсутствие всех целевых классов.")
     for i, (name, spec) in enumerate(JOBS.items(), 1):
         print(f"[{i}/7] {name:24} {spec['epochs']:2} эпох · {spec['metric']}")
     if args.plan_only:
@@ -372,6 +417,8 @@ def main(argv=None):
              f"torch.cuda.set_device({args.device!r})")
     driver = cd.choose_python([opt.get("worker_python"), *cd.workers(), sys.executable], probe)
     with cache_lock(root / "pipeline_full/cd/training/shared") as folder:
+        if args.replace_old_labels:
+            replace_old_labels(root, folder)
         launch(root, folder, opt, driver, args.device)
     return 0
 

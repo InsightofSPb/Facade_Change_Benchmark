@@ -265,13 +265,16 @@ def run_stage(driver, folder, kind, args):
 def prepare_cd(root, rows, driver, parts, targets, limit):
     crops = root / "crops"
     summary = run_stage(driver, targets, "crop_annotation_targets",
-                        ["prepare", "targets", "--crops", crops, "--splits", *parts, *limit])
+                        ["prepare", "targets", "--crops", crops, "--coco-background", "--splits", *parts, *limit])
     index = read_json(artifact(targets, read_json(targets / "run.json"), "index.json", {}))
+    check(index["contract"].get("coco_background") is True,
+          f"Старые маски CD не учитывают пустые области COCO · {targets}")
     current = crops / read_json(crops / "summary.json")["index_path"]
     check(index["crop_index_sha256"] == sha256(current) and summary["events"] == len(rows)
           and {e["dataset_crop_id"] for e in index["events"]} == {r["dataset_crop_id"] for r in rows},
           "Готовые маски CD относятся к другой нарезке. Старые результаты сохранены.")
     print("Ориентировочная разметка по COCO", summary["by_split"])
+    print("Пиксели по COCO", summary["pixels_by_split"], flush=True)
     return targets
 
 
@@ -373,7 +376,7 @@ def history_steps(cd, parts, smoke=False, no_training=False, selected=None):
     derived = [*feature_input, "--labels", labels / "labels.csv", "--allow-derived-labels", *gpu]
     wf = "facade_change"
     analysis = "data_analysis"
-    yield "prepared", (), wf, ["workflow", "prepare", "real", "--histories", crops, *subset]
+    yield "prepared", (), wf, ["workflow", "prepare", "real", "--histories", crops, "--coco-background", *subset]
     action = ["pilot", "--pilot-tracks", "1"] if smoke else ["real"]
     benchmark = ["workflow", "benchmark", *action, "--prepared", cd / "prepared", "--methods"]
     if selected is not None:
@@ -393,6 +396,7 @@ def history_steps(cd, parts, smoke=False, no_training=False, selected=None):
     yield "history-scores", ("features",), wf, [
         "workflow", "benchmark", "history-scores", *feature_input, *splits]
     yield "labels", ("features",), wf, ["workflow", "prepare", "history-targets", *feature_input, *splits,
+                                      "--coco-background",
                                       "--annotation-manifest", read_json(crops / "run.json")["config"]["manifest_path"]]
     if smoke or selected is not None:
         return
@@ -719,6 +723,10 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
         cd = cd / f"2026-12-28-smoke-{smoke_pairs}"
         print("Проверка запуска на кропах TRAIN", [r["dataset_crop_id"] for r in rows])
     cd = block_output(cd)
+    previous = cd / "2026-12-28-inputs.json"
+    if previous.is_file() and not read_json(previous).get("coco_background"):
+        print(f"Предыдущее сравнение на размеченных полигонах сохранено в {cd}.")
+        cd = cd.with_name(cd.name + "-coco")
     if any(m.startswith("msdzip_") for m in names):
         print("MSDZip · независимые блоки 9×9 ·", compression.BLOCK_VERSION)
     covered = {r["pair_id"] for r in rows}
@@ -750,7 +758,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
         check((cd / "2026-12-28-inputs.json").exists() or
               not any((cd / name).exists() for name in ("targets", "methods", *(step[0] for step in history))),
               f"В {cd} уже есть другие результаты. Они сохранены.")
-        binding = dict(crops_sha256=sha256(small / "crops/run.json"),
+        binding = dict(coco_background=True, crops_sha256=sha256(small / "crops/run.json"),
                        manifest_sha256=sha256(small / "crops/manifest.json"),
                        selection_sha256=sha256(selected.path / "run.json"))
         if not limit:

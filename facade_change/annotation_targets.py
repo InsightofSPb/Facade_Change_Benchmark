@@ -1,7 +1,7 @@
 """Shared COCO projection and annotation-derived targets for pairs and histories.
 
-RGB and geometric support remain independent from semantic annotation coverage.
-Unannotated pixels never become healthy-background or no-change labels.
+RGB, geometric support and annotation validity are independent. In exhaustive
+COCO mode an empty class set is valid, including on an image with no polygons.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from scripts.real_eval.real_gt_metrics import derive_labels
 
 
 SCOPE = "selected target-class differences on common annotated support; outside unknown"
+COCO_SCOPE = "selected COCO class differences on common valid pixels, including empty class sets"
 
 
 PALETTE = np.array([[240, 96, 84], [67, 169, 145], [98, 135, 220], [233, 177, 69],
@@ -80,15 +81,51 @@ def project_history_masks(packed, alignment, bbox, support, samplers):
     return labels
 
 
+def annotation_policy(background):
+    if not background:
+        return {}
+    return dict(coco_background=True, target_scope=COCO_SCOPE,
+                negative_policy="all absent COCO classes are negative on valid pixels, even on empty images",
+                unknown_policy="missing images, invalid geometry, crowd, ignore and conflicting alternatives")
+
+
+def annotation_raster(source, image, background):
+    """Keep validity separate so all 16 category bits remain available."""
+    from .segmentation.data import rasterize_annotations
+    annotations = source["annotations"].get(str(image["image_id"]), [])
+    result = rasterize_annotations(annotations, image["height"], image["width"],
+                                   source["channel_map"], return_known=background)
+    if not background:
+        return result, None
+    packed, known = result
+    return packed, known.astype(np.uint16)
+
+
+def project_observation(raster, alignment, bbox, support, samplers):
+    if raster is None:
+        return {"packed": np.zeros(support.shape, np.uint16), "support": support}, "missing_annotation_image"
+    packed, known = raster
+    arrays = {"packed": project_history_masks(packed, alignment, bbox, support, samplers), "support": support}
+    if known is not None:
+        arrays["known"] = project_history_masks(known, alignment, bbox, support, samplers).astype(bool)
+    return arrays, "projected" if known_mask(arrays).any() else "unannotated_crop"
+
+
+def known_mask(state):
+    """Legacy rasters have no validity plane and only supervise annotated pixels."""
+    return state["known"] if "known" in state else state["packed"] != 0
+
+
 def year_consensus(observations):
     """All alternatives must annotate and agree; disagreement is unknown, never a new date."""
     first = observations[0]
     support = np.logical_and.reduce([row["support"] for row in observations])
     known = support.copy()
     for row in observations:
-        known &= (row["packed"] != 0) & (row["packed"] == first["packed"])
+        known &= known_mask(row) & (row["packed"] == first["packed"])
     packed = np.where(known, first["packed"], 0).astype(np.uint16)
     return {"packed": packed, "support": support,
+            **({"known": known} if any("known" in row for row in observations) else {}),
             "possible_targets": np.bitwise_or.reduce([row["packed"] for row in observations])}
 
 
@@ -96,18 +133,19 @@ def target_difference(before, after, channels, radius):
     """Adapt the existing annotation-change evaluator to selected target channels."""
     support = before["support"] & after["support"]
     old, new = before["packed"], after["packed"]
+    old_known, new_known = known_mask(before), known_mask(after)
+    known = support & old_known & new_known
     layers = []
     for channel in channels:
         # Bit 0 retains known annotation support even when this target is absent.
         # Bit 1 represents the selected target. Original bitsets are never collapsed.
-        a = (old != 0).astype(np.uint16) | (((old & (1 << channel)) != 0).astype(np.uint16) << 1)
-        b = (new != 0).astype(np.uint16) | (((new & (1 << channel)) != 0).astype(np.uint16) << 1)
-        layers.append(derive_labels(a, b, support, 2, radius))
+        a = old_known.astype(np.uint16) | (((old & (1 << channel)) != 0).astype(np.uint16) << 1)
+        b = new_known.astype(np.uint16) | (((new & (1 << channel)) != 0).astype(np.uint16) << 1)
+        layers.append(derive_labels(a, b, known, 2, radius))
     stack = np.stack(layers)
     target = np.full(support.shape, 255, dtype=np.uint8)
     target[np.all(stack == 0, axis=0)] = 0
     target[np.any(stack == 1, axis=0)] = 1
-    known = support & (old != 0) & (new != 0)
     selected_bits = sum(1 << channel for channel in channels)
     raw_changed = ((old & selected_bits) != (new & selected_bits)) & known
     ambiguous = raw_changed & (target == 255)
@@ -129,7 +167,8 @@ def event_target(before, after, channels, radius=1, min_known_pixels=64,
               "stable_pixels": int((target == 0).sum()), "unknown_pixels": int((target == 255).sum()),
               "known_fraction": fraction, "boundary_ambiguous_pixels": int(ambiguous.sum()),
               "uncomparable_target_pixels": uncomparable,
-              "target_scope": SCOPE, "label_kind": "annotation_derived",
+              "target_scope": COCO_SCOPE if "known" in before or "known" in after else SCOPE,
+              "label_kind": "annotation_derived",
               "event_type": "", "reason": ""}
     if not known:
         result["reason"] = "no_common_annotation_support"
@@ -156,8 +195,10 @@ def _thumbnail(array):
     return '<img loading="lazy" src="data:image/png;base64,' + base64.b64encode(stream.getvalue()).decode() + '">'
 
 
-def mask_rgb(packed, categories):
+def mask_rgb(packed, categories, known=None):
     colors = np.full((*packed.shape, 3), 115, dtype=np.uint8)
+    if known is not None:
+        colors[known] = 28
     # Blend overlaps for display only; stored bitsets preserve every label.
     total, count = np.zeros_like(colors, dtype=np.float32), np.zeros(packed.shape, dtype=np.float32)
     for i in range(len(categories)):
