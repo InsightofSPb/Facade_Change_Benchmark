@@ -148,6 +148,16 @@ python -s -u -m facade_change workflow benchmark cd-all --no-training \
 Флаг `--pairs-only` ограничивает расчёт парами. Повторный запуск использует готовые карты.
 [Методы, локальные веса и ограничения](docs/2026-10-24-main-workflow.md#сравнение-методов-cd).
 
+### MSDZip 9×9
+
+Для ABS и MOD256 основной режим использует независимые блоки 9×9.
+Сначала [обучите обе модели](docs/2026-10-24-main-workflow.md#msdzip-9x9)
+на текущей разбивке. Затем добавьте их карты в общую таблицу.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --methods 'msdzip_*'
+```
+
 ## Работа с кодом
 
 Начните с [AGENTS.md](AGENTS.md), затем выберите строку

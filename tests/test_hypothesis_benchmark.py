@@ -856,6 +856,51 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "hash mismatch"):
             run("b11_openzl", *components, "--out", str(self.root / "corrupt"))
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch required")
+    def test_block_msdzip_frozen_worker_maps_and_cache(self):
+        import torch
+
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        msd = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
+        args = msd._model_args(4, 4, 8, 8, 2)
+        model = msd._new_model(args, torch.device("cpu"))
+        meta = dict(schema_version=1, kind="original_msdzip_h0_frozen", representation="abs",
+                    source_sha256=msd.SOURCE_SHA256, source_commit=msd.SOURCE_COMMIT,
+                    protocol=msd.BLOCK_PROTOCOL, model_args=args, window_groups=2, seed=7,
+                    input_sha256=dict.fromkeys(("parent_run", "parent_summary", "parent_index", "split", "config"), "a"*64),
+                    reviewed_split=self.index["split"], buildings=dict(train=["b-train"], val=["b-val"]))
+        checkpoint = self.root / "pipeline_full/cd/msdzip-9x9/2026-12-28_msdzip_9x9_h0_abs.pt"
+        checkpoint.parent.mkdir(parents=True)
+        torch.save(dict(metadata=meta, state_dict=model.state_dict()), checkpoint)
+        root = self.root / "cd"
+        root.mkdir()
+        method = "msdzip_abs"
+        folder = root / "methods" / method
+        self.targets = self.targets.rename(root / "targets")
+        config = root / "configs" / f"2026-12-28-{method}.local.json"
+        config.parent.mkdir()
+        opt = dict(worker_python=sys.executable)
+        cd.msdzip_options(method, opt, self.root, False)
+        write_json(config, dict(methods={method: opt}))
+        result = benchmark.run(self.args("--methods", method, "--methods-config", str(config), "--out", str(folder)))
+        stats = result["msdzip_blocks"][method]
+        self.assertEqual(stats["valid_bytes"], 9 * 16 * 15 * 3)
+        self.assertEqual(stats["unsupported_pixels"], 9 * 16)
+        self.assertEqual(stats["seed"], 7)
+        self.assertIsNone(stats["peak_allocated_bytes"])
+        self.assertEqual(stats["protocol"], msd.blocks.VERSION)
+        self.assertEqual(cd.pair_summary(root, method, 9, False)["msdzip_blocks"][method], stats)
+        record = read_json(next((folder / "units").glob("*.json")))
+        with np.load(folder / record["artifact_path"]) as arrays:
+            support = arrays["support"]
+            np.testing.assert_array_equal(np.isfinite(arrays["raw_scores"]), support)
+            damaged = dict(scores=np.zeros_like(arrays["scores"]), raw_scores=arrays["raw_scores"])
+            with self.assertRaises(ValueError):
+                benchmark._validate_arrays(damaged, support, False, {"implementation_version": msd.blocks.VERSION})
+        checkpoint.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "веса"):
+            cd.pair_summary(root, method, 9, False)
+
     def test_msdzip_uses_configured_worker_and_current_evaluation_split(self):
         methods = ["msdzip_abs", "msdzip_mod256"]
         config = self.root / "methods.json"

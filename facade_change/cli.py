@@ -194,6 +194,8 @@ def parser():
     train = sub.add_parser("msdzip-train", help="Train original MSDZip on reviewed train H0 residuals only")
     train.add_argument("--dataset-run", required=True)
     train.add_argument("--out", required=True)
+    train.add_argument("--layout", choices=("blocks9", "rows"), default="rows",
+                       help="Independent 9x9 blocks (workflow default) or the archived row stream")
     train.add_argument("--representations", nargs="+", choices=["abs", "mod256"], default=["abs", "mod256"])
     train.add_argument("--device", default="cpu")
     train.add_argument("--epochs", type=int, default=5)
@@ -201,8 +203,8 @@ def parser():
     train.add_argument("--max-val-bytes", type=int, default=200_000)
     train.add_argument("--model-batch-size", type=int, default=32)
     train.add_argument("--window-groups", type=int, default=16,
-                       help="Independent fixed-lane batches per update; recorded and reused during scoring")
-    train.add_argument("--timesteps", type=int, default=16)
+                       help="Independent fixed-lane batches per update (also used for row scoring)")
+    train.add_argument("--timesteps", type=int, help="Preceding bytes (default 32 for blocks9, 16 for rows)")
     train.add_argument("--hidden-dim", type=int, default=256)
     train.add_argument("--ffn-dim", type=int, default=4096)
     train.add_argument("--vocab-dim", type=int, default=16)

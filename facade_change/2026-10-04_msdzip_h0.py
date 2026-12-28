@@ -6,6 +6,7 @@ compression loop: every prediction recomputes the full preceding-byte window.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.util
 import json
 import math
@@ -24,6 +25,7 @@ from .hypothesis_benchmark import _checked, _inside, _mask, _select
 from .io import finish_record, load_rgb, new_directory, read_json, run_record, sha256, sync_directory, write_json
 
 
+blocks = importlib.import_module(".methods.2026-12-28_msdzip_blocks", __package__)
 SOURCE_SHA256 = "159a46f2d0736b784c0b078b88039f2e1477c09817c5889b7cf48788d3b32f72"
 SOURCE_COMMIT = "cbbc03797aebe3e820bd11b4f995ae3f0b6824d0"
 SOURCE_PATH = Path(__file__).resolve().parents[1] / "third_party/2026-10-04_msdzip_compress_model.py"
@@ -40,6 +42,14 @@ PROTOCOL = {
     "model_bits": "ideal probability NLL only; not an arithmetic-coded file size; weights, headers, padding, and H1 explanation costs excluded",
     "vocabulary": "all 256 byte values, fixed for both representations",
     "cuda_numerics": "TF32 disabled; cuDNN benchmark disabled and deterministic convolutions requested; fixed seeds; cross-device bitwise identity is not claimed",
+}
+BLOCK_PROTOCOL = {
+    **PROTOCOL, "id": blocks.VERSION, "origin_xy": [0, 0], "size": blocks.SIDE, "stride": blocks.SIDE,
+    "byte_order": "independent 9x9 blocks, row-major within block, interleaved RGB; uint8",
+    "context": "strictly previous timesteps bytes, zero left pad; reset on block start, gap or padding",
+    "padding": "bottom/right only, never scored; all valid native bytes once",
+    "cache": "stateless vectorized empty-cache forward, original fixed lane weights",
+    "window_groups": "training groups per optimizer step; inference batches independent spatial blocks",
 }
 
 
@@ -389,7 +399,7 @@ def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked):
     return manifest
 
 
-def _samples(root, parent, bases, cases, manifest, representation, timesteps, checked):
+def _samples(root, parent, bases, cases, manifest, representation, timesteps, checked, layout="rows"):
     by_base = {base["base_id"]: base for base in bases}
     by_case = {case["case_id"]: case for case in cases}
     windows, labels, indices = [], [], []
@@ -397,7 +407,8 @@ def _samples(root, parent, bases, cases, manifest, representation, timesteps, ch
         case = by_case[sample["case_id"]]
         reference, source, support = _rgb_inputs(root, parent, by_base[case["base_id"]], case, checked)
         positions = np.asarray(sample["target_byte_offsets"], np.int64)
-        contexts, targets = _windows(residual_bytes(reference, source, representation), support, positions, timesteps)
+        extract = blocks.windows if layout == "blocks9" else _windows
+        contexts, targets = extract(residual_bytes(reference, source, representation), support, positions, timesteps)
         windows.append(contexts)
         labels.append(targets)
         indices.append(positions)
@@ -407,7 +418,7 @@ def _samples(root, parent, bases, cases, manifest, representation, timesteps, ch
 
 
 def _epoch(model, samples, device, window_groups, optimizer=None, rng=None, progress_description=None,
-           progress_state=None, step_callback=None):
+           progress_state=None, step_callback=None, layout="rows"):
     torch = _torch()
     progress_state = progress_state if progress_state is not None else {}
     total, count = progress_state.get("total_bits", 0.), progress_state.get("count", 0)
@@ -434,9 +445,11 @@ def _epoch(model, samples, device, window_groups, optimizer=None, rng=None, prog
             x = torch.as_tensor(batch, device=device)
             y = torch.as_tensor(targets, device=device)
             with _numerics(device), torch.set_grad_enabled(optimizer is not None):
-                logits = _predict_groups(model, x)
+                logits = blocks.predict_groups(model, x) if layout == "blocks9" else _predict_groups(model, x)
                 losses = torch.nn.functional.cross_entropy(logits[active], y[active], reduction="none")
                 loss = losses.mean()
+                if layout == "blocks9" and not torch.isfinite(loss):
+                    raise ValueError("Non-finite MSDZip block loss")
                 if optimizer is not None:
                     optimizer.zero_grad(set_to_none=True)
                     loss.backward()
@@ -552,9 +565,9 @@ class _PauseTraining(Exception):
 
 def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device="cpu", epochs=5,
                     max_train_bytes=2000000, max_val_bytes=200000, model_batch_size=32,
-                    timesteps=16, hidden_dim=256, ffn_dim=4096, vocab_dim=16, lr=.001,
+                    timesteps=None, hidden_dim=256, ffn_dim=4096, vocab_dim=16, lr=.001,
                     seed=42, max_bases_per_split=0, trust_checkpoint=False, window_groups=16,
-                    resume=False, checkpoint_every_steps=100, max_steps_per_call=0):
+                    resume=False, checkpoint_every_steps=100, max_steps_per_call=0, layout="rows"):
     """Fit H0 predictors, with exact compatible resume from committed steps.
 
     History datasets use clean-arm adjacent observed RGB pairs. Existing damage
@@ -563,6 +576,11 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
     """
     from .research.common import ExperimentRun
 
+    if layout not in {"rows", "blocks9"}:
+        raise ValueError("Unknown MSDZip layout")
+    if timesteps is None:
+        timesteps = 32 if layout == "blocks9" else 16
+    protocol = BLOCK_PROTOCOL if layout == "blocks9" else PROTOCOL
     representations = tuple(representations)
     if not representations or len(set(representations)) != len(representations) or any(rep not in {"abs", "mod256"} for rep in representations):
         raise ValueError("representations must contain unique abs/mod256 names")
@@ -590,7 +608,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
         cases = [case for case in index["cases"] if case["base_id"] in selected_bases]
     else:
         signatures = {(state, scenario["id"]) for state in parent["config"]["states"] for scenario in parent["config"]["scenarios"]}
-        bases, cases = _select(index, split, max_bases_per_split, signatures)
+        bases, cases = _select(index, split, max_bases_per_split, signatures, training=True)
     checked = {}
     plans = {part: _sampling_plan(root, parent, bases, cases, part, budget, seed, checked)
              for part, budget in (("train", max_train_bytes), ("val", max_val_bytes))}
@@ -610,7 +628,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
     sampling_digest = _digest(sampling)
     config = {"dataset_run": str(root), "input_sha256": fingerprints, "representations": list(representations),
               "model_args": args, "epochs": epochs, "lr": lr, "seed": seed, "device": str(torch.device(device)),
-              "max_bases_per_split": max_bases_per_split, "protocol": PROTOCOL,
+              "max_bases_per_split": max_bases_per_split, "protocol": protocol,
               "sampling_sha256": sampling_digest, "source_sha256": SOURCE_SHA256,
               "window_groups": window_groups, "checkpoint_every_steps": checkpoint_every_steps,
               "selected_artifact_sha256": checked,
@@ -621,6 +639,9 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
               "training_dataset_kind": parent["kind"],
               "pair_policy": "adjacent observed clean-arm frames" if parent["kind"] == "history_dataset" else "unchanged non-sham H0 cases",
               "execution_backend": "torch.vmap" if hasattr(torch, "vmap") else "serial original forwards"}
+    if layout == "blocks9":
+        config["execution_backend"] = "vectorized MSDZip lane and token batches"
+        config["adapter_source_sha256"][Path(blocks.__file__).name] = sha256(blocks.__file__)
     out = Path(out).expanduser().resolve()
     existing = out.exists()
     if existing:
@@ -664,7 +685,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
     try:
         target_device = _device(device)
         for representation in representations:
-            checkpoint = out / f"2026-10-04_msdzip_h0_{representation}.pt"
+            prefix = "2026-12-28_msdzip_9x9_h0" if layout == "blocks9" else "2026-10-04_msdzip_h0"
+            checkpoint = out / f"{prefix}_{representation}.pt"
             resume_path = out / f"2026-10-14_msdzip_resume_{representation}.pt"
             saved = _load_checkpoint(resume_path, trust_checkpoint) if resume_path.exists() else None
             if saved is not None and (saved.get("kind") != "msdzip_training_resume" or saved.get("config_sha256") != _digest(config)
@@ -676,7 +698,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 results[representation] = saved["result"]
                 run.event("representation_reuse", representation=representation)
                 continue
-            samples = {part: _samples(root, parent, bases, cases, plan, representation, timesteps, checked)
+            samples = {part: _samples(root, parent, bases, cases, plan, representation, timesteps, checked, layout)
                        for part, plan in plans.items()}
             torch.manual_seed(seed)
             random.seed(seed)
@@ -687,7 +709,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
             optimizer = torch.optim.Adam(model.parameters(), lr=lr)
             metadata = {"schema_version": 1, "kind": "original_msdzip_h0_frozen", "representation": representation,
                         "source_sha256": SOURCE_SHA256, "source_commit": SOURCE_COMMIT, "model_args": args,
-                        "input_sha256": fingerprints, "reviewed_split": split, "protocol": PROTOCOL,
+                        "input_sha256": fingerprints, "reviewed_split": split, "protocol": protocol,
                         "sampling_sha256": sampling_digest, "sampling": {key: value for key, value in sampling.items() if key != "partitions"},
                         "buildings": {part: sorted({item["building_id"] for item in plan}) for part, plan in plans.items()},
                         "training_case_ids": [item["case_id"] for item in plans["train"]],
@@ -735,7 +757,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 started = time.perf_counter()
                 train_bpb = _epoch(model, samples["train"], target_device, window_groups, optimizer,
                                    np.random.default_rng(seed + epoch), f"MSDZip {representation} train {epoch}/{epochs}",
-                                   progress_state=state["progress"], step_callback=after_step)
+                                   progress_state=state["progress"], step_callback=after_step, layout=layout)
                 train_seconds = prior_train_seconds + time.perf_counter() - started
                 # Persist a completed train pass before validation, which is safe
                 # to replay after interruption because it has no optimizer steps.
@@ -743,7 +765,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 save_progress()
                 val_started = time.perf_counter()
                 val_bpb = _epoch(model, samples["val"], target_device, window_groups,
-                                 progress_description=f"MSDZip {representation} val {epoch}/{epochs}")
+                                 progress_description=f"MSDZip {representation} val {epoch}/{epochs}", layout=layout)
                 val_seconds = time.perf_counter() - val_started
                 if not math.isfinite(train_bpb) or not math.isfinite(val_bpb):
                     raise ValueError("MSDZip training produced non-finite byte loss")
@@ -776,7 +798,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
         if _parent(root)[-1] != fingerprints:
             raise ValueError("Parent provenance changed during MSDZip training")
         summary = {"status": "completed_exploratory", "scope": "H0 residual surprise; original MSDZip predictor; no full H0/H1 code comparison",
-                   "input_sha256": fingerprints, "model_args": args, "protocol": PROTOCOL, "results": results,
+                   "input_sha256": fingerprints, "model_args": args, "protocol": protocol, "results": results,
                    "sampling_sha256": sampling_digest, "sampled_bytes": sampling["selected_bytes"],
                    "selected_artifact_sha256": checked, "buildings": results[representations[0]]["metadata"]["buildings"],
                    "training_dataset_kind": parent["kind"], "pair_policy": config["pair_policy"], "test_rgb_loaded": False}
@@ -847,7 +869,11 @@ class MSDZipScorer:
     """Load once; frozen original byte probabilities on each independent case."""
 
     def __init__(self, checkpoint_path, device="cpu", dataset_fingerprint=None, trust_checkpoint=False,
-                 representation=None, evaluation_split=None):
+                 representation=None, evaluation_split=None, layout="rows", allow_row_weights=False):
+        if layout not in {"rows", "blocks9"} or type(allow_row_weights) is not bool:
+            raise ValueError("Invalid MSDZip layout or transfer option")
+        if allow_row_weights and layout != "blocks9":
+            raise ValueError("Diagnostic weight transfer is only available for blocks9")
         torch = _torch()
         self.checkpoint_path = Path(checkpoint_path).expanduser().resolve()
         try:
@@ -859,10 +885,12 @@ class MSDZipScorer:
         if not isinstance(checkpoint, dict) or set(checkpoint) != {"metadata", "state_dict"}:
             raise ValueError("MSDZip requires its H0 training checkpoint with metadata")
         metadata = checkpoint["metadata"]
+        protocol = BLOCK_PROTOCOL if layout == "blocks9" else PROTOCOL
+        transfer = allow_row_weights and metadata.get("protocol") == PROTOCOL
         if (metadata.get("schema_version") != 1 or metadata.get("kind") != "original_msdzip_h0_frozen"
                 or metadata.get("representation") not in {"abs", "mod256"}
                 or metadata.get("source_sha256") != SOURCE_SHA256 or metadata.get("source_commit") != SOURCE_COMMIT
-                or metadata.get("protocol") != PROTOCOL):
+                or (metadata.get("protocol") != protocol and not transfer)):
             raise ValueError("MSDZip checkpoint representation, source, or scoring protocol disagrees")
         if representation is not None and representation != metadata["representation"]:
             raise ValueError("MSDZip checkpoint representation differs from requested method")
@@ -883,6 +911,8 @@ class MSDZipScorer:
         evaluation_audit = None
         if evaluation_split is not None:
             evaluation_audit = _evaluation_split_audit(metadata, evaluation_split)
+            if layout == "blocks9" and not allow_row_weights and evaluation_audit["known_checkpoint_holdout_overlap"]:
+                raise ValueError("MSDZip 9x9 weights overlap the current holdout. Retrain on the reviewed split.")
         self.device = _device(device)
         self.model = _new_model(metadata["model_args"], self.device)
         self.model.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -893,6 +923,12 @@ class MSDZipScorer:
                          "checkpoint_dataset_verified": dataset_fingerprint is not None, "device": str(self.device)}
         if evaluation_audit is not None:
             self.metadata["evaluation_split_audit"] = evaluation_audit
+        self.layout = layout
+        if layout == "blocks9":
+            self.metadata.update(protocol=protocol, implementation_version=blocks.VERSION, settings=dict(
+                checkpoint_layout="rows" if transfer else layout, diagnostic_transfer=transfer,
+                seed=metadata.get("seed"), block_batch=blocks.BLOCK_BATCH,
+                adapter_sha256=sha256(blocks.__file__)))
         self.raw_scores = None
 
     def __call__(self, reference, source, support):
@@ -901,6 +937,14 @@ class MSDZipScorer:
         residual = residual_bytes(reference, source, self.metadata["representation"])
         if support.dtype != bool or support.shape != reference.shape[:2] or not support.any():
             raise ValueError("MSDZip requires same-grid boolean geometric support")
+        if self.layout == "blocks9":
+            with torch.inference_mode(), _numerics(self.device):
+                self.raw_scores, stats = blocks.score(self.model, residual, support, self.device)
+            self.metadata["block_stats"] = {
+                **stats, "seconds": time.monotonic() - started,
+                "peak_allocated_bytes": (torch.cuda.max_memory_allocated(self.device)
+                                         if self.device.type == "cuda" else None)}
+            return -np.expm1(-self.raw_scores / np.float32(8))
         positions = np.flatnonzero(np.repeat(support.reshape(-1), 3))
         lane_count = int(np.bincount(positions % self.model.batchsize, minlength=self.model.batchsize).max())
         total_groups = (lane_count + self.metadata["window_groups"] - 1) // self.metadata["window_groups"]

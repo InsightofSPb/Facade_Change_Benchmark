@@ -39,7 +39,7 @@ def _checked(root, record, relative, expected=None):
     return path, digest
 
 
-def _select(index, split, limit, expected_signatures):
+def _select(index, split, limit, expected_signatures, *, training=False):
     bases, cases_by_base, ownership, case_ids = {}, defaultdict(list), {}, set()
     for base in index["bases"]:
         identifier, building, part = base["base_id"], base["building_id"], base["split"]
@@ -70,7 +70,10 @@ def _select(index, split, limit, expected_signatures):
         candidates = sorted((base for base in bases.values() if base["split"] == part),
                             key=lambda base: hashlib.sha256(base["base_id"].encode()).hexdigest())
         selected.extend(candidates[:limit] if limit else candidates)
-    if not {"val", "test"}.issubset({base["split"] for base in selected}):
+    parts = {base["split"] for base in selected}
+    if training and not {"train", "val"}.issubset(parts):
+        raise ValueError("MSDZip training requires both train and validation bases")
+    if not training and not {"val", "test"}.issubset(parts):
         raise ValueError("The frozen trial selection requires both validation and test bases")
     cases = []
     for base in selected:

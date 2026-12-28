@@ -1,6 +1,6 @@
 """Adapter for the existing frozen H0-trained, original MSDZip predictor.
 
-This wrapper does not alter the model, byte ordering, contexts, or score scale.
+The caller selects the block or archived row protocol. The weights stay frozen.
 """
 from __future__ import annotations
 

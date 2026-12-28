@@ -21,6 +21,23 @@ msdzip = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
 
 
 class ResidualContextTests(unittest.TestCase):
+    def test_blocks9_boundaries_gaps_and_native_offsets(self):
+        support = np.ones((10, 11), bool)
+        rgb = np.arange(330, dtype=np.uint8).reshape(10, 11, 3)
+        tiles = msdzip.blocks.byte_offsets(support)
+        self.assertEqual(tiles.shape, (4, 243))
+        self.assertEqual((tiles < 0).sum(), 214 * 3)
+        np.testing.assert_array_equal(np.sort(tiles[tiles >= 0]), np.arange(rgb.size))
+        positions = [0, 27, 33, 297, 324]
+        contexts, targets = msdzip.blocks.windows(rgb, support, positions, 4)
+        np.testing.assert_array_equal(targets, rgb.ravel()[positions])
+        self.assertEqual(contexts.tolist(), [[0]*4, [0]*4, [23, 24, 25, 26], [0]*4, [0]*4])
+        support[0, 7] = False
+        contexts, _ = msdzip.blocks.windows(rgb, support, [24, 25, 33], 4)
+        self.assertEqual(contexts.tolist(), [[0]*4, [0, 0, 0, 24], [0, 24, 25, 26]])
+        with self.assertRaises(ValueError):
+            msdzip.blocks.windows(rgb, support, [21], 4)
+
     def test_official_predictor_is_exact_upstream_source(self):
         self.assertEqual(sha256(msdzip.SOURCE_PATH), msdzip.SOURCE_SHA256)
         self.assertIn("class MixedModel", msdzip.SOURCE_PATH.read_text())
@@ -179,6 +196,118 @@ class OriginalMSDZipTests(unittest.TestCase):
                 max_bases_per_split=1, window_groups=2,
             )
         return result, reader.call_args_list
+
+    def test_blocks9_scalar_logits_nll_and_independence(self):
+        torch = self.torch
+        torch.manual_seed(17)
+        device = torch.device("cpu")
+        model = msdzip._new_model(msdzip._model_args(4, 4, 8, 8, 2), device)
+        support = np.ones((10, 11), bool)
+        support[1, 2] = False
+        residual = np.random.default_rng(16).integers(0, 256, (10, 11, 3), dtype=np.uint8)
+        positions, expected = [], []
+        with torch.no_grad():
+            # Independent reference, one native byte at a time with the original forward.
+            for top in (0, 9):
+                for left in (0, 9):
+                    context = [0] * 4
+                    for y in range(top, top + 9):
+                        for x in range(left, left + 9):
+                            if y >= 10 or x >= 11 or not support[y, x]:
+                                context = [0] * 4
+                                continue
+                            for c in range(3):
+                                pos = (y * 11 + x) * 3 + c
+                                positions.append(pos)
+                                inputs = torch.zeros((4, 4), dtype=torch.long)
+                                inputs[pos % 4] = torch.tensor(context)
+                                expected.append(msdzip._predict(model, inputs)[pos % 4])
+                                context = context[1:] + [int(residual[y, x, c])]
+            expected = torch.stack(expected)
+            self.assertGreater(float(expected.std()), 0)
+            positions = np.asarray(positions)
+            contexts, targets = msdzip.blocks.windows(residual, support, positions, 4)
+            idx = msdzip.blocks._pack(positions, model.batchsize)
+            active = idx >= 0
+            batch = torch.tensor(contexts[idx], dtype=torch.long)
+            logits = msdzip.blocks.predict_groups(model, batch)
+            torch.testing.assert_close(logits[active], expected[idx[active]], rtol=1e-5, atol=1e-6)
+            bits = torch.nn.functional.cross_entropy(expected, torch.tensor(targets).long(), reduction="none")
+            raw, stats = msdzip.blocks.score(model, residual, support, device, block_batch=3)
+            self.assertEqual((stats["valid_bytes"], stats["forwards"], stats["padding_pixels"]), (327, 2, 214))
+            baseline = np.full(residual.size, np.nan)
+            baseline[positions] = bits.numpy() / np.log(2)
+            np.testing.assert_allclose(raw, baseline.reshape(residual.shape).mean(-1), atol=2e-6)
+            tiles = msdzip.blocks.byte_offsets(support)
+            with patch.object(msdzip.blocks, "byte_offsets", return_value=tiles[::-1]):
+                reversed_raw, _ = msdzip.blocks.score(model, residual, support, device, block_batch=3)
+            np.testing.assert_allclose(reversed_raw, raw, atol=2e-6)
+            changed = residual.copy()
+            changed.ravel()[positions[19:]] ^= 255
+            altered, labels = msdzip.blocks.windows(changed, support, positions, 4)
+            self.assertNotEqual(targets[19], labels[19])
+            after = msdzip.blocks.predict_groups(model, torch.tensor(altered[idx], dtype=torch.long))
+            torch.testing.assert_close(after[idx == 19], logits[idx == 19], rtol=0, atol=0)
+            model.lin.weight.zero_()
+            model.lin.bias.zero_()
+            support[:] = True
+            raw, stats = msdzip.blocks.score(model, residual, support, device)
+            self.assertEqual((stats["valid_bytes"], stats["bits_per_valid_byte"]), (330, 8.))
+            np.testing.assert_array_equal(raw, 8.)
+
+    def test_blocks9_vectorized_gradients(self):
+        torch = self.torch
+        torch.manual_seed(19)
+        model = msdzip._new_model(msdzip._model_args(4, 8, 8, 16, 4), torch.device("cpu"))
+        contexts = torch.randint(0, 256, (3, 4, 8))
+        outputs = msdzip.blocks.predict_groups(model, contexts)
+        outputs.square().mean().backward()
+        grads = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+        model.zero_grad(set_to_none=True)
+        original = torch.stack([msdzip._predict(model, x) for x in contexts])
+        original.square().mean().backward()
+        torch.testing.assert_close(outputs, original, rtol=1e-5, atol=1e-6)
+        for key, param in model.named_parameters():
+            if param.grad is not None:
+                torch.testing.assert_close(grads[key], param.grad, rtol=1e-4, atol=1e-6)
+
+    def test_blocks9_train_and_load_only_compatible_weights(self):
+        from facade_change.methods.registry import make_method
+        self.fixture.config = Path(__file__).resolve().parents[1] / "configs/2026-12-28_msdzip_h0.json"
+        dataset, _, index = self.fixture._export("h0-only")
+        self.assertEqual({row["split"] for row in index["cases"]}, {"train", "val"})
+        opts = dict(epochs=1, max_train_bytes=32, max_val_bytes=16, model_batch_size=4,
+                    timesteps=4, hidden_dim=8, ffn_dim=8, vocab_dim=2, window_groups=2)
+        out = self.root / "blocks"
+        msdzip.train_msdzip_h0(dataset, out, **opts, layout="blocks9", max_steps_per_call=1)
+        with self.assertRaisesRegex(ValueError, "resume config"):
+            msdzip.train_msdzip_h0(dataset, out, **opts, resume=True)
+        summary = msdzip.train_msdzip_h0(dataset, out, **opts, layout="blocks9", resume=True)
+        self.assertFalse(summary["test_rgb_loaded"])
+        self.assertEqual(summary["protocol"], msdzip.BLOCK_PROTOCOL)
+        for rep in ("abs", "mod256"):
+            path = out / summary["results"][rep]["checkpoint_path"]
+            with self.assertRaisesRegex(ValueError, "protocol"):
+                msdzip.MSDZipScorer(path)
+            scorer = make_method("msdzip_" + rep, layout="blocks9", checkpoint_path=path)
+            rgb = np.arange(330, dtype=np.uint8).reshape(10, 11, 3)
+            support = np.ones(rgb.shape[:2], bool)
+            support[1, 3] = False
+            scores = scorer(rgb, 255 - rgb, support)
+            self.assertTrue(np.isnan(scores[~support]).all())
+            self.assertEqual(scorer.metadata["block_stats"]["valid_bytes"], 327)
+            self.assertFalse(scorer.metadata["settings"]["diagnostic_transfer"])
+            split = copy.deepcopy(scorer.metadata["reviewed_split"])
+            split["building_assignments"]["b_train"] = "test"
+            with self.assertRaisesRegex(ValueError, "holdout"):
+                msdzip.MSDZipScorer(path, layout="blocks9", evaluation_split=split)
+        rows, _ = self._train()
+        old = self.root / "fit" / rows["results"]["abs"]["checkpoint_path"]
+        with self.assertRaisesRegex(ValueError, "protocol"):
+            msdzip.MSDZipScorer(old, layout="blocks9")
+        transfer = msdzip.MSDZipScorer(old, layout="blocks9", allow_row_weights=True)
+        self.assertTrue(transfer.metadata["settings"]["diagnostic_transfer"])
+        self.assertEqual(transfer.metadata["protocol"], msdzip.BLOCK_PROTOCOL)
 
     def test_training_reads_only_unchanged_train_val_and_same_targets_for_representations(self):
         summary, reads = self._train()

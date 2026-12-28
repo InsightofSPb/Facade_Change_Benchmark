@@ -20,6 +20,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkflowCLITests(unittest.TestCase):
+    def test_msdzip_block_workflow_does_not_relabel_old_results(self):
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        with patch.object(cli, "main", return_value=0) as route:
+            workflow.main(["train", "msdzip", "--dataset-run", "input", "--out", "fit"])
+        self.assertEqual(route.call_args.args[0][:3], ["msdzip-train", "--layout", "blocks9"])
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            path = data / "runs/old/2026-10-04_msdzip_h0_abs.pt"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"fixture")
+            options = {}
+            cd.msdzip_options("msdzip_abs", options, data, True)
+            self.assertEqual(options, dict(layout="blocks9", allow_row_weights=True, checkpoint_path=str(path)))
+            with self.assertRaises(FileNotFoundError):
+                cd.msdzip_options("msdzip_abs", {"checkpoint_path": str(path)}, data, False)
+            fit = data / "pipeline_full/cd/msdzip-9x9"
+            fit.mkdir(parents=True)
+            (fit / "2026-12-28_msdzip_9x9_h0_abs.pt").write_bytes(b"partial")
+            (fit / "run.json").write_text(json.dumps(dict(status="interrupted")))
+            with self.assertRaisesRegex(ValueError, "не завершено"):
+                cd.msdzip_options("msdzip_abs", {}, data, False)
+            cd_dir = data / "cd"
+            saved = cd_dir / "configs/2026-12-28-msdzip_abs.local.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps(dict(methods=dict(msdzip_abs=dict(checkpoint_path=str(path))))))
+            self.assertNotEqual(cd.block_output(cd_dir), cd_dir)
+            self.assertFalse(cd.block_output(cd_dir).exists())
+            self.assertEqual(read_json(saved)["methods"]["msdzip_abs"]["checkpoint_path"], str(path))
+
     def test_cd_all_is_separate_and_forwards_valid_history_commands(self):
         cd = importlib.import_module("facade_change.2026-12-28_cd_all")
         from facade_change.methods.registry import ALL_METHODS

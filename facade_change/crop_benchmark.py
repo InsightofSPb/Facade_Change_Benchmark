@@ -26,7 +26,7 @@ from .benchmark_config import load_method_options
 from .history_features import Fingerprints, digest, progress
 from .hypothesis_benchmark import _case_inputs, _counts, _inside, _mask, _threshold_grid
 from .io import environment, load_rgb, read_json, sha256, write_json
-from .methods.registry import ALL_METHODS, EXTERNAL_METHODS
+from .methods.registry import ALL_METHODS, EXTERNAL_METHODS, MSDZIP_OPTIONS
 from .methods.dinov2 import LAYER_MAPS
 from .methods.remote import AUXILIARY_ARRAY_NAMES, RemotePool, RemoteScorer, validate_auxiliary_arrays
 from .scorers import make_scorer
@@ -435,6 +435,10 @@ def _validate_arrays(arrays, support, native, metadata):
         if (raw.shape != support.shape or raw.dtype != np.float32 or not np.isfinite(raw[support]).all()
                 or not np.isnan(raw[~support]).all() or np.any(raw[support] < 0)):
             raise ValueError("Invalid native raw score map")
+    if metadata.get("implementation_version") == compression.BLOCK_VERSION:
+        if "raw_scores" not in arrays or not np.allclose(
+                scores, -np.expm1(-arrays["raw_scores"] / 8), equal_nan=True):
+            raise ValueError("Block MSDZip score and bits/byte disagree")
     if "native_prediction" in arrays and (arrays["native_prediction"].dtype != bool or arrays["native_prediction"].shape != support.shape):
         raise ValueError("Invalid native prediction map")
     if native and ("native_prediction" not in arrays or not np.array_equal(scores[support], arrays["native_prediction"][support].astype(np.float32))):
@@ -628,7 +632,7 @@ def run(args):
     store.record["kind"] = run_kind
     pool = RemotePool(log_dir=out / "worker_logs")
     processed, computed, reused, thresholds, macro, html_rows = 0, 0, 0, {}, Macro(), []
-    checkpoint_exposure = {}
+    checkpoint_exposure, block_summary = {}, {}
     gallery_ids = _gallery_case_ids(data.cases, args.gallery_limit)
     try:
         store.contract(dict(protocol=protocol, inputs=dict(data.fp.files), sources=source_hashes,
@@ -672,6 +676,10 @@ def run(args):
                 if method not in EXTERNAL_METHODS:
                     allowed = {"device", "trust_checkpoint", "checkpoint_path", "dataset_fingerprint",
                                "compression_tile_size", "compression_stride", "zstd_level", "lzma_preset", "evaluation_split"}
+                    if method.startswith("msdzip_"):
+                        allowed.update(MSDZIP_OPTIONS)
+                        if settings.get("allow_row_weights") and not smoke:
+                            raise ValueError("Row checkpoint transfer is restricted to --smoke-pairs")
                     if use_worker:
                         allowed.update(("worker_python", "worker_timeout"))
                     settings = {k: v for k, v in settings.items() if k in allowed}
@@ -689,6 +697,8 @@ def run(args):
                 if isinstance(scorer, RemoteScorer):
                     scorer.activate()
                 identity = _identity(scorer.metadata)
+                block_mode = identity.get("implementation_version") == compression.BLOCK_VERSION
+                block_cases = {}
                 method_contract = out / "method_contracts" / (method+".json")
                 if method_contract.exists():
                     if read_json(method_contract) != identity:
@@ -718,6 +728,8 @@ def run(args):
                     cached = store.read_unit(identifier)
                     if cached:
                         record, arrays = cached
+                        if block_mode and not np.array_equal(arrays.pop("support", None), support):
+                            raise ValueError("Cached MSDZip block support differs")
                         if record.get("input_sha256") != input_hash:
                             raise ValueError("Cached map differs from this method/case/input contract")
                         reused += 1
@@ -739,10 +751,21 @@ def run(args):
                         validate_auxiliary_arrays(auxiliary, support, scorer.metadata)
                         arrays.update(auxiliary)
                         _validate_arrays(arrays, support, native, scorer.metadata)
-                        record = store.save_unit(dict(unit_id=identifier, method=method, branch=case["branch"],
-                            case_id=case["case_id"], input_sha256=input_hash, scoring_seconds=seconds), arrays)
+                        unit = dict(unit_id=identifier, method=method, branch=case["branch"],
+                                    case_id=case["case_id"], input_sha256=input_hash, scoring_seconds=seconds)
+                        if block_mode:
+                            unit["block_stats"] = scorer.metadata["block_stats"]
+                            arrays["support"] = support
+                        record = store.save_unit(unit, arrays)
+                        arrays.pop("support", None)
                         computed += 1
                     _validate_arrays(arrays, support, native, scorer.metadata)
+                    if block_mode:
+                        stats = record["block_stats"]
+                        if (stats["valid_bytes"] != int(support.sum()) * 3 or not np.isclose(
+                                stats["bits_per_valid_byte"], arrays["raw_scores"][support].mean(dtype=np.float64))):
+                            raise ValueError("MSDZip block coverage or bits/byte disagree with map")
+                        block_cases[identifier] = stats
                     return record, arrays, reference, source, target, layers
 
                 calibration = defaultdict(list)
@@ -791,6 +814,17 @@ def run(args):
                         processed += 1
                         if (case["branch"], case["case_id"]) in gallery_ids:
                             html_rows.append(_gallery_row(case, variant, reference, source, target, arrays[score_key], prediction))
+                if block_cases:
+                    stats = list(block_cases.values())
+                    totals = {key: sum(row[key] for row in stats) for key in
+                              ("blocks", "forwards", "valid_bytes", "padding_pixels", "unsupported_pixels", "seconds")}
+                    block_summary[method] = dict(
+                        **totals, **identity["settings"], protocol=identity["protocol"]["id"],
+                        seconds_per_pair=totals["seconds"] / len(stats),
+                        bits_per_valid_byte=sum(r["bits_per_valid_byte"] * r["valid_bytes"] for r in stats)
+                        / totals["valid_bytes"],
+                        peak_allocated_bytes=max((r["peak_allocated_bytes"] for r in stats
+                                                  if r["peak_allocated_bytes"] is not None), default=None))
                 if hasattr(scorer, "close"):
                     scorer.close()
                 pool.release()
@@ -821,7 +855,7 @@ def run(args):
             evaluation_split=("; ".join({"train": "TRAIN diagnostics", "val": "VAL calibration", "test": "TEST evaluation"}[part]
                                         for part in args.splits) if raw_export else "VAL; TRAIN diagnostics also saved"),
             test_used="test" in actual_splits,
-            checkpoint_exposure=checkpoint_exposure,
+            checkpoint_exposure=checkpoint_exposure, msdzip_blocks=block_summary,
             targets_are_annotation_derived="real" in args.branches, categories=data.categories,
             metrics_path="metrics.json", cases_path="cases.csv", classes_path="classes.csv", gallery_path="gallery.html",
             val_overall=[r for r in aggregates if r["split"] == "val" and r["target_type"] == "event"

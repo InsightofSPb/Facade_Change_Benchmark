@@ -17,7 +17,7 @@ from ..benchmark_config import load_method_options
 from ..crop_benchmark import _checkpoint_exposure, _gpu_report, _identity, _pin_model_files, _validate_arrays
 from ..history_features import digest, progress
 from ..io import environment, read_json, sha256, write_json
-from ..methods.registry import EXTERNAL_METHODS
+from ..methods.registry import EXTERNAL_METHODS, MSDZIP_OPTIONS
 from ..methods.remote import RemotePool, RemoteScorer
 from ..scorers import make_scorer
 
@@ -59,10 +59,14 @@ def scorer_options(method, options, args, data):
     if method == "msdzip_abs":
         settings.pop("dataset_fingerprint", None)
         settings["evaluation_split"] = data.split
+        if settings.get("allow_row_weights") and args.command != "pilot":
+            raise ValueError("Row checkpoint transfer is restricted to diagnostics")
     remote = method in EXTERNAL_METHODS or (method == "msdzip_abs" and bool(settings.get("worker_python")))
     if method not in EXTERNAL_METHODS:
         allowed = {"device", "trust_checkpoint", "checkpoint_path", "compression_tile_size",
                    "compression_stride", "zstd_level", "lzma_preset", "evaluation_split"}
+        if method == "msdzip_abs":
+            allowed.update(MSDZIP_OPTIONS)
         if remote:
             allowed.update(("worker_python", "worker_timeout"))
         settings = {k: v for k, v in settings.items() if k in allowed}
@@ -99,7 +103,8 @@ class PairCache:
                 old, arrays = cached
                 cached = (self.store.save_unit(dict(unit_id=identifier, kind="pair_map", method=self.method,
                     signature=self.signature, mode=self.mode, input_sha256=key, scoring_seconds=0.0,
-                    reused_from=str(self.reuse), original_scoring_seconds=old["scoring_seconds"]), arrays), arrays)
+                    reused_from=str(self.reuse), original_scoring_seconds=old["scoring_seconds"],
+                    **({"block_stats": old["block_stats"]} if "block_stats" in old else {})), arrays), arrays)
         if cached:
             record, arrays = cached
             if record.get("input_sha256") != key or record.get("signature") != self.signature:
@@ -120,8 +125,11 @@ class PairCache:
             _validate_arrays({**arrays, **getattr(self.scorer, "auxiliary_arrays", {})},
                              support, self.native, self.scorer.metadata)
             arrays["support"] = support.copy()
-            record = self.store.save_unit(dict(unit_id=identifier, kind="pair_map", method=self.method,
-                mode=self.mode, signature=self.signature, input_sha256=key, scoring_seconds=seconds), arrays)
+            unit = dict(unit_id=identifier, kind="pair_map", method=self.method,
+                        mode=self.mode, signature=self.signature, input_sha256=key, scoring_seconds=seconds)
+            if "block_stats" in self.scorer.metadata:
+                unit["block_stats"] = self.scorer.metadata["block_stats"]
+            record = self.store.save_unit(unit, arrays)
             stats["computed"] += 1
             stats["scoring_seconds"] += seconds
         if not np.array_equal(arrays["support"], support):

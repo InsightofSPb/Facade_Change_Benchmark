@@ -23,6 +23,7 @@ LEGACY_OPTIONS = {
     "compression_tile_size", "compression_stride", "zstd_level", "lzma_preset",
     "checkpoint_path", "device", "dataset_fingerprint", "trust_checkpoint", "evaluation_split",
 }
+MSDZIP_OPTIONS = {"layout", "allow_row_weights"}
 
 _EXTERNAL_ADAPTERS = {
     "lpips": ("lpips", "LPIPSScorer"),
@@ -53,7 +54,7 @@ def make_method(method, **options):
     if not isinstance(method, str) or method not in ALL_METHODS:
         raise ValueError(f"Unknown change scorer: {method}")
     if method in LEGACY_METHODS:
-        validate_legacy_options(options)
+        validate_legacy_options(set(options) - MSDZIP_OPTIONS if method.startswith("msdzip_") else options)
         if method in {"rgb_diff", "ssim"}:
             from .rgb import RGBScorer
             return RGBScorer(method)
@@ -61,7 +62,8 @@ def make_method(method, **options):
             from .msdzip import MSDZipScorer
             return MSDZipScorer(method.removeprefix("msdzip_"), **{
                 key: value for key, value in options.items()
-                if key in {"checkpoint_path", "device", "dataset_fingerprint", "trust_checkpoint", "evaluation_split"}
+                if key in {"checkpoint_path", "device", "dataset_fingerprint", "trust_checkpoint",
+                           "evaluation_split", *MSDZIP_OPTIONS}
             })
         from .compression import ResidualCompressionScorer
         return ResidualCompressionScorer(method, **{

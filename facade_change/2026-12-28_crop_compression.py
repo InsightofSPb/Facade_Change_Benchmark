@@ -1,6 +1,7 @@
 """Use the CD-011 window measurements and fixed fusions on native crop pairs."""
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,7 @@ from .io import read_json
 from .methods.compression import C25_SIZE, compression_maps, window_codecs
 
 
+BLOCK_VERSION = importlib.import_module(".methods.2026-12-28_msdzip_blocks", __package__).VERSION
 CODECS = ("openzl_joint", "openzl_separate")
 COMPONENTS = {"b11": "dinov2", "msdzip_nll": "msdzip_abs", "openzl_separate": "openzl_separate"}
 FUSIONS = {name: tuple(COMPONENTS[key] for key in _FUSIONS[name])
@@ -68,6 +70,7 @@ class CachedFusion:
                 raise ValueError(f"Different crop selection, geometry or targets for {parent}")
             if parent == "msdzip_abs":
                 contract = read_json(artifact(folder, run, f"method_contracts/{parent}.json", self.fp.files))
+                self.metadata["settings"]["msdzip_protocol"] = contract.get("protocol", {}).get("id", "rows")
                 if "evaluation_split_audit" in contract:
                     self.metadata["evaluation_split_audit"] = contract["evaluation_split_audit"]
             self.sources[key] = (folder, run)

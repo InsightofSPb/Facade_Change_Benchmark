@@ -144,7 +144,30 @@ def workers():
     return [ENVIRONMENTS / name / "bin/python" for name in ("scd_bench", "facade-geoscd", "lposs", "main")]
 
 
-def options_for(name, sources, manifest, driver):
+def msdzip_options(name, opt, data, smoke):
+    """Prefer the reviewed block fit. Old weights are a diagnostic fallback only."""
+    rep = name.removeprefix("msdzip_")
+    filename = f"2026-12-28_msdzip_9x9_h0_{rep}.pt"
+    configured = Path(opt.get("checkpoint_path") or "")
+    trained = data / "pipeline_full/cd/msdzip-9x9" / filename
+    if configured.is_file() and (opt.get("layout") == "blocks9" or configured.name == filename):
+        trained = configured
+    elif trained.is_file() and (trained.parent / "run.json").is_file():
+        run = read_json(trained.parent / "run.json")
+        fit = run.get("summary", {}).get("results", {}).get(rep, {})
+        check(run["status"] == "completed_exploratory" and fit.get("checkpoint_sha256") == sha256(trained),
+              f"Обучение MSDZip 9×9 не завершено или веса изменились · {trained}")
+    if not trained.is_file():
+        if not smoke:
+            raise FileNotFoundError(f"Нет весов MSDZip 9×9 · {trained}. Сначала workflow train msdzip.")
+        legacy = f"2026-10-04_msdzip_h0_{rep}.pt"
+        found = list((data / "runs").glob("*/" + legacy))
+        trained = Path(checkpoint(data, legacy, [configured, *(found if len(found) == 1 else [])], {}))
+    opt.update(layout="blocks9", allow_row_weights=smoke, checkpoint_path=str(trained))
+    print(f"MSDZip 9×9 · {rep} · {trained}")
+
+
+def options_for(name, sources, manifest, driver, smoke=False):
     configured, defaults, offline, data = sources
     opt = dict(configured.get(name, defaults.get(name, {})))
     for field in ("device", "trust_checkpoint", "dataset_fingerprint", "evaluation_split"):
@@ -185,12 +208,7 @@ def options_for(name, sources, manifest, driver):
         weight("checkpoint_path", "vggt_1b.pt", "vggt")
         weight("sam_checkpoint", "sam_vit_h_4b8939.pth", "vit-h")
     elif name.startswith("msdzip_"):
-        filename = "2026-10-04_msdzip_h0_" + name.split("_")[1] + ".pt"
-        if not opt.get("checkpoint_path") or not Path(opt["checkpoint_path"]).is_file():
-            found = list((data / "runs").glob("*/" + filename))
-            if len(found) == 1:
-                opt["checkpoint_path"] = str(found[0])
-        weight("checkpoint_path", filename)
+        msdzip_options(name, opt, data, smoke)
     elif name == "semantic_dino":
         if not opt.get("training_run"):
             runs = [p.parent for p in (data / "runs").glob("*/best.pth")
@@ -278,7 +296,7 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=()):
                                        "from openzl import ext; assert ext.LIBRARY_VERSION_NUMBER == 300")
             except RuntimeError as exc:
                 raise RuntimeError("Установите openzl==0.3.0 в окружение CD. " + str(exc)) from exc
-        options = {} if name in compression.METHODS else options_for(name, sources, current, driver)
+        options = {} if name in compression.METHODS else options_for(name, sources, current, driver, bool(limit))
         config.parent.mkdir(parents=True, exist_ok=True)
         content = {"methods": {name: options}}
         if (out / "experiment_contract.json").exists():
@@ -309,6 +327,18 @@ def pair_summary(cd, name, count, smoke):
     check(saved["config"].get("smoke_pairs") == (count if smoke else None),
           f"Режим проверки {name} не совпадает с текущим запуском.")
     inputs = read_json(artifact(out, saved, "verified_inputs.json", {}))
+    if name.startswith("msdzip_"):
+        contract = read_json(artifact(out, saved, f"method_contracts/{name}.json", {}))
+        stats = result.get("msdzip_blocks", {}).get(name, {})
+        check(contract.get("implementation_version") == stats.get("protocol") == compression.BLOCK_VERSION
+              and (smoke or not stats["diagnostic_transfer"]),
+              f"Кэш {name} не соответствует MSDZip 9×9.")
+        check(sha256(contract["checkpoint_path"]) == contract["checkpoint_sha256"],
+              f"Изменились веса {name}. Кэш сохранён.")
+    if name == "b11_msdzip_openzl":
+        contract = read_json(artifact(out, saved, f"method_contracts/{name}.json", {}))
+        check(contract["settings"].get("msdzip_protocol") == compression.BLOCK_VERSION,
+              "Комбинация рассчитана с другой версией MSDZip.")
     check(all(inputs.get(str(p)) == sha256(p) for p in (crops / "run.json", cd / "targets/run.json", config)),
           f"Другой набор данных, масок или параметров у {name}.")
     for parent in compression.FUSIONS.get(name, ()):
@@ -424,6 +454,12 @@ def verify_history(out, previous):
               f"Не найдена исходная сводка этапа {out.name}")
 
 
+def block_detail(stats):
+    origin = "проверка на старых весах" if stats["diagnostic_transfer"] else "веса 9×9"
+    return (f'MSDZip 9×9 · {origin} · {stats["seconds_per_pair"]:.3f} с/пару · '
+            f'{stats["bits_per_valid_byte"]:.4f} бит/байт · {stats["valid_bytes"]} байт')
+
+
 def previous_results(cd, count, smoke):
     """Rebuild the cumulative tables from completed, compatible runs only."""
     stages, results = {}, []
@@ -435,7 +471,11 @@ def previous_results(cd, count, smoke):
         summary = pair_summary(cd, method, count, smoke)
         for values in summary["overall_by_split"].values():
             results.extend(values)
-        stages[method] = dict(folder=folder, status="completed", detail="Из предыдущего запуска")
+        detail = "Из предыдущего запуска"
+        if method.startswith("msdzip_"):
+            detail += " · " + block_detail(summary["msdzip_blocks"][method])
+            print(method, detail)
+        stages[method] = dict(folder=folder, status="completed", detail=detail)
     for name in ["history", *(f"history-parts/{m}" for m in canonical.METHODS)]:
         out = cd / name
         record = out / "run.json"
@@ -443,6 +483,11 @@ def previous_results(cd, count, smoke):
         if saved.get("status") != "completed":
             continue
         verify_history(out, saved)
+        if "msdzip_abs" in saved["methods"]:
+            contract = read_json(out / "method_contracts/msdzip_abs.json")
+            check(contract.get("implementation_version") == compression.BLOCK_VERSION and
+                  (smoke or not contract["settings"]["diagnostic_transfer"]),
+                  f"История {name} рассчитана с другой версией MSDZip.")
         inputs = read_json(out / "experiment_contract.json")["inputs"]
         prepared = cd / "prepared"
         check(saved["kind"] == "canonical_history_benchmark" and saved["pilot"] == smoke
@@ -634,6 +679,17 @@ def report(cd, stages, results, total, covered, count, smoke=False, no_training=
                no_training=bool(no_training or smoke)))
 
 
+def block_output(cd):
+    """Do not present archived row-based maps, fusions or histories as C2.1."""
+    for name in ("msdzip_abs", "msdzip_mod256"):
+        config = cd / "configs" / f"2026-12-28-{name}.local.json"
+        if config.is_file() and read_json(config)["methods"][name].get("layout") != "blocks9":
+            other = cd.with_name(cd.name + "-9x9")
+            print(f"Старые результаты MSDZip сохранены в {cd}. Новый отчёт · {other}")
+            return other
+    return cd
+
+
 def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False, no_training=False,
         include=None, exclude=None, pairs_only=False):
     from .crop_benchmark import FULL_PROTOCOL
@@ -659,6 +715,9 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
         limit = ["--smoke-pairs", str(smoke_pairs)]
         cd = cd / f"2026-12-28-smoke-{smoke_pairs}"
         print("Проверка запуска на кропах TRAIN", [r["dataset_crop_id"] for r in rows])
+    cd = block_output(cd)
+    if any(m.startswith("msdzip_") for m in names):
+        print("MSDZip · независимые блоки 9×9 ·", compression.BLOCK_VERSION)
     covered = {r["pair_id"] for r in rows}
     parts = [part for part in PARTS if any(row["split"] == part for row in rows)]
     check(limit or "val" in parts, "Нет VAL для подбора порогов парных методов.")
@@ -730,6 +789,8 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
             result = evaluate(small, rows, driver, parts, cd / "targets", name, sources, limit)
             for values in result["overall_by_split"].values():
                 results.extend(values)
+            if name.startswith("msdzip_"):
+                return block_detail(result["msdzip_blocks"][name])
             return f"Пар кропов {result['selected_pair_count']} · оценено карт {result['case_method_evaluations']}"
 
         def targets():

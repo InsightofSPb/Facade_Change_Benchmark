@@ -2132,7 +2132,8 @@ class BatchPairTests(unittest.TestCase):
         arrays.update(scores=-np.expm1(-raw / 8), raw_scores=raw)
         model = dict(schema_version=1, kind="original_msdzip_h0_frozen",
                      representation="abs", checkpoint_path="procedural",
-                     checkpoint_sha256="a" * 64, protocol=module.PROTOCOL,
+                     checkpoint_sha256="a" * 64, protocol=(
+                         module.BLOCK_PROTOCOL if tag == "blocks9" else module.PROTOCOL),
                      source_commit=module.SOURCE_COMMIT,
                      source_sha256=module.SOURCE_SHA256)
         path = f"maps/{uid}.npz"
@@ -2275,6 +2276,7 @@ class BatchPairTests(unittest.TestCase):
             ("malformed", [task, ["H1"]], "Malformed"),
             ("duplicate", [task, task], "Duplicate"),
             ("wrong-model", [task], "checkpoint_sha256"),
+            ("blocks9", [task], "Incompatible MSDZip"),
         ]
         for tag, tasks, reason in cases:
             with self.subTest(tag=tag):

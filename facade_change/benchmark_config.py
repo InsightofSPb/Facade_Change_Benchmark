@@ -44,7 +44,7 @@ def load_method_options(path):
     for method, values in method_data["methods"].items():
         if not isinstance(values, dict):
             raise ValueError(f"Method options must be an object: {method}")
-        result[method] = {key: _path(value, methods_file.parent) if key in {
+        result[method] = {key: _path(value, methods_file.parent, worker=key == "worker_python") if key in {
             "worker_python", "source_root", "checkpoint_path", "dino_root", "dino_checkpoint",
             "py_utils_root", "sam_checkpoint", "backbone_checkpoint", "calibration_checkpoint",
             "training_run", "model_config", "head_checkpoint"
@@ -52,8 +52,10 @@ def load_method_options(path):
     return result
 
 
-def _path(value, directory):
+def _path(value, directory, *, worker=False):
     if not isinstance(value, str):
         raise ValueError("Configured paths must be strings")
     value = Path(value).expanduser()
-    return str((directory / value).resolve() if not value.is_absolute() else value.resolve())
+    path = directory / value
+    # Resolving bin/python can leave the virtual environment that passed preflight.
+    return str(path.absolute() if worker else path.resolve())
