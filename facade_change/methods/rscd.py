@@ -34,52 +34,69 @@ def _local_imports(source_root, py_utils_root):
     return models, backbone, utils
 
 
-class RSCDScorer:
-    def __init__(self, **options):
-        import torch
+def build_rscd(options, *, load_head=True):
+    """Use one author architecture for inference, random-head training and transfer."""
+    import torch
 
-        method = str(options.get("method", "rscd-cmu")).replace("_", "-")
-        if method not in ("rscd-cmu", "rscd-diff-cmu", "rscd-pscd"):
-            raise ValueError("RSCD method must select CMU, Diff-CMU, or PSCD")
-        required = ("source_root", "dino_root", "py_utils_root", "checkpoint_path", "dino_checkpoint")
-        if any(not options.get(name) for name in required):
-            raise ValueError("RSCD requires " + ", ".join(required))
-        self.device = options.get("device", "cpu")
-        trust = bool(options.get("trust_checkpoint", False))
-        weight_info = file_provenance(options["checkpoint_path"])
-        record, loading = _checkpoint(options["checkpoint_path"], trust, numpy_metadata=True)
-        if not isinstance(record, dict) or not isinstance(record.get("model"), dict):
-            raise ValueError("RSCD checkpoint must contain the author model state dictionary")
-        args = record.get("args")
-        if not isinstance(args, dict) or not isinstance(args.get("model"), dict):
-            raise ValueError("RSCD checkpoint must contain args['model'] author settings")
-        model_options = copy.deepcopy(args["model"])
-        if model_options.get("name") != "dino2 + cross_attention":
-            raise ValueError("Expected an original two-cross-attention DINO RSCD checkpoint")
-        if model_options.get("dino-model", "dinov2_vits14") != "dinov2_vits14":
-            raise ValueError("RSCD checkpoint expects a different DINO backbone")
-        if (not model_options.get("freeze-dino", True)
-                or model_options.get("unfreeze-dino-last-n-layer", 0) != 0):
-            raise ValueError("Expected the original frozen RSCD DINO backbone")
-        dino, dino_info = _load_dino(options["dino_root"], options["dino_checkpoint"], trust)
-        models, backbone, utils = _local_imports(options["source_root"], options["py_utils_root"])
-        original_loader = backbone._get_dino
-        try:
-            # get_model freezes its backbone; its trained head remains trainable
-            # until the author's requires_grad-directed state loader has run.
-            backbone._get_dino = lambda *args, **kwargs: dino
-            model = torch.nn.DataParallel(models.get_model(**copy.deepcopy(model_options)))
-        finally:
-            backbone._get_dino = original_loader
+    required = ("source_root", "dino_root", "py_utils_root", "checkpoint_path", "dino_checkpoint")
+    if any(not options.get(name) for name in required):
+        raise ValueError("RSCD requires " + ", ".join(required))
+    trust = bool(options.get("trust_checkpoint", False))
+    weight_info = file_provenance(options["checkpoint_path"])
+    record, loading = _checkpoint(options["checkpoint_path"], trust, numpy_metadata=True)
+    if not isinstance(record, dict) or not isinstance(record.get("model"), dict):
+        raise ValueError("RSCD checkpoint must contain the author model state dictionary")
+    args = record.get("args")
+    if not isinstance(args, dict) or not isinstance(args.get("model"), dict):
+        raise ValueError("RSCD checkpoint must contain args['model'] author settings")
+    model_options = copy.deepcopy(args["model"])
+    if model_options.get("name") != "dino2 + cross_attention":
+        raise ValueError("Expected an original two-cross-attention DINO RSCD checkpoint")
+    if model_options.get("dino-model", "dinov2_vits14") != "dinov2_vits14":
+        raise ValueError("RSCD checkpoint expects a different DINO backbone")
+    if (not model_options.get("freeze-dino", True)
+            or model_options.get("unfreeze-dino-last-n-layer", 0) != 0):
+        raise ValueError("Expected the original frozen RSCD DINO backbone")
+    dino, dino_info = _load_dino(options["dino_root"], options["dino_checkpoint"], trust)
+    models, backbone, utils = _local_imports(options["source_root"], options["py_utils_root"])
+    original_loader = backbone._get_dino
+    try:
+        # get_model freezes its backbone; its trained head remains trainable
+        # until the author's requires_grad-directed state loader has run.
+        backbone._get_dino = lambda *args, **kwargs: dino
+        # Keep the author's module.* checkpoint prefix on a single device.
+        model = torch.nn.Module()
+        model.add_module("module", models.get_model(**copy.deepcopy(model_options)))
+    finally:
+        backbone._get_dino = original_loader
+    if not hasattr(model.module, "upsample"):
+        raise ValueError("Expected the original RSCD bilinear output decoder")
+    if load_head:
         model, unused = utils.load_grad_required_state(
             model, record["model"], verbose=False, return_details=True)
         if unused:
             raise ValueError(f"Unused RSCD checkpoint keys: {list(unused)[:8]}")
         if not record["model"]:
             raise ValueError("RSCD checkpoint contains no trained head keys")
-        self.model = _freeze(model.module, self.device)
-        if not hasattr(self.model, "upsample"):
-            raise ValueError("Expected the original RSCD bilinear output decoder")
+    info = {
+        "checkpoint": weight_info, "checkpoint_loading": loading,
+        "checkpoint_model_args": model_options,
+        "checkpoint_key_audit": {"head_keys": len(record["model"]) if load_head else 0, "unused_keys": []},
+        "sources": {"rscd": _source_provenance(options["source_root"]),
+                    "py_utils": _source_provenance(options["py_utils_root"])},
+        "backbone": dino_info,
+    }
+    return model, utils, info
+
+
+class RSCDScorer:
+    def __init__(self, **options):
+        method = str(options.get("method", "rscd-cmu")).replace("_", "-")
+        if method not in ("rscd-cmu", "rscd-diff-cmu", "rscd-pscd"):
+            raise ValueError("RSCD method must select CMU, Diff-CMU, or PSCD")
+        self.device = options.get("device", "cpu")
+        wrapped, _, info = build_rscd(options)
+        self.model = _freeze(wrapped.module, self.device)
         self.raw_scores = None
         self.native_prediction = None
         self.metadata = {
@@ -90,12 +107,7 @@ class RSCDScorer:
             "input_preparation": "symmetric reflect padding to next multiple of 14, then crop",
             "preparation_scope": "new-dataset adapter; native RGB and evaluator grid unchanged",
             "decoder_preparation": "author upsample.size set to padded grid, then symmetric crop",
-            "checkpoint": weight_info, "checkpoint_loading": loading,
-            "checkpoint_model_args": model_options,
-            "checkpoint_key_audit": {"head_keys": len(record["model"]), "unused_keys": []},
-            "sources": {"rscd": _source_provenance(options["source_root"]),
-                        "py_utils": _source_provenance(options["py_utils_root"])},
-            "backbone": dino_info, "weights_frozen": True, "downloads": False,
+            **info, "weights_frozen": True, "downloads": False,
         }
 
     def __call__(self, reference, source, support):

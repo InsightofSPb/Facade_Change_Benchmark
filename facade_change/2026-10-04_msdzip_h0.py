@@ -567,7 +567,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                     max_train_bytes=2000000, max_val_bytes=200000, model_batch_size=32,
                     timesteps=None, hidden_dim=256, ffn_dim=4096, vocab_dim=16, lr=.001,
                     seed=42, max_bases_per_split=0, trust_checkpoint=False, window_groups=16,
-                    resume=False, checkpoint_every_steps=100, max_steps_per_call=0, layout="rows"):
+                    resume=False, checkpoint_every_steps=100, max_steps_per_call=0, layout="rows",
+                    on_epoch=None):
     """Fit H0 predictors, with exact compatible resume from committed steps.
 
     History datasets use clean-arm adjacent observed RGB pairs. Existing damage
@@ -685,6 +686,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
     try:
         target_device = _device(device)
         for representation in representations:
+            if on_epoch and target_device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(target_device)
             prefix = "2026-12-28_msdzip_9x9_h0" if layout == "blocks9" else "2026-10-04_msdzip_h0"
             checkpoint = out / f"{prefix}_{representation}.pt"
             resume_path = out / f"2026-10-14_msdzip_resume_{representation}.pt"
@@ -782,6 +785,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                 write_json(out / f"2026-10-04_training_history_{representation}.json", state["history"])
                 run.event("epoch_completed", representation=representation, epoch=epoch, train_bpb=train_bpb,
                           val_bpb=val_bpb, global_step=state["global_step"], resume_sha256=sha256(resume_path))
+                if on_epoch:
+                    on_epoch(representation, state["history"], len(samples["train"][1]))
             write_json(out / f"2026-10-04_training_history_{representation}.json", state["history"])
             best_metadata = state["best"]["metadata"]
             results[representation] = {"checkpoint_path": checkpoint.name, "checkpoint_sha256": sha256(checkpoint),

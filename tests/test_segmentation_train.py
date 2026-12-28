@@ -250,6 +250,21 @@ class TrainingIntegrationTests(unittest.TestCase):
         return dict(dataset=self.dataset, augmentations=augmentations, device="cpu",
                     source_root=self.source, checkpoint=self.weights, smoke=True, batch_size=2)
 
+    def test_cd_queue_resumes_dino_after_an_epoch_without_changing_weights(self):
+        options = dict(self._tiny_run_inputs(), smoke=False, resume=True, epochs=2, lora_rank=2)
+        out = self.root / "resumed"
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                train(out=out, on_epoch=unittest.mock.Mock(side_effect=KeyboardInterrupt), **options)
+            events = []
+            train(out=out, on_epoch=lambda h, n: events.append(len(h)), **options)
+            train(out=self.root / "continuous", **options)
+        self.assertEqual(events, [2])
+        a = torch.load(out / "last.pth", map_location="cpu", weights_only=True)
+        b = torch.load(self.root / "continuous/last.pth", map_location="cpu", weights_only=True)
+        for key in ("head_state_dict", "lora_state_dict", "val_miou"):
+            torch.testing.assert_close(a[key], b[key], atol=0, rtol=0)
+
     @staticmethod
     def _legacy_linear(folder):
         """Write the same linear tensors in the parent revision's v1 format."""

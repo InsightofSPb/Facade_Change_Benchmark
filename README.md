@@ -131,6 +131,22 @@ python -s -u -m facade_change workflow prepare crops-all
 
 ## Обнаружение изменений
 
+### Обучение семи моделей
+
+После нарезки запустите обучение на полном наборе.
+
+```bash
+python -s -u -m facade_change workflow train cd-base
+```
+
+На одной GPU последовательно обучатся MSDZip 9×9 (ABS, MOD256), Semantic DINOv2
+(Linear, CNN, LoRA) и RSCD Facade (с нуля и с весов PSCD для головы).
+В консоли появится прогноз времени. Повторите команду, чтобы продолжить.
+Графики и скорость сохраняются в `pipeline_full/cd/training`.
+[Параметры и пути к весам](docs/2026-10-24-main-workflow.md#обучение-семи-моделей).
+
+### Сравнение методов
+
 После сверки запустите сравнение на готовых кропах 51 пары.
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD
 `python -s -m pip install --only-binary=:all: --no-deps openzl==0.3.0`.
@@ -151,8 +167,8 @@ python -s -u -m facade_change workflow benchmark cd-all --no-training \
 ### MSDZip 9×9
 
 Для ABS и MOD256 основной режим использует независимые блоки 9×9.
-Сначала [обучите обе модели](docs/2026-10-24-main-workflow.md#msdzip-9x9)
-на текущей разбивке. Затем добавьте их карты в общую таблицу.
+После `train cd-base` или [отдельного обучения](docs/2026-10-24-main-workflow.md#msdzip-9x9)
+добавьте их карты в общую таблицу.
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --methods 'msdzip_*'

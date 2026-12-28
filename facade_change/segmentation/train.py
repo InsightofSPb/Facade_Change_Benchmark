@@ -305,7 +305,7 @@ class OnlineTrainingMetrics:
 
 
 def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, train_score=None,
-                     *, selection=None):
+                     *, selection=None, recovery=None):
     layers = {name: {key: tensor.cpu() for key, tensor in layer.state_dict().items()}
               for name, layer in model.checkpoint_layers().items()}
     value = {"schema_version": 2, "kind": "dinov2_semantic", "epoch": epoch,
@@ -316,6 +316,8 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
              "selection_metric": ("unselected_last_epoch" if path.name == "last.pth" else
                                   "original_train_facade_miou" if train_score is not None else
                                   "val_facade_miou")}
+    if recovery is not None:
+        value["recovery"] = recovery
     temporary = path.with_suffix(".tmp")
     torch.save(value, temporary)
     # Bind the winning write before exposing it at the replaceable best.pth path.
@@ -396,7 +398,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
           checkpoint=None, device="cuda:0", epochs=20, batch_size=4,
           learning_rate=1e-3, seed=42, no_amp=False, smoke=False,
           trust_checkpoint=False, class_groups=None, train_eval_fraction=.2,
-          head="linear", lora_rank=0):
+          head="linear", lora_rank=0, resume=False, on_epoch=None):
     architecture = model_recipe(head, lora_rank)
     if min(epochs, batch_size) < 1 or not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError("Epochs, batch size and learning rate must be positive")
@@ -451,8 +453,15 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
               "unknown_train_aggregation": "separate equal-image diagnostic, never counted as known facades",
               "decision": "independent sigmoid >=0.5; primary best.pth by equal-facade VAL mIoU; diagnostic best-train.pth by scheduled original TRAIN known-facade mIoU",
               "supervision_assumption": "inside annotated union, unmarked categories are negative; outside union all categories unknown"}
-    destination = new_directory(out)
     record = run_record("dino_semantic_training", config)
+    destination = Path(out).expanduser().resolve()
+    if resume and destination.exists():
+        previous = read_json(destination / "run.json")
+        if (previous["kind"] != record["kind"] or previous["config_sha256"] != record["config_sha256"]
+                or previous["status"] not in {"running", "failed", "interrupted"}):
+            raise ValueError(f"Incompatible or completed DINO training run · {destination}")
+    else:
+        new_directory(destination)
     record["gpu_preflight"] = gpu
     record["environment"]["packages"]["pycocotools"] = importlib.metadata.version("pycocotools")
     write_json(destination / "run.json", record)
@@ -483,8 +492,26 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         selection = {}
         best_report = destination / "best-val.json"
         best_train_score, best_train_epoch = -1., None
+        last = destination / "last.pth"
+        if resume:
+            checkpoints = importlib.import_module("facade_change.2026-10-04_msdzip_h0")
+            if last.is_file():
+                saved = torch.load(last, map_location="cpu", weights_only=True)
+                if saved["config"] != config or saved["backbone_provenance"] != provenance:
+                    raise ValueError("DINO resume data, backbone or settings changed")
+                recovery = saved["recovery"]
+                model.restore_layers(saved)
+                optimizer.load_state_dict(saved["optimizer_state_dict"])
+                scheduler.load_state_dict(recovery["scheduler"])
+                scaler.load_state_dict(recovery["scaler"])
+                checkpoints._restore_rng(recovery["rng"], torch.device(device))
+                history, selection = recovery["history"], recovery["selection"]
+                best, best_epoch = selection["val_miou"], selection["epoch"]
+                best_train_score, best_train_epoch = recovery["train_best"]
+                updates = history[-1]["optimizer_updates"]
+                print(f"DINO · продолжаю после эпохи {len(history)}", flush=True)
         from .metrics import write_gallery
-        for epoch in range(1, epochs + 1):
+        for epoch in range(len(history) + 1, epochs + 1):
             start = time.monotonic()
             model.train()
             losses = []
@@ -513,6 +540,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 online.update(logits, target, valid)
                 losses.append(float(loss.detach()))
                 progress.set_postfix(loss=f"{np.mean(losses):.4f}")
+            train_seconds = time.monotonic() - start
             online_report = online.report(float(np.mean(losses)))
             write_json(destination / f"train-online-epoch-{epoch:03d}.json", online_report)
             _print_epoch_report("train online (augmented, pooled)", online_report)
@@ -533,7 +561,8 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             entry = {"epoch": epoch, "optimizer_loss": float(np.mean(losses)),
                      "optimizer_loss_aggregation": "mean augmented mini-batch objectives during weight updates",
                      "learning_rate": optimizer.param_groups[0]["lr"],
-                     "seconds": time.monotonic() - start, "optimizer_updates": updates,
+                     "seconds": time.monotonic() - start, "train_seconds": train_seconds,
+                     "optimizer_updates": updates,
                      "train_evaluated": "train" in reports,
                      "train_online": online_report["primary"],
                      "train": reports.get("train", {}).get("primary"), "val": reports["val"]["primary"]}
@@ -542,7 +571,8 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                     entry[f"{split}_{metric}"] = reports.get(split, {}).get("primary", {}).get(metric)
             history.append(entry)
             write_json(destination / "history.json", history)
-            _save_checkpoint(destination / "last.pth", model, optimizer, epoch, config, provenance, score)
+            if not resume:
+                _save_checkpoint(last, model, optimizer, epoch, config, provenance, score)
             if score > best:
                 best, best_epoch = score, epoch
                 _save_checkpoint(destination / "best.pth", model, optimizer, epoch,
@@ -567,7 +597,14 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                               split="train", epoch=epoch, checkpoint_name="best-train.pth")
                 print(f"Сохранён best-train.pth: TRAIN mIoU={train_score:.2%}, эпоха {epoch}", flush=True)
             scheduler.step()
+            if resume:
+                recovery = dict(history=history, selection=selection, train_best=(best_train_score, best_train_epoch),
+                                scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
+                                rng=checkpoints._rng_state(torch.device(device)))
+                _save_checkpoint(last, model, optimizer, epoch, config, provenance, score, recovery=recovery)
             print(f"Эпоха {epoch}: лучший VAL mIoU={best:.2%} (эпоха {best_epoch})", flush=True)
+            if on_epoch:
+                on_epoch(history, len(samples))
         summary = {"status": "completed_smoke" if smoke else "completed_exploratory",
                    "out": str(destination), "best_epoch": best_epoch, "best_val_miou": best}
         try:
@@ -586,7 +623,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         write_json(destination / "metrics.json", final)
         write_reports(destination, final)
         shutil.copy2(destination / "best-val" / "gallery.html", destination / "gallery.html")
-        shutil.copytree(destination / "best-val" / "previews", destination / "previews")
+        shutil.copytree(destination / "best-val" / "previews", destination / "previews", dirs_exist_ok=resume)
         train_best = read_json(destination / "best-train.json") if best_train_epoch is not None else None
         if train_best is not None:
             write_json(destination / "train-metrics.json", train_best)

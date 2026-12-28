@@ -20,6 +20,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkflowCLITests(unittest.TestCase):
+    def test_cd_base_plan_is_gpu_only_and_excludes_comparisons(self):
+        module = importlib.import_module(workflow.COMMANDS["train"]["cd-base"].module)
+        with patch.object(module, "launch") as launch, contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(workflow.main(["train", "cd-base", "--plan-only"]), 0)
+            self.assertEqual(tuple(module.JOBS), ("msdzip_abs", "msdzip_mod256", "dino_linear", "dino_cnn",
+                                                 "dino_lora", "rscd_facade", "rscd_facade_finetuned"))
+            self.assertIn("[7/7]", output.getvalue())
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                workflow.main(["train", "cd-base", "--device", "cpu"])
+            launch.assert_not_called()
+
+    def test_cd_base_forecast_uses_measured_epochs_and_persists(self):
+        module = importlib.import_module(workflow.COMMANDS["train"]["cd-base"].module)
+        with tempfile.TemporaryDirectory() as tmp:
+            timer = module.clock.Timing(Path(tmp), module.JOBS, "cuda:0")
+            for row in timer.rows.values():
+                row["probe_epoch_seconds"] = 1.
+            timer.rows["msdzip_abs"].update(train_size=20, history=[{"seconds": 8., "train_seconds": 5.,
+                                                                      "train_loss": 1.1, "val_score": 1.2}])
+            timer.save()
+            saved = read_json(timer.path)
+            self.assertEqual(saved["models"]["msdzip_abs"]["train_per_second"], 4.)
+            self.assertEqual(saved["eta_seconds"], (4 + 5) * 8 + 3 * 20 + 2 * 10)
+            self.assertTrue(timer.path.with_suffix(".html").is_file())
+            self.assertTrue(timer.path.with_suffix(".csv").is_file())
+
     def test_msdzip_block_workflow_does_not_relabel_old_results(self):
         cd = importlib.import_module("facade_change.2026-12-28_cd_all")
         with patch.object(cli, "main", return_value=0) as route:

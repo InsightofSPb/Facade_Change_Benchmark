@@ -1,5 +1,6 @@
 """Geometry and original preprocessing/loading contracts without real weights."""
 import argparse
+import importlib
 import tempfile
 import types
 import unittest
@@ -321,6 +322,35 @@ class DinoRSCDTests(unittest.TestCase):
         self.assertFalse(model.training)
         self.assertEqual(scorer.metadata["checkpoint_model_args"], args)
         self.assertEqual(scorer.metadata["checkpoint_key_audit"], {"head_keys": 1, "unused_keys": []})
+
+    def test_facade_training_masks_unknown_and_restores_author_head_format(self):
+        module = importlib.import_module("facade_change.2026-12-28_rscd_training")
+        _, _, utils, args = self.make_rscd("rscd_pscd")
+        utils.get_grad_required_state = lambda m: {"module.head.weight": m.module.head.weight}
+        wrapped = torch.nn.Module()
+        wrapped.module = FakeRSCD(FakeDino())
+        wrapped.module.head.weight.data.fill_(2.)
+        rgb = np.zeros((224, 224, 3), dtype=np.uint8)
+        target = np.full((224, 224), 255, dtype=np.uint8)
+        target[0, 0], target[223, 223] = 0, 1
+        rows = {s: [(rgb, rgb, target, s)] for s in ("train", "val")}
+        for file in ("run.json", "split.json"):
+            (self.root / file).write_text("{}")
+        out = self.root / "training"
+        opts = dict(transfer=True, device="cpu", epochs=2, batch_size=1)
+        with mock.patch.object(module, "samples", return_value=(rows, [1, 1], {})), \
+                mock.patch.object(module, "build_rscd", return_value=(
+                    wrapped, utils, {"checkpoint_model_args": args})) as build:
+            with self.assertRaises(KeyboardInterrupt):
+                module.train(self.root, self.root, out, {}, on_epoch=mock.Mock(side_effect=KeyboardInterrupt), **opts)
+            result = module.train(self.root, self.root, out, {}, **opts)
+            build.assert_called_with({}, load_head=True)
+        best = torch.load(out / "best.pth", map_location="cpu", weights_only=True)
+        self.assertEqual(best["args"]["model"], args)
+        self.assertEqual(set(best["model"]), {"module.head.weight"})
+        self.assertEqual((result["best_epoch"], result["best_val_f1"]), (1, 1.))
+        self.assertEqual(wrapped.module.backbone.weight.item(), 1.)
+        self.assertFalse(result["test_evaluated"])
 
     def test_rscd_probability_and_author_mask_are_cropped_to_native_grid(self):
         scorer, model, _, _ = self.make_rscd("rscd_diff_cmu")

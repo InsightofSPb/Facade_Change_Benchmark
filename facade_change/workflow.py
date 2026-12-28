@@ -55,6 +55,8 @@ COMMANDS = {
         "robustness": Command(ROBUSTNESS, "Prepare real observation-variation controls", ("prepare",)),
     },
     "train": {
+        "cd-base": Command("facade_change.2026-12-28_cd_dino_variants_and_rscd_finetuning",
+                           "Train two MSDZip, three semantic DINOv2 and two RSCD models on one GPU"),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",
                                   "Pair, mean and ConvGRU spatial change masks", ("train",)),
         "history-models": Command("facade_change.research.2026-10-25_history_models",
