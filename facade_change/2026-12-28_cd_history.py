@@ -64,6 +64,7 @@ def check_models(out, name, args):
     run = read_json(folder / "run.json")
     features = out / "features/index.json"
     if name == "classifiers":
+        source = "2026-10-25_temporal_networks.py"
         bundle = read_json(cd.artifact(folder, run, "models.json", {}))
         cd.check(bundle["feature_index_sha256"] == sha256(features)
                  and bundle["labels_sha256"] == sha256(out / "labels/labels.csv") and not bundle["test_used"],
@@ -71,18 +72,25 @@ def check_models(out, name, args):
         expected = {f"{m}_{mode}" for m in args[args.index("--models") + 1:] for mode in ("none", "gaps")}
         models = bundle["models"]
     else:
+        source = "2026-10-25_spatial_change_model.py"
         inputs = folder / "inputs.json"
         cd.check(sha256(inputs) == run["inputs_sha256"], "Изменён список входов spatial")
         hashes = read_json(inputs)
         cd.check(all(hashes.get(str(p)) == sha256(p) for p in (features, out / "labels/index.json")),
                  "Пространственные модели обучены с другими входными данными")
         expected = set(importlib.import_module(".research.2026-10-25_spatial_change", __package__).MODES)
-        models = {m["name"]: m for m in read_json(folder / "models.json")["models"]}
+        bundle = read_json(folder / "models.json")
+        models = {m["name"]: m for m in bundle["models"]}
+    cd.check(bundle.get("networks_sha256") == sha256(Path(__file__).parent / "research" / source),
+             f"Другая версия архитектуры · {folder}. Сохраните прежний каталог отдельно перед новым обучением.")
     cd.check(set(models) == expected, f"Неполный набор моделей · {folder}")
     for item in models.values():
+        spec = item["spec"]
+        cd.check(spec.get("width") == 128 if name == "classifiers" else spec.get("hidden") == 64,
+                 f"Другая ширина модели · {folder}")
         cd.check(sha256(_inside(folder, item["checkpoint"])) == item["checkpoint_sha256"],
                  f"Изменены веса · {item['checkpoint']}")
-    print(f"{name} · {len(models)} моделей · {folder}")
+    print(f"{name} · готово {len(models)}/{len(expected)} · {folder}")
 
 
 def train_base(root, explicit):
@@ -113,10 +121,13 @@ def run(root, explicit=None, with_base=False):
         # While the CPU prepares augmentations, the independent history jobs can use the GPU.
         ready = (out / "training/shared" / base.INPUTS).is_file()
         order.insert(0 if ready else len(order), "cd-base")
+        print("23 модели · 7 базовых с аугментациями TRAIN · 12 классификаторов и 4 пространственные без аугментаций")
+    print("GRU ×2 · Transformer ×4 · Pooled 768/2048 · Spatial 64 · два остаточных блока")
     failed = []
     with cache_lock(out):
         for number, name in enumerate(order, 1):
-            print(f"\n[{number}/{len(order)}] {name} · {cd.DEVICE}", flush=True)
+            device = "CPU" if name == "labels" else cd.DEVICE
+            print(f"\n[{number}/{len(order)}] {name} · {device}", flush=True)
             start = time.monotonic()
             try:
                 if name == "cd-base":

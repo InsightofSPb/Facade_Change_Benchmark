@@ -281,6 +281,17 @@ class NetworkTests(unittest.TestCase):
                          "current": rng.normal(size=8).astype(np.float32), "pair_gap": 8}
                         for i, n in enumerate((2, 3))]
 
+    def test_history_depth_and_matched_pooling_controls(self):
+        for mode in ("none", "gaps"):
+            for name, depth, width in (("gru", 2, 768), ("transformer", 4, 2048)):
+                model = self.networks.HistoryClassifier(384, name, time_mode=mode)
+                pooled = self.networks.HistoryClassifier(384, "pooled-" + name, time_mode=mode)
+                self.assertEqual(model.temporal.num_layers, depth)
+                self.assertEqual(pooled.temporal[0].out_features, width)
+                params = sum(p.numel() for p in model.parameters())
+                control = sum(p.numel() for p in pooled.parameters())
+                self.assertLess(abs(params - control) / params, .01)
+
     def test_all_models_ignore_padding_and_history_ignores_current(self):
         for architecture in hm.MODELS:
             model = self.networks.HistoryClassifier(8, architecture, width=8, dropout=0).eval()
@@ -295,7 +306,7 @@ class NetworkTests(unittest.TestCase):
             torch.testing.assert_close(history, changed_history)
 
     def test_no_time_ablation_is_invariant_to_calendar_gaps(self):
-        for architecture in ("gru", "transformer", "pair", "pooled"):
+        for architecture in hm.MODELS:
             model = self.networks.HistoryClassifier(8, architecture, 8, 0, "none").eval()
             batch = self.networks.batch_samples(self.samples, "cpu")
             before = model(**batch)[0]

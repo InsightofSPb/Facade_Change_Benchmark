@@ -98,6 +98,26 @@ class ModelTests(unittest.TestCase):
         self.mask = torch.ones(4, 1, 3, 3, dtype=torch.bool)
         self.years = torch.tensor([2005, 2010, 2012, 2026])
 
+    def test_default_decoder_refines_two_grids_with_gradients(self):
+        args = spatial.parser().parse_args(["train", "--features", "f", "--targets", "t", "--out", "o"])
+        self.assertEqual(args.hidden, 64)
+        x = torch.randn(4, 384, 16, 16)
+        supported = torch.ones(4, 1, 16, 16, dtype=torch.bool)
+        for mode in args.models:
+            model = networks.SpatialChangeModel(384, 11, mode)
+            self.assertEqual(model.project[0].out_channels, args.hidden)
+            grids = []
+            blocks = [layer for layer in model.decoder if isinstance(layer, networks.UpsampleResidual)]
+            for block in blocks:
+                block.register_forward_hook(lambda m, inputs, output: grids.append(tuple(output.shape)))
+            logits = model(x, supported, self.years, (224, 224))
+            self.assertEqual(grids, [(1, 32, 32, 32), (1, 16, 64, 64)])
+            self.assertEqual(tuple(logits.shape), (1, 11, 224, 224))
+            logits.square().mean().backward()
+            for block in blocks:
+                gradient = block.refine[0].weight.grad
+                self.assertTrue(torch.isfinite(gradient).all() and gradient.abs().sum() > 0)
+
     def test_dense_shape_and_current_excluded_from_memory(self):
         model = networks.SpatialChangeModel(8, 3, "convgru", hidden=4)
         seen = []

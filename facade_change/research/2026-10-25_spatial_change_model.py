@@ -21,6 +21,24 @@ class ConvGRUCell(nn.Module):
         return (1 - update) * state + update * candidate
 
 
+class UpsampleResidual(nn.Module):
+    """Refine the interpolated grid without relying on batch statistics."""
+
+    def __init__(self, inputs, channels):
+        super().__init__()
+        self.reduce = nn.Conv2d(inputs, channels, 1)
+        self.refine = nn.Sequential(
+            nn.Conv2d(channels, channels, 3, padding=1, bias=False),
+            nn.GroupNorm(1, channels), nn.GELU(),
+            nn.Conv2d(channels, channels, 3, padding=1, bias=False),
+            nn.GroupNorm(1, channels),
+        )
+
+    def forward(self, x):
+        x = F.interpolate(self.reduce(x), scale_factor=2, mode="bilinear", align_corners=False)
+        return F.gelu(x + self.refine(x))
+
+
 class SpatialChangeModel(nn.Module):
     """Last pair plus past-only memory, with independent multilabel outputs.
 
@@ -29,7 +47,7 @@ class SpatialChangeModel(nn.Module):
     The current observation is never passed to the temporal memory.
     """
 
-    def __init__(self, feature_channels, target_channels, mode="pair", hidden=32,
+    def __init__(self, feature_channels, target_channels, mode="pair", hidden=64,
                  extra_channels=0):
         super().__init__()
         if mode not in MODES or min(feature_channels, target_channels, hidden) < 1 or extra_channels < 0:
@@ -40,8 +58,14 @@ class SpatialChangeModel(nn.Module):
         self.feature_adapter = nn.Identity()
         self.project = nn.Sequential(nn.Conv2d(feature_channels + 2 * extra_channels, hidden, 1), nn.GELU())
         self.memory = ConvGRUCell(hidden) if mode.startswith("convgru") else None
-        self.decoder = nn.Sequential(nn.Conv2d(hidden * 4 + 4, hidden, 3, padding=1), nn.GELU(),
-                                     nn.Conv2d(hidden, target_channels, 1))
+        mid, fine = max(4, hidden // 2), max(4, hidden // 4)
+        self.decoder = nn.Sequential(
+            nn.Conv2d(hidden * 4 + 4, hidden, 3, padding=1, bias=False),
+            nn.GroupNorm(1, hidden), nn.GELU(),
+            UpsampleResidual(hidden, mid),
+            UpsampleResidual(mid, fine),
+            nn.Conv2d(fine, target_channels, 1),
+        )
 
     def forward(self, features, support, years, output_size, extra=None, available=None):
         if (features.ndim != 4 or features.shape[0] < 2

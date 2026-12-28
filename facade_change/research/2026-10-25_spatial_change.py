@@ -214,6 +214,7 @@ def train(args):
                     torch.cuda.empty_cache()
         write_json(store.out / "models.json", {"schema_version": 1, "kind": "spatial_change_models",
                     "identity": data.identity, "models": records, "data_request": data_request(args),
+                    "networks_sha256": sha256(networks.__file__),
                     "checkpoint_selection": "VAL equal-building macro-class F1 at fixed 0.5",
                     "calibration": "class thresholds and separate maximum-class binary score calibrated on VAL"})
         write_json(store.out / "metrics.json", final_reports)
@@ -307,6 +308,8 @@ def evaluation(args):
         training = read_json(root / "models.json")
         if training.get("kind") != "spatial_change_models" or training["identity"] != data.identity:
             raise ValueError("Training/evaluation features, target channels or auxiliary vocabulary differ")
+        if training.get("networks_sha256") != sha256(Path(__file__).with_name("2026-10-25_spatial_change_model.py")):
+            raise ValueError("Spatial network implementation changed since training")
         available = {r["name"]: r for r in training["models"]}
         requested = args.models or list(available)
         if set(requested) - available.keys():
@@ -545,7 +548,7 @@ def parser():
             sub.add_argument("--epochs", type=int, default=40)
             sub.add_argument("--patience", type=int, default=8)
             sub.add_argument("--batch-size", type=int, default=8)
-            sub.add_argument("--hidden", type=int, default=32)
+            sub.add_argument("--hidden", type=int, default=64)
             sub.add_argument("--learning-rate", type=float, default=1e-3)
             sub.add_argument("--weight-decay", type=float, default=1e-4)
         else:

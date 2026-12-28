@@ -9,6 +9,8 @@ from torch.nn.utils.rnn import pack_padded_sequence
 
 
 MODELS = ("pair", "pooled", "gru", "transformer", "pooled-gru", "pooled-transformer")
+GRU_LAYERS = 2
+TRANSFORMER_LAYERS = 4
 
 
 class HistoryClassifier(nn.Module):
@@ -29,18 +31,20 @@ class HistoryClassifier(nn.Module):
         self.visual = nn.Linear(dimension, width)
         self.time = nn.Linear(2, width, bias=False)
         if model == "gru":
-            self.temporal = nn.GRU(width, width, batch_first=True)
+            self.temporal = nn.GRU(width, width, num_layers=GRU_LAYERS, batch_first=True)
         elif model == "transformer":
             layer = nn.TransformerEncoderLayer(
                 width, 4, width * 2, dropout, batch_first=True, activation="gelu")
-            self.temporal = nn.TransformerEncoder(layer, 2, enable_nested_tensor=False)
+            self.temporal = nn.TransformerEncoder(layer, TRANSFORMER_LAYERS, enable_nested_tensor=False)
             # TransformerEncoder clones its first layer. Initialize layers independently.
             for block in self.temporal.layers:
                 for parameter in block.parameters():
                     if parameter.ndim > 1:
                         nn.init.xavier_uniform_(parameter)
         elif model.startswith("pooled-"):
-            multiplier = 3 if model == "pooled-gru" else 8
+            # Each GRU layer has ~6w² weights, each attention + FFN block ~8w².
+            # The two linear maps around the pooled representation use 2mw².
+            multiplier = 3 * GRU_LAYERS if model == "pooled-gru" else 4 * TRANSFORMER_LAYERS
             self.temporal = nn.Sequential(nn.Linear(width, width * multiplier), nn.GELU(),
                                           nn.Linear(width * multiplier, width))
         else:
