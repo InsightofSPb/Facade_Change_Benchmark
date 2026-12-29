@@ -322,7 +322,7 @@ def timing_report(store, data, methods, calls, startup):
 def gallery(root, data, maps, thresholds):
     samples, seen = [], set()
     for row in sorted(data.samples, key=lambda r: (r["split"], r["building_id"], r["event_id"])):
-        if row["split"] in ("train", "val") and (row["split"], row["building_id"]) not in seen:
+        if row["split"] in data_module.gate.parts() and (row["split"], row["building_id"]) not in seen:
             samples.append(row)
             seen.add((row["split"], row["building_id"]))
         if len(samples) == 6:
@@ -330,7 +330,7 @@ def gallery(root, data, maps, thresholds):
     parts = ['<!doctype html><meta charset="utf-8"><title>History pilot</title>',
              '<style>body{font-family:sans-serif}td,th{padding:6px;border:1px solid #ccc}'
              'table{border-collapse:collapse}</style>',
-             '<h1>Общие целевые шаги</h1><p>TRAIN/VAL, выбор по ID здания. GT: зелёный — изменение, '
+             '<h1>Общие целевые шаги</h1><p>Выбор по ID здания. Зелёный — изменение, '
              'чёрный — известная стабильность, серый — неизвестно. '
              'Предсказание красное; вне общей геометрии серое.</p>']
     for row in samples:

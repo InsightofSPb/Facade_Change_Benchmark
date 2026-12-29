@@ -49,7 +49,8 @@ def normal_crops(prepared, split, limit, assignments):
         buildings[owner].append(row)
     candidates = []
     for owner, rows in buildings.items():
-        rows.sort(key=lambda r: digest([SEED, r["sample_id"]]))
+        rows.sort(key=lambda r: (prepared.data.images[r["image_id"]].get("year") or 9999,
+                                 digest([SEED, r["sample_id"]])))
         candidates.extend((i, owner, row) for i, row in enumerate(rows))
     examples, records = [], []
     ordered = sorted(candidates, key=lambda x: (x[0], digest([SEED, x[1]])))
@@ -73,7 +74,8 @@ def normal_crops(prepared, split, limit, assignments):
             y, x = int(ys[index]), int(xs[index])
         examples.append(rgb[y:y+224, x:x+224].copy())
         records.append(dict(building=owner, sample_id=row["sample_id"], image=row["source"]["image_sha256"],
-                            xy=[x, y], rgb_sha256=row["rgb_sha256"], labels_sha256=row["labels_sha256"]))
+                            year=prepared.data.images[row["image_id"]].get("year"),
+                            image_id=str(row["image_id"]), xy=[x, y], rgb_sha256=row["rgb_sha256"], labels_sha256=row["labels_sha256"]))
         if limit and len(examples) >= limit:
             break
     if not examples:
@@ -109,7 +111,19 @@ def train(model_api, torch, config, samples, records, store, save):
     rng = np.random.default_rng(SEED)
     best, step = float("inf"), 0
     history = []
-    for epoch in range(1, config["epochs"] + 1):
+    last = store.out / "2026-12-29-last.pt"
+    if last.exists():
+        state = torch.load(last, map_location="cpu", weights_only=True)
+        layers.load_state_dict(state["state_dict"])
+        optimizer.load_state_dict(state["optimizer"])
+        history, step = state["history"], state["step"]
+        best, best_epoch = state["best"], state["best_epoch"]
+        rng.bit_generator.state = state["numpy_rng"]
+        torch.set_rng_state(state["torch_rng"])
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
+        del state
+        print("Dinomaly2-B · продолжаем после эпохи", len(history))
+    for epoch in range(len(history) + 1, config["epochs"] + 1):
         started = time.monotonic()
         model.train()
         model.encoder.eval()
@@ -144,12 +158,17 @@ def train(model_api, torch, config, samples, records, store, save):
             raise ValueError("Non-finite Dinomaly2-B reconstruction loss")
         if score < best:
             best, best_epoch = score, epoch
-            save({"state_dict": layers.state_dict(), "epoch": epoch})
+            save({"state_dict": layers.state_dict(), "epoch": epoch, "step": step, "val_loss": score})
         elapsed = time.monotonic() - started
         history.append(dict(epoch=epoch, train_loss=float(np.mean(losses)), val_loss=score, seconds=elapsed))
-        store.event("epoch_completed", **history[-1])
+        save(dict(state_dict=layers.state_dict(), optimizer=optimizer.state_dict(), epoch=epoch, step=step,
+                  val_loss=score, history=history, best=best, best_epoch=best_epoch,
+                  numpy_rng=rng.bit_generator.state, torch_rng=torch.get_rng_state(),
+                  cuda_rng=torch.cuda.get_rng_state(device)), last=True)
+        store.event("epoch_completed", step=step, **history[-1])
         print(f"Dinomaly2-B · VAL cosine loss {score:.6f} · {elapsed:.1f} с · шагов {step}", flush=True)
-    return dict(steps=step, epochs=history, best_epoch=best_epoch, val_reconstruction_loss=best,
+    return dict(steps=step, criterion="minimum VAL building macro cosine reconstruction loss",
+                epochs=history, best_epoch=best_epoch, val_reconstruction_loss=best,
                 trainable=sum(p.numel() for p in layers.parameters()))
 
 
@@ -185,8 +204,22 @@ def run(source, folder, name, smoke):
                             horizontal_flip_probability=.5 if trained else 0))
         target = folder / assets.FITTED[name]
 
-        def save(payload):
-            atomic(torch, target, payload)
+        from PIL import Image, ImageDraw
+
+        sheet = Image.new("RGB", (4 * 168, 4 * 192), "white")
+        draw = ImageDraw.Draw(sheet)
+        for i, (image, row) in enumerate(zip(samples["train"][:16], records["train"])):
+            x, y = 168 * (i % 4), 192 * (i // 4)
+            sheet.paste(Image.fromarray(image).resize((164, 164)), (x, y))
+            label = f"{i+1} {row['building']} {row['year']}".encode("ascii", "replace").decode()
+            draw.text((x, y + 166), label[:27], fill="black")
+        preview = folder / "2026-12-29-normal-candidates.jpg"
+        sheet.save(preview, quality=91)
+        print("Кандидаты TRAIN · отсутствие разметки не гарантирует исправность", preview)
+        last_path = folder / "2026-12-29-last.pt"
+
+        def save(payload, last=False):
+            atomic(torch, last_path if last else target, payload)
 
         if trained:
             summary = train(api, torch, config, samples, records, store, save)
@@ -202,16 +235,20 @@ def run(source, folder, name, smoke):
                 images = samples["train"]
                 tokens = torch.cat([api.tokens(model, images[i:i+BATCH], device).cpu()
                                     for i in tqdm(range(0, len(images), BATCH), desc="Банк AnomalyDINO")])
-            save({"tokens": tokens, "buildings": owners})
+            save({"tokens": tokens, "buildings": owners, "origins": records["train"]})
             summary = dict(patch_count=tokens.shape[0] * tokens.shape[1])
-        summary.update(samples={part: len(rows) for part, rows in records.items()},
+        excluded = {p: examined[p] - len(records[p]) for p in records}
+        print("Исключено среди проверенных", excluded, "Всего проверено", examined)
+        summary.update(excluded=excluded, contact_sheet=preview.name, normality_confirmed=False,
+                       independent_train_images=len({r["image"] for r in records["train"]}), samples={part: len(rows) for part, rows in records.items()},
                        full_epochs=EPOCHS, candidates=candidates, examined=examined,
                        peak_gib=torch.cuda.max_memory_allocated(device) / 2**30)
         if request(source, name, smoke) != config:
             raise ValueError("Данные изменились во время подготовки эталонов")
         write_json(folder / "summary.json", summary)
         store.finish("completed", summary=summary, artifact_sha256={
-            p.name: sha256(p) for p in (target, folder / "experiment_contract.json", folder / "summary.json")})
+            p.name: sha256(p) for p in (preview, target, last_path, folder / "experiment_contract.json",
+                                        folder / "summary.json") if p.is_file()})
         print(f"{name} · пик {summary['peak_gib']:.2f} GiB · {target}")
     except BaseException as exc:
         store.finish("interrupted" if isinstance(exc, KeyboardInterrupt) else "failed", error=str(exc))

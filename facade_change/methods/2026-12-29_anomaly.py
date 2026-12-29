@@ -77,9 +77,11 @@ class AnomalyDINO:
             bank, info = _head(settings)
             self.bank = bank["tokens"].to(self.device).float()
             self.owners = np.asarray(bank["buildings"])
+            self.origins = bank["origins"]
             self.metadata.update(head_checkpoint=info, training_run=settings["training_run"],
                                  score_formula="abs(NN distance(current) - NN distance(anchor)) / 2")
-            self.metadata["settings"].update(bank="TRAIN normals", exclude_same_building=True)
+            self.metadata["settings"].update(bank="TRAIN candidates", exclude_same_building=True,
+                                             chronology="dated before query year", ids="zero-based crop and patch")
         else:
             bank = "anchor and strictly earlier years" if method == "anomalydino_history" else "anchor"
             self.metadata["settings"].update(bank=bank, patch_window=3)
@@ -101,20 +103,37 @@ class AnomalyDINO:
         ref = self._features(context["reference_sha256"], reference)
         query = self._features(context["source_sha256"], source)
         if self.method == "anomalydino_train":
-            keep = np.flatnonzero(self.owners != context["building_id"])
+            keep = np.array([i for i, r in enumerate(self.origins)
+                             if r["building"] != context["building_id"]
+                             and r["image"] not in context["images"]
+                             and isinstance(r["year"], int) and r["year"] < context["year"]], dtype=int)
             if not len(keep):
                 raise ValueError("No normal TRAIN references outside the query building")
             bank = self.bank[torch.as_tensor(keep, device=self.device)].flatten(0, 1)
-            neighbors = (torch.cat([ref, query]) @ bank.T).amax(dim=1)
+            neighbors, idx = (torch.cat([ref, query]) @ bank.T).max(dim=1)
             first, last = neighbors.chunk(2)
+            indexes = idx.cpu().numpy().reshape(2, *valid.shape)
+            self.evidence = dict(neighbor_crop=keep[indexes // self.bank.shape[1]].astype(np.int32),
+                                 neighbor_patch=(indexes % self.bank.shape[1]).astype(np.int32),
+                                 patch_valid=valid)
+            self.provenance = {str(i): self.origins[i] for i in np.unique(self.evidence["neighbor_crop"][:, valid])}
             result = (first - last).abs() * .5
         else:
-            similarity = self._local_max(query, ref, valid)
-            for item in context["past"]:
-                rgb, _ = load_rgb(item["rgb"])
+            similarity, patch = self._local_max(query, ref, valid)
+            owner = torch.zeros_like(patch)
+            self.provenance = {"0": context["reference_sha256"]}
+            for i, item in enumerate(context["past"], 1):
+                rgb = item["rgb"] if isinstance(item["rgb"], np.ndarray) else load_rgb(item["rgb"])[0]
                 previous = self._features(item["sha256"], rgb)
                 past_valid = complete_patches(item["support"] & support)
-                similarity = torch.maximum(similarity, self._local_max(query, previous, past_valid))
+                other, neighbor = self._local_max(query, previous, past_valid)
+                better = other > similarity
+                owner[better], patch[better] = i, neighbor[better]
+                similarity = torch.maximum(similarity, other)
+                self.provenance[str(i)] = item["id"]
+            self.evidence = dict(neighbor_crop=owner.cpu().numpy().reshape(valid.shape).astype(np.int32),
+                                 neighbor_patch=patch.cpu().numpy().reshape(valid.shape).astype(np.int32),
+                                 patch_valid=valid)
             result = (1 - similarity) * .5
         return _project(result, valid, support)
 
@@ -126,7 +145,9 @@ class AnomalyDINO:
         ok = F.unfold(mask[None, None], 3, padding=1).bool().reshape(9, -1)
         nearby = F.unfold(bank.T.reshape(1, -1, h, w), 3, padding=1).reshape(bank.shape[1], 9, -1)
         sims = torch.einsum("nd,drn->rn", query, nearby)
-        return sims.masked_fill(~ok, -1).amax(dim=0)
+        values, offsets = sims.masked_fill(~ok, -2).max(dim=0)
+        index = torch.arange(h * w, device=query.device) + (offsets // 3 - 1) * w + offsets % 3 - 1
+        return values, index
 
 
 def upstream_module(root, package, name):
@@ -175,13 +196,20 @@ class DinomalyPair:
         payload, info = _head(settings)
         trainable.load_state_dict(payload["state_dict"], strict=True)
         self.model.eval()
+        self.block_tokens = None
+        self.model.encoder.blocks[9].register_forward_hook(self._capture)
         self.metadata = dict(
             method="dinomaly2_b", device=self.device, output_kind="score",
             backbone="dinov2_vitb14_reg", checkpoint=file_provenance(settings["checkpoint_path"]),
             sources=[settings["code"], settings["encoder_code"]], head_checkpoint=info,
             training_run=settings["training_run"], implementation_version="dinomaly2-b-facade-v1",
             score_formula="absolute difference of two mean (1 - cosine) / 2 anomaly maps",
-            settings=dict(blocks=list(range(2, 10)), epoch=payload["epoch"], context_aware_recenter=True))
+            settings=dict(blocks=list(range(2, 10)), epoch=payload["epoch"], context_aware_recenter=True,
+                          control="block 9 zero-based / encoder norm / no CLS or 4 registers / "
+                                  "(1-cosine)/2 / bilinear align_corners=False"))
+
+    def _capture(self, module, inputs, output):
+        self.block_tokens = self.model.encoder.norm(output)[:, 5:].float()
 
     @torch.inference_mode()
     def __call__(self, reference, source, support):
@@ -193,4 +221,12 @@ class DinomalyPair:
         anomaly = torch.stack([1 - F.cosine_similarity(a, b, dim=1)
                                for a, b in zip(inputs, outputs)]).mean(0) * .5
         maps = F.interpolate(anomaly[:, None], size=support.shape, mode="bilinear", align_corners=False)
-        return mask_scores((maps[1, 0] - maps[0, 0]).abs().clamp(0, 1).cpu().numpy(), support)
+        early, late = maps[:, 0].clamp(0, 1).cpu().numpy()
+        a, b = self.block_tokens.unbind(0)
+        self.block_tokens = None
+        control = (1 - F.cosine_similarity(a, b, dim=-1)).reshape(1, 1, 16, 16) * .5
+        control = F.interpolate(control, size=support.shape, mode="bilinear", align_corners=False)
+        self.evidence = dict(anomaly_early=mask_scores(early, support), anomaly_late=mask_scores(late, support),
+                             anomaly_signed=np.where(support, late - early, np.nan).astype(np.float32),
+                             dinov2_b_reg=mask_scores(control[0, 0].clamp(0, 1).cpu().numpy(), support))
+        return mask_scores(np.abs(late - early), support)

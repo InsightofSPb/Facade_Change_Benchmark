@@ -69,7 +69,8 @@ class GeSCF:
             method="gescf", output_kind="native_mask", device=str(self.device),
             implementation_version="gescf-aligned-v1", source=settings["code"],
             checkpoint=file_provenance(settings["checkpoint_path"]), author_settings=vars(args),
-            settings=dict(alignment="supplied common grid", points_per_batch=16, padding="common grey"))
+            settings=dict(alignment="external common anchor only, coarse_transform disabled",
+                          output_grid="native binary mask on anchor grid 224x224, no inverse warp", points_per_batch=16, padding="common grey"))
         self.native_prediction = None
 
     @torch.inference_mode()

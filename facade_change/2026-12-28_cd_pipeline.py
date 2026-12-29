@@ -313,7 +313,7 @@ def run(root, args):
             print("Не завершено ·", ", ".join(summary["incomplete"]), file=sys.stderr)
         if summary["missing_estimates"]:
             print("Нет прогноза ·", ", ".join(summary["missing_estimates"]), file=sys.stderr)
-        if not smoke and not summary["incomplete"]:
+        if not smoke and (not summary["incomplete"] or stages.get("labels", {}).get("status") == "completed"):
             cd.gate.freeze(source, out, shared, stages, names)
         return int(bool(summary["incomplete"] or summary["missing_estimates"]))
 

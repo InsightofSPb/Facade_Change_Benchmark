@@ -400,6 +400,8 @@ def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
         record = cd / "methods" / parent / "run.json"
         check(inputs.get(str(record)) == sha256(record), f"Изменились исходные карты {parent} для {name}.")
     expected = [name, *LAYER_MAPS] if name == "dinov2" else [name]
+    if name == "dinomaly2_b":
+        expected.append("dinov2_b_reg")
     check(result["methods"] == expected and result["case_method_evaluations"] == count * len(expected),
           f"Неполный прогон {name}.")
     for filename in ("gallery.html", "cases.csv", "metrics.json"):
@@ -703,11 +705,13 @@ def report(cd, stages, results, total, covered, count, smoke=False, no_training=
              'Метрики разных протоколов показаны отдельно.</p>'),
             '<h2>Этапы и галереи</h2><table><tr><th>Этап</th><th>Статус</th><th>Отчёт</th></tr>']
     page.insert(-1, "<p>Части оценки · " + " / ".join(gate.parts()).upper() + "</p>")
+    if (cd / "2026-12-29-study/2026-12-29-study.html").is_file():
+        page.insert(-1, '<a href="2026-12-29-study/2026-12-29-study.html">Последние переходы и устойчивость</a>')
     if stages and any("timing" in row for row in stages.values()):
         page.insert(-1, '<p><a href="2026-12-28-pipeline-time.json">Замеры и прогноз времени</a></p>')
     for name, row in stages.items():
         folder = cd / row["folder"]
-        files = sorted({file.name for pattern in ("*.html", "*metrics.csv", "*metrics.json", "metrics-*.json", "*summary.json",
+        files = sorted({file.name for pattern in ("*.html", "*candidates.jpg", "*metrics.csv", "*metrics.json", "metrics-*.json", "*summary.json",
                                                  "index.json", "*report.txt", "*resource_report.json", "run.json")
                         for file in folder.glob(pattern) if file.is_file()})
         links = [f'<a href="{esc(row["folder"])}/{esc(file)}">{esc(file)}</a>' for file in files]
@@ -923,7 +927,21 @@ def main(argv=None):
     mode.add_argument("--setup-extensions", action="store_true",
                       help="Подготовить локальные исходники и недостающие веса AnomalyDINO, Dinomaly2-B и GeSCF")
     cli.add_argument("--test", action="store_true", help="Отдельная оценка по сохранённому выбору TRAIN/VAL")
+    cli.add_argument("--preview", action="store_true", help="Одна реальная пара VAL, RGB-DIFF и сдвиг 4 px")
+    cli.add_argument("--select", action="store_true", help="Выбрать три карты на общих последних переходах")
+    cli.add_argument("--robustness", action="store_true", help="H0, H1 и стабильные переходы после --full")
+    cli.add_argument("--history-analysis", action="store_true", help="Вклад прошлого и отдельных источников")
+    cli.add_argument("--per-building", type=int, default=1, help="Переходов на здание для помех, 0 означает все")
     args = cli.parse_args(argv)
+    args.study = args.preview or args.select or args.robustness or args.history_analysis
+    if args.study:
+        if (args.smoke_epoch or args.smoke_pairs is not None or args.smoke_extensions or args.pairs_only
+                or args.methods or args.exclude_methods or args.methods_config or args.per_building < 0
+                or args.setup_extensions or args.setup_rscd or args.check_rscd):
+            cli.error("Анализ использует готовый состав --full. Фильтры укажите при основном запуске.")
+        if args.preview and (args.test or args.select or args.robustness or args.history_analysis):
+            cli.error("--preview открывает одну пару VAL отдельно")
+        args.full = True
     if args.test and (args.smoke_epoch or args.smoke_pairs is not None or args.smoke_extensions
                       or args.setup_extensions or args.setup_rscd or args.check_rscd):
         cli.error("--test несовместим с малыми режимами и установкой")
@@ -937,11 +955,17 @@ def launch(cli, args):
         if args.plan_only:
             print("Разрешены", ", ".join(gate.parts()), "·", "pipeline_full" if args.full or args.smoke_epoch
                   or args.smoke_extensions else "pipeline_full_tests")
+            if args.study:
+                print("Просмотр VAL" if args.preview else "Последние переходы · фиксированные модели",
+                      "· помехи" if args.robustness else "", "· история" if args.history_analysis else "")
+                return 0
             print("Методы", "из зафиксированного VAL" if args.test else ", ".join(
                 ALIGNED_METHODS if args.smoke_extensions else methods(args.methods, args.exclude_methods,
                                                                      full=args.full or args.smoke_epoch)))
             print("Только пары" if args.pairs_only or args.smoke_extensions else "Пары и доступные этапы истории")
             return 0
+        if args.study:
+            return importlib.import_module(".2026-12-29_cd_study", __package__).run(root, args)
         if args.test:
             return gate.holdout(sys.modules[__name__], root, args)
         if args.setup_extensions:

@@ -461,7 +461,20 @@ def _checkpoint_exposure(metadata):
 
 
 def _validate_arrays(arrays, support, native, metadata):
-    if "scores" not in arrays or set(arrays)-{"scores", "raw_scores", "native_prediction"}-AUXILIARY_ARRAY_NAMES:
+    evidence = {"neighbor_crop", "neighbor_patch", "patch_valid", "anomaly_early", "anomaly_late",
+                "anomaly_signed", "dinov2_b_reg"}
+    if "dinov2_b_reg" in arrays:
+        for key in ("anomaly_early", "anomaly_late", "dinov2_b_reg"):
+            value = arrays[key][support]
+            if not np.isfinite(value).all() or value.min() < 0 or value.max() > 1:
+                raise ValueError(f"Invalid reconstruction evidence · {key}")
+        delta = arrays["anomaly_late"][support] - arrays["anomaly_early"][support]
+        if (not np.allclose(delta, arrays["anomaly_signed"][support])
+                or not np.allclose(abs(delta), arrays["scores"][support])):
+            raise ValueError("Dinomaly2 difference does not match endpoint maps")
+    if set(arrays) & evidence and metadata.get("method") not in ALIGNED_METHODS:
+        raise ValueError("Unexpected aligned evidence")
+    if "scores" not in arrays or set(arrays)-{"scores", "raw_scores", "native_prediction"}-AUXILIARY_ARRAY_NAMES-evidence:
         raise ValueError("Unexpected method output archive schema")
     scores = arrays["scores"]
     if (scores.shape != support.shape or scores.dtype != np.float32 or not np.isfinite(scores[support]).all()
@@ -700,6 +713,8 @@ def run(args):
                 adapter = TRAINED_ADAPTERS.get(method, method)
                 settings = {"device": args.device, "trust_checkpoint": args.trust_checkpoint, **options.get(method, {})}
                 variants = {method: "scores"}
+                if method == "dinomaly2_b":
+                    variants["dinov2_b_reg"] = "dinov2_b_reg"
                 if method == "dinov2" and layer_mode:
                     settings["export_layers"] = True
                     variants.update({key: key for key in LAYER_MAPS})
@@ -798,7 +813,10 @@ def run(args):
                         elif method.startswith("anomalydino"):
                             cid = case["parent_dataset_crop_id"]
                             hashes = data.pairs[cid]["artifact_sha256"]
-                            context = dict(building_id=case["building_id"], reference_sha256=hashes["reference_rgb.png"],
+                            row = data.pairs[cid]
+                            context = dict(building_id=case["building_id"], year=row["source_year"],
+                                           images=list(row["source_image_sha256"].values()),
+                                           reference_sha256=hashes["reference_rgb.png"],
                                            source_sha256=hashes["source_rgb.png"], past=[])
                             if method == "anomalydino_history":
                                 context["past"] = [dict(p, support=_mask(p["support"], support.shape))
@@ -809,7 +827,7 @@ def run(args):
                         seconds = time.perf_counter()-started
                         if _identity(scorer.metadata) != scorer_identity:
                             raise ValueError("Method source/weights/worker settings changed during inference")
-                        arrays = {"scores": scores}
+                        arrays = {"scores": scores, **getattr(scorer, "evidence", {})}
                         for name in ("raw_scores", "native_prediction"):
                             value = getattr(scorer, name, None)
                             if value is not None:
@@ -820,6 +838,8 @@ def run(args):
                         _validate_arrays(arrays, support, native, scorer.metadata)
                         unit = dict(unit_id=identifier, method=method, branch=case["branch"],
                                     case_id=case["case_id"], input_sha256=input_hash, scoring_seconds=seconds)
+                        if method.startswith("anomalydino"):
+                            unit["neighbor_origins"] = scorer.provenance
                         if block_mode:
                             unit["block_stats"] = scorer.metadata["block_stats"]
                             arrays["support"] = support

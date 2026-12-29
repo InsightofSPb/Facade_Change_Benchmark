@@ -247,8 +247,16 @@ python -s -u -m facade_change workflow prepare cd-results --apply
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD
 `python -s -m pip install --only-binary=:all: --no-deps openzl==0.3.0`.
 
-После `cd-base --prepare-only` можно оценить время обучения всех 22 моделей
-и сравнения на одной GPU.
+После `cd-base --prepare-only` можно проверить реальную пару VAL без загрузки
+нейросетей. Откройте `pipeline_full/cd/2026-12-29-preview.html` и сравните
+RGB-DIFF до и после сдвига на 4 пикселя.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --preview
+```
+
+Перед первой полной очередью подготовьте [веса трёх новых методов](#anomalydino-dinomaly2-b-и-gescf).
+Для оценки времени обучения и сравнения на одной GPU выполните
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --smoke-epoch
@@ -259,7 +267,7 @@ python -s -u -m facade_change workflow benchmark cd-all --smoke-epoch
 блоков. Для моделей историй берём до 64 и 32 событий без аугментаций.
 Для сравнения карт используем по 4 пары кропов и по 2 истории на часть.
 TEST остаётся закрытым. Замеры и прогноз сохраняются в
-`pipeline_full/cd/2026-12-28-smoke-epoch/2026-12-28-pipeline-time.json`.
+`pipeline_full/cd/2026-12-29-train-val/2026-12-28-smoke-epoch/2026-12-28-pipeline-time.json`.
 
 Для полного обучения и сравнения на `pipeline_full` запустите отдельно
 
@@ -271,7 +279,25 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 В очередь входят парные
 методы, включая AnyChange, сравнение PREVIOUS / EARLIEST / HISTORY,
 объединение карт и оценка классификаторов и пространственных моделей.
-Время и метрики каждого этапа доступны в `pipeline_full/cd/2026-12-28-report.html`.
+Время и метрики этапов сохраняются в
+`pipeline_full/cd/2026-12-29-train-val/2026-12-28-report.html`.
+Флаг `--full` выбирает большой набор. По умолчанию доступны только TRAIN и VAL.
+
+### Устойчивость и вклад истории
+
+После `--full` запустите по очереди
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --select
+python -s -u -m facade_change workflow benchmark cd-all --robustness
+python -s -u -m facade_change workflow benchmark cd-all --history-analysis
+```
+
+Откройте `2026-12-29-study/2026-12-29-study.html` рядом с основным отчётом.
+Выбор делается на последних переходах чистого VAL после объединения кропов.
+Помехи по умолчанию проверяются на одном переходе каждого здания.
+Для всех переходов добавьте `--per-building 0`.
+[Правила сравнения и отдельная оценка TEST](docs/2026-10-24-main-workflow.md#последние-переходы-и-устойчивость).
 
 ### AnomalyDINO, Dinomaly2-B и GeSCF
 
@@ -284,7 +310,7 @@ python -s -u -m facade_change workflow benchmark cd-all --smoke-extensions
 ```
 
 Для проверки берутся 4 пары TRAIN и 4 VAL. Веса короткого обучения и отчёт
-сохраняются отдельно в `pipeline_full/cd/2026-12-29-smoke-extensions/`.
+сохраняются отдельно в `pipeline_full/cd/2026-12-29-train-val/2026-12-29-smoke-extensions/`.
 В полном запуске методы включены по умолчанию.
 [Варианты AnomalyDINO и правила сравнения](docs/2026-10-24-main-workflow.md#anomalydino-dinomaly2-b-и-gescf).
 
@@ -304,7 +330,7 @@ python -s -u -m facade_change workflow benchmark cd-all --no-training \
 
 Откройте HTML-отчёт по пути из строки `Отчёт` в консоли.
 В нём собраны сводная таблица и ссылки на галереи.
-Команда оставляет все пары кропов с опорным снимком и истории от трёх лет.
+Команда оставляет пары кропов TRAIN и VAL с опорным снимком и истории от трёх лет.
 Пороги выбираются на VAL и фиксируются для TEST. Чтобы дополнить таблицу,
 замените `--exclude-methods …` на `--methods geoscd` или другой список.
 Флаг `--pairs-only` ограничивает расчёт парами. Повторный запуск использует готовые карты.
