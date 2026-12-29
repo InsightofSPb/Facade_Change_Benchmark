@@ -81,7 +81,11 @@ class WorkflowCLITests(unittest.TestCase):
             self.assertEqual(workflow.main(["train", "cd-base", "--plan-only"]), 0)
             self.assertEqual(tuple(module.JOBS), ("msdzip_abs", "msdzip_mod256", "dino_linear", "dino_cnn",
                                                  "dino_lora", "rscd_facade", "rscd_facade_finetuned"))
-            self.assertIn("[7/7]", output.getvalue())
+            self.assertIn("[6/6]", output.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as single:
+                self.assertEqual(workflow.main(["train", "cd-base", "--msdzip-only", "--plan-only"]), 0)
+            self.assertIn("MSDZip ABS 9×9", single.getvalue())
+            self.assertNotIn("dino_linear", single.getvalue())
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 workflow.main(["train", "cd-base", "--device", "cpu"])
             launch.assert_not_called()

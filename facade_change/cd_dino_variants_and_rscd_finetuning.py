@@ -36,7 +36,7 @@ TRAIN_BYTES, VAL_BYTES = 10_000_000, 1_000_000
 
 
 def prepare_pairs(crops, targets, out, policy):
-    """Freeze real RSCD pairs and same-anchor H0 views using the same TRAIN draws."""
+    """Freeze real pairs for both models. Retain the legacy H0 field for old readers."""
     import numpy as np
     from tqdm import tqdm
 
@@ -221,21 +221,29 @@ def inference_speed(crops, checkpoint, rep, device):
     return dict(inference_seconds_per_pair=elapsed / len(ids), inference_train_ids=ids)
 
 
-def run_msd(crops, folder, timer):
+def run_msd(crops, folder, timer, config, rep):
     pairs = crops.parent / "cd/training/shared/pairs"
-    config = read_json(folder / CONFIG)
     train_bytes, val_bytes = config["msdzip_bytes"]
     resample_train = config.get("msdzip_resample_train", False)
-    reps = [rep for rep in REPS if "msdzip_" + rep in timer.jobs]
-    out = folder / "msdzip-9x9"
+    name = "msdzip_" + rep
+    out = folder / cd.MSD_REAL[rep]
+    row = timer.rows[name]
+    if row.get("pair_policy") != msd.REAL_PAIR_POLICY and (row.get("checkpoint") or row["history"]):
+        # Keep the synthetic run's own weights, history and timing for comparison.
+        timer.data.setdefault("previous_msdzip", {})[name] = row
+        print("Прежний запуск сохранён ·", folder / "msdzip-9x9", flush=True)
+        timer.rows[name] = row = dict(model=name, status="pending", history=[], **timer.jobs[name])
+    if row.get("pair_policy") != msd.REAL_PAIR_POLICY:
+        row["pair_policy"] = msd.REAL_PAIR_POLICY
+        timer.save()
     record = read_json(out / "run.json") if out.is_dir() else {}
     if record.get("status") == "completed_exploratory":
         summary = record["summary"]
         params = record["config"]
         sampling = read_json(cd.artifact(out, record, "2026-10-04_sampling.json", {}))
         cd.check(summary["input_sha256"]["parent_run"] == sha256(pairs / "run.json")
-                 and params["epochs"] == timer.jobs[MSD[0]]["epochs"] and params["seed"] == 42
-                 and params["representations"] == reps
+                 and params["epochs"] == timer.jobs[name]["epochs"] and params["seed"] == 42
+                 and params["representations"] == [rep] and params["pair_policy"] == msd.REAL_PAIR_POLICY
                  and sampling.get("train_draws", 1) == (params["epochs"] if resample_train else 1)
                  and sampling["requested_bytes"] == {"train": train_bytes, "val": val_bytes}
                  and summary["protocol"] == msd.BLOCK_PROTOCOL, f"Другое обучение MSDZip · {out}")
@@ -244,24 +252,22 @@ def run_msd(crops, folder, timer):
             timer.epoch("msdzip_" + rep, history, size)
 
         summary = msd.train_msdzip_h0(
-            pairs, out, representations=reps, layout="blocks9", device=timer.device,
-            epochs=timer.jobs[MSD[0]]["epochs"], max_train_bytes=train_bytes, max_val_bytes=val_bytes,
+            pairs, out, representations=[rep], layout="blocks9", device=timer.device,
+            epochs=timer.jobs[name]["epochs"], max_train_bytes=train_bytes, max_val_bytes=val_bytes,
             timing_sample=config.get("smoke_epoch", False), resample_train=resample_train,
             resume=bool(record), checkpoint_every_steps=record.get("config", {}).get("checkpoint_every_steps", 1000),
             on_epoch=update)
-    for rep in reps:
-        name = "msdzip_" + rep
-        result = summary["results"][rep]
-        checkpoint = out / result["checkpoint_path"]
-        cd.check(sha256(checkpoint) == result["checkpoint_sha256"], f"Изменены веса · {checkpoint}")
-        row = timer.rows[name]
-        if len(row["history"]) != len(result["history"]):
-            timer.epoch(name, result["history"], summary["sampled_bytes"]["train"])
-        if "inference_seconds_per_pair" not in row:
-            row.update(inference_speed(crops, checkpoint, rep, timer.device))
-        row.update(status="completed", best_epoch=result["best_epoch"], best_value=result["best_val_bpb"],
-                   checkpoint=str(checkpoint), sha256=result["checkpoint_sha256"])
-        timer.save()
+    result = summary["results"][rep]
+    checkpoint = out / result["checkpoint_path"]
+    cd.check(sha256(checkpoint) == result["checkpoint_sha256"], f"Изменены веса · {checkpoint}")
+    if len(row["history"]) != len(result["history"]):
+        timer.epoch(name, result["history"], summary["sampled_bytes"]["train"])
+    if "inference_seconds_per_pair" not in row:
+        row.update(inference_speed(crops, checkpoint, rep, timer.device))
+    row.update(status="completed", best_epoch=result["best_epoch"], best_value=result["best_val_bpb"],
+               checkpoint=str(checkpoint), sha256=result["checkpoint_sha256"])
+    timer.save()
+    print(f"{name} · лучшая эпоха {row['best_epoch']} · VAL {row['best_value']:.5f} бит/байт · {checkpoint}")
 
 
 def run_network(name, crops, folder, timer, options):
@@ -299,7 +305,7 @@ def run_network(name, crops, folder, timer, options):
     timer.save()
 
 
-def worker(folder, stage):
+def worker(folder, stage, device=None):
     """One fresh interpreter per stage releases CUDA state before the next job."""
     base = folder.parents[2]
     if stage == "prepare-only":
@@ -312,6 +318,28 @@ def worker(folder, stage):
     import torch
 
     from .segmentation.train import gpu_preflight
+
+    if stage == "msdzip-only":
+        config = read_json(folder / CONFIG) if (folder / CONFIG).is_file() else dict(
+            device=device, jobs={MSD[0]: JOBS[MSD[0]]}, msdzip_bytes=[TRAIN_BYTES, VAL_BYTES],
+            msdzip_resample_train=True, coco_background=True)
+        cd.check(config.get("coco_background") and config["device"] == device and not config.get("smoke_epoch"),
+                 "Нужны полная очередь с масками COCO и то же устройство.")
+        hashes = read_json(folder / INPUTS)
+        pairs = folder / "pairs"
+        targets = folder.parent / "targets"
+        inputs = read_json(pairs / "run.json")["config"]["input_sha256"]
+        target_index = cd.artifact(targets, read_json(targets / "run.json"), "index.json", {})
+        cd.check(read_json(target_index)["contract"].get("coco_background") is True
+                 and hashes["shared/pairs"] == sha256(pairs / "run.json")
+                 and hashes["targets"] == inputs["targets"] == sha256(targets / "run.json")
+                 and inputs["crops"] == sha256(base / "crops/run.json")
+                 and read_json(pairs / "split.json") == read_json(base / "crops/split.json"),
+                 "Изменились готовые пары, маски или разбивка TRAIN/VAL.")
+        timer = clock.Timing(folder, config["jobs"], device)
+        timer.data["gpu"] = gpu_preflight(device)["name"]
+        run_msd(base / "crops", folder, timer, config, "abs")
+        return
 
     config = read_json(folder / CONFIG)
     for path, digest in config["input_sha256"].items():
@@ -328,7 +356,9 @@ def worker(folder, stage):
         return
     torch.cuda.set_device(timer.device)
     if stage == "msdzip":
-        run_msd(base / "crops", folder, timer)
+        for rep in REPS:
+            if "msdzip_" + rep in timer.jobs:
+                run_msd(base / "crops", folder, timer, config, rep)
     else:
         run_network(stage, base / "crops", folder, timer, options)
 
@@ -403,7 +433,8 @@ def launch(root, folder, options, driver, device, smoke_epoch=False, *, jobs=DEF
         if stage != "prepare":
             label = "1–2" if len(names) == 2 else str(active.index(names[0]) + 1)
             print(f"\n[{label}/{len(active)}] {', '.join(names)}", flush=True)
-            if all(timer.rows[m]["status"] == "completed" for m in names):
+            if all(timer.rows[m]["status"] == "completed"
+                   and (m not in MSD or timer.rows[m].get("pair_policy") == msd.REAL_PAIR_POLICY) for m in names):
                 for name in names:
                     row = timer.rows[name]
                     path = Path(row["checkpoint"])
@@ -438,6 +469,8 @@ def main(argv=None):
     cli.add_argument("--root", type=Path, default=Path.home() / "Facade_Change_Benchmark")
     cli.add_argument("--device", default="cuda:0", help="CUDA device, e.g. cuda:0")
     cli.add_argument("--methods-config", type=Path)
+    cli.add_argument("--msdzip-only", action="store_true",
+                     help="Только MSDZip ABS 9×9 на готовых реальных парах и стабильных пикселях COCO")
     cli.add_argument("--with-mod256", action="store_true", help="Дополнительно обучить MSDZip MOD256 в новой очереди")
     cli.add_argument("--defer-dino", action="store_true", help="Оставить Semantic DINOv2 на следующий запуск")
     cli.add_argument("--replace-old-labels", action="store_true",
@@ -448,6 +481,9 @@ def main(argv=None):
     mode.add_argument("--prepare-only", action="store_true",
                       help="Сохранить данные TRAIN/VAL, вывести баланс классов и остановиться до обучения")
     args = cli.parse_args(argv)
+    if args.msdzip_only and (args.with_mod256 or args.defer_dino or args.replace_old_labels
+                             or args.smoke_epoch or args.prepare_only):
+        cli.error("--msdzip-only использует только готовые пары и обучает только ABS")
     if args.defer_dino and (args.prepare_only or args.smoke_epoch):
         cli.error("--defer-dino применяется только к очереди обучения")
     if args.smoke_epoch and args.replace_old_labels:
@@ -455,6 +491,19 @@ def main(argv=None):
     if not args.device.startswith("cuda:") or not args.device[5:].isdigit():
         cli.error("Обучение требует GPU, например --device cuda:0")
     root = args.root.expanduser().resolve()
+    if args.msdzip_only:
+        print(f"MSDZip ABS 9×9 · {args.device} · реальные пары RSCD · TRAIN с аугментациями · "
+              "VAL без аугментаций · потери только по стабильным пикселям COCO", flush=True)
+        if args.plan_only:
+            return 0
+        with cache_lock(root / "pipeline_full/cd/training/shared") as folder:
+            cd.check((folder / INPUTS).is_file(), "Сначала выполните workflow train cd-base --prepare-only")
+            saved = read_json(folder / CONFIG) if (folder / CONFIG).is_file() else {}
+            driver = cd.choose_python([saved.get("worker_python"), sys.executable, *cd.workers()],
+                                      "import torch, numpy, PIL, tqdm, facade_change.crop_benchmark")
+            subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name,
+                            "--worker", str(folder), "msdzip-only", args.device], cwd=cd.REPO, check=True)
+        return 0
     jobs = JOBS if args.with_mod256 else DEFAULT_JOBS
     if args.prepare_only:
         print("Подготовка TRAIN и VAL и расчёт баланса классов без обучения")
@@ -517,6 +566,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        worker(Path(sys.argv[2]), sys.argv[3])
+        worker(Path(sys.argv[2]), *sys.argv[3:])
     else:
         raise SystemExit(main())

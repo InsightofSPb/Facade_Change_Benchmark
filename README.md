@@ -197,6 +197,14 @@ python -s -u -m facade_change workflow train cd-base
 
 [Состав очереди и результаты](docs/2026-10-24-main-workflow.md#обучение-на-историях).
 
+После обучения классификаторов проверьте баланс событий TRAIN и VAL.
+Команда читает сохранённые прогнозы на CPU и показывает AP обоих классов,
+AP постоянного прогноза и число ошибок на VAL.
+
+```bash
+python -s -u -m facade_change workflow gallery classifier-balance
+```
+
 ### Сравнение методов
 
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD
@@ -249,6 +257,17 @@ python -s -u -m facade_change workflow benchmark cd-all --no-training \
 [Методы, локальные веса и ограничения](docs/2026-10-24-main-workflow.md#сравнение-методов-cd).
 
 ### MSDZip 9×9
+
+Чтобы обучить только MSDZip ABS на уже подготовленных парах RSCD, выполните
+
+```bash
+python -s -u -m facade_change workflow train cd-base --msdzip-only
+```
+
+Для TRAIN берутся реальные разновременные снимки, оригинал и две общие
+аугментации. Потери считаются только на видимых пикселях с меткой 0 по COCO.
+В `pipeline_full/cd/training/shared` новые веса записываются в `msdzip-9x9-real`.
+Прежние веса в `msdzip-9x9` сохраняются для сравнения.
 
 MSDZip ABS использует независимые блоки 9×9. В основной очереди `cd-base`
 каждая из 5 эпох получает новую выборку до 10 млн байт TRAIN. Позиции

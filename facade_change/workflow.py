@@ -103,6 +103,8 @@ COMMANDS = {
                                       "Cache-only raw-pair or directed-delta event fusion"),
     },
     "gallery": {
+        "classifier-balance": Command("facade_change.2026-12-29_classifier_balance",
+                                      "Check TRAIN/VAL event balance and saved classifier metrics without inference"),
         "class-balance": Command("facade_change.2026-12-28_class_balance",
                                  "Report TRAIN/VAL class balance before and after the saved cd-base augmentations"),
         "agentic": Command("facade_change.agentic.cli", "Saved image evidence, tool trace and costs", ("report",)),

@@ -901,7 +901,7 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "веса"):
             cd.pair_summary(root, method, 9, False)
 
-    def test_cd_base_shares_train_views_and_only_selects_stable_real_val_bytes(self):
+    def test_cd_base_shares_real_views_and_selects_stable_train_and_val_bytes(self):
         from facade_change.augmentations import training_policy
         from facade_change import cd_dino_variants_and_rscd_finetuning as queue
 
@@ -918,26 +918,35 @@ class FullCropBenchmarkTests(unittest.TestCase):
             a, b, support = msd._rgb_inputs(pairs, run, None, case, {})
             with np.load(pairs / case["path"]) as sample:
                 np.testing.assert_array_equal(a, sample["before"])
+                np.testing.assert_array_equal(b, sample["after"])
                 self.assertTrue(np.all(sample["target"][~support] == 255))
                 if case["split"] == "val":
                     with Image.open(self.crops / case["base_id"] / "source_rgb.png") as original:
                         np.testing.assert_array_equal(b, np.asarray(original))
-                elif not case["variant"]:
-                    np.testing.assert_array_equal(a, b)
-                    self.assertFalse(np.array_equal(a, sample["after"]))
                 elif case["scenario_id"] == "hide":
                     self.assertFalse(support[4:12, 4:12].any())
-                    np.testing.assert_array_equal(a[support], b[support])
-                else:
-                    self.assertTrue(np.any(a[support] != b[support]))
-                    self.assertFalse(np.array_equal(b, sample["after"]))
-        selected = msd._sampling_plan(pairs, run, cases, cases, "val", 10000, 42, {})
-        self.assertEqual(len(selected), 2)
-        for row in selected:
-            case = next(c for c in cases if c["case_id"] == row["case_id"])
+        by_id = {c["case_id"]: c for c in cases}
+        for split, count in (("train", 6), ("val", 2)):
+            selected = msd._sampling_plan(pairs, run, cases, cases, split, 10000, 42, {})
+            self.assertEqual(len(selected), count)
+            for row in selected:
+                case = by_id[row["case_id"]]
+                with np.load(pairs / case["path"]) as sample:
+                    expected = np.flatnonzero(np.repeat(sample["target"].ravel() == 0, 3))
+                    np.testing.assert_array_equal(row["target_byte_offsets"], expected)
+        plan = msd._sampling_plan(pairs, run, cases, cases, "train", 90, 42, {}, draws=5)
+        for row in plan:
+            case = by_id[row["case_id"]]
             with np.load(pairs / case["path"]) as sample:
-                expected = np.flatnonzero(np.repeat(sample["target"].ravel() == 0, 3))
-                np.testing.assert_array_equal(row["target_byte_offsets"], expected)
+                residual = msd.residual_bytes(sample["before"], sample["after"], "abs")
+                seen = set()
+                for epoch in range(1, 6):
+                    _, values, positions = msd._samples(pairs, run, cases, cases, [row], "abs", 32, {},
+                                                        "blocks9", seed=42, epoch=epoch, draws=5)
+                    self.assertTrue((sample["target"].ravel()[positions // 3] == 0).all())
+                    np.testing.assert_array_equal(values, residual.ravel()[positions])
+                    self.assertTrue(seen.isdisjoint(positions))
+                    seen.update(positions)
 
     def test_msdzip_uses_configured_worker_and_current_evaluation_split(self):
         methods = ["msdzip_abs", "msdzip_mod256"]

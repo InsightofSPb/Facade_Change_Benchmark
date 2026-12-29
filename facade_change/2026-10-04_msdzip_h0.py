@@ -29,6 +29,8 @@ blocks = importlib.import_module(".methods.2026-12-28_msdzip_blocks", __package_
 SOURCE_SHA256 = "159a46f2d0736b784c0b078b88039f2e1477c09817c5889b7cf48788d3b32f72"
 SOURCE_COMMIT = "cbbc03797aebe3e820bd11b4f995ae3f0b6824d0"
 SOURCE_PATH = Path(__file__).resolve().parents[1] / "third_party/2026-10-04_msdzip_compress_model.py"
+REAL_PAIR_POLICY = ("Real before/after RGB, original + two fixed TRAIN views, original VAL. "
+                    "COCO-stable target offsets only, geometric support for byte context.")
 PROTOCOL = {
     "byte_order": "native-grid row-major, interleaved RGB; uint8",
     "context": "previous timesteps bytes; excludes target; zero left padding at each contiguous supported run",
@@ -310,12 +312,7 @@ def _rgb_inputs(root, parent, base, case, selected_hashes):
         path, digest = _checked(root, parent, case["path"])
         selected_hashes[case["path"]] = digest
         with np.load(path, allow_pickle=False) as arrays:
-            reference = arrays["before"]
-            if case["split"] == "train":
-                source = arrays["h0"] if case["variant"] else reference
-            else:
-                source = arrays["after"]
-            return reference, source, arrays["support"]
+            return arrays["before"], arrays["after"], arrays["support"]
     paths = {}
     if case.get("history_clean_pair"):
         for key in ("reference_rgb", "source_rgb", "reference_support", "source_support"):
@@ -379,6 +376,15 @@ def _allocate(groups, budget):
     return allocation
 
 
+def _stable_offsets_mask(root, case):
+    """Supervise stable bytes only. The predictor still sees the full supported RGB context."""
+    with np.load(_inside(root, case["path"]), allow_pickle=False) as arrays:
+        support, target = arrays["support"], arrays["target"]
+    if support.dtype != bool or support.ndim != 2 or support.shape != target.shape:
+        raise ValueError(f"MSDZip support and COCO mask disagree for {case['case_id']}")
+    return support & (target == 0)
+
+
 def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked, *, draws=1):
     groups = defaultdict(list)
     shared = parent["kind"] == "shared_cd_augmentations"
@@ -392,11 +398,7 @@ def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked, *, d
 
     def eligible(case):
         if shared:
-            path = _inside(root, case["path"])
-            with np.load(path, allow_pickle=False) as arrays:
-                # COCO stability only selects VAL offsets. Byte contexts use geometry.
-                support = arrays["support"]
-                return support if part == "train" else support & (arrays["target"] == 0)
+            return _stable_offsets_mask(root, case)
         path = _inside(root, case["reference_support"])
         with Image.open(path) as image:
             shape = np.asarray(image).shape
@@ -417,8 +419,12 @@ def _sampling_plan(root, parent, bases, cases, part, budget, seed, checked, *, d
                 row["capacity"] //= draws
         print(f"MSDZip TRAIN · доступно {available:,} байт · {draws} выборок до {budget:,}", flush=True)
     allocation = _allocate(groups, budget)
-    if shared and part == "val" and not any(allocation.values()):
-        raise ValueError("MSDZip needs VAL pixels labelled stable by the COCO masks")
+    if shared and not any(allocation.values()):
+        raise ValueError(f"MSDZip needs {part.upper()} pixels labelled stable by the COCO masks")
+    if shared:
+        used = sum(n > 0 for n in allocation.values())
+        print(f"MSDZip {part.upper()} · реальные пары с выбранными байтами {used}/{len(selected)} "
+              f"· только стабильные по COCO · {sum(allocation.values()):,} байт", flush=True)
     manifest = []
     for case in selected:
         count = allocation[case["case_id"]]
@@ -452,7 +458,8 @@ def _samples(root, parent, bases, cases, manifest, representation, timesteps, ch
         case = by_case[sample["case_id"]]
         reference, source, support = _rgb_inputs(root, parent, by_base[case["base_id"]], case, checked)
         if "bytes_per_epoch" in sample:
-            positions = _draw_offsets(support, sample, sample["bytes_per_epoch"], seed, epoch, draws)
+            eligible = _stable_offsets_mask(root, case) if parent["kind"] == "shared_cd_augmentations" else support
+            positions = _draw_offsets(eligible, sample, sample["bytes_per_epoch"], seed, epoch, draws)
         else:
             positions = np.asarray(sample["target_byte_offsets"], np.int64)
         extract = blocks.windows if layout == "blocks9" else _windows
@@ -693,6 +700,8 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
                                              else len(item["target_byte_offsets"]) for item in plan)
                                    for part, plan in plans.items()},
                 "same_target_identities_across_representations": True, "partitions": plans}
+    if parent["kind"] == "shared_cd_augmentations":
+        sampling["pair_policy"] = REAL_PAIR_POLICY
     if draws > 1:
         sampling["train_draws"] = draws
         sampling["algorithm"] += "; per-case TRAIN permutation sliced by epoch, wrap only on exhaustion; fixed VAL"
@@ -713,8 +722,7 @@ def train_msdzip_h0(dataset_run, out, representations=("abs", "mod256"), device=
     if timing_sample:
         config["timing_sample"] = dict(clock.LIMITS)
     if parent["kind"] == "shared_cd_augmentations":
-        config["pair_policy"] = ("TRAIN same-anchor H0, original + two fixed views, excluding occlusions. "
-                                 "VAL original pairs, COCO-stable target offsets only.")
+        config["pair_policy"] = REAL_PAIR_POLICY
     if layout == "blocks9":
         config["execution_backend"] = "vectorized MSDZip lane and token batches"
         config["adapter_source_sha256"][Path(blocks.__file__).name] = sha256(blocks.__file__)

@@ -25,10 +25,19 @@ TRAINED = {**SEMANTIC, **{m: m for m in (*base.MSD, *base.RSCD)}}
 
 def trained_options(folder, method, smoke):
     """Use only the checkpoint selected in this queue, never a legacy local head."""
-    config = read_json(folder / base.CONFIG)
     job = TRAINED[method]
     timing = read_json(folder / (clock.REPORT + ".json"))
     row = timing["models"][job]
+    if method in base.MSD and not smoke:
+        # A standalone real-pair fit can follow --prepare-only without a DINO/RSCD config.
+        options = {}
+        cd.msdzip_options(method, options, folder.parents[3], False)
+        path = Path(options["checkpoint_path"])
+        cd.check(row["status"] == "completed" and row.get("pair_policy") == base.msd.REAL_PAIR_POLICY
+                 and row["checkpoint"] == str(path) and row["sha256"] == sha256(path),
+                 f"Нужны актуальные веса {method} на реальных парах · {folder}")
+        return options
+    config = read_json(folder / base.CONFIG)
     path = Path(row["checkpoint"])
     crop_run = Path(config["data_root"]) / "crops/run.json" if smoke else folder.parents[2] / "crops/run.json"
     cd.check(bool(config.get("smoke_epoch")) == smoke and config.get("coco_background")

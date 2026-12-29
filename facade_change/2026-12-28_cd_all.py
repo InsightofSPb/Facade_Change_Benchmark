@@ -35,6 +35,7 @@ ENVIRONMENTS = Path.home() / "miniconda3/envs"
 DRIVE = Path("/mnt/d/FacadeModels")
 PRIOR = Path.home() / "Semantic_Change_Detection_Comparison"
 DEVICE = "cuda:0"
+MSD_REAL = {"abs": "msdzip-9x9-real", "mod256": "msdzip-9x9-real-mod256"}
 
 
 def methods(include=None, exclude=None, *, full=False):
@@ -156,19 +157,28 @@ def msdzip_options(name, opt, data, smoke):
     filename = f"2026-12-28_msdzip_9x9_h0_{rep}.pt"
     configured = Path(opt.get("checkpoint_path") or "")
     cd = data / "pipeline_full/cd"
-    trained = cd / "training/shared/msdzip-9x9" / filename
-    if not trained.parent.exists():
+    shared = cd / "training/shared"
+    trained = shared / MSD_REAL[rep] / filename
+    if not trained.parent.exists() and not (shared / "msdzip-9x9").exists():
         trained = cd / "msdzip-9x9" / filename
     if configured.is_file() and (opt.get("layout") == "blocks9" or configured.name == filename):
         trained = configured
-    elif trained.is_file() and (trained.parent / "run.json").is_file():
+    elif trained.is_file() and (trained.parent == shared / MSD_REAL[rep] or (trained.parent / "run.json").is_file()):
         run = read_json(trained.parent / "run.json")
         fit = run.get("summary", {}).get("results", {}).get(rep, {})
         check(run["status"] == "completed_exploratory" and fit.get("checkpoint_sha256") == sha256(trained),
               f"Обучение MSDZip 9×9 не завершено или веса изменились · {trained}")
+        if trained.parent == shared / MSD_REAL[rep]:
+            msd = importlib.import_module(".2026-10-04_msdzip_h0", __package__)
+            pairs = shared / "pairs/run.json"
+            check(run["config"]["pair_policy"] == msd.REAL_PAIR_POLICY
+                  and run["config"]["input_sha256"]["parent_run"] == sha256(pairs)
+                  and read_json(pairs)["config"]["input_sha256"]["crops"] == sha256(cd.parent / "crops/run.json"),
+                  f"Другое обучение MSDZip · {trained}")
     if not trained.is_file():
         if not smoke:
-            raise FileNotFoundError(f"Нет весов MSDZip 9×9 · {trained}. Сначала workflow train msdzip.")
+            command = "--msdzip-only" if rep == "abs" else "--with-mod256"
+            raise FileNotFoundError(f"Нет весов MSDZip 9×9 · {trained}. Сначала workflow train cd-base {command}")
         legacy = f"2026-10-04_msdzip_h0_{rep}.pt"
         found = list((data / "runs").glob("*/" + legacy))
         trained = Path(checkpoint(data, legacy, [configured, *(found if len(found) == 1 else [])], {}))
