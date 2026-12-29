@@ -40,7 +40,15 @@ def worker_modules(executable, modules):
     """Check installed modules and required attention APIs without loading any weights."""
     probe = """
 import importlib.util, json, sys
-found = [m for m in sys.argv[1:] if importlib.util.find_spec(m) is not None]
+found = [m for m in sys.argv[1:] if '.' not in m and importlib.util.find_spec(m) is not None]
+if 'mmseg' in found and 'mmseg.structures' in sys.argv[1:]:
+    try:
+        from mmseg.structures import SegDataSample
+        from mmseg.models.segmentors import BaseSegmentor
+        from mmseg.models.data_preprocessor import SegDataPreProcessor
+        found.append('mmseg.structures')
+    except Exception:
+        pass
 if 'torch' in found and {'torch-SDPA', 'torch-SAM3'}.intersection(sys.argv[1:]):
     try:
         import torch
@@ -128,8 +136,8 @@ def setup_sources(config, names, s1, *, setup_workers=False):
         prepare("gla_clip", gla, "2btlFe/GLA-CLIP", s1.adapters.gla_clip.REVISION, "gla_clip_segmentor.py")
         prepare("gla_clip", gla, "facebookresearch/dino", s1.adapters.gla_clip.DINO_REVISION,
                 "hubconf.py", "dino_source_root")
-        worker("gla_clip", gla, {"cv2", "mmengine", "mmcv", "mmseg", "timm", "ftfy", "regex", "ipdb",
-                                 "matplotlib", "openpyxl", "scipy"})
+        worker("gla_clip", gla, {"cv2", "mmengine", "mmcv", "mmseg", "mmseg.structures", "timm",
+                                 "ftfy", "regex", "ipdb", "matplotlib", "openpyxl", "scipy"})
         for key in ("clip_checkpoint", "dino_checkpoint"):
             if not Path(gla[key]).expanduser().is_file():
                 errors.append(f"GLA-CLIP · нет весов {gla[key]}")

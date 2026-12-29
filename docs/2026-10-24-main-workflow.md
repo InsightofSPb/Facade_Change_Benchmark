@@ -893,6 +893,11 @@ python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2fo
 - `--setup-workers` включает подготовку исходников и добавляет недостающие зависимости
   в `~/.cache/facade-change/seg-worker-*`. Отдельные окружения используют установленные
   Python, PyTorch, torchvision и NumPy. Исходные окружения и веса сохраняются.
+  Для GLA-CLIP проверяется импорт `mmseg.structures` и классов сегментации.
+  Если он недоступен, только GLA-CLIP получает отдельное окружение с
+  MMSegmentation 1.2.2, MMEngine 0.10.7 и готовой сборкой MMCV 2.1.0 под PyTorch и CUDA.
+  На PyTorch 1.12 адаптер обрабатывает неиспользуемый импорт `sdp_kernel` только
+  для проверенной версии `myutils.py`. Исходники GLA-CLIP на диске не меняются.
   Для YOLOE используется OpenAI CLIP. Для SAM3 и RNS проверяются функции внимания
   и импорты авторских моделей. Если в выбранном окружении нет FAISS с поддержкой GPU,
   команда может установить стороннюю сборку `faiss-gpu-cu11` или `faiss-gpu-cu12`

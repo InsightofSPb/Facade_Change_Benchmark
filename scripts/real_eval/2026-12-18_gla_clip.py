@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -18,6 +19,7 @@ from .semantic_cache import hash_array
 
 
 REVISION = '63d674626cb1ddc566e3177b9cb5b2dc7a212158'
+MYUTILS_SHA256 = '282ba29b8c76dc3b7b94952b02495db7011eb01429a9e42e562554f99a02b8f1'
 DINO_REVISION = '7c446df5b9f45747937fb0d72314eb9f7b66930a'
 CLIP_SHA256 = '5806e77cd80f8b59890b7e101eabd078d9fb84e6937f9e85e4ecb61988df416f'
 CLIP_URL = f'https://openaipublic.azureedge.net/clip/models/{CLIP_SHA256}/ViT-B-16.pt'
@@ -206,6 +208,27 @@ def _local_weights(torch, openai, hubconf, config):
         openai.download_pretrained_from_url, torch.hub.load = original
 
 
+def prepare_myutils(root):
+    """The pinned myutils imports sdp_kernel but never calls it. Torch 1.12 lacks it."""
+    import torch
+
+    cuda = torch.backends.cuda
+    if hasattr(cuda, 'sdp_kernel') or 'myutils' in sys.modules:
+        return
+    path = Path(root).resolve() / 'myutils.py'
+    spec = importlib.util.find_spec('myutils')
+    if (not spec or not spec.origin or Path(spec.origin).resolve() != path
+            or hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest() != MYUTILS_SHA256):
+        raise ImportError('Expected the pinned GLA-CLIP myutils.py for Torch 1.12')
+    # This runs only during import in the isolated worker. No attention fallback.
+    cuda.sdp_kernel = None
+    try:
+        helper = importlib.import_module('myutils')
+        del helper.sdp_kernel
+    finally:
+        del cuda.sdp_kernel
+
+
 def _load(config, path, texts, channels):
     """Worker only. Do not import the benchmark, its runner or dataset definitions."""
     root, dino = Path(config['source_root']), Path(config['dino_source_root'])
@@ -228,6 +251,7 @@ def _load(config, path, texts, channels):
         return module
 
     cfg = local('cfg', root / 'cfg.py')
+    prepare_myutils(root)
     segmentor = local('gla_clip_segmentor', root / 'gla_clip_segmentor.py')
     local('myutils', root / 'myutils.py')
     local('prompts.imagenet_template', root / 'prompts/imagenet_template.py')

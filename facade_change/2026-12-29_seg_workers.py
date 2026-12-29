@@ -12,6 +12,12 @@ import tempfile
 
 
 CLIP_REVISION = "d05afc436d78f1c48dc0dbf8e5980a9d471f35f6"
+GLA_IMPORTS = """from mmseg.structures import SegDataSample
+from mmseg.models.segmentors import BaseSegmentor
+from mmseg.models.data_preprocessor import SegDataPreProcessor
+from mmengine.structures import PixelData
+from mmseg.registry import MODELS
+"""
 # Import name -> distribution. Torch, torchvision, CUDA and NumPy always come from the base.
 PACKAGES = {
     "ipdb": "ipdb==0.13.13", "openpyxl": "openpyxl==3.1.2", "einops": "einops==0.8.1",
@@ -25,6 +31,7 @@ PACKAGES = {
     "pycocotools": "pycocotools==2.0.8", "scipy": "scipy==1.13.1", "matplotlib": "matplotlib==3.9.4",
     "pandas": "pandas==2.2.3", "seaborn": "seaborn==0.13.2", "requests": "requests==2.32.5",
     "networkx": "networkx==3.2.1", "jinja2": "Jinja2==3.1.6",
+    "rich": "rich==13.9.4", "termcolor": "termcolor==2.5.0",
 }
 
 
@@ -65,7 +72,7 @@ print(json.dumps(dict(prefix=sys.prefix, site=sysconfig.get_path('purelib'), pyt
 def requirements(names):
     need = {"tqdm", "packaging"}
     if "gla_clip" in names:
-        need.update(("ipdb", "openpyxl", "scipy", "matplotlib", "cv2", "einops", "ftfy", "regex"))
+        need.update(("ipdb", "openpyxl", "scipy", "matplotlib", "cv2", "einops", "timm", "ftfy", "regex"))
     if "yoloe" in names:
         need.update(("clip", "open_clip", "cv2", "cpuinfo", "psutil", "requests", "scipy",
                      "pandas", "seaborn", "matplotlib"))
@@ -88,11 +95,26 @@ def faiss_wheel(info):
     return f"faiss-gpu-cu{major}=={version}"
 
 
-def overlay(base, info, needed, cd):
+def mmcv_wheel(info):
+    """OpenMMLab publishes wheels per Torch minor, using the x.y.0 directory."""
+    cuda = "cu" + info["cuda"].replace(".", "") if info["cuda"] else "cpu"
+    torch = ".".join(info["torch"].split(".")[:2]) + ".0"
+    tag = "cp" + "".join(info["python"].split(".")[:2])
+    url = (f"https://download.openmmlab.com/mmcv/dist/{cuda}/torch{torch}/"
+           f"mmcv-2.1.0-{tag}-{tag}-manylinux1_x86_64.whl")
+    hashes = {
+        ("cu113", "1.12.0", "cp39"): "58bd1e75b0b7ad4290450b302b69bf0d21b635278dc8f031b64dd37c08b58f1d",
+        ("cpu", "1.12.0", "cp39"): "ca78cea02e155ce92c01970925e4e308c2feb884577b7e5516e67f031e4fa60f",
+    }
+    digest = hashes.get((cuda, torch, tag))
+    return url + ("#sha256=" + digest if digest else "")
+
+
+def overlay(base, info, needed, cd, *, gla_parent=None):
     cache = Path.home() / ".cache/facade-change"
     core = {key: info[key] for key in ("python", "torch", "torchvision", "cuda", "numpy")}
     key = hashlib.sha256(json.dumps([str(base), core]).encode()).hexdigest()[:12]
-    folder = cache / f"seg-worker-{key}"
+    folder = cache / (f"seg-worker-{key}-gla" if gla_parent else f"seg-worker-{key}")
     python = folder / "bin/python"
     if not python.is_file():
         run(base, "-m", "venv", "--system-site-packages", "--without-pip", str(folder))
@@ -103,7 +125,10 @@ def overlay(base, info, needed, cd):
             or site.resolve() == Path(info["site"]).resolve()):
         raise ValueError(f"Некорректное изолированное окружение · {folder}")
     # A nested venv only inherits its base interpreter's site-packages, not its parent's.
-    (site / "2026-12-29-parent.pth").write_text(info["site"] + "\n")
+    inherited = [info["site"]]
+    if gla_parent and str(gla_parent) != str(base):
+        inherited.insert(0, str(Path(gla_parent).parent.parent / site.relative_to(folder)))
+    (site / "2026-12-29-parent.pth").write_text("\n".join(inherited) + "\n")
     current = snapshot(python)
     if any(current[k] != v for k, v in core.items()):
         raise ValueError(f"Python, Torch или NumPy не совпадают с {base}")
@@ -127,7 +152,25 @@ def overlay(base, info, needed, cd):
             run(python, *pip, "-c", str(limits), *deps)
     if direct:
         run(python, *pip, "--no-deps", "--only-binary=:all:", *direct)
+    if gla_parent:
+        try:
+            run(python, "-c", GLA_IMPORTS, quiet=True)
+        except ValueError:
+            # Shadow legacy mmseg/mmcv-full only inside this private interpreter.
+            run(python, *pip, "--no-deps", "--only-binary=:all:", "--ignore-installed",
+                "mmengine==0.10.7", "mmsegmentation==1.2.2", mmcv_wheel(info))
+            run(python, "-c", GLA_IMPORTS, quiet=True)
     return str(python)
+
+
+def gla_worker(python, base, info, cd):
+    try:
+        run(python, "-c", GLA_IMPORTS, quiet=True)
+        return python
+    except ValueError:
+        print("GLA-CLIP · для MMSegmentation 1.x подключаю отдельное окружение", flush=True)
+    return overlay(base, info, {"addict", "yapf", "prettytable", "rich", "termcolor", "yaml"},
+                   cd, gla_parent=python)
 
 
 def verify(python, name, spec):
@@ -136,7 +179,9 @@ def verify(python, name, spec):
     code = ["import sys, torch, torchvision", "sys.path.insert(0,sys.argv[1])"]
     if name == "gla_clip":
         code += ["sys.path.insert(1,sys.argv[2])", "from mmseg.structures import SegDataSample",
-                 "import ipdb, openpyxl, gla_clip_segmentor"]
+                 "import importlib, ipdb, openpyxl, cfg",
+                 "importlib.import_module('scripts.real_eval.2026-12-18_gla_clip').prepare_myutils(sys.argv[1])",
+                 "import gla_clip_segmentor"]
     if name == "yoloe":
         code += ["import tempfile, os", "tmp=tempfile.TemporaryDirectory()",
                  "os.environ['YOLO_CONFIG_DIR']=tmp.name",
@@ -199,10 +244,13 @@ def prepare(jobs, cd):
             errors.append(f"{label} · {exc}")
             continue
         for name, spec in group:
+            worker = python
             try:
-                print(f"{name} · проверка импортов · {python}", flush=True)
-                verify(python, name, spec)
-                spec["worker_python"] = python
+                if name == "gla_clip":
+                    worker = gla_worker(python, base, info, cd)
+                print(f"{name} · проверка импортов · {worker}", flush=True)
+                verify(worker, name, spec)
+                spec["worker_python"] = worker
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                errors.append(f"{name} · {python} · {exc}")
+                errors.append(f"{name} · {worker} · {exc}")
     return errors

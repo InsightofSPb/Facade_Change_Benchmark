@@ -168,16 +168,54 @@ class SegSourceTests(unittest.TestCase):
         with patch.object(Path, "is_file", return_value=True), \
                 patch.object(workers, "snapshot", side_effect=versions_for), \
                 patch.object(workers, "overlay", side_effect=["/private/clip", "/private/sam"]) as install, \
+                patch.object(workers, "gla_worker", return_value="/private/gla") as gla, \
                 patch.object(workers, "verify") as verify:
             self.assertEqual(workers.prepare(jobs, self.seg.cd), [])
+        gla.assert_called_once_with("/private/clip", Path("/lposs/python"), legacy, self.seg.cd)
         self.assertEqual(verify.call_count, len(jobs))
         self.assertEqual(install.call_count, 2)
         self.assertTrue({"ipdb", "openpyxl", "clip"} <= install.call_args_list[0].args[2])
         self.assertTrue({"faiss-gpu", "einops", "cv2", "iopath"} <= install.call_args_list[1].args[2])
         self.assertIn("scd_bench", str(install.call_args_list[1].args[0]))
         for name, spec in paths.items():
-            clip = name in ("gla_clip", "yoloe")
-            self.assertEqual(spec["worker_python"], "/private/clip" if clip else "/private/sam")
+            expected = {"gla_clip": "/private/gla", "yoloe": "/private/clip"}
+            self.assertEqual(spec["worker_python"], expected.get(name, "/private/sam"))
+
+    def test_gla_checks_structures_and_reuses_compatible_installation(self):
+        workers = importlib.import_module("facade_change.2026-12-29_seg_workers")
+        base = Path("/lposs/bin/python")
+        info = dict(cuda="11.3", torch="1.12.1", python="3.9.23")
+        url = workers.mmcv_wheel(info)
+        self.assertIn("/cu113/torch1.12.0/mmcv-2.1.0-cp39-cp39-manylinux1_x86_64.whl#sha256=", url)
+        with patch.object(workers, "run") as probe, patch.object(workers, "overlay", return_value="new") as install:
+            self.assertEqual(workers.gla_worker("shared", base, info, self.seg.cd), "shared")
+            self.assertIn("from mmseg.structures import SegDataSample", probe.call_args.args[2])
+            install.assert_not_called()
+            probe.side_effect = ValueError("No module named 'mmseg.structures'")
+            self.assertEqual(workers.gla_worker("shared", base, info, self.seg.cd), "new")
+            self.assertEqual(install.call_args.kwargs, {"gla_parent": "shared"})
+
+    def test_gla_legacy_import_is_scoped_to_the_pinned_helper(self):
+        from types import ModuleType
+
+        gla = self.seg.s1.adapters.gla_clip
+        path = self.root / "myutils.py"
+        source = b"from torch.backends.cuda import sdp_kernel\n"
+        path.write_bytes(source)
+        torch = ModuleType("torch")
+        torch.backends = ModuleType("torch.backends")
+        torch.backends.cuda = ModuleType("torch.backends.cuda")
+        modules = {m.__name__: m for m in (torch, torch.backends, torch.backends.cuda)}
+        with patch.dict(sys.modules, modules), patch.object(sys, "path", [str(self.root), *sys.path]), \
+                patch.object(gla, "MYUTILS_SHA256", hashlib.sha256(source).hexdigest()):
+            sys.modules.pop("myutils", None)
+            gla.prepare_myutils(self.root)
+            self.assertFalse(hasattr(sys.modules.pop("myutils"), "sdp_kernel"))
+            self.assertFalse(hasattr(torch.backends.cuda, "sdp_kernel"))
+            path.write_bytes(source + b"sdp_kernel()\n")
+            with self.assertRaisesRegex(ImportError, "pinned"):
+                gla.prepare_myutils(self.root)
+            self.assertFalse(hasattr(torch.backends.cuda, "sdp_kernel"))
 
     def test_faiss_matches_cuda_and_numpy_or_stops(self):
         workers = importlib.import_module("facade_change.2026-12-29_seg_workers")
