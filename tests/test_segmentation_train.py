@@ -1503,6 +1503,81 @@ class RobustnessTransformTests(unittest.TestCase):
                                       [[0., 1., 0.]])
 
 
+class SegQueueTests(unittest.TestCase):
+    def test_estimate_counts_train_val_and_single_worker_load(self):
+        timer = importlib.import_module("facade_change.2026-12-29_seg_time")
+        history = [dict(seconds=23, train_seconds=10, evaluation_seconds=dict(train=8, val=5), train_evaluated=True)]
+        size = dict(train_originals=128, train_augmented=256, val_originals=64)
+        self.assertEqual(timer.fit_projection(history, size, 20, 192, 25), 2 + 20 * (20 + 10) + 5 * 16)
+        self.assertEqual(timer.image_projection([12, 2, 2], 46, 10), 102)
+        self.assertEqual(timer.image_projection([12, 12, 12], 46), 552)
+
+    def test_estimate_full_and_verified_resume_on_native_val(self):
+        from types import SimpleNamespace
+        from contextlib import ExitStack
+        full = importlib.import_module("facade_change.2026-12-29_seg_full")
+        seg, s1 = full.seg, full.s1
+        images = {k: dict(image_id=k, split="val", building_id="a" if k < 4 else "b", width=k + 1,
+                          height=2, metadata_status="reviewed") for k in range(1, 5)}
+        categories = [dict(id=11, name="CRACK")]
+        data = SimpleNamespace(categories=categories, images=images, coco_background=True,
+                               metadata=dict(sha256={"split": "v1"}, category_to_channel=[dict(category_id=11, channel=0)]))
+
+        def load(key):
+            self.assertIn(key, images)
+            rgb = np.full((2, key + 1, 3), key, np.uint8)
+            truth = np.ones(rgb.shape[:2], np.uint16)
+            return rgb, truth, truth != 0, truth != 0
+
+        data.supervised_image = load
+        data.image_ids = lambda split: list(images) if split == "val" else []
+        check = dict(status="resources_checked", preflight={}, plan="S1", kind="sam3", head=categories,
+                     vocabulary=[dict(name="CRACK", prompts=["crack"])], variant="domain", spatial_protocol="whole",
+                     score_kind="confidence", decision_rule="native", confidence=.5)
+
+        def preflight(data, image, out, config, *args, **kwargs):
+            config["selection"] = dict(image_id=None, valid_mask=None, split="val", coco_background=True)
+            return {"sam3": check}, None, None
+
+        def predict(pool, check, rgb, *args, **kwargs):
+            self.assertTrue(kwargs["keep_worker"])
+            score = np.ones((1, *rgb.shape[:2]), dtype=np.float32)
+            if rgb[0, 0, 0] == 4:
+                score.fill(0)
+            return (dict(scores=score, predictions=score > .5, covered=np.ones(rgb.shape[:2], bool)),
+                    dict(method_metadata={}, class_names=["CRACK"], init_seconds=0., elapsed_seconds=.01,
+                         request_elapsed_seconds=.01, peak_memory_bytes=12))
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            stack.enter_context(patch.object(seg, "PreparedData", return_value=data))
+            stack.enter_context(patch.object(seg.settings, "resolve", side_effect=lambda *a: dict(segmenters={"lposs_stock": {}})))
+            stack.enter_context(patch.object(seg, "frame_checks", side_effect=preflight))
+            infer = stack.enter_context(patch.object(s1, "_native_prediction", side_effect=predict))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            argv = ["--root", tmp, "--methods", "sam3"]
+            root = Path(tmp) / "pipeline_full/segmentation"
+            self.assertEqual(seg.main([*argv, "--estimate"]), 0)
+            self.assertEqual(infer.call_count, 3)
+            probe = next(root.glob("*-estimate"))
+            self.assertGreater(read_json(probe / full.timing.TIMING)["estimated_full_seconds"], 0)
+            with self.assertRaises(SystemExit):
+                seg.main([*argv, "--full", "--resume-from", probe.name])
+            self.assertEqual(seg.main([*argv, "--full"]), 0)
+            self.assertEqual(infer.call_count, 7)
+            first = next(root.glob("*-full"))
+            self.assertTrue(read_json(first / full.timing.TIMING)["estimate_from"])
+            summary = read_json(first / full.REPORT)
+            self.assertEqual(summary["methods"][0]["miou"], .5)
+            self.assertFalse(summary["test_used"])
+            self.assertEqual(seg.main([*argv, "--full", "--resume-from", first.name]), 0)
+            self.assertEqual(infer.call_count, 7)
+            frame = first / "frames/sam3/000001"
+            (frame / "metrics.json").write_text("{}")
+            self.assertEqual(seg.main([*argv, "--full", "--resume-from", first.name]), 0)
+            self.assertEqual(infer.call_count, 8)
+
+
 class ClipComparisonTests(unittest.TestCase):
     def test_exact_tied_ap_and_building_weighting(self):
         study = importlib.import_module("facade_change.2026-12-29_clip_protocol")
@@ -1575,6 +1650,24 @@ class ClipComparisonTests(unittest.TestCase):
             second = study.compare(out, run, data, checks, cache=s1.Cache(out / "cache"),
                                    smoke=False, previous=first)
             self.assertEqual(first, second)
+            self.assertEqual(infer.call_count, 6)
+            # The full queue stores native S1 archives under individual frame directories.
+            directories = {}
+            for method, check in checks.items():
+                target = out / "frames" / method
+                native = s1.Cache(target / "cache")
+                arrays, meta = fake(None, check)
+                recorded = s1._save_native(check, arrays, meta, native, dict(run, rgb_sha256=s1.hash_array(rgb)))
+                write_json(target / "run.json", dict(status="completed"))
+                directories[method] = {"7": dict(path=str(target), sha256=sha256(target / "run.json"),
+                                                  archive_sha256=recorded["artifact_sha256"])}
+            queued = dict(run, native_clip_frames=directories)
+            streamed = study.compare(out, queued, data, checks, cache=None, smoke=False)
+            self.assertEqual(streamed["summary"], first["summary"])
+            self.assertEqual(infer.call_count, 6)
+            directories["maskclip_stock"]["7"]["archive_sha256"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "Изменились оценки"):
+                study.compare(out, queued, data, checks, cache=None, smoke=False, previous=streamed)
             self.assertEqual(infer.call_count, 6)
             write_json(out / "run.json", dict(run, status="completed_smoke", diagnostic_only=True))
             with self.assertRaises(ValueError):

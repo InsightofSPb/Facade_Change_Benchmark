@@ -46,7 +46,11 @@ def main(argv=None):
     parser.add_argument("--cutout-prob", type=float, help="Preparation only; default 0.125")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Short training check using an already complete augmentation snapshot")
+    parser.add_argument("--timing-sample", action="store_true",
+                        help="Measure one short training epoch on fixed crop families and validation originals")
     arguments = vars(parser.parse_args(argv))
+    if arguments["timing_sample"] and any(arguments[k] for k in ("smoke", "prepare_only", "evaluate_run")):
+        parser.error("--timing-sample is a separate training mode")
     if arguments["out"] is None:
         tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         if arguments["evaluate_run"]:

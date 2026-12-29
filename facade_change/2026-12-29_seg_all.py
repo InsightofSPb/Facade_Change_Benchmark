@@ -1,4 +1,4 @@
-"""One-frame segmentation smoke and a separate matched MaskCLIP/LPOSS experiment."""
+"""Segmentation TRAIN/VAL queue, timing, one-frame smoke and matched MaskCLIP/LPOSS."""
 from __future__ import annotations
 
 import argparse
@@ -64,7 +64,7 @@ def image_for(data, image_id):
 
 
 def automatic_support(data, head, *, visual):
-    """Smoke-only, deterministic TRAIN samples. The production resolver checks lineage and leakage."""
+    """Fixed TRAIN selection. The support resolver checks lineage against every requested VAL image."""
     by_class = defaultdict(lambda: defaultdict(float))
     for key in data.image_ids("train"):
         row = data.images[key]
@@ -111,7 +111,7 @@ def support_set(data, head, image, out, path, *, visual):
         write_json(path, automatic_support(data, head, visual=visual))
     manifest = dict(path=str(path), sha256=sha256(path))
     loader = s1.visual.SupportBank if visual else s1.rns.Support
-    return loader(data, head, [image], manifest)
+    return loader(data, head, image if isinstance(image, list) else [image], manifest)
 
 
 def resume_support(args, names):
@@ -171,7 +171,7 @@ def setup_mask2former(worker):
         staged.rename(target)
 
 
-def prepare_heads(root, data, out, config, names, args, fits):
+def prepare_heads(root, data, out, config, names, args, fits, *, timer=None):
     shared = root / "pipeline_full/cd/training/shared"
     aug = shared / "augmentations"
     dino = None
@@ -185,23 +185,29 @@ def prepare_heads(root, data, out, config, names, args, fits):
         started = time.monotonic()
         print(f"\n{name} · проверка весов", flush=True)
         try:
+            if timer:
+                timer.start_fit(name)
             aug_hash = sha256(aug / "run.json")
             cd.check(read_json(shared / base.INPUTS)["shared/augmentations"] == aug_hash,
                      "Аугментации не совпадают с cd-base")
             head, rank = HEADS[name]
             folder = out / "training" / name
-            smoke = args.smoke
+            estimate = getattr(args, "estimate", False)
+            smoke = args.smoke or estimate
             old = previous.get(name, {})
             from_previous = old.get("status") == ("completed_smoke" if smoke else "completed_exploratory")
             if from_previous:
                 folder = Path(old["training_run"]).resolve(strict=True)
-                cd.check(folder.name == name and folder.is_relative_to(root / "pipeline_full"),
+                allowed = (root / "pipeline_full", out.parent)
+                cd.check(folder.name == name and any(folder.is_relative_to(base_dir) for base_dir in allowed),
                          f"Другая папка обучения · {folder}")
             elif name in base.DINO:
                 for candidate, partial in ((shared / name, False),
                                            (shared.parents[1] / base.EPOCH_DIR / "training/shared" / name, True)):
-                    if (candidate / "run.json").is_file() and read_json(candidate / "run.json").get(
-                            "status", "").startswith("completed"):
+                    if partial and not args.smoke:
+                        continue
+                    status = "completed_smoke" if partial else "completed_exploratory"
+                    if (candidate / "run.json").is_file() and read_json(candidate / "run.json").get("status") == status:
                         folder, smoke = candidate, partial
                         break
             if head in CLIP_HEADS:
@@ -235,11 +241,18 @@ def prepare_heads(root, data, out, config, names, args, fits):
                        "--device", cd.DEVICE, "--head", head, "--lora-rank", str(rank),
                        "--batch-size", "2" if head.endswith("_m2f") else "4",
                        "--learning-rate", str(rate), "--out", str(folder), *options]
+                if timer:
+                    cmd.extend(["--epochs", str(timer.epochs)])
                 if smoke:
-                    cmd.append("--smoke")
+                    cmd.append("--timing-sample" if estimate else "--smoke")
                 print(f"{name} · {'1 короткая эпоха' if smoke else 'TRAIN'} · {worker}", flush=True)
-                subprocess.run(cmd, check=True, cwd=cd.REPO)
+                if timer:
+                    timer.train(name, folder, cmd)
+                else:
+                    subprocess.run(cmd, check=True, cwd=cd.REPO)
             fit = verify_fit(folder, name, data, aug_hash, smoke)
+            if timer and not smoke:
+                cd.check(fit["epochs"] == timer.epochs, f"Другое число эпох · {folder}")
             if from_previous:
                 cd.check(fit["checkpoint_sha256"] == old["checkpoint_sha256"],
                          f"Изменились веса после прошлого запуска · {folder}")
@@ -257,12 +270,14 @@ def prepare_heads(root, data, out, config, names, args, fits):
             fits[name] = dict(status="failed", reason=detail)
         fits[name]["seconds"] = round(time.monotonic() - started, 2)
         write_json(out / TRAINING, fits)
+        if timer:
+            timer.finish_fit(name, fits[name])
     for key, parent in ABLATIONS.items():
         if key in names and parent in config["segmenters"]:
             config["segmenters"][key] = dict(config["segmenters"][parent], disable_set_ao=True)
 
 
-def frame_checks(data, image, out, config, names, args, fits):
+def frame_checks(data, image, out, config, names, args, fits, *, targets=None):
     head = s1._project_head(config["vocabularies"]["domain"], data.categories)
     selection = config["selection"] = dict(
         dataset=str(data.dataset_path), split="val", image_id=str(image["image_id"]) if image else None, valid_mask=None,
@@ -290,7 +305,7 @@ def frame_checks(data, image, out, config, names, args, fits):
     bank = support = None
     if "yoloe_visual_sam3" in names:
         try:
-            bank = support_set(data, head, image, out, args.yoloe_visual_support, visual=True)
+            bank = support_set(data, head, targets or image, out, args.yoloe_visual_support, visual=True)
             selection["yoloe_visual_support"] = bank.plan["manifest"]
             write_json(out / "2026-12-29-yoloe-support.json", bank.plan)
             for name, condition in bank.conditions.items():
@@ -303,7 +318,7 @@ def frame_checks(data, image, out, config, names, args, fits):
 
     if set(RNS).intersection(names):
         try:
-            support = support_set(data, head, image, out, args.rns_support, visual=False)
+            support = support_set(data, head, targets or image, out, args.rns_support, visual=False)
             selection["rns_support"] = support.plan["manifest"]
             write_json(out / "2026-12-29-rns-support.json", support.plan)
         except Exception as exc:
@@ -428,6 +443,8 @@ def clip_split(root, out, args):
     origin = args.clip_rescore or args.clip_test
     replay = bool(args.clip_rescore)
     old = read_json(origin / "run.json") if origin else None
+    if old and old["kind"] == "segmentation_estimate":
+        raise ValueError("Замер времени не подходит для пересчёта CLIP или оценки TEST")
     split = old["clip_split"] if replay else "test" if args.clip_test else "val"
     smoke = bool(replay and old["kind"] == "segmentation_smoke")
     locked = previous = None
@@ -466,11 +483,13 @@ def clip_split(root, out, args):
                source_sha256=old["source_sha256"] if replay else sources)
     if replay:
         run.update(clip_parent=str(origin), rescore_source_sha256=sources)
+        if old.get("native_clip_frames"):
+            run["native_clip_frames"] = old["native_clip_frames"]
     if split == "test":
         run.update(clip_val_run=str(val), frozen_thresholds_sha256=sha256(val / clip_study.LOCK))
     write_json(out / "run.json", run)
     try:
-        cache = s1.Cache((origin if replay else out) / "cache")
+        cache = None if run.get("native_clip_frames") else s1.Cache((origin if replay else out) / "cache")
         clip_study.compare(out, run, data, checks, cache=cache, smoke=smoke, locked=locked, previous=previous)
     except BaseException as exc:
         finish_record(out, run, "failed", error=str(exc))
@@ -593,6 +612,8 @@ def execute(root, out, names, args):
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--full", action="store_true", help="Full training and all VAL images. No TEST.")
+    mode.add_argument("--estimate", action="store_true", help="Measure training and inference on a fixed subset")
     mode.add_argument("--smoke", action="store_true", help="Short TRAIN fit, native VAL prediction, no TEST")
     mode.add_argument("--clip-val", action="store_true", help="Fit two CLIP depths and calibrate all six on VAL")
     mode.add_argument("--clip-test", type=Path, metavar="VAL_DIR", help="Apply a frozen full VAL run on TEST")
@@ -613,7 +634,7 @@ def main(argv=None):
                      help="Includes --setup-sources. Add missing packages in private worker environments "
                           "and check imports. May install third-party GPU FAISS wheels for RNS.")
     cli.add_argument("--resume-from", type=Path,
-                     help="Reuse verified training checkpoints from an earlier run in the same mode")
+                     help="Reuse verified training checkpoints and completed full VAL frames from a previous run")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
     cli.add_argument("--yoloe-scan", action="store_true",
                      help="Smoke only. Inspect text YOLOE on VAL and test SAM3 on the first frame with boxes")
@@ -623,13 +644,18 @@ def main(argv=None):
     if args.yoloe_scan and (not args.smoke or args.methods or args.image_id is not None
                            or args.clip_only or args.resume_from):
         cli.error("--yoloe-scan требует --smoke без --methods, --image-id, --clip-only и --resume-from")
-    if (args.setup_sources or args.setup_workers) and not args.smoke:
-        cli.error("--setup-sources и --setup-workers доступны только с --smoke")
+    queue = args.full or args.estimate
+    if (args.setup_sources or args.setup_workers) and not (args.smoke or queue):
+        cli.error("--setup-sources и --setup-workers доступны с --smoke, --estimate и --full")
+    if queue and args.image_id is not None:
+        cli.error("--image-id доступен только с --smoke")
+    if args.estimate and args.resume_from:
+        cli.error("--estimate не переиспользует короткие обучения, уберите --resume-from")
     full_clip = args.clip_val or args.clip_test or args.clip_rescore
     if (args.clip_only or full_clip) and args.methods:
         cli.error("Для общего протокола нужны все шесть вариантов. Уберите --methods.")
     if full_clip and (args.image_id or args.clip_only):
-        cli.error("--image-id и --clip-only доступны в --smoke")
+        cli.error("--image-id и --clip-only несовместимы с отдельными режимами сравнения CLIP")
     if (args.clip_test or args.clip_rescore) and (args.config or args.resume_from or args.setup_lposs):
         cli.error("Для TEST и пересчёта используются сохранённые настройки и веса.")
     names = requested(clip_study.METHODS if args.clip_only or full_clip else args.methods)
@@ -639,6 +665,8 @@ def main(argv=None):
         label = "диагностика YOLOE на VAL · без обучения и TEST"
     if args.clip_test:
         label = "TEST · пороги VAL"
+    if args.estimate:
+        label = "замер времени на части TRAIN и VAL · без TEST"
     print(f"Сегментация · вариантов {len(names)} · {label}")
     print(", ".join(names))
     if args.plan_only:
@@ -646,6 +674,9 @@ def main(argv=None):
     root = args.root.expanduser().resolve()
     try:
         with cache_lock(root / "pipeline_full/segmentation") as parent:
+            if queue:
+                runner = importlib.import_module(".2026-12-29_seg_full", __package__)
+                return runner.execute(root, names, args)
             if args.resume_from:
                 folder = args.resume_from.expanduser()
                 folder = (parent / folder if len(folder.parts) == 1 else folder).resolve(strict=True)
@@ -657,12 +688,18 @@ def main(argv=None):
                     folder = getattr(args, key)
                     if folder:
                         folder = folder.expanduser()
-                        folder = (parent / folder if len(folder.parts) == 1 else folder).resolve(strict=True)
+                        if len(folder.parts) == 1 and (parent / folder).is_dir():
+                            folder = parent / folder
                         if folder.parent != parent:
-                            raise ValueError(f"Укажите папку запуска в {parent}")
+                            target = cd.gate.storage.full_root(root / "pipeline_full") / "segmentation"
+                            folder = (target / folder if len(folder.parts) == 1 else folder).resolve(strict=True)
+                            if folder.parent != target:
+                                raise ValueError(f"Укажите папку запуска в {parent} или {target}")
                         setattr(args, key, folder)
                 stage = "test" if args.clip_test else "val" if args.clip_val else "rescore"
-                out = new_directory(parent / datetime.now().strftime(f"%Y-%m-%d-%H%M%S-%f-clip-{stage}"))
+                target = cd.gate.storage.full_root(root / "pipeline_full") / "segmentation"
+                cd.gate.storage.check_output(target, probe=True)
+                out = new_directory(target / datetime.now().strftime(f"%Y-%m-%d-%H%M%S-%f-clip-{stage}"))
                 return clip_split(root, out, args)
             out = parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-smoke")
             return execute(root, out, names, args)

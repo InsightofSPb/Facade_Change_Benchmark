@@ -124,6 +124,41 @@ class SegSourceTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
+    def test_seg_full_ignores_short_cd_weights_and_reuses_full_weights(self):
+        seg = self.seg
+        shared = self.root / "pipeline_full/cd/training/shared"
+        aug = shared / "augmentations"
+        aug.mkdir(parents=True)
+        (aug / "run.json").write_text("{}")
+        (shared / seg.base.INPUTS).write_text(json.dumps({"shared/augmentations": seg.sha256(aug / "run.json")}))
+        smoke = shared.parents[1] / seg.base.EPOCH_DIR / "training/shared/dino_linear"
+        smoke.mkdir(parents=True)
+        (smoke / "run.json").write_text('{"status":"completed_smoke"}')
+        config = {"segmenters": {"lposs_stock": {}}}
+        args = argparse.Namespace(smoke=False, estimate=False, resume_from=None, methods_config=None,
+                                  setup_mask2former=False)
+        options = dict(worker_python="python", source_root="src", checkpoint_path="weights")
+        with patch.object(seg.cd, "config_sources"), patch.object(seg.cd, "options_for", return_value=options), \
+                patch.object(seg, "verify_fit", return_value={"epochs": 20}):
+            for mode in ("full", "estimate", "shared"):
+                out = self.root / mode
+                out.mkdir()
+                timer, fits = Mock(epochs=20), {}
+                args.estimate = mode == "estimate"
+                if mode == "shared":
+                    folder = shared / "dino_linear"
+                    folder.mkdir()
+                    (folder / "run.json").write_text('{"status":"completed_exploratory"}')
+                seg.prepare_heads(self.root, Mock(), out, config, ["dino_linear"], args, fits, timer=timer)
+                self.assertEqual(fits["dino_linear"]["reused"], mode == "shared")
+                if mode == "shared":
+                    timer.train.assert_not_called()
+                else:
+                    cmd = timer.train.call_args.args[2]
+                    self.assertNotIn("--smoke", cmd)
+                    self.assertEqual("--timing-sample" in cmd, args.estimate)
+                    self.assertEqual(cmd[cmd.index("--epochs") + 1], "20")
+
     def test_external_sources_bpe_and_weight_reuse(self):
         data = Mock(categories=[dict(id=1, name="CRACK")])
         directory = self.root / "weights"

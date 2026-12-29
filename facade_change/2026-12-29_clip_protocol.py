@@ -190,7 +190,8 @@ def compare(out, run, data, checks, *, cache, smoke, locked=None, previous=None)
         raise ValueError("Saved scores are incompatible with this configuration")
     groups = defaultdict(list)
     for key in data.image_ids(split):
-        if smoke and str(key) != run["config"]["selection"]["image_id"]:
+        if smoke and (key not in run["timing_image_ids"] if "timing_image_ids" in run
+                      else str(key) != run["config"]["selection"]["image_id"]):
             continue
         building = s1._building(data.images[key])
         if not building:
@@ -205,7 +206,9 @@ def compare(out, run, data, checks, *, cache, smoke, locked=None, previous=None)
     candidates = grid()
     total = sum(map(len, groups.values())) * len(METHODS)
     replay = previous is not None
-    workers = nullcontext() if replay or smoke else s1.remote.SemanticPool(log_dir=out / "logs")
+    # The full queue already published the native S1 archives, including pre-activation scores.
+    frames = run.get("native_clip_frames")
+    workers = nullcontext() if replay or smoke or frames else s1.remote.SemanticPool(log_dir=out / "logs")
     with workers as pool, tqdm(total=total, desc=f"CLIP · {split.upper()}", unit="фото") as progress:
         for method in METHODS:
             progress.set_postfix_str(method)
@@ -224,7 +227,16 @@ def compare(out, run, data, checks, *, cache, smoke, locked=None, previous=None)
                 maps, packed = [], []
                 for key in ids:
                     frame = s1._frame_arrays(data, key, None, run)
-                    raw, record = _map(cache, pool, run, checks[method], frame, smoke=smoke, replay=replay)
+                    if frames:
+                        saved = frames[method][str(key)]
+                        folder = Path(saved["path"])
+                        if sha256(folder / "run.json") != saved["sha256"]:
+                            raise ValueError(f"Изменилась запись кадра · {folder}")
+                        cache = s1.Cache(folder / "cache")
+                    raw, record = _map(cache, pool, run, checks[method], frame,
+                                       smoke=smoke or bool(frames), replay=replay)
+                    if frames and record["artifact_sha256"] != saved["archive_sha256"]:
+                        raise ValueError(f"Изменились оценки CLIP · {folder}")
                     mask = frame["valid"]
                     binding = dict(key=record["cache_key"], sha256=record["artifact_sha256"],
                                    valid=s1.hash_array(mask), labels=s1.hash_array(frame["packed"]), building=building)
@@ -234,7 +246,7 @@ def compare(out, run, data, checks, *, cache, smoke, locked=None, previous=None)
                     if replay and previous["images"][method][str(key)] != binding:
                         raise ValueError(f"Saved image, labels or scores changed · {method} · {key}")
                     evidence[method][str(key)] = binding
-                    if not smoke:
+                    if not smoke and not frames:
                         for item in record["metadata"]["native"]:
                             native.append(dict(method=method, building=building, image_id=key, **item))
                     maps.append(raw[:, mask])

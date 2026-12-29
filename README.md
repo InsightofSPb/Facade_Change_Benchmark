@@ -284,6 +284,22 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 и соседних папках. Общие обученные веса остаются в WSL.
 Флаг `--full` выбирает большой набор. По умолчанию доступны только TRAIN и VAL.
 
+### Полная сегментация
+
+После CD можно оценить время на небольшой выборке, затем запустить все 26 вариантов.
+Обе команды используют TRAIN и VAL. TEST остаётся закрытым.
+
+```bash
+python -s -u -m facade_change workflow benchmark seg-all --estimate --setup-workers --setup-mask2former --setup-lposs
+python -s -u -m facade_change workflow benchmark seg-all --full --setup-workers --setup-mask2former --setup-lposs
+```
+
+При стандартных путях WSL результаты лежат в `/mnt/d/FacadeResults/pipeline_full/segmentation`.
+В папке запуска ищите `2026-12-29-seg-time.json` с замерами и прогнозом,
+а также `2026-12-29-seg-summary.csv` с результатами. Для продолжения добавьте
+к `--full` флаг `--resume-from ИМЯ_ПАПКИ` и сохраните предыдущую папку.
+[Как считаются время и метрики](docs/2026-10-24-main-workflow.md#полная-сегментация-и-замер-времени).
+
 ### Проверка перед большим запуском
 
 Выполните отдельно из корня репозитория.

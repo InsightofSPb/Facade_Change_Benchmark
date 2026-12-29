@@ -1334,7 +1334,7 @@ def _frame_checks(config, categories, dataset, variants, vocabulary_key, *, meth
 
 
 def compare_frame(out, cache, run, event, variants, vocabulary_key, *, data=None, checks=None,
-                  bank=None, support=None):
+                  bank=None, support=None, pool=None):
     config = run['config']
     frame = _selected_frame(config['selection'], cache, run, data)
     if checks is None:
@@ -1348,6 +1348,10 @@ def compare_frame(out, cache, run, event, variants, vocabulary_key, *, data=None
             run['grid'].update(unknown_label_pixels=int((frame['packed'] == 0).sum()),
                                invalid_known_pixels=int(((frame['packed'] != 0)
                                                          & ~frame['support']).sum()))
+    if pool is not None:
+        if len(checks) != 1:
+            raise ValueError('A persistent worker requires exactly one independent method')
+        return _compare_methods(out, cache, run, event, pool, frame, checks, bank, support, keep=True)
     with remote.SemanticPool(log_dir=out / 'logs') as pool:
         return _compare_methods(out, cache, run, event, pool, frame, checks, bank, support)
 
@@ -1356,7 +1360,7 @@ def _detector_name(name):
     return 'yoloe' if name == YOLOE_REFINED else name.removesuffix('_sam3')
 
 
-def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, support=None):
+def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, support=None, *, keep=False):
     policy = checks.get(REFINED, {}).get('policy')
     yoloe = checks.get(YOLOE_REFINED)
     blocked = {name: c['reason'] for name, c in checks.items()
@@ -1442,7 +1446,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
                 result['native_reused'] = True
             else:
                 arrays, meta = _native_prediction(pool, check, frame['rgb'], run,
-                                                  batch=batch, keep_worker=reuse, support=support)
+                                                  batch=batch, keep_worker=keep or reuse, support=support)
             if check['kind'] == 'rns':
                 result['rns'] = rns.evidence(check, arrays, meta, run['rgb_sha256'])
             if evidence is not None:
@@ -1477,7 +1481,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
             arrays['scores'][active], arrays['predictions'][active], scored,
             frame['packed'], known, run['categories'], run['category_to_channel'],
             coco_background=run['config']['selection'].get('coco_background', False))
-        if policy or yoloe or name == GLA:
+        if policy or yoloe or name == GLA or 'queue_methods' in run:
             _class_coverage(rows, meta['class_names'], arrays, frame)
         if yoloe and batch is not None:
             box_controls[name] = _box_control(arrays, scored, frame, run, rows, active)
@@ -1490,8 +1494,10 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
         if name == GLA:
             result.update(tie_pixels=meta['method_metadata']['tie_pixels'], exclusive=True)
         if 'batch_id' in run:
-            if name == DINO:
+            if check['kind'] == DINO:
                 run['checkpoint_origin_audit'] = meta['method_metadata']['checkpoint_origin_audit']
+                if name != DINO:
+                    run['dino_method'] = name
             if name in adapters.FITTED_CLIP:
                 run.setdefault('clip_audits', {})[name] = dict(origin=check['training_origin'],
                                                                 smoke=check['training_smoke'])
@@ -1546,7 +1552,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
         summary.update(box_union_localization_controls=box_controls,
                        yoloe_paired_differences=_paired_differences(metrics, YOLOE_REFINED))
     atomic_json(out / 'metrics.json', summary)
-    if run['comparison_complete']:
+    if run['comparison_complete'] or (keep and run['records'] == 1 and supported and supported[0]):
         return 'completed', 0
     run['reason'] = {r['segmenter']: r['reason'] for r in coverage if r['reason']} or (
         'No common evaluable classes')
@@ -1569,7 +1575,7 @@ def _diagnostic_only(run, method):
         return (details.get('smoke', run.get('maskclip_training_smoke', False))
                 or not audit.get('checkpoint_train_holdout_identity_disjointness_verified', False))
     audit = run.get('checkpoint_origin_audit', {})
-    return method == DINO and not audit.get(
+    return method == run.get('dino_method', DINO) and not audit.get(
         'checkpoint_train_holdout_identity_disjointness_verified', False)
 
 
@@ -1677,6 +1683,8 @@ def _matched_results(header, first, second):
 
 
 def _batch_methods(run):
+    if 'queue_methods' in run:
+        return tuple(run['queue_methods'])
     selection = run['config']['selection']
     methods = tuple(name for _, name, _ in _comparison_methods(selection)) + (REFINED, YOLOE_REFINED)
     if 'yoloe_visual_support' in selection:
@@ -1746,7 +1754,7 @@ def _single_config(config, key):
 
 
 def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabulary_key,
-                   bank=None, replay=None, support=None):
+                   bank=None, replay=None, support=None, *, pool=None):
     started = time.monotonic()
     out = new_directory(folder)
     run = dict(run_record('semantic_routes', config), run_id=out.name, batch_id=batch['run_id'],
@@ -1754,6 +1762,8 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
                source_sha256=batch['source_sha256'], input_config=batch['input_config'],
                config_revision=digest(config), inference_performed=False, diagnostic_only=False,
                reason=None, records=0, unit_bindings={}, evidence_bindings={})
+    if batch.get('kind') in ('segmentation_full', 'segmentation_estimate'):
+        run['queue_methods'] = list(checks)
     if mask:
         run['validity_mask'] = mask
 
@@ -1772,7 +1782,7 @@ def _attempt_frame(folder, batch, config, data, checks, mask, variants, vocabula
             event('native_reused', parent=run['native_parent'])
         status, code = compare_frame(out, cache, run, event,
                                      variants, vocabulary_key, data=data, checks=checks,
-                                     bank=bank, support=support)
+                                     bank=bank, support=support, **({'pool': pool} if pool is not None else {}))
     except (Exception, KeyboardInterrupt) as error:
         run['reason'] = f'{type(error).__name__}: {error}'
         status, code = (('interrupted', 130) if isinstance(error, KeyboardInterrupt)
@@ -2037,7 +2047,8 @@ def _verified_frame(entry, batch, config, data, mask, checks):
     folder = path.parent
     key = entry['image_id']
     rescore_unknown = saved['status'] == 'incomplete' and _can_rescore_unknown(batch, saved)
-    if (not (rescore_unknown or (saved['status'] == 'completed' and saved['comparison_complete']))
+    singleton = len(checks) == 1 and saved.get('queue_methods') == list(checks)
+    if (not (rescore_unknown or (saved['status'] == 'completed' and (saved['comparison_complete'] or singleton)))
             or saved['records'] != len(checks) or saved['image'] != data.images[key]
             or saved['config_revision'] != digest(config) or saved['config'] != config
             or saved['source_sha256'] != batch['source_sha256']
@@ -2055,9 +2066,11 @@ def _verified_frame(entry, batch, config, data, mask, checks):
         raise ValueError(f'Inconsistent preflight for {key}')
     # Recheck dependencies outside the cache, including a training manifest
     # which might since have disappeared or become available.
-    audit = _dino_audit(checks[DINO], data.metadata)
-    if digest(audit) != digest(saved['checkpoint_origin_audit']):
-        return None
+    for check in checks.values():
+        if check['kind'] == DINO:
+            audit = _dino_audit(check, data.metadata)
+            if digest(audit) != digest(saved['checkpoint_origin_audit']):
+                return None
     arrays = _frame_arrays(data, key, config['selection']['valid_mask'], saved)
     rgb = arrays['rgb']
     marker = folder / 'cache/records' / (saved['input_cache_key'] + '.json')
@@ -2067,6 +2080,8 @@ def _verified_frame(entry, batch, config, data, mask, checks):
                         valid=hash_array(arrays['valid']))
     if previous != {k: hash_array(v) for k, v in arrays.items()}:
         return None
+    if GLA not in checks:
+        return saved
     gla = entry['methods'][GLA]
     marker = read_json(folder / 'cache/records' / (gla['cache_key'] + '.json'))
     layout = adapters.gla_clip.geometry(rgb.shape[:2])
