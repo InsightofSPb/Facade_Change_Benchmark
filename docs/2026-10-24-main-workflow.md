@@ -857,7 +857,7 @@ report-командой для сокращённого RGB/SSIM запуска.
 
 ```bash
 python -s -u -m facade_change workflow benchmark seg-all --plan-only
-python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs --setup-sources
+python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs --setup-workers
 ```
 
 План показывает 26 вариантов без загрузки данных. Для запуска нужны
@@ -890,6 +890,14 @@ python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2fo
   процесса и окружения `~/miniconda3/envs`. Явные настройки имеют приоритет.
   При нехватке ресурсов команда выводит список проблем до создания папки прогона.
   Проверка модулей не гарантирует совместимость CUDA, её проверяет сам smoke.
+- `--setup-workers` включает подготовку исходников и добавляет недостающие зависимости
+  в `~/.cache/facade-change/seg-worker-*`. Отдельные окружения используют установленные
+  Python, PyTorch, torchvision и NumPy. Исходные окружения и веса сохраняются.
+  Для YOLOE используется OpenAI CLIP. Для SAM3 и RNS проверяются функции внимания
+  и импорты авторских моделей. Если в выбранном окружении нет FAISS с поддержкой GPU,
+  команда может установить стороннюю сборку `faiss-gpu-cu11` или `faiss-gpu-cu12`
+  под версию CUDA в PyTorch и версию NumPy. Модель RNS требует работающую GPU FAISS.
+  При повторном запуске укажите тот же флаг для проверки и использования кэша.
 - После прерывания укажите `--resume-from ИМЯ_ПАПКИ` из `pipeline_full/segmentation`.
   Из журнала `2026-12-29-training.json` берутся завершённые короткие обучения.
   Перед повторным использованием проверяются настройки, данные и контрольные

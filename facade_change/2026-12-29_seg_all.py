@@ -408,8 +408,8 @@ def execute(root, out, names, args):
     image = image_for(data, args.image_id)
     print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
     config = settings.resolve(root, data, args.config)
-    if args.setup_sources:
-        settings.setup_sources(config, names, s1)
+    if args.setup_sources or args.setup_workers:
+        settings.setup_sources(config, names, s1, setup_workers=args.setup_workers)
     if args.resume_from:
         resume_support(args, names)
     out = new_directory(out)
@@ -427,6 +427,8 @@ def execute(root, out, names, args):
     run = run_record("segmentation_smoke", config)
     files = [Path(m.__file__) for m in (s1, s1.visual, s1.rns, routes, s1.adapters, s1.worker,
                                        s1.remote, s1.adapters.yoloe, s1.adapters.gla_clip, settings)]
+    if args.setup_workers:
+        files.append(Path(__file__).with_name("2026-12-29_seg_workers.py"))
     run.update(run_id=out.name, source_sha256={p.name: sha256(p) for p in [*files, Path(__file__)]},
                input_config=dict(path=str(config_path), sha256=sha256(config_path)),
                inference_performed=False, diagnostic_only=True, records=0, training=fits)
@@ -495,14 +497,17 @@ def main(argv=None):
                      help="Fetch pinned stock LPOSS sources into an isolated cache if missing")
     cli.add_argument("--setup-sources", action="store_true",
                      help="Prepare pinned GLA-CLIP, DINO, SAM3, YOLOE and RNS code and check worker modules")
+    cli.add_argument("--setup-workers", action="store_true",
+                     help="Includes --setup-sources. Add missing packages in private worker environments "
+                          "and check imports. May install third-party GPU FAISS wheels for RNS.")
     cli.add_argument("--resume-from", type=Path,
                      help="Reuse verified training checkpoints from an earlier run in the same mode")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
     cli.add_argument("--yoloe-visual-support", type=Path)
     cli.add_argument("--rns-support", type=Path)
     args = cli.parse_args(argv)
-    if args.setup_sources and not args.smoke:
-        cli.error("--setup-sources доступен только с --smoke")
+    if (args.setup_sources or args.setup_workers) and not args.smoke:
+        cli.error("--setup-sources и --setup-workers доступны только с --smoke")
     full_clip = args.clip_val or args.clip_test or args.clip_rescore
     if (args.clip_only or full_clip) and args.methods:
         cli.error("Для общего протокола нужны все шесть вариантов. Уберите --methods.")

@@ -37,10 +37,21 @@ def pinned_source(path, repo, revision, marker, *, explicit=False):
 
 
 def worker_modules(executable, modules):
-    """Query the interpreter used by the S1 worker, without importing Torch or loading weights."""
+    """Check installed modules and required attention APIs without loading any weights."""
     probe = """
 import importlib.util, json, sys
 found = [m for m in sys.argv[1:] if importlib.util.find_spec(m) is not None]
+if 'torch' in found and {'torch-SDPA', 'torch-SAM3'}.intersection(sys.argv[1:]):
+    try:
+        import torch
+        if hasattr(torch.nn.functional, 'scaled_dot_product_attention'):
+            found.append('torch-SDPA')
+        if hasattr(getattr(torch, 'compiler', None), 'is_dynamo_compiling'):
+            from torch.nn.attention import sdpa_kernel
+            from torchvision.transforms import v2
+            found.append('torch-SAM3')
+    except Exception:
+        pass
 if 'faiss' in found:
     try:
         import faiss
@@ -58,7 +69,7 @@ print(json.dumps(found))
 
 def choose_workers(jobs):
     """Prefer the configured worker. Only fall back for automatically selected interpreters."""
-    common = {"torch", "torchvision", "numpy", "cv2", "PIL", "tqdm"}
+    common = {"torch", "torchvision", "numpy", "PIL", "tqdm"}
     modules = common.union(*(required for _, _, _, required in jobs)) - {"faiss-gpu"}
     candidates = [sys.executable, *map(str, sorted(cd.ENVIRONMENTS.glob("*/bin/python")))]
     found = {}
@@ -89,7 +100,7 @@ def choose_workers(jobs):
     return errors
 
 
-def setup_sources(config, names, s1):
+def setup_sources(config, names, s1, *, setup_workers=False):
     """Fetch only sources used by the selected smoke routes. Do not fetch checkpoints."""
     selected = set(names)
     segments = config["segmenters"]
@@ -98,7 +109,8 @@ def setup_sources(config, names, s1):
     user = read_json(config["origin"]["path"]) if config["origin"] else {}
     overrides = {**user.get("segmenters", {}), "yoloe": user.get("detectors", {}).get("yoloe", {})}
     errors, jobs = [], []
-    sam_packages = {"timm", "ftfy", "regex", "iopath", "huggingface_hub", "einops"}
+    sam_packages = {"timm", "ftfy", "regex", "iopath", "huggingface_hub", "einops",
+                    "torch-SDPA", "torch-SAM3"}
 
     def worker(key, spec, modules):
         jobs.append((key, spec, "worker_python" in overrides.get(key, {}), modules))
@@ -116,7 +128,7 @@ def setup_sources(config, names, s1):
         prepare("gla_clip", gla, "2btlFe/GLA-CLIP", s1.adapters.gla_clip.REVISION, "gla_clip_segmentor.py")
         prepare("gla_clip", gla, "facebookresearch/dino", s1.adapters.gla_clip.DINO_REVISION,
                 "hubconf.py", "dino_source_root")
-        worker("gla_clip", gla, {"mmengine", "mmcv", "mmseg", "timm", "ftfy", "regex", "ipdb",
+        worker("gla_clip", gla, {"cv2", "mmengine", "mmcv", "mmseg", "timm", "ftfy", "regex", "ipdb",
                                  "matplotlib", "openpyxl", "scipy"})
         for key in ("clip_checkpoint", "dino_checkpoint"):
             if not Path(gla[key]).expanduser().is_file():
@@ -140,7 +152,7 @@ def setup_sources(config, names, s1):
                                        if "sam3_root" in supplied else sam["bpe_path"])
     if "yoloe_sam3" in selected:
         prepare("yoloe", yolo, "THU-MIG/yoloe", s1.adapters.yoloe.REVISION, "ultralytics/cfg/default.yaml")
-        worker("yoloe", yolo, {"clip", "open_clip", "timm"})
+        worker("yoloe", yolo, {"cv2", "clip", "open_clip", "timm"})
         for key in ("checkpoint", "text_checkpoint"):
             if not Path(yolo[key]).expanduser().is_file():
                 errors.append(f"YOLOE · нет весов {yolo[key]}")
@@ -151,19 +163,27 @@ def setup_sources(config, names, s1):
                 errors.append(f"SAM3 · нет файла {sam[key]}")
     if selected.intersection(("rns_patch", "rns_sam21", "rns_sam3")):
         prepare("rns", rns, "TilemahosAravanis/Retrieve-and-Segment", s1.rns.REVISION, "core/rns.py")
-        modules = {"faiss", "faiss-gpu", "open_clip", "hydra", "omegaconf"}
+        modules = {"cv2", "faiss", "faiss-gpu", "open_clip", "hydra", "omegaconf"}
         for mode in ("patch", "sam21", "sam3"):
             if "rns_" + mode not in selected:
                 continue
             variant = config["rns_variants"][mode]
             explicit = "worker_python" in variant or "worker_python" in overrides.get("rns", {})
             variant.setdefault("worker_python", rns["worker_python"])
+            variant.setdefault("source_root", rns["source_root"])
             required = modules | sam_packages if mode == "sam3" else modules
+            if mode == "sam21":
+                required = modules | {"torch-SDPA"}
             jobs.append(("rns_" + mode, variant, explicit, required))
             for key in ("sam_checkpoint", "sam3_bpe"):
                 if key in variant and not Path(variant[key]).expanduser().is_file():
                     errors.append(f"RNS {mode} · нет файла {variant[key]}")
-    errors.extend(choose_workers(jobs))
+    if setup_workers:
+        if not errors:
+            workers = importlib.import_module(".2026-12-29_seg_workers", __package__)
+            errors.extend(workers.prepare(jobs, cd))
+    else:
+        errors.extend(choose_workers(jobs))
     if errors:
         raise ValueError("Подготовка Seg до обучения и инференса ·\n" + "\n".join(errors))
 
@@ -216,7 +236,8 @@ def runtime(executable):
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
-import faiss, json
+import json, torch
+import faiss
 pkg = Path(find_spec('open_clip').origin).parent
 versions = {k: version(k) for k in ('torch', 'torchvision', 'open-clip-torch')}
 print(json.dumps(dict(versions=dict(versions, faiss=faiss.__version__),
@@ -288,7 +309,8 @@ def resolve(root, data, explicit):
                clip_checkpoint=file("ViT-B-16.pt"), dino_source_root=dino,
                dino_checkpoint=file("dino_vitbase8_pretrain.pth"), dino_sha256=DINO_B8)
     gla.update(segmenters.get("gla_clip", {}))
-    sam = dict(kind="sam3", device=cd.DEVICE, worker_python=python("sam3", "facade-sam3", "lposs"),
+    sam = dict(kind="sam3", device=cd.DEVICE,
+               worker_python=python("sam3", "facade-sam3", "sam3_facades_20260907", "lposs"),
                checkpoint=file("sam3.pt"), precision="bfloat16", confidence_threshold=.25, mask_threshold=.5)
     sam_root = Path(source("sam3/model_builder.py", "sam3", "SAM3", "sam3*"))
     if (sam_root / "sam3/model_builder.py").is_file():

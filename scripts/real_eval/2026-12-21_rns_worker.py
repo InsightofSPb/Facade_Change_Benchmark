@@ -192,9 +192,10 @@ def _runtime(cfg, checked):
     _proposal_assets(cfg, checked, root)
 
     import cv2
+    # Load the worker's CUDA runtime before GPU FAISS links against it.
+    import torch
     import faiss
     import open_clip
-    import torch
     from omegaconf import OmegaConf
     from facade_change.segmentation.train import gpu_preflight
 

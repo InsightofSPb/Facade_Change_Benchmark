@@ -289,12 +289,15 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --audit
-python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs
+python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs --setup-workers
 ```
 
 Первая команда проверяет сохранённые результаты CD без GPU. Вторая проверяет
 26 вариантов сегментации на одном снимке VAL. При первом запуске недостающие
-пакеты Mask2Former и исходники LPOSS попадают в отдельный кэш. Недостающие обучаемые модели
+исходники и пакеты попадают в отдельный кэш. Флаг `--setup-workers` проверяет
+импорты и при необходимости ставит зависимости, включая стороннюю сборку GPU FAISS для RNS.
+Для проверки без установки пакетов используйте только `--smoke --setup-sources`.
+Недостающие обучаемые модели
 проходят одну короткую эпоху на TRAIN. Итоги и причины ошибок находятся в
 `pipeline_full/segmentation/*-smoke/2026-12-29-seg-smoke.json`.
 После остановки добавьте `--resume-from ИМЯ_ПАПКИ`. Сохраните исходную папку

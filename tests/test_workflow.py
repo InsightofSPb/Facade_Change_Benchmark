@@ -152,6 +152,55 @@ class SegSourceTests(unittest.TestCase):
         self.assertEqual(variant["sam3_bpe"], sam["bpe_path"])
         self.assertEqual(variant["sam3_root"], sam["source_root"])
         self.assertEqual(variant["sam_checkpoint"], str(directory / "sam3.pt"))
+        self.assertEqual(variant["source_root"], config["segmenters"]["rns"]["source_root"])
+
+    def test_sam_and_rns_share_modern_worker_without_changing_lposs(self):
+        workers = importlib.import_module("facade_change.2026-12-29_seg_workers")
+        versions = dict(cuda="11.8", numpy="1.26.4", torch="2.6", sam3=True, sdpa=True, found=[])
+        legacy = dict(versions, cuda="11.3", torch="1.12", sam3=False, sdpa=False)
+        paths = {name: dict(worker_python="/lposs/python")
+                 for name in ("gla_clip", "yoloe", "sam3", "rns_patch", "rns_sam21", "rns_sam3")}
+        jobs = [(name, spec, False, set()) for name, spec in paths.items()]
+
+        def versions_for(path):
+            return versions if "scd_bench" in str(path) else legacy
+
+        with patch.object(Path, "is_file", return_value=True), \
+                patch.object(workers, "snapshot", side_effect=versions_for), \
+                patch.object(workers, "overlay", side_effect=["/private/clip", "/private/sam"]) as install, \
+                patch.object(workers, "verify") as verify:
+            self.assertEqual(workers.prepare(jobs, self.seg.cd), [])
+        self.assertEqual(verify.call_count, len(jobs))
+        self.assertEqual(install.call_count, 2)
+        self.assertTrue({"ipdb", "openpyxl", "clip"} <= install.call_args_list[0].args[2])
+        self.assertTrue({"faiss-gpu", "einops", "cv2", "iopath"} <= install.call_args_list[1].args[2])
+        self.assertIn("scd_bench", str(install.call_args_list[1].args[0]))
+        for name, spec in paths.items():
+            clip = name in ("gla_clip", "yoloe")
+            self.assertEqual(spec["worker_python"], "/private/clip" if clip else "/private/sam")
+
+    def test_faiss_matches_cuda_and_numpy_or_stops(self):
+        workers = importlib.import_module("facade_change.2026-12-29_seg_workers")
+        self.assertEqual(workers.faiss_wheel(dict(cuda="11.8", numpy="1.26.4")), "faiss-gpu-cu11==1.12.0")
+        self.assertEqual(workers.faiss_wheel(dict(cuda="12.4", numpy="2.0.2")), "faiss-gpu-cu12==1.13.2")
+        with self.assertRaises(ValueError):
+            workers.faiss_wheel(dict(cuda="11.3", numpy="1.26.4"))
+
+    def test_worker_packages_opt_in_and_explicit_base(self):
+        workers = importlib.import_module("facade_change.2026-12-29_seg_workers")
+        spec = dict(worker_python=sys.executable)
+        jobs = [("sam3", spec, True, set())]
+        old = dict(cuda="11.3", sdpa=False, sam3=False)
+        with patch.object(workers, "snapshot", return_value=old) as inspect, \
+                patch.object(workers, "overlay") as install:
+            self.assertIn("SDPA", workers.prepare(jobs, self.seg.cd)[0])
+            inspect.assert_called_once_with(Path(sys.executable))
+            install.assert_not_called()
+        with patch.object(self.seg, "execute") as execute, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                self.seg.main(["--clip-test", "val", "--setup-workers"])
+            self.assertEqual(caught.exception.code, 2)
+            execute.assert_not_called()
 
     def test_explicit_worker_and_checkout_are_not_replaced(self):
         cfg = {"worker_python": "/explicit/python"}
@@ -177,7 +226,7 @@ class SegSourceTests(unittest.TestCase):
     def test_missing_dependencies_stop_before_fit_or_run_creation(self):
         out = self.root / "2026-12-29-smoke"
         image = {"image_id": "319", "width": 100, "height": 50}
-        args = argparse.Namespace(image_id="319", config=None, setup_sources=True)
+        args = argparse.Namespace(image_id="319", config=None, setup_sources=True, setup_workers=False)
         with patch.object(self.seg, "PreparedData"), patch.object(self.seg, "image_for", return_value=image), \
                 patch.object(self.settings, "resolve"), patch.object(self.seg, "prepare_heads") as fit, \
                 patch.object(self.settings, "setup_sources", side_effect=ValueError("missing worker")):
