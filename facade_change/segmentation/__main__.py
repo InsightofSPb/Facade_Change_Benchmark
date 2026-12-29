@@ -21,6 +21,7 @@ def main(argv=None):
                         help="Evaluation only: VAL robustness (default), or unchanged originals with full-photo galleries")
     parser.add_argument("--splits", nargs="+", choices=("train", "val", "test"),
                         help="With --evaluation-mode originals: requested original splits; default val; TEST is explicit opt-in")
+    parser.add_argument("--disable-set-ao", action="store_true", help="Evaluate a SET checkpoint without attention optimization")
     parser.add_argument("--export-probabilities", action="store_true", help="With --evaluate-run, save class probabilities and annotated-support uncertainty diagnostics")
     parser.add_argument("--class-groups", help="Explicit semantic class-group JSON (default: repository semantic_class_groups.json)")
     parser.add_argument("--methods-config", help="DINOv2 config or semantic routes JSON for MaskCLIP FT")
@@ -66,8 +67,11 @@ def main(argv=None):
         export = arguments.pop("export_probabilities")
         reuse = arguments.pop("reuse_augmentations")
         cutmix, cutout = arguments.pop("cutmix_prob"), arguments.pop("cutout_prob")
+        disable_ao = arguments.pop("disable_set_ao")
+        if disable_ao and not evaluation:
+            parser.error("--disable-set-ao requires --evaluate-run")
         if evaluation:
-            allowed = {"--evaluate-run", "--augmentations", "--device", "--batch-size",
+            allowed = {"--disable-set-ao", "--evaluate-run", "--augmentations", "--device", "--batch-size",
                        "--out", "--smoke", "--no-amp", "--export-probabilities",
                        "--evaluation-mode", "--splits"}
             explicit = {value.split("=", 1)[0] for value in argv if value.startswith("--")}
@@ -79,6 +83,8 @@ def main(argv=None):
             options = {}
             if evaluation_mode != "robustness" or splits is not None:
                 options = {"evaluation_mode": evaluation_mode, "splits": splits}
+            if disable_ao:
+                options["disable_set_ao"] = True
             result = evaluate_checkpoint(evaluation, arguments["out"],
                                          augmentations=arguments["augmentations"], device=arguments["device"],
                                          batch_size=arguments["batch_size"], export_probabilities=export,

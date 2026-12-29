@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import HEAD_DESCRIPTIONS, model_recipe, saved_recipe
+from . import HEAD_DESCRIPTIONS, feature_description, model_recipe, saved_recipe
 
 
 class _LoRAQKV(nn.Module):
@@ -65,13 +65,20 @@ class FrozenDinoSegmenter(nn.Module):
             raise ValueError("LoRA requires a fresh DINO backbone for each segmenter")
         self.backbone = backbone
         self.num_classes = int(num_classes)
-        self.intermediate_layers = int(intermediate_layers)
+        self.feature_blocks = self.architecture.get("feature_blocks")
+        if self.feature_blocks and len(backbone.blocks) != 12:
+            raise ValueError("Selected layer probes require a 12-block DINOv2")
+        self.intermediate_layers = len(self.feature_blocks) if self.feature_blocks else int(intermediate_layers)
         self.patch_size = int(patch_size)
         self.feature_channels = int(backbone.embed_dim) * self.intermediate_layers
         self.backbone.requires_grad_(False)
         if head == "maskclip_ft":
             raise ValueError("MaskCLIP requires a local CLIP encoder, not DINOv2")
-        if head != "cnn":
+        self.multiscale = self.architecture.get("decoder") == "mask2former"
+        if self.multiscale:
+            decoder = importlib.import_module(".2026-12-29_mask2former", __package__)
+            self.head = decoder.ClassMaskDecoder(self.architecture, backbone.embed_dim, self.num_classes)
+        elif head != "cnn":
             self.head = nn.Sequential(
                 nn.BatchNorm2d(self.feature_channels),
                 nn.Conv2d(self.feature_channels, self.num_classes, kernel_size=1),
@@ -86,7 +93,7 @@ class FrozenDinoSegmenter(nn.Module):
             )
         # The linear probe is initialized before consuming any RNG for LoRA.
         self.patch_adapters = None
-        if head in ("set", "spatial"):
+        if self.architecture.get("blocks") == "all":
             adapted = importlib.import_module(".2026-12-29_set", __package__)
             self.patch_adapters = adapted.AdaptedBlocks(backbone, self.architecture)
         self.lora_blocks = []
@@ -106,6 +113,13 @@ class FrozenDinoSegmenter(nn.Module):
         self.backbone._segmentation_lora_rank = lora_rank
         self.register_buffer("rgb_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("rgb_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def disable_set_ao(self):
+        """Switch off inference-only amplitude normalization without touching the state dict."""
+        if self.training or self.architecture["head"] not in ("set", "set_m2f"):
+            raise ValueError("SET attention ablation requires an evaluated SET checkpoint")
+        for adapter in self.patch_adapters:
+            adapter.attention_optimization = False
 
     def checkpoint_layers(self):
         """Return only trained modules, including the head's normalization buffers."""
@@ -171,14 +185,17 @@ class FrozenDinoSegmenter(nn.Module):
         else:
             with torch.set_grad_enabled(bool(self.lora_blocks) and torch.is_grad_enabled()):
                 features = self.backbone.get_intermediate_layers(
-                    value, n=self.intermediate_layers, reshape=True)
+                    value, n=self.feature_blocks or self.intermediate_layers, reshape=True)
         expected_shape = (rgb.shape[0], int(self.backbone.embed_dim),
                           value.shape[-2] // self.patch_size,
                           value.shape[-1] // self.patch_size)
         if (len(features) != self.intermediate_layers
                 or any(tuple(feature.shape) != expected_shape for feature in features)):
             raise RuntimeError("Unexpected DINOv2 intermediate feature maps")
-        logits = self.head(torch.cat(features, dim=1))
+        if self.multiscale:
+            logits = self.head(features, value.shape[-2:])
+        else:
+            logits = self.head(torch.cat(features, dim=1))
         logits = F.interpolate(logits, size=value.shape[-2:], mode="bilinear",
                                align_corners=False)
         return logits[..., :height, :width]
@@ -195,7 +212,7 @@ def load_model(source_root, checkpoint_path, num_classes, device,
         **provenance,
         "backbone": "dinov2_vits14",
         "backbone_frozen": True,
-        "features": "last_four_normalized_intermediate_patch_maps",
+        "features": feature_description(model.architecture),
         "head": HEAD_DESCRIPTIONS[head],
         "architecture": model.architecture,
         "lora_block_indices": model.lora_blocks,

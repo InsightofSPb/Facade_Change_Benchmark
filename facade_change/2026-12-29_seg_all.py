@@ -8,6 +8,7 @@ import importlib
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -23,11 +24,16 @@ from .segmentation.data import PreparedData
 cd = base.cd
 s1 = importlib.import_module("scripts.real_eval.2026-12-16_s1_check")
 settings = importlib.import_module(".2026-12-29_seg_config", __package__)
-HEADS = {**base.DINO, "dino_set": ("set", 0), "dino_spatial": ("spatial", 0), "maskclip_ft": ("maskclip_ft", 0)}
+HEADS = {**base.DINO, "dino_linear_last": ("linear_last", 0), "dino_linear_spaced": ("linear_spaced", 0),
+         "dino_set": ("set", 0), "dino_spatial": ("spatial", 0),
+         "dino_set_m2f": ("set_m2f", 0), "dino_spatial_m2f": ("spatial_m2f", 0),
+         "maskclip_ft": ("maskclip_ft", 0)}
+ABLATIONS = {"dino_set_no_ao": "dino_set", "dino_set_m2f_no_ao": "dino_set_m2f"}
 RNS = {"rns_patch": "patch", "rns_sam21": "sam21", "rns_sam3": "sam3"}
-METHODS = (*HEADS, "maskclip_stock", "lposs_stock", "lposs_plus", "lposs_ft", "gla_clip",
+METHODS = (*HEADS, *ABLATIONS, "maskclip_stock", "lposs_stock", "lposs_plus", "lposs_ft", "gla_clip",
            "sam3", "lposs_sam3", "yoloe_sam3", "yoloe_visual_sam3", *RNS)
-DEPENDENCIES = {"lposs_ft": ("maskclip_ft",), "lposs_sam3": ("lposs_stock", "sam3"),
+DEPENDENCIES = {**{k: (v,) for k, v in ABLATIONS.items()},
+                "lposs_ft": ("maskclip_ft",), "lposs_sam3": ("lposs_stock", "sam3"),
                 "yoloe_sam3": ("sam3",), "yoloe_visual_sam3": ("sam3", "yoloe_sam3")}
 REPORT = "2026-12-29-seg-smoke.json"
 CONFIG = "2026-12-29-segmentation.local.json"
@@ -114,11 +120,33 @@ def verify_fit(folder, name, data, aug_hash, smoke):
                 status=run["status"], train_samples=cfg["training_samples"], epochs=cfg["epochs"])
 
 
+def setup_mask2former(worker):
+    """Keep the decoder packages private to this training worker. Reuse its PyTorch and CUDA."""
+    prefix = [worker, "-s", "-B"]
+    path = subprocess.check_output([*prefix, "-c", "from facade_change.segmentation import mask2former_cache; "
+                                    "print(mask2former_cache())"], cwd=cd.REPO, text=True)
+    target = Path(path.strip())
+    if target.is_dir():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    packages = ["transformers==4.46.3", "huggingface-hub==0.26.5", "tokenizers==0.20.3",
+                "safetensors==0.5.3", "regex==2024.11.6"]
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / "packages"
+        subprocess.run([*prefix, "-m", "pip", "install", "--no-deps", "--only-binary=:all:",
+                        "--target", str(staged), *packages], cwd=cd.REPO, check=True)
+        probe = ("import sys; sys.path.insert(0,sys.argv[1]); "
+                 "from transformers.models.mask2former.modeling_mask2former import Mask2FormerPixelDecoder")
+        subprocess.run([*prefix, "-c", probe, str(staged)], cwd=cd.REPO, check=True)
+        staged.rename(target)
+
+
 def prepare_heads(root, data, out, config, names, args, fits):
     shared = root / "pipeline_full/cd/training/shared"
     aug = shared / "augmentations"
     dino = None
     dino_error = None
+    setup_error = None
     stock = config["segmenters"]["lposs_stock"]
     save = out / "2026-12-29-training.local.json"
     write_json(save, config)
@@ -156,10 +184,19 @@ def prepare_heads(root, data, out, config, names, args, fits):
             reused = folder != out / "training" / name
             if not reused:
                 folder.parent.mkdir(exist_ok=True)
-                rate = .001 if name in base.DINO else .0001
+                rate = .001 if head.startswith("linear") or head == "cnn" else .0001
+                if head.endswith("_m2f") and args.setup_mask2former:
+                    if setup_error:
+                        raise ValueError(setup_error)
+                    try:
+                        setup_mask2former(worker)
+                    except Exception as exc:
+                        setup_error = str(exc)
+                        raise
                 cmd = [worker, "-s", "-B", "-u", "-m", "facade_change", "workflow", "train", "segmentation",
                        "--dataset", str(data.dataset_path), "--augmentations", str(aug), "--coco-background",
                        "--device", cd.DEVICE, "--head", head, "--lora-rank", str(rank), "--smoke",
+                       "--batch-size", "2" if head.endswith("_m2f") else "4",
                        "--learning-rate", str(rate), "--out", str(folder), *options]
                 print(f"{name} · 1 короткая эпоха · {worker}", flush=True)
                 subprocess.run(cmd, check=True, cwd=cd.REPO)
@@ -169,12 +206,17 @@ def prepare_heads(root, data, out, config, names, args, fits):
             if name != "maskclip_ft":
                 config["segmenters"][name] = dict(kind=s1.DINO, training_run=str(folder), confidence=.5,
                                                    worker_python=worker, device=cd.DEVICE, variants=["fixed"])
+                if head.endswith("_m2f"):
+                    config["segmenters"][name]["batch_size"] = 2
         except Exception as exc:
             detail = f"{type(exc).__name__} · {exc}"
             print(name, detail, flush=True)
             fits[name] = dict(status="failed", reason=detail)
         fits[name]["seconds"] = round(time.monotonic() - started, 2)
         write_json(out / "2026-12-29-training.json", fits)
+    for key, parent in ABLATIONS.items():
+        if key in names and parent in config["segmenters"]:
+            config["segmenters"][key] = dict(config["segmenters"][parent], disable_set_ao=True)
 
 
 def frame_checks(data, image, out, config, names, args, fits):
@@ -187,13 +229,13 @@ def frame_checks(data, image, out, config, names, args, fits):
         selection["refine_lposs"] = s1.refinement_policy(2)
     if "yoloe_sam3" in names:
         selection["refine_yoloe"] = s1.refinement_policy(2, source="yoloe")
-    methods = [("S1", n, s1.DINO) for n in names if n in HEADS and n != "maskclip_ft"]
+    methods = [("S1", n, s1.DINO) for n in names if n in (*HEADS, *ABLATIONS) and n != "maskclip_ft"]
     methods.extend(row for row in s1._comparison_methods(selection) if row[1] in names)
     print("S1 · проверка моделей в их окружениях", flush=True)
     checks = s1._frame_checks(config, data.categories, data.metadata, routes.variants,
                               routes.vocabulary_key, methods=methods)
     for name in checks:
-        fit = fits.get("maskclip_ft" if name == "lposs_ft" else name, {})
+        fit = fits.get("maskclip_ft" if name == "lposs_ft" else ABLATIONS.get(name, name), {})
         if fit.get("reason"):
             checks[name].update(status="unavailable", reason=fit["reason"])
 
@@ -326,6 +368,8 @@ def main(argv=None):
     cli.add_argument("--config", type=Path, help="Local S1 segmenters, detectors, prompts and RNS variants")
     cli.add_argument("--methods-config", type=Path, help="Local CD methods config for the DINOv2 backbone")
     cli.add_argument("--methods", nargs="+", choices=METHODS)
+    cli.add_argument("--setup-mask2former", action="store_true",
+                     help="Install optional decoder packages into an isolated cache for the DINO worker")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
     cli.add_argument("--yoloe-visual-support", type=Path)
     cli.add_argument("--rns-support", type=Path)

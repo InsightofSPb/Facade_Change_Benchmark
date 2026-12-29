@@ -292,7 +292,8 @@ class _BaseSegmenter:
 class _DinoSegmenter(_BaseSegmenter):
     def __init__(self, config, vocabulary):
         module = importlib.import_module("facade_change.methods.2026-10-14_semantic_dino")
-        keys = ("training_run", "device", "batch_size", "current_manifest", "expected_categories", "crop_size", "crop_stride")
+        keys = ("training_run", "device", "batch_size", "current_manifest", "expected_categories",
+                "crop_size", "crop_stride", "disable_set_ao")
         self.scorer = module.SemanticDINOScorer(**{k: config[k] for k in keys if k in config})
         self.offset = config.get("s2_offset", 0)
         self.audit_grid = "s1_assets_sha256" in config

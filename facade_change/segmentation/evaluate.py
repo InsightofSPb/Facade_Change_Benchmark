@@ -219,13 +219,13 @@ def _comparisons(reports):
 
 def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", batch_size=4,
                         export_probabilities=False, smoke=False, no_amp=False,
-                        evaluation_mode="robustness", splits=None):
+                        evaluation_mode="robustness", splits=None, disable_set_ao=False):
     """Evaluate a verified completed best.pth; robustness remains VAL-only."""
     if evaluation_mode == "originals":
         return evaluate_original_checkpoint(training_run, out, augmentations=augmentations,
                                             device=device, batch_size=batch_size,
                                             export_probabilities=export_probabilities,
-                                            smoke=smoke, no_amp=no_amp, splits=splits)
+                                            smoke=smoke, no_amp=no_amp, splits=splits, disable_set_ao=disable_set_ao)
     if evaluation_mode != "robustness" or splits is not None:
         raise ValueError("--splits requires --evaluation-mode originals; robustness remains VAL-only")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
@@ -249,7 +249,8 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
     # All contracts and CPU-restricted loading above precede GPU initialization.
     gpu = gpu_preflight(device)
     destination = new_directory(out)
-    settings = {"training_run": str(root), "training_run_sha256": sha256(root / "run.json"),
+    settings = {"disable_set_ao": disable_set_ao,
+                "training_run": str(root), "training_run_sha256": sha256(root / "run.json"),
                 "architecture": saved_recipe(config),
                 "head_checkpoint": str(root / "best.pth"),
                 "head_sha256": saved["head_checkpoint"]["sha256"],
@@ -270,6 +271,10 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
     write_json(destination / "config.json", settings)
     try:
         model, _ = _load_trained_model(saved, device)
+        if disable_set_ao:
+            if saved_recipe(config)["head"] not in ("set", "set_m2f"):
+                raise ValueError("--disable-set-ao requires a SET model")
+            model.disable_set_ao()
         reports, exports = {}, []
         for condition in CONDITIONS:
             name = condition["id"]
@@ -320,7 +325,8 @@ def evaluate_checkpoint(training_run, out, augmentations=None, device="cuda:0", 
 
 
 def evaluate_original_checkpoint(training_run, out, augmentations=None, device="cuda:0", batch_size=4,
-                                 export_probabilities=False, smoke=False, no_amp=False, splits=None):
+                                 export_probabilities=False, smoke=False, no_amp=False, splits=None,
+                                 disable_set_ao=False):
     """Frozen best-VAL head, unchanged threshold and full native-image galleries.
 
     TEST is opt-in through the requested split list. TRAIN/VAL RGB and targets
@@ -363,7 +369,8 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
         ids[split] = list(selected[:2] if partial else selected)
     gpu = gpu_preflight(device)
     destination = new_directory(out)
-    settings = {"training_run": str(root), "training_run_sha256": sha256(root / "run.json"),
+    settings = {"disable_set_ao": disable_set_ao,
+                "training_run": str(root), "training_run_sha256": sha256(root / "run.json"),
                 "architecture": saved_recipe(config),
                 "head_checkpoint": str(root / "best.pth"),
                 "head_sha256": saved["head_checkpoint"]["sha256"],
@@ -386,6 +393,10 @@ def evaluate_original_checkpoint(training_run, out, augmentations=None, device="
     write_json(destination / "config.json", settings)
     try:
         model, _ = _load_trained_model(saved, device)
+        if disable_set_ao:
+            if saved_recipe(config)["head"] not in ("set", "set_m2f"):
+                raise ValueError("--disable-set-ao requires a SET model")
+            model.disable_set_ao()
         reports, exports, all_sections = {}, [], []
         for split, data in readers.items():
             folder = destination / split

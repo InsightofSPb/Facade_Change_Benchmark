@@ -147,7 +147,8 @@ class SemanticDINOScorer:
     def __init__(self, training_run=None, device="cpu", batch_size=4,
                  export_probabilities=False, current_manifest=None, expected_categories=None,
                  crop_size=None, crop_stride=None, source_root=None,
-                 backbone_checkpoint=None, head_checkpoint=None, allow_source_change=False):
+                 backbone_checkpoint=None, head_checkpoint=None, allow_source_change=False,
+                 disable_set_ao=False):
         if not training_run:
             raise ValueError("semantic_dino requires training_run with completed best.pth provenance")
         from ..segmentation.evaluate import _checked_run, _load_trained_model
@@ -193,12 +194,15 @@ class SemanticDINOScorer:
         source_compatibility = dict(training_python_tree_sha256=old_source,
             current_python_tree_sha256=current_source, matches_training=current_source == old_source,
             allow_source_change=allow_source_change)
+        if disable_set_ao:
+            model.disable_set_ao()
         self.model = model.requires_grad_(False)
         self.raw_scores = self.native_prediction = None
         self.auxiliary_arrays = {}
         self.metadata = {
             "method": "semantic_dino", "implementation_version": "2026-12-22-v2", "output_kind": "score",
             "architecture": saved_recipe(config),
+            **({"disable_set_ao": True} if disable_set_ao else {}),
             "training_run": str(root), "training_status": record["status"],
             "head_checkpoint": saved["head_checkpoint"],
             "checkpoint_epoch": saved["epoch"],

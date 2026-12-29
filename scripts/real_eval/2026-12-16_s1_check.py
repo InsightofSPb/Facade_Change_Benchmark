@@ -11,7 +11,7 @@ import numpy as np
 
 from facade_change.io import finish_record, new_directory, run_record
 from facade_change.methods.dinov2 import _source_provenance
-from facade_change.segmentation import HEAD_DESCRIPTIONS, saved_recipe
+from facade_change.segmentation import HEAD_DESCRIPTIONS, feature_description, saved_recipe
 from facade_change.segmentation.data import PreparedData, rasterize_annotations
 from facade_change.segmentation.metrics import aggregate_metrics
 from facade_change.semantic_training import audit_semantic_leakage
@@ -113,7 +113,7 @@ def _dino_origin(checked, confidence):
             or model.get('head') != HEAD_DESCRIPTIONS[recipe['head']]):
         raise ValueError('Unverified DINOv2 architecture in training_run')
     plan = 'S1.3' if recipe['lora_rank'] else 'S1.2' if recipe['head'] == 'cnn' else 'S1.0'
-    if recipe['head'] in ('set', 'spatial'):
+    if recipe['head'] in ('set', 'spatial', 'set_m2f', 'spatial_m2f', 'linear_last', 'linear_spaced'):
         plan = 'S1.' + recipe['head']
     # Never open the prepared dataset to guess crop defaults.
     spatial = {key: cfg.get(key) for key in ('crop_size', 'crop_stride')}
@@ -645,7 +645,7 @@ rns = importlib.import_module('.2026-12-21_rns', __package__)
 YOLOE_METHODS = (YOLOE_REFINED, *visual.MODES)
 WORKER_OPTIONS = {
     GLA: set(adapters.gla_clip.PATHS) | {'dino_sha256'},
-    DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories',
+    DINO: {'training_run', 'batch_size', 'current_manifest', 'expected_categories', 'disable_set_ao',
            'crop_size', 'crop_stride'},
     **dict.fromkeys(adapters.CLIP_MODES, {'source_root', 'model_config', 'clip_checkpoint',
                     'dino_source_root', 'dino_checkpoint', 'cache_home', 'graph', 'softmax_scale',
@@ -868,7 +868,10 @@ def _compare_preflight(config, categories, dataset, variants, vocabulary_key, *,
                     raise ValueError('current_manifest changed since frame selection')
                 origin = check['origin']
                 check['plan'] = origin['plan']
-                for key, expected in DINO_PROCESSING.items():
+                recipe = saved_recipe(origin['model'])
+                if spec.get('disable_set_ao') and recipe['head'] not in ('set', 'set_m2f'):
+                    raise ValueError('Attention ablation requires a SET checkpoint')
+                for key, expected in dict(DINO_PROCESSING, features=feature_description(recipe)).items():
                     if origin['model'].get(key) != expected:
                         raise ValueError(f'Unverified training preprocessing: {key}')
                 rows, vocabulary = origin['categories'], []
@@ -1141,6 +1144,8 @@ def _native_prediction(pool, check, rgb, run, *, batch=None, keep_worker=False, 
         if actual != expected:
             raise ValueError('DINO worker best.pth SHA-256 differs from preflight: '
                              f'expected {expected}, got {actual}')
+        if metadata.get('disable_set_ao', False) != checked['config'].get('disable_set_ao', False):
+            raise ValueError('DINO worker used a different attention optimization setting')
         declared = origin['model']
         recipe = saved_recipe(declared)
         loaded = metadata.get('backbone_provenance')

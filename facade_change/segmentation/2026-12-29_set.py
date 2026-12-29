@@ -27,7 +27,8 @@ class TokenAdjustment(nn.Module):
 class PatchAdapter(nn.Module):
     def __init__(self, width, recipe):
         super().__init__()
-        self.spectral = recipe["head"] == "set"
+        self.spectral = recipe["transform"] == "fft2_amp_phase_ifft2_real"
+        self.attention_optimization = True
         self.first = TokenAdjustment(width, recipe["tokens"], recipe["hidden"])
         self.second = TokenAdjustment(width, recipe["tokens"], recipe["hidden"])
 
@@ -43,7 +44,8 @@ class PatchAdapter(nn.Module):
                 # The phase derivative is undefined at zero. Bypass those bins.
                 active = amplitude > 1e-6
                 phase = torch.angle(torch.where(active, spectrum, 1.0))
-                amplitude = (amplitude + self.first(amplitude, normalize=True)).clamp_min(0)
+                correction = self.first(amplitude, normalize=self.attention_optimization)
+                amplitude = (amplitude + correction).clamp_min(0)
                 phase = phase + self.second(phase)
                 adjusted = torch.where(active, torch.polar(amplitude, phase), spectrum)
                 # Taking the real part projects the learned full spectrum onto
