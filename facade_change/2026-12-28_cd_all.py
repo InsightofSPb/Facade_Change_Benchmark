@@ -910,7 +910,8 @@ def main(argv=None):
     scope = cli.add_mutually_exclusive_group()
     scope.add_argument("--smoke-epoch", action="store_true", help="По одной эпохе и замер сравнения TRAIN/VAL")
     scope.add_argument("--smoke-extensions", action="store_true",
-                       help="Только AnomalyDINO, Dinomaly2-B и GeSCF на малой части TRAIN/VAL")
+                       help="Четыре пары TRAIN и VAL. По умолчанию AnomalyDINO, Dinomaly2-B и GeSCF. "
+                            "--methods добавляет в этот же отчёт только выбранные методы")
     scope.add_argument("--full", action="store_true", help="Обучение и сравнение на pipeline_full")
     scope.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
     cli.add_argument("--no-training", action="store_true",
@@ -959,9 +960,9 @@ def launch(cli, args):
                 print("Просмотр VAL" if args.preview else "Последние переходы · фиксированные модели",
                       "· помехи" if args.robustness else "", "· история" if args.history_analysis else "")
                 return 0
+            requested = args.methods or (list(ALIGNED_METHODS) if args.smoke_extensions else None)
             print("Методы", "из зафиксированного VAL" if args.test else ", ".join(
-                ALIGNED_METHODS if args.smoke_extensions else methods(args.methods, args.exclude_methods,
-                                                                     full=args.full or args.smoke_epoch)))
+                methods(requested, args.exclude_methods, full=args.full or args.smoke_epoch or args.smoke_extensions)))
             print("Только пары" if args.pairs_only or args.smoke_extensions else "Пары и доступные этапы истории")
             return 0
         if args.preview:
@@ -976,10 +977,10 @@ def launch(cli, args):
             extensions.setup(sys.modules[__name__], config_sources(root, args.methods_config))
             return 0
         if args.smoke_extensions:
-            if args.methods or args.exclude_methods or args.setup_rscd or args.check_rscd:
-                cli.error("--smoke-extensions использует фиксированный состав методов")
+            if args.setup_rscd or args.check_rscd:
+                cli.error("Подготовьте RSCD отдельно от --smoke-extensions")
             args.smoke_epoch = args.pairs_only = True
-            args.methods = list(ALIGNED_METHODS)
+            args.methods = args.methods or list(ALIGNED_METHODS)
         if args.check_rscd:
             sources = config_sources(root, args.methods_config)
             return int(bool(rscd.prepare(sources, REPO, PRIOR, DRIVE, checkpoint)))

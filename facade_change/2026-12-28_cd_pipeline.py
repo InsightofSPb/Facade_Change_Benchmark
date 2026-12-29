@@ -135,7 +135,8 @@ def run(root, args):
     out = shared / cd.gate.DEV
     if smoke:
         out = out / base.EPOCH_DIR
-    if getattr(args, "smoke_extensions", False):
+    extension_smoke = getattr(args, "smoke_extensions", False)
+    if extension_smoke:
         out = shared / cd.gate.DEV / cd.extensions.SMOKE
     names = cd.methods(args.methods, args.exclude_methods, full=True)
     session = cd.crops_all.full_selection(source, None)
@@ -172,9 +173,10 @@ def run(root, args):
 
     def save():
         failed = [k for k, stage in stages.items() if stage["status"] != "completed"]
+        reused = [k for k, s in stages.items() if s["folder"] == "methods/" + k and k not in names]
         summary = dict(smoke_epoch=smoke, elapsed_seconds=time.monotonic() - started,
                        pair_sample=sampled, pair_full=full, history_full=counts, stages=times,
-                       incomplete=failed, methods=names,
+                       incomplete=failed, methods=names + reused,
                        missing_estimates=[k for k, item in times.items() if "forecast_error" in item])
         if smoke:
             for bound in ("low", "high"):
@@ -254,13 +256,19 @@ def run(root, args):
             saved = read_json(out / TIME_FILE)
             previous = {k: v for k, v in saved["stages"].items()
                         if k not in saved["incomplete"] and "estimated_seconds_high" in v}
-        if not smoke and (args.methods or args.exclude_methods):
+        if (not smoke or extension_smoke) and (args.methods or args.exclude_methods):
             for method in cd.methods(["*"], full=True):
                 record = out / "methods" / method / "run.json"
                 if method in names or not record.is_file() or read_json(record)["status"] != "completed":
                     continue
                 saved = cd.pair_summary(out, method, len(rows), False, crops=source / "crops", targets=targets)
                 stages[method] = dict(folder="methods/" + method, status="completed", detail="Из предыдущего запуска")
+                if extension_smoke:
+                    for key in (method + "-fit", method):
+                        if key in previous:
+                            times[key] = dict(previous[key], reused_timing=True)
+                            stages.setdefault(key, dict(folder=previous[key]["folder"], status="completed",
+                                                        detail="Из предыдущего запуска"))
                 for values in saved["overall_by_split"].values():
                     results.extend(values)
         if not args.no_training and (set(names).intersection(TRAINED) or not args.pairs_only):

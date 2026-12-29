@@ -108,6 +108,8 @@ COMMANDS = {
                                       "Cache-only raw-pair or directed-delta event fusion"),
     },
     "gallery": {
+        "cd-diagnostics": Command("facade_change.2026-12-29_cd_diagnostics",
+                                  "Audit saved pair masks, score ranges and class-conditioned CD on CPU"),
         "classifier-thresholds": Command("facade_change.2026-12-29_classifier_thresholds",
                                          "Compare six area cutoffs using saved classifiers only", ("gallery",)),
         "classifier-balance": Command("facade_change.2026-12-29_classifier_balance",

@@ -63,6 +63,47 @@ def table(rows, fields):
     return f"<section><table><thead><tr>{title}</tr></thead><tbody>{body}</tbody></table></section>"
 
 
+def class_table(rows, unit):
+    """Keep the native SAM decisions next to one another on the same positive support."""
+    focus = ("anychange", "gescf")
+    methods = {r["method"] for r in rows}
+    classes = defaultdict(list)
+    for row in rows:
+        if row["building"] == "ALL":
+            classes[row["category"]].append(row)
+    body = ["<h3>Локализация изменений по классам COCO</h3>",
+            "<p>Класс задаёт разметка. Положительные пиксели — изменения этого класса. "
+            "Ложные срабатывания считаются на общей стабильной области. Изменения только других "
+            "классов и неизвестные пиксели исключены. При пересечении каждый изменившийся класс "
+            "учитывается отдельно. Это оценка локализации по разности COCO, без распознавания типа дефекта.</p>",
+            f"<p>Для F1, IoU, Precision и Recall учитываются {unit} с изменением класса. "
+            "FPR учитывает стабильные пиксели по всей выборке и одинаков для классов одного метода. "
+            "Прочерк означает отсутствие данных для метрики.</p>"]
+    missing = [m for m in focus if m not in methods]
+    if missing:
+        body.append("<p>В этом запуске нет результата для " + ", ".join(missing) + ".</p>")
+    if methods.intersection(focus):
+        comparison = []
+        for category, group in classes.items():
+            native = {r["method"]: r for r in group if r["method"] in focus}
+            row = {"Класс": category, "Зданий с изм.": group[0]["positive_buildings"],
+                   "Изм. px": group[0]["positive_pixels"]}
+            for name, title in zip(focus, ("AnyChange", "GeSCF")):
+                if name in native:
+                    row[title + " Recall"] = native[name]["recall"]
+                    row[title + " F1"] = native[name]["f1"]
+            comparison.append(row)
+        body.append(table(comparison, list(comparison[0])))
+    for category, group in classes.items():
+        first = group[0]
+        caption = (f'{escape(category)} · зданий с изменениями {first["positive_buildings"]}'
+                   f' · изменилось {first["positive_pixels"]:,} px')
+        body.append(f"<details><summary>{caption}</summary>" + table(group, (
+            "method", "positive_units", "positive_pixels", "stable_pixels", "recall", "f1",
+            "iou", "precision", "fpr", "tp", "fn", "fp", "tn")) + "</details>")
+    return "".join(body)
+
+
 def preview(source, inputs):
     from .crop_benchmark import ExportCrops
     from .scorers import make_scorer
@@ -156,7 +197,9 @@ def render(root, selection, costs):
             "<p>Последняя пара на каждом участке с историей от трёх дат. Перекрытия объединены "
             "до порога, каждое здание имеет одинаковый вес. Цель H1 получена из COCO. "
             "H0 повторяет предыдущий снимок. Stable означает нулевую разность разметки.</p>"]
-    for title, records in (("ranking", selection["ranking"]), ("results", rows), ("coverage", area),
+    classes = selection.get("class_results", [])
+    for title, records in (("ranking", selection["ranking"]), ("classes", classes),
+                           ("results", rows), ("coverage", area),
                            ("cost", costs), ("convgru", contrast)):
         if not records:
             continue
@@ -169,13 +212,18 @@ def render(root, selection, costs):
     page.append("<h2>Выбор по чистому VAL</h2><p>" + " · ".join(
         f"{k} <b>{escape(v)}</b>" for k, v in selection["winners"].items()) + "</p>")
     page.append("<p>При равенстве F1 выбирается меньший FPR, затем ID. "
-                "AP рассчитывается по 2049 градациям. Прочерк означает, что метрика не определена.</p>")
+                "AP рассчитывается по 2049 градациям только для непрерывных карт. "
+                "Для AnyChange и GeSCF порог 0,5 в CSV лишь считывает готовую маску 0/1. "
+                "Прочерк означает, что метрика не определена.</p>")
     page.append("<p>" + " · ".join(f"{escape(k)} {v}" for k, v in selection["coverage"].items()) + "</p>")
     page.extend("<p>" + escape(note) + "</p>" for note in dict.fromkeys(notes))
     ranking = sorted([r for r in selection["ranking"] if r["building"] == "ALL"],
                      key=lambda r: (r["group"], -(r["f1"] or 0), r["method"]))
+    ranking = [dict(r, threshold="маска") if r["method"] in {"anychange", "gescf"} else r for r in ranking]
     page.append(table(ranking, ("group", "method", "threshold", "pairs", "known_pixels", "f1", "recall",
                                 "fpr", "ap_binned")))
+    if classes:
+        page.append(class_table(classes, "здания"))
     if area:
         page.append("<h2>Устойчивость и история</h2>")
         page.extend(curve(mean, trial, key) for trial, key in (("H1", "f1"), ("H0", "fpr"), ("H1", "fpr")))

@@ -32,12 +32,13 @@ def slice_targets(data, arrays):
     return np.stack(result)
 
 
-def merged_blocks(data, samples, prediction, native_flags, block_size=256, logit_channels=()):
+def merged_blocks(data, samples, prediction, native_flags, block_size=256, logit_channels=(),
+                  *, raw_classes=False):
     """Yield jointly merged channels before any nonlinear fusion or threshold."""
     grouped = defaultdict(list)
     for sample in samples:
         grouped[tuple(sample[k] for k in ("building_id", "view_id", "previous_year", "current_year"))].append(sample)
-    count_slices = len(slices(data))
+    count_slices = 1 + len(data.categories) if raw_classes else len(slices(data))
     flags = list(native_flags)
     if not flags or block_size < 1:
         raise ValueError("Need channels and a positive block size")
@@ -83,7 +84,10 @@ def merged_blocks(data, samples, prediction, native_flags, block_size=256, logit
                     else:
                         destination += value
                 counts[dst] += valid
-                labels = slice_targets(data, arrays)
+                # The clean CD study uses the unmodified COCO layers. The historical
+                # class-ROI protocol keeps its own restricted negatives and groups.
+                labels = (np.concatenate((arrays["target"][None], arrays["class_targets"]))
+                          if raw_classes else slice_targets(data, arrays))
                 target = np.where(valid[None], labels[(slice(None), *src)], 255)
                 existing = truth[(slice(None), *dst)]
                 ambiguous = conflict[(slice(None), *dst)]

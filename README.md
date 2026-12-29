@@ -314,6 +314,17 @@ python -s -u -m facade_change workflow benchmark cd-all --smoke-extensions
 В полном запуске методы включены по умолчанию.
 [Варианты AnomalyDINO и правила сравнения](docs/2026-10-24-main-workflow.md#anomalydino-dinomaly2-b-и-gescf).
 
+Чтобы добавить AnyChange на тех же восьми парах и открыть поклассовый отчёт, выполните
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --smoke-extensions --methods anychange
+python -s -u -m facade_change workflow gallery cd-diagnostics --smoke-extensions --open
+```
+
+Для [диагностики](docs/2026-10-24-main-workflow.md#диагностика-карт-cd) по готовым картам
+достаточно второй команды. После полного прогона уберите `--smoke-extensions`.
+Отчёт показывает площадь масок, распределение оценок и полноту по классам COCO.
+
 ### Выбор парных методов
 
 По умолчанию CD пропускает `geoscd`, `jpegls_abs`, `jpegls_mod256`, `h264_rgb`

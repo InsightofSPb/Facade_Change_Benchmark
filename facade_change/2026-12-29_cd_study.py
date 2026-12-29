@@ -21,6 +21,7 @@ cd = importlib.import_module(".2026-12-28_cd_all", __package__)
 inputs = importlib.import_module(".2026-12-29_cd_interventions", __package__)
 maps = importlib.import_module(".2026-12-29_cd_maps", __package__)
 report = importlib.import_module(".2026-12-29_cd_report", __package__)
+diagnostics = importlib.import_module(".2026-12-29_cd_diagnostics", __package__)
 fusion = importlib.import_module("data_analysis.2026-11-06_history_fusion")
 metrics = cd.canonical.metrics
 spatial = inputs.spatial
@@ -228,7 +229,7 @@ def group_jobs(study, jobs):
     return groups
 
 
-def prediction_blocks(study, folder, jobs, names, on_clean=False):
+def prediction_blocks(study, folder, jobs, names, on_clean=False, with_classes=False):
     """Merge each pixel once, including class channels before the spatial binary maximum."""
     rows = [study.by_id[j["event_id"]] for j in jobs]
     lookup = {j["event_id"]: j for j in jobs}
@@ -268,14 +269,17 @@ def prediction_blocks(study, folder, jobs, names, on_clean=False):
                 bundles[parent] = maps.read_unit(path / parent, key)[1]
             score = bundles[parent][component]
             stack.append(score[None] if score.ndim == 2 else score)
-        return dict(support=mask, target=truth, class_targets=None), np.concatenate(stack)
+        labels = dict(support=mask, target=truth, class_targets=sample["target"] if with_classes else None)
+        return labels, np.concatenate(stack)
 
-    proxy = SimpleNamespace(categories=[], groups=[], target=lambda eid: item(eid)[0])
+    proxy = SimpleNamespace(categories=study.data.categories if with_classes else [],
+                            groups=[], target=lambda eid: item(eid)[0])
     def reader(row):
         labels, scores = item(row["event_id"])
         return scores, labels["support"]
-    for _, xy, scores, target, region, conflict in metrics.merged_blocks(proxy, rows, reader, flags):
-        if conflict.any():
+    for _, xy, scores, target, region, conflict in metrics.merged_blocks(
+            proxy, rows, reader, flags, raw_classes=with_classes):
+        if conflict[0].any():
             raise ValueError(f"Противоречивые метки COCO на перекрытии · {xy}")
         eligible = region & (target[0] != 255)
         if not eligible.any():
@@ -284,13 +288,18 @@ def prediction_blocks(study, folder, jobs, names, on_clean=False):
         for name in components:
             if name != "context":
                 values[name] = values[name].max(1)
-        yield xy, eligible, target[0][eligible], values
+        yield xy, eligible, target[0][eligible], values, target[1:, eligible] if with_classes else None
 
 
-def histogram(study, folder, jobs, names, on_clean=False, omissions=None, examples=None):
+def histogram(study, folder, jobs, names, on_clean=False, omissions=None, examples=None, class_hist=None):
     totals = {n: np.zeros((2, metrics.BINS), np.int64) for n in names}
     omit = omissions or {}
-    for xy, mask, truth, values in prediction_blocks(study, folder, jobs, names, on_clean):
+    for xy, mask, truth, values, layers in prediction_blocks(
+            study, folder, jobs, names, on_clean, class_hist is not None):
+        if layers is not None:
+            # Keep overlapping positive memberships. Stable negatives already
+            # have a common histogram in totals. Unknown/conflicting labels drop out.
+            channels, pixels = np.nonzero((layers == 1) & (truth == 1))
         for name in names:
             if name in study.fusions:
                 score = study.fuse(name, values, omit.get(name))
@@ -301,6 +310,10 @@ def histogram(study, folder, jobs, names, on_clean=False, omissions=None, exampl
             idx = np.ceil(score * (metrics.BINS-1)).astype(int)
             totals[name] += np.bincount(idx + metrics.BINS * truth.astype(int),
                                         minlength=2 * metrics.BINS).reshape(2, -1)
+            if layers is not None and pixels.size:
+                bins = class_hist[name]
+                bins += np.bincount(channels * metrics.BINS + idx[pixels],
+                                    minlength=bins.size).reshape(bins.shape)
             if examples is not None:
                 examples[xy, name] = (mask, truth, score)
     for name in set(names) & study.fusions.keys():
@@ -336,12 +349,19 @@ def choose(study, folder, jobs, done, frozen):
     study.trial = {j["event_id"]: j["trial"] for j in jobs}
     methods = study.candidates(done)
     gathered, ranking = {}, []
+    classes = diagnostics.ClassReport(study.data.categories)
     for level in ("raw", "fusion"):
         names = [name for name in methods if (name in study.fusions) == (level == "fusion")]
         if not names:
             continue
+        # One positive histogram per building and class, independent of the
+        # binary threshold choice. No additional inference or per-class fit.
+        def empty_hist():
+            return np.zeros((len(study.data.categories), metrics.BINS), np.int64)
+
+        per_class = defaultdict(lambda: defaultdict(empty_hist))
         for (_, _, key), events in tqdm(groups.items(), desc=f"Чистые переходы · {level}"):
-            current = histogram(study, folder, events, names)
+            current = histogram(study, folder, events, names, class_hist=per_class[key[0]])
             for name, hist in current.items():
                 gathered.setdefault(name, {})[key] = hist
         for name in names:
@@ -361,6 +381,11 @@ def choose(study, folder, jobs, done, frozen):
             scores = summarize(tables, cutoff, name in study.native)
             for owner, score in scores.items():
                 ranking.append(dict(building=owner, method=name, group=methods[name], threshold=cutoff, **score))
+                if owner != "ALL":
+                    bins = per_class[owner][name]
+                    first = round(cutoff * (metrics.BINS - 1)) + 1
+                    classes.add(name, study.part, owner, bins.sum(axis=1), bins[:, first:].sum(axis=1),
+                                score["fp"], score["tn"])
     winners = {}
     for group in ("single", "fusion", "history"):
         pool = [r for r in ranking if r["building"] == "ALL" and r["group"] == group and r["f1"] is not None]
@@ -387,6 +412,7 @@ def choose(study, folder, jobs, done, frozen):
                     completed=done, ranking=ranking, notes=study.notes)
     if selected["thresholds"]:
         cd.write_settings(study.root / SELECTION, selected)
+    selected["class_results"] = classes.rows()
     print("Выбор по чистому VAL", winners)
     return selected, gathered
 
