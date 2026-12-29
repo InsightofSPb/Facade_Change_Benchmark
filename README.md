@@ -289,15 +289,23 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --audit
-python -s -u -m facade_change workflow benchmark seg-all --smoke
+python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former
 ```
 
 Первая команда проверяет сохранённые результаты CD без GPU. Вторая проверяет
-18 вариантов сегментации на одном снимке VAL. Недостающие обучаемые модели
+24 варианта сегментации на одном снимке VAL. Для Mask2Former при первом запуске
+дополнительные пакеты устанавливаются в отдельный кэш. Недостающие обучаемые модели
 проходят одну короткую эпоху на TRAIN. Итоги и причины ошибок находятся в
 `pipeline_full/segmentation/*-smoke/2026-12-29-seg-smoke.json`.
 Для повтора отдельных методов добавьте, например, `--methods lposs_ft gla_clip`.
 Подробнее в [описании запуска](docs/2026-10-24-main-workflow.md#проверка-сегментации).
+
+Для проверки обучаемой головы CD на четырёх картах DINOv2 достаточно одной команды.
+Она сама подготовит недостающие карты.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --smoke-epoch --pairs-only --methods dinov2_learned
+```
 
 Для отдельного сравнения MSDZip на синтетических и реальных парах после
 `cd-all --full` выполните `python -s -u -m facade_change workflow benchmark cd-all --compare-msdzip`.

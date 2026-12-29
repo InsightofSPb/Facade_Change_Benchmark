@@ -52,6 +52,45 @@ def make_grid(width, height, size, xs, ys):
 
 @unittest.skipUnless(HAS_TORCH, "optional torch dependency is unavailable")
 class OwnershipTests(unittest.TestCase):
+    def test_layer_probes_and_set_attention_share_weights(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(42)
+            self.check_layer_probes()
+
+    def check_layer_probes(self):
+        class Blocks(TinyBackbone):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList(nn.Identity() for _ in range(12))
+                self.norm = nn.LayerNorm(self.embed_dim)
+
+            def prepare_tokens_with_masks(self, x):
+                return self.project(x).flatten(2).transpose(1, 2)
+
+            def get_intermediate_layers(self, x, n, reshape):
+                self.selected = n
+                return tuple(self.project(x) * (i + 1) for i in n)
+
+        x = torch.linspace(0, 1, 3 * 56 * 56).reshape(1, 3, 56, 56)
+        for head, blocks in (("linear_last", [11]), ("linear_spaced", [2, 5, 8, 11])):
+            model = FrozenDinoSegmenter(Blocks(), 2, head=head)
+            self.assertEqual(model(x).shape, (1, 2, 56, 56))
+            self.assertEqual(model.backbone.selected, blocks)
+        model = FrozenDinoSegmenter(Blocks(), 2, head="set")
+        with self.assertRaises(ValueError):
+            model.disable_set_ao()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        model(x).square().mean().backward()
+        optimizer.step()
+        model.eval()
+        with torch.no_grad():
+            before = model(x)
+            model.disable_set_ao()
+            after = model(x)
+        self.assertTrue(torch.isfinite(after).all())
+        self.assertFalse(torch.equal(before, after))
+        self.assertTrue(all(p.grad is None for p in model.backbone.parameters()))
+
     def test_full_image_callback_predicts_unannotated_crops_once_without_scoring_them(self):
         from types import SimpleNamespace
         from facade_change.segmentation.train import evaluate
