@@ -857,7 +857,7 @@ report-командой для сокращённого RGB/SSIM запуска.
 
 ```bash
 python -s -u -m facade_change workflow benchmark seg-all --plan-only
-python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former
+python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs
 ```
 
 План показывает 24 варианта без загрузки данных. Для запуска нужны
@@ -874,12 +874,22 @@ python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2fo
   дополнительные пакеты в отдельный кэш `~/.cache/facade-change` для версии
   Python процесса DINOv2. Для первой установки нужен доступ к индексу pip.
   Окружение PyTorch и веса DINOv2 сохраняются. Без флага установка не запускается.
+- `--setup-lposs` проверяет наличие `ovs_heritage`. Если локальная копия неполная,
+  команда получает исходники `InsightofSPb/Compress_to_prevent` на ревизии
+  `f4691b751d16123aae5a76f8ba6bc32bea98718d` в отдельный кэш. Каталог
+  `~/LPOSS` и существующие веса остаются без изменений.
+- После прерывания укажите `--resume-from ИМЯ_ПАПКИ` из `pipeline_full/segmentation`.
+  Из журнала `2026-12-29-training.json` берутся завершённые короткие обучения.
+  Перед повторным использованием проверяются настройки, данные и контрольные
+  суммы. Новый отчёт ссылается на прежние веса. Сохраните исходную папку.
 - Варианты `dino_set_no_ao` и `dino_set_m2f_no_ao` проверяются на тех же
   весах, что соответствующие модели SET. Выбор только варианта без AO
   автоматически добавляет исходный вариант.
 - Для YOLOE Visual проверяются один и пять примеров TRAIN. Для
   Retrieve-and-Segment проверяются Patch, SAM2.1 и SAM3. Примеры для этой
-  проверки выбираются из TRAIN. Можно передать свои манифесты через
+  проверки выбираются из TRAIN. При подборе видны класс, номер фотографии
+  и число выбранных примеров. Фиксация и проверка примеров тоже показывают
+  прогресс. Можно передать свои манифесты через
   `--yoloe-visual-support` и `--rns-support`.
 - Локальные настройки читаются из `configs/segmentation.local.json` или
   `configs/semantic.local.json`. Для явного выбора используйте `--config`,

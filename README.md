@@ -289,15 +289,16 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 
 ```bash
 python -s -u -m facade_change workflow benchmark cd-all --audit
-python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former
+python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs
 ```
 
 Первая команда проверяет сохранённые результаты CD без GPU. Вторая проверяет
-24 варианта сегментации на одном снимке VAL. Для Mask2Former при первом запуске
-дополнительные пакеты устанавливаются в отдельный кэш. Недостающие обучаемые модели
+24 варианта сегментации на одном снимке VAL. При первом запуске недостающие
+пакеты Mask2Former и исходники LPOSS попадают в отдельный кэш. Недостающие обучаемые модели
 проходят одну короткую эпоху на TRAIN. Итоги и причины ошибок находятся в
 `pipeline_full/segmentation/*-smoke/2026-12-29-seg-smoke.json`.
-Для повтора отдельных методов добавьте, например, `--methods lposs_ft gla_clip`.
+После остановки добавьте `--resume-from ИМЯ_ПАПКИ`. Сохраните исходную папку
+с весами. Для повтора отдельных методов добавьте, например, `--methods lposs_ft gla_clip`.
 Подробнее в [описании запуска](docs/2026-10-24-main-workflow.md#проверка-сегментации).
 
 Для проверки обучаемой головы CD на четырёх картах DINOv2 достаточно одной команды.

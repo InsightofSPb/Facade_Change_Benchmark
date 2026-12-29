@@ -1,4 +1,4 @@
-"""Resolve a local S1 smoke configuration without downloads or writes to model directories."""
+"""Resolve the S1 smoke configuration and optionally prepare the stock LPOSS source."""
 from __future__ import annotations
 
 import importlib
@@ -7,10 +7,37 @@ from pathlib import Path
 import subprocess
 import sys
 
-from scripts.real_eval.semantic_config import STOCK_SIBLING_NAMES, _vocabularies
+from scripts.real_eval.semantic_config import STOCK_SIBLING_NAMES, _vocabularies, inspect_stock_root
 from .io import read_json, sha256
 
 cd = importlib.import_module(".2026-12-28_cd_all", __package__)
+STOCK_COMMIT = "f4691b751d16123aae5a76f8ba6bc32bea98718d"
+
+
+def stock_source(stock, *, setup, plus):
+    """An old LPOSS training tree may have configs and weights but no ovs_heritage."""
+    cache = Path.home() / ".cache/facade-change"
+    cached = cache / f"lposs-{STOCK_COMMIT[:12]}"
+    config = stock.get("model_config", "configs/stock_lposs.yaml")
+    root = Path(stock["source_root"]).expanduser().resolve()
+
+    def missing(folder):
+        paths = [v["path"] for v in inspect_stock_root(folder, config)["missing"]]
+        extra = folder / "configs/stock_lposs_plus.yaml"
+        if plus and not extra.is_file():
+            paths.append(str(extra))
+        return paths
+
+    absent = missing(root)
+    if absent and (setup or cached.is_dir()):
+        print(f"LPOSS · отсутствует {absent[0]} · проверяю отдельную копию", flush=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        root = cd.extensions.checkout_source("lposs", cache, "InsightofSPb/Compress_to_prevent", STOCK_COMMIT)
+        absent = missing(root)
+    if absent:
+        raise ValueError(f"Неполные исходники LPOSS · {absent[0]} · добавьте --setup-lposs")
+    stock["source_root"] = str(root)
+    print(f"LPOSS · {root} · окружение {stock['worker_python']}", flush=True)
 
 
 def existing_config(root, explicit):

@@ -59,7 +59,7 @@ class MaskClipProjection(nn.Module):
     def __init__(self, stock):
         super().__init__()
         self.architecture = model_recipe("maskclip_ft")
-        self.encoder = stock.model
+        self.encoder = stock.model.requires_grad_(False)
         self.register_buffer("text", stock.prototypes.prototypes.detach().float(), persistent=False)
         visual = self.encoder.clip.visual
         weight = visual.proj.detach().float()
@@ -107,7 +107,8 @@ def load_model(config, device):
         raise ValueError("Expected OpenCLIP ViT-B/16 with a visual projection")
     model = MaskClipProjection(stock)
     return model, dict(
-        backbone="maskclip_vitb16", backbone_frozen=False, trainable="visual.proj",
+        backbone="maskclip_vitb16", backbone_frozen=not any(p.requires_grad for p in model.encoder.parameters()),
+        trainable="visual.proj", trainable_tensor="head.weight",
         architecture=recipe, head=HEAD_DESCRIPTIONS["maskclip_ft"],
         sources=_source_provenance(config["source_root"]),
         checkpoint=stock.metadata["provenance"]["files"]["clip_checkpoint"],

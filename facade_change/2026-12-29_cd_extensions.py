@@ -54,8 +54,8 @@ SMOKE = "2026-12-29-smoke-extensions"
 FIT = "facade_change.2026-12-29_anomaly_fit"
 
 
-def _checkout(name, cache):
-    repo, commit = SOURCES[name]
+def checkout_source(name, cache, repo, commit):
+    """Fetch one pinned source tree into a separate cache, or verify the local copy."""
     folder = cache / f"{name}-{commit[:12]}"
     if not folder.exists():
         print(f"{repo} · {commit}", flush=True)
@@ -159,7 +159,7 @@ def setup(cd, sources):
                 if hub.is_file() and "dinov2_vitb14_reg" in hub.read_text(encoding="utf-8"):
                     folder = root
                     break
-        folder = folder or _checkout(name, cache)
+        folder = folder or checkout_source(name, cache, *SOURCES[name])
         index[name] = dict(source_root=str(folder.resolve()), checkpoint_path=str(path.resolve()),
                            checkpoint_sha256=sha256(path), code=_source_provenance(folder))
         print(f"{name} · {path} · {index[name]['checkpoint_sha256']}", flush=True)

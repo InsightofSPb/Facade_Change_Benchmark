@@ -6,7 +6,7 @@ import shutil
 
 import numpy as np
 
-from facade_change.history_features import Fingerprints
+from facade_change.history_features import Fingerprints, progress
 from facade_change.io import load_rgb, strict_json_decoder
 from . import semantic_adapters as adapters
 from .robustness_common import digest, read_json, sha256
@@ -159,11 +159,12 @@ def _owners(data):
     return {_token(k): v for k, v in split['building_assignments'].items()}
 
 
-def _resolve(data, head, candidates, owners, fp, *, visual=True):
+def _resolve(data, head, candidates, owners, fp, *, visual=True, phase="проверка"):
     if set(candidates) != {c['category_id'] for c in head}:
         raise ValueError('Expected TRAIN candidates for every domain channel')
     classes = []
-    for c in head:
+    method = "YOLOE Visual" if visual else "Retrieve-and-Segment"
+    for c in progress(head, f"{method} · {phase} примеров TRAIN"):
         category = c['category_id']
         groups, first, repeats, seen = set(), [], [], []
         ids = candidates[category]
@@ -196,7 +197,7 @@ def _manifest(resolved):
 def freeze(data, head, candidates, *, visual=True):
     """Freeze curated TRAIN IDs. Only visual prompts require the YOLOE grid check."""
     return _manifest(_resolve(data, head, candidates, _owners(data), Fingerprints(),
-                              visual=visual))
+                              visual=visual, phase="фиксация"))
 
 
 def _condition(classes, name, count):

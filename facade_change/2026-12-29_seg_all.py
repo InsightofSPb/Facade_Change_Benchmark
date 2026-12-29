@@ -37,6 +37,7 @@ DEPENDENCIES = {**{k: (v,) for k, v in ABLATIONS.items()},
                 "yoloe_sam3": ("sam3",), "yoloe_visual_sam3": ("sam3", "yoloe_sam3")}
 REPORT = "2026-12-29-seg-smoke.json"
 CONFIG = "2026-12-29-segmentation.local.json"
+TRAINING = "2026-12-29-training.json"
 
 
 def requested(names):
@@ -72,12 +73,16 @@ def automatic_support(data, head, *, visual):
             if not ann.get("iscrowd") and not ann.get("ignore"):
                 by_class[ann["category_id"]][key] += float(ann.get("area") or 0) / (row["width"] * row["height"])
     candidates = {}
-    for channel in head:
+    method = "YOLOE Visual" if visual else "Retrieve-and-Segment"
+    limit = 5 if visual else 1
+    classes = tqdm(head, desc=f"{method} · подбор TRAIN", unit="класс", dynamic_ncols=True)
+    for channel in classes:
         category = channel["category_id"]
         ids = candidates[category] = []
         bit = 1 << data.category_to_channel[category]
         areas = by_class[category]
-        for key in sorted(areas, key=lambda k: (-areas[k], str(k))):
+        for i, key in enumerate(sorted(areas, key=lambda k: (-areas[k], str(k))), 1):
+            classes.set_postfix_str(f"{channel['name']} · фото {i}/{len(areas)} · выбрано {len(ids)}/{limit}")
             rgb, packed, opaque, valid = data.supervised_image(key)
             mask = opaque & valid & ((packed & bit) != 0)
             if not mask.any() or (not visual and not (mask & (packed == bit)).any()):
@@ -88,8 +93,10 @@ def automatic_support(data, head, *, visual):
                 except ValueError:
                     continue
             ids.append(key)
-            if len(ids) == (5 if visual else 1):
+            if len(ids) == limit:
                 break
+        classes.set_postfix_str(f"{channel['name']} · выбрано {len(ids)}/{limit}", refresh=False)
+    print(f"{method} · отобрано примеров {sum(map(len, candidates.values()))}", flush=True)
     return s1.visual.freeze(data, head, candidates, visual=visual)
 
 
@@ -129,14 +136,17 @@ def setup_mask2former(worker):
     if target.is_dir():
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    packages = ["transformers==4.46.3", "huggingface-hub==0.26.5", "tokenizers==0.20.3",
-                "safetensors==0.5.3", "regex==2024.11.6"]
+    packages = ["huggingface-hub==0.26.5", "tokenizers==0.20.3", "safetensors==0.5.3",
+                "regex==2024.11.6", "PyYAML==6.0.2"]
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         staged = Path(temp) / "packages"
-        subprocess.run([*prefix, "-m", "pip", "install", "--no-deps", "--only-binary=:all:",
-                        "--target", str(staged), *packages], cwd=cd.REPO, check=True)
-        probe = ("import sys; sys.path.insert(0,sys.argv[1]); "
-                 "from transformers.models.mask2former.modeling_mask2former import Mask2FormerPixelDecoder")
+        # Keep the worker's NumPy ABI. Resolve Hub's own dependencies, including YAML.
+        install = [*prefix, "-m", "pip", "install", "--only-binary=:all:", "--target", str(staged)]
+        subprocess.run([*install, *packages], cwd=cd.REPO, check=True)
+        subprocess.run([*install, "--no-deps", "transformers==4.46.3"], cwd=cd.REPO, check=True)
+        probe = ("import sys; sys.path.insert(0,sys.argv[1]); import yaml; "
+                 "from transformers.models.mask2former.modeling_mask2former import "
+                 "Mask2FormerPixelDecoder, Mask2FormerTransformerModule")
         subprocess.run([*prefix, "-c", probe, str(staged)], cwd=cd.REPO, check=True)
         staged.rename(target)
 
@@ -148,6 +158,7 @@ def prepare_heads(root, data, out, config, names, args, fits):
     dino_error = None
     setup_error = None
     stock = config["segmenters"]["lposs_stock"]
+    previous = read_json(args.resume_from / TRAINING) if args.resume_from else {}
     save = out / "2026-12-29-training.local.json"
     write_json(save, config)
     for name in tqdm([n for n in names if n in HEADS], desc="Обучение или проверка весов", unit="мод."):
@@ -160,7 +171,13 @@ def prepare_heads(root, data, out, config, names, args, fits):
             head, rank = HEADS[name]
             folder = out / "training" / name
             smoke = True
-            if name in base.DINO:
+            old = previous.get(name, {})
+            from_smoke = old.get("status") == "completed_smoke"
+            if from_smoke:
+                folder = Path(old["training_run"]).resolve(strict=True)
+                cd.check(folder.name == name and folder.is_relative_to(root / "pipeline_full"),
+                         f"Другая папка обучения · {folder}")
+            elif name in base.DINO:
                 for candidate, partial in ((shared / name, False),
                                            (shared.parents[1] / base.EPOCH_DIR / "training/shared" / name, True)):
                     if (candidate / "run.json").is_file() and read_json(candidate / "run.json").get(
@@ -182,17 +199,17 @@ def prepare_heads(root, data, out, config, names, args, fits):
                 worker = dino["worker_python"]
                 options = ["--source-root", dino["source_root"], "--checkpoint", dino["checkpoint_path"]]
             reused = folder != out / "training" / name
+            if head.endswith("_m2f") and args.setup_mask2former:
+                if setup_error:
+                    raise ValueError(setup_error)
+                try:
+                    setup_mask2former(worker)
+                except Exception as exc:
+                    setup_error = str(exc)
+                    raise
             if not reused:
                 folder.parent.mkdir(exist_ok=True)
                 rate = .001 if head.startswith("linear") or head == "cnn" else .0001
-                if head.endswith("_m2f") and args.setup_mask2former:
-                    if setup_error:
-                        raise ValueError(setup_error)
-                    try:
-                        setup_mask2former(worker)
-                    except Exception as exc:
-                        setup_error = str(exc)
-                        raise
                 cmd = [worker, "-s", "-B", "-u", "-m", "facade_change", "workflow", "train", "segmentation",
                        "--dataset", str(data.dataset_path), "--augmentations", str(aug), "--coco-background",
                        "--device", cd.DEVICE, "--head", head, "--lora-rank", str(rank), "--smoke",
@@ -201,8 +218,12 @@ def prepare_heads(root, data, out, config, names, args, fits):
                 print(f"{name} · 1 короткая эпоха · {worker}", flush=True)
                 subprocess.run(cmd, check=True, cwd=cd.REPO)
             fit = verify_fit(folder, name, data, aug_hash, smoke)
+            if from_smoke:
+                cd.check(fit["checkpoint_sha256"] == old["checkpoint_sha256"],
+                         f"Изменились веса после прошлого запуска · {folder}")
             fits[name] = dict(fit, reused=reused, worker_python=worker)
-            print(f"{name} · {'из CD' if reused else 'обучено'} · {folder}", flush=True)
+            action = "из прошлого smoke" if from_smoke else "из CD" if reused else "обучено"
+            print(f"{name} · {action} · {folder}", flush=True)
             if name != "maskclip_ft":
                 config["segmenters"][name] = dict(kind=s1.DINO, training_run=str(folder), confidence=.5,
                                                    worker_python=worker, device=cd.DEVICE, variants=["fixed"])
@@ -213,7 +234,7 @@ def prepare_heads(root, data, out, config, names, args, fits):
             print(name, detail, flush=True)
             fits[name] = dict(status="failed", reason=detail)
         fits[name]["seconds"] = round(time.monotonic() - started, 2)
-        write_json(out / "2026-12-29-training.json", fits)
+        write_json(out / TRAINING, fits)
     for key, parent in ABLATIONS.items():
         if key in names and parent in config["segmenters"]:
             config["segmenters"][key] = dict(config["segmenters"][parent], disable_set_ao=True)
@@ -232,8 +253,9 @@ def frame_checks(data, image, out, config, names, args, fits):
     methods = [("S1", n, s1.DINO) for n in names if n in (*HEADS, *ABLATIONS) and n != "maskclip_ft"]
     methods.extend(row for row in s1._comparison_methods(selection) if row[1] in names)
     print("S1 · проверка моделей в их окружениях", flush=True)
-    checks = s1._frame_checks(config, data.categories, data.metadata, routes.variants,
-                              routes.vocabulary_key, methods=methods)
+    with tqdm(methods, desc="S1 · проверка окружений", unit="мод.") as progress:
+        checks = s1._frame_checks(config, data.categories, data.metadata, routes.variants,
+                                 routes.vocabulary_key, methods=progress)
     for name in checks:
         fit = fits.get("maskclip_ft" if name == "lposs_ft" else ABLATIONS.get(name, name), {})
         if fit.get("reason"):
@@ -305,6 +327,12 @@ def execute(root, out, names, args):
     image = image_for(data, args.image_id)
     print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
     config = settings.resolve(root, data, args.config)
+    if set(names).intersection({"lposs_stock", "maskclip_stock", "maskclip_ft", "lposs_plus", "lposs_ft"}):
+        try:
+            settings.stock_source(config["segmenters"]["lposs_stock"], setup=args.setup_lposs,
+                                  plus="lposs_plus" in names)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f"LPOSS · {exc}", flush=True)
     fits = {}
     prepare_heads(root, data, out, config, names, args, fits)
     checks, bank, support = frame_checks(data, image, out, config, names, args, fits)
@@ -370,6 +398,10 @@ def main(argv=None):
     cli.add_argument("--methods", nargs="+", choices=METHODS)
     cli.add_argument("--setup-mask2former", action="store_true",
                      help="Install optional decoder packages into an isolated cache for the DINO worker")
+    cli.add_argument("--setup-lposs", action="store_true",
+                     help="Fetch pinned stock LPOSS sources into an isolated cache if missing")
+    cli.add_argument("--resume-from", type=Path,
+                     help="Reuse verified training checkpoints from an earlier smoke folder or its name")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
     cli.add_argument("--yoloe-visual-support", type=Path)
     cli.add_argument("--rns-support", type=Path)
@@ -382,6 +414,12 @@ def main(argv=None):
     root = args.root.expanduser().resolve()
     try:
         with cache_lock(root / "pipeline_full/segmentation") as parent:
+            if args.resume_from:
+                folder = args.resume_from.expanduser()
+                folder = (parent / folder if len(folder.parts) == 1 else folder).resolve(strict=True)
+                cd.check(folder.parent == parent and (folder / TRAINING).is_file(),
+                         f"Укажите предыдущую папку smoke с {TRAINING} внутри {parent}")
+                args.resume_from = folder
             out = new_directory(parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-smoke"))
             return execute(root, out, names, args)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
