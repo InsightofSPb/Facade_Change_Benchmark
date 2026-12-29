@@ -279,8 +279,9 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 В очередь входят парные
 методы, включая AnyChange, сравнение PREVIOUS / EARLIEST / HISTORY,
 объединение карт и оценка классификаторов и пространственных моделей.
-Время и метрики этапов сохраняются в
-`pipeline_full/cd/2026-12-29-train-val/2026-12-28-report.html`.
+В WSL при стандартных путях полный отчёт и карты сохраняются на D в
+`/mnt/d/FacadeResults/pipeline_full/cd/2026-12-29-train-val/2026-12-28-report.html`
+и соседних папках. Общие обученные веса остаются в WSL.
 Флаг `--full` выбирает большой набор. По умолчанию доступны только TRAIN и VAL.
 
 ### Проверка перед большим запуском

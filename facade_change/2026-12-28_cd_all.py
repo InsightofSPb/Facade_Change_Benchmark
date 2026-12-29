@@ -314,7 +314,7 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
     if gate.prior():
         options = read_json(gate.prior().parents[1] / 'configs' / config.name)['methods'][name]
     elif name in ALIGNED_METHODS:
-        fit_out = cd if output else sources[3] / 'pipeline_full/cd' / gate.DEV
+        fit_out = cd if output else gate.development(sources[3] / "pipeline_full")
         options = extensions.inference(sources[3], fit_out, name)
         if (out / "run.json").is_file() and read_json(out / "run.json")["status"] == "completed":
             check(read_json(config) == {"methods": {name: options}}, f"Настройки {name} изменились · {out}")

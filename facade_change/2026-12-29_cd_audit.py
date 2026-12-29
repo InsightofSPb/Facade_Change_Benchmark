@@ -33,12 +33,14 @@ def audit(root, explicit):
     source = root / "pipeline_full"
     folder = source / "cd"
     shared = folder / "training/shared"
-    dev = folder / cd.gate.DEV
+    smoke_root = folder / cd.gate.DEV
+    dev = cd.gate.development(source, writing=True)
     names = cd.methods(full=True)
     total = len(names) + len(cd.LAYER_MAPS) + int("dinomaly2_b" in names)
     print(f"CD · TRAIN/VAL · запусков {len(names)} · карт {total} · без инференса")
     cd.check(source.is_dir(), f"Нет {source}")
     print(f"Свободно {shutil.disk_usage(source).free / 2**30:.1f} ГиБ · {source}")
+    cd.gate.storage.check_output(dev)
     errors = []
 
     def inspect(name, action):
@@ -105,8 +107,8 @@ def audit(root, explicit):
             inspect(name + " · полный запуск", verify_fit)
         else:
             print("К подготовке ·", name)
-    for name, run in (("Smoke расширений", dev / cd.extensions.SMOKE),
-                      ("Общий smoke", dev / base.EPOCH_DIR), ("Полный CD", dev)):
+    for name, run in (("Smoke расширений", smoke_root / cd.extensions.SMOKE),
+                      ("Общий smoke", smoke_root / base.EPOCH_DIR), ("Полный CD", dev)):
         path = run / "2026-12-28-status.json"
         if not path.is_file():
             print(name, "· нет отчёта")
@@ -148,7 +150,7 @@ def audit(root, explicit):
 def compare(root, explicit):
     """Keep the original real-pair maps; evaluate just the old H0 checkpoint on the same ROI IDs."""
     source = root / "pipeline_full"
-    dev = source / "cd" / cd.gate.DEV
+    dev = cd.gate.development(source)
     shared = source / "cd/training/shared"
     method = "msdzip_abs"
     with cd.cache_lock(source / "cd"):

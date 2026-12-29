@@ -369,6 +369,8 @@ def main(argv=None):
                 if read_json(out / gate.LOCK) != plan:
                     raise ValueError("Для этого TEST сохранены другие настройки VAL")
                 targets = out / "targets"
+            else:
+                out = gate.development(dataset)
             path = display(out, *analyze(out, targets, gate.parts(), refine=args.refine),
                            args.smoke_epoch or args.smoke_extensions)
         if args.open:

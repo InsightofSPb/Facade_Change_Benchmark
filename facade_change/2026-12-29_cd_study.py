@@ -136,7 +136,7 @@ class Study:
     def __init__(self, source, plan, base, test):
         self.plan, self.source, self.base = plan, source, base
         self.part = "test" if test else "val"
-        self.dev = source / "cd" / cd.gate.DEV
+        self.dev = cd.gate.development(source)
         self.shared = Path(plan["shared"])
         self.data_path = base if test else self.shared
         self.lock = sha256(self.dev / cd.gate.LOCK)
@@ -553,10 +553,10 @@ def run(root, args):
     source = root / "pipeline_full"
     with cache_lock(source / "cd"):
         plan, test_path = cd.gate.locked(source)
-        base = test_path if args.test else source / "cd" / cd.gate.DEV
+        base = test_path if args.test else cd.gate.development(source)
         frozen = None
         if args.test:
-            chosen = source / "cd" / cd.gate.DEV / STUDY / SELECTION
+            chosen = cd.gate.development(source) / STUDY / SELECTION
             if not chosen.is_file() or read_json(chosen)["lock"] != sha256(chosen.parents[1] / cd.gate.LOCK):
                 raise ValueError(f"Нет актуального {chosen} · workflow benchmark cd-all --select")
             frozen = read_json(chosen)

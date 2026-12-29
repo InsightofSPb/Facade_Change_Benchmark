@@ -322,6 +322,32 @@ class SegSourceTests(unittest.TestCase):
 
 
 class WorkflowCLITests(unittest.TestCase):
+    def test_wsl_output_keeps_smoke_and_inputs_local_and_locks_full_on_drive(self):
+        gate = importlib.import_module("facade_change.2026-12-29_cd_scope")
+        store = gate.storage
+        with tempfile.TemporaryDirectory() as tmp, patch.object(store.platform, "release", return_value="microsoft"), \
+                patch.object(Path, "home", return_value=Path(tmp)), patch.object(store, "DRIVE", Path(tmp) / "d"):
+            source = Path(tmp) / "Facade_Change_Benchmark/pipeline_full"
+            local = source / "cd" / gate.DEV
+            (local / "2026-12-28-smoke-epoch").mkdir(parents=True)
+            small = source.with_name("pipeline_full_tests")
+            self.assertEqual(gate.development(small), small / "cd" / gate.DEV)
+            with self.assertRaisesRegex(ValueError, "не подключён"):
+                gate.development(source, writing=True)
+            store.DRIVE.mkdir()
+            with patch.object(Path, "is_mount", return_value=True):
+                dev = gate.development(source, writing=True)
+                self.assertEqual(dev, store.DRIVE / "FacadeResults/pipeline_full/cd" / gate.DEV)
+                store.check_output(dev)
+                self.assertFalse(dev.exists())
+                store.check_output(dev, probe=True)
+                self.assertEqual(list(dev.iterdir()), [])
+                (dev / gate.LOCK).write_text(json.dumps(dict(parts=["train", "val"], files={})))
+                self.assertEqual(gate.locked(source)[1].parent, dev.parent)
+                (local / "2026-12-28-pipeline.json").touch()
+                with self.assertRaisesRegex(ValueError, "прежний полный"):
+                    gate.development(source, writing=True)
+
     def test_cd_history_reuses_full_token_cache_without_dino_config(self):
         task = importlib.import_module(workflow.COMMANDS["train"]["cd-history"].module)
         with tempfile.TemporaryDirectory() as tmp, patch.object(task.cd, "run_history") as launch:
@@ -331,7 +357,7 @@ class WorkflowCLITests(unittest.TestCase):
             crops = out.parent / "crops"
             crops.mkdir()
             task.cd.write_json(crops / "manifest.json", {"tracks": [
-                dict(track_id="a", distinct_years=3), dict(track_id="b", distinct_years=2)]})
+                dict(track_id="a", distinct_years=3, split="train"), dict(track_id="b", distinct_years=2, split="val")]})
             index = dict(report="report", sequences=[dict(track_id="a")],
                          history_manifest_sha256=task.sha256(crops / "manifest.json"),
                          encoder=dict(backbone="dinov2_vits14", weights_frozen=True, save_patch_tokens=True))
@@ -474,12 +500,14 @@ class WorkflowCLITests(unittest.TestCase):
 
         extra = {"openzl_joint", "openzl_separate", "b11_openzl", "b11_msdzip_openzl"}
         self.assertCountEqual(cd.methods(), (set(ALL_METHODS) - {
-            "arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb"}) | extra)
+            "arib_bps_abs", "arib_bps_mod256", "bcm_net_rgb", "jpegls_abs", "jpegls_mod256",
+            "h264_rgb", "geoscd", "msdzip_mod256"}) | extra)
         self.assertEqual(cd.compression.FUSIONS, {
+            "dinov2_learned": ("dinov2",),
             "b11_openzl": ("dinov2", "openzl_separate"),
             "b11_msdzip_openzl": ("dinov2", "msdzip_abs", "openzl_separate")})
         for name, parents in cd.compression.FUSIONS.items():
-            self.assertTrue(all(cd.methods().index(parent) < cd.methods().index(name) for parent in parents))
+            self.assertTrue(all(cd.methods(full=True).index(parent) < cd.methods(full=True).index(name) for parent in parents))
         self.assertEqual(len(cd.methods()), len(set(cd.methods())))
         parsed = argparse.ArgumentParser.parse_args
 

@@ -10,11 +10,26 @@ from pathlib import Path
 
 from .io import read_json, sha256, write_json
 
+storage = importlib.import_module(".2026-12-29_results", __package__)
 DEV = "2026-12-29-train-val"
 LOCK = "2026-12-29-frozen.json"
 FUSION = "2026-12-29-fusion.json"
 SCOPE = "FACADE_CD_PARTS"
 PARENT = "FACADE_CD_FROZEN"
+
+
+def development(source, *, writing=False):
+    local = source / "cd" / DEV
+    target = storage.full_root(source) / "cd" / DEV
+    if target != local:
+        # The two local smoke subdirectories can coexist with a new full run on D.
+        if (local / "2026-12-28-pipeline.json").exists():
+            if writing or (target / "2026-12-28-pipeline.json").exists():
+                raise ValueError(f"Найден прежний полный CD · {local}. Сохраните его отдельно перед запуском в {target}.")
+            return local
+        if target.resolve() != target:
+            raise ValueError(f"Путь CD перенаправлен · {target}")
+    return target
 
 
 def parts():
@@ -98,7 +113,7 @@ def feature_dir(root):
 
 
 def locked(source):
-    path = source / "cd" / DEV / LOCK
+    path = development(source) / LOCK
     flags = " --full" if source.name == "pipeline_full" else ""
     hint = f"Сначала workflow benchmark cd-all{flags} на TRAIN/VAL"
     if not path.is_file():
@@ -116,7 +131,7 @@ def locked(source):
 
 def holdout(cd, root, args):
     source = root / ("pipeline_full" if args.full else "pipeline_full_tests")
-    clean = source / "cd" / DEV
+    clean = development(source)
     with cd.cache_lock(source / "cd"):
         plan, out = locked(source)
         shared = Path(plan["shared"])

@@ -147,12 +147,11 @@ def run(root, args):
     source = root / "pipeline_full"
     shared = source / "cd"
     smoke = args.smoke_epoch
-    out = shared / cd.gate.DEV
-    if smoke:
-        out = out / base.EPOCH_DIR
     extension_smoke = getattr(args, "smoke_extensions", False)
-    if extension_smoke:
-        out = shared / cd.gate.DEV / cd.extensions.SMOKE
+    if smoke:
+        out = shared / cd.gate.DEV / (cd.extensions.SMOKE if extension_smoke else base.EPOCH_DIR)
+    else:
+        out = cd.gate.development(source, writing=True)
     names = cd.methods(args.methods, args.exclude_methods, full=True)
     session = cd.crops_all.full_selection(source, None)
     all_rows = cd.crops_all.crop_rows(source, session)
@@ -273,6 +272,8 @@ def run(root, args):
         cd.prepare_cd(source, expected, driver, parts, targets, [])
 
     with cache_lock(shared):
+        if not smoke:
+            cd.gate.storage.check_output(out, probe=True)
         out.mkdir(parents=True, exist_ok=True)
         cd.write_settings(out / "2026-12-28-pipeline.json", dict(
             smoke_epoch=smoke, crops=sha256(source / "crops/run.json"), manifest=sha256(manifest),
