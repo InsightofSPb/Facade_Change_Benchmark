@@ -19,7 +19,9 @@ CODECS = ("openzl_joint", "openzl_separate")
 COMPONENTS = {"b11": "dinov2", "msdzip_nll": "msdzip_abs", "openzl_separate": "openzl_separate"}
 FUSIONS = {name: tuple(COMPONENTS[key] for key in _FUSIONS[name])
            for name in ("b11_openzl", "b11_msdzip_openzl")}
-METHODS = (*CODECS, *FUSIONS)
+METHODS = (*CODECS, *FUSIONS)  # CPU codecs and fixed fusions only
+LEARNED = "dinov2_learned"
+FUSIONS[LEARNED] = ("dinov2",)
 
 
 class OpenZLScorer:
@@ -49,10 +51,11 @@ class CachedFusion:
         self.sources = {}
         self.fp = data.fp
         hashes = {}
+        keys = ("b11",) if method == LEARNED else _FUSIONS[method]
         self.metadata = dict(method=method, output_kind="score", device="cpu",
-                             settings=dict(inputs=list(_FUSIONS[method]), run_sha256=hashes,
+                             settings=dict(inputs=list(keys), run_sha256=hashes,
                                            reduction="equal mean of CD-011 scores"))
-        for key in _FUSIONS[method]:
+        for key in keys:
             parent = COMPONENTS[key]
             folder = (Path(root).expanduser() / parent).resolve()
             if folder == out or out in folder.parents or folder in out.parents:
@@ -75,21 +78,25 @@ class CachedFusion:
                     self.metadata["evaluation_split_audit"] = contract["evaluation_split_audit"]
             self.sources[key] = (folder, run)
 
+    def archive(self, key, case):
+        folder, run = self.sources[key]
+        identity = [COMPONENTS[key], case["branch"], case["case_id"]]
+        uid = digest(identity)
+        unit = read_json(artifact(folder, run, f"units/{uid}.json", self.fp.files))
+        name = f"maps/{uid}.npz"
+        if (unit["unit_id"] != uid or [unit["method"], unit["branch"], unit["case_id"]] != identity
+                or unit["artifact_path"] != name or unit["artifact_sha256"] != run["artifact_sha256"][name]):
+            raise ValueError(f"Mismatched component map for {identity}")
+        return artifact(folder, run, name, self.fp.files)
+
     def score_case(self, case, support):
         native = {}
-        for key, (folder, run) in self.sources.items():
-            identity = [COMPONENTS[key], case["branch"], case["case_id"]]
-            uid = digest(identity)
-            unit = read_json(artifact(folder, run, f"units/{uid}.json", self.fp.files))
-            name = f"maps/{uid}.npz"
-            if (unit["unit_id"] != uid or [unit["method"], unit["branch"], unit["case_id"]] != identity
-                    or unit["artifact_path"] != name or unit["artifact_sha256"] != run["artifact_sha256"][name]):
-                raise ValueError(f"Mismatched component map for {identity}")
-            with np.load(artifact(folder, run, name, self.fp.files), allow_pickle=False) as archive:
+        for key in self.sources:
+            with np.load(self.archive(key, case), allow_pickle=False) as archive:
                 value = archive["scores" if key == "b11" else "raw_scores"]
             if (value.shape != support.shape or value.dtype != np.float32
                     or not np.isfinite(value[support]).all() or not np.isnan(value[~support]).all()
                     or np.any(value[support] < 0) or (key == "b11" and np.any(value[support] > 1))):
-                raise ValueError(f"Invalid component scores or support for {identity}")
+                raise ValueError(f"Invalid component scores or support for {case['case_id']}")
             native[key] = value
         return _comparison_scores(native)[self.method]

@@ -166,6 +166,11 @@ class Study:
         for name, members in cd.compression.FUSIONS.items():
             if name in plan["methods"]:
                 self.fusions[name] = list(members)
+        if cd.compression.LEARNED in self.fusions:
+            name = cd.compression.LEARNED
+            self.fusions[name] = list(benchmark.learned.MAPS)
+            contract = self.dev / "methods" / name / "method_contracts" / (name + ".json")
+            self.layer_fit = read_json(contract)["settings"]["fit"]
         self.family = {key: "dinov2" for key in benchmark.LAYER_MAPS}
         self.family["dinov2_b_reg"] = "dinomaly2_b"
         self.thresholds = {}
@@ -204,7 +209,11 @@ class Study:
         started = time.perf_counter()
         members = [x for x in self.fusions[name] if x != omit]
         item = self.rules.get(name)
-        if not item or item["kind"] == "mean":
+        if name == cd.compression.LEARNED:
+            if omit:
+                raise ValueError("Missing DINOv2 input requires retraining")
+            score = benchmark.learned.predict(values, self.layer_fit)
+        elif not item or item["kind"] == "mean":
             score = np.mean([values[k] for k in members], axis=0)
         else:
             columns = [self.parents.index(x) for x in members]
@@ -403,6 +412,7 @@ def choose(study, folder, jobs, done, frozen):
     control = frozen["fixed"] if frozen else None
     if not frozen:
         fixed = [r for r in ranking if r["building"] == "ALL" and r["method"] in study.fusions
+                 and r["method"] != cd.compression.LEARNED
                  and r["f1"] is not None and not study.rules.get(r["method"], {}).get("kind", "").startswith("stack")]
         if fixed:
             control = min(fixed, key=lambda r: (-r["f1"], r["fpr"] if r["fpr"] is not None else 2, r["method"]))["method"]

@@ -108,7 +108,19 @@ def forecast(name, folder, wall, result, sampled, full, counts, output):
             return clock.map_projection(folder, wall, events)
         return clock.fusion_projection(folder, wall, events, observations)
     if folder.parent.name == "methods":
-        return clock.pair_projection(result, name, wall, sampled, full)
+        low, high, details = clock.pair_projection(result, name, wall, sampled, full)
+        if name == cd.compression.LEARNED and result["case_seconds"][name].get("fit"):
+            fit = result["case_seconds"][name]["fit"]
+            batch = fit["batch_size"]
+            steps = (full["train"] + batch - 1) // batch
+            sample_steps = (sampled["train"] + batch - 1) // batch
+            # One smoke batch includes CUDA startup. Only the upper scenario repeats this cost.
+            epoch = fit["epochs_seconds"][0]
+            io = fit["load_seconds"] * (full["train"] / sampled["train"] - 1)
+            low += io + epoch * (fit["full_epochs"] - 1)
+            high += io + epoch * (fit["full_epochs"] * steps / sample_steps - 1)
+            details.update(fit)
+        return low, high, details
     return wall, wall, {}
 
 
@@ -242,6 +254,10 @@ def run(root, args):
             save()
 
     def compare(method):
+        if method == cd.compression.LEARNED and args.no_training:
+            saved = out / "methods" / method / "run.json"
+            cd.check(saved.is_file() and read_json(saved)["status"] == "completed",
+                     "Нет обученной головы DINOv2. Уберите --no-training или исключите dinov2_learned.")
         if method in TRAINED:
             sources[0][method] = trained_options(training, method, smoke)
             saved = out / "methods" / method / "run.json"

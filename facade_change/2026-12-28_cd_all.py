@@ -49,7 +49,8 @@ def methods(include=None, exclude=None, *, full=False):
         from .crop_benchmark import TRAINED_ADAPTERS
 
         supported.extend(TRAINED_ADAPTERS)
-    first = ("rgb_diff", "ssim", "lpips", "dinov2", *compression.CODECS, "b11_openzl",
+        supported.append(compression.LEARNED)
+    first = ("rgb_diff", "ssim", "lpips", "dinov2", compression.LEARNED, *compression.CODECS, "b11_openzl",
              "semantic_dino", "zstd_abs", "zstd_mod256",
              "lzma_abs", "lzma_mod256", "rscd_cmu", "rscd_diff_cmu", "rscd_pscd")
     order = [m for m in first if m in supported]
@@ -327,6 +328,10 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
                 driver = choose_python(candidates, "import zstandard, numpy, cv2, PIL, tqdm, facade_change.crop_benchmark")
             except RuntimeError as exc:
                 raise RuntimeError(f"Zstd · {driver} -s -m pip install zstandard · {exc}") from exc
+        elif name == compression.LEARNED:
+            driver = choose_python([driver, sys.executable, *workers()],
+                                   "import torch, pycocotools.mask, facade_change.crop_benchmark; "
+                                   f"torch.empty(1, device='{DEVICE}')")
         elif name in compression.CODECS:
             try:
                 driver = choose_python([driver, sys.executable, *workers()],
@@ -342,7 +347,8 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
         if name in ALIGNED_METHODS:
             driver = extensions.python(sys.modules[__name__], name)
         elif not gate.prior():
-            options = {} if name in compression.METHODS else options_for(adapter, sources, current, driver, smoke)
+            options = ({} if name in (*compression.METHODS, compression.LEARNED)
+                       else options_for(adapter, sources, current, driver, smoke))
         config.parent.mkdir(parents=True, exist_ok=True)
         content = {"methods": {name: options}}
         if (out / "experiment_contract.json").exists():
@@ -390,6 +396,11 @@ def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
               f"Кэш {name} не соответствует MSDZip 9×9.")
         check(sha256(contract["checkpoint_path"]) == contract["checkpoint_sha256"],
               f"Изменились веса {name}. Кэш сохранён.")
+    if name == compression.LEARNED:
+        contract = read_json(artifact(out, saved, f"method_contracts/{name}.json", {}))
+        fit = contract["settings"]["fit"]
+        check(fit["split"] == "train" and fit["known_pixels"] > fit["changed_pixels"] > 0
+              and fit["parameter_sha256"] != fit["initial_sha256"], "Не подтверждено обучение головы DINOv2")
     if name == "b11_msdzip_openzl":
         contract = read_json(artifact(out, saved, f"method_contracts/{name}.json", {}))
         check(contract["settings"].get("msdzip_protocol") == compression.BLOCK_VERSION,

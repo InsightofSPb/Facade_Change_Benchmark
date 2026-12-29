@@ -34,10 +34,11 @@ from scripts.real_eval.real_gt_metrics import evaluate_mask
 
 
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
+learned = importlib.import_module(".2026-12-29_dino_fusion", __package__)
 # Distinct runs and thresholds, shared inference implementations.
 TRAINED_ADAPTERS = {"semantic_dino_cnn": "semantic_dino", "semantic_dino_lora": "semantic_dino",
                     "rscd_facade": "rscd_pscd", "rscd_facade_finetuned": "rscd_pscd"}
-EXPORT_METHODS = (*ALL_METHODS, *compression.METHODS, *TRAINED_ADAPTERS, *ALIGNED_METHODS)
+EXPORT_METHODS = (*ALL_METHODS, *compression.METHODS, compression.LEARNED, *TRAINED_ADAPTERS, *ALIGNED_METHODS)
 PROTOCOL = "crop-development-clean-train-v1"
 FULL_PROTOCOL = "crop-export-clean-val-v2"
 SMOKE_PROTOCOL = "crop-export-smoke-v1"
@@ -652,7 +653,7 @@ def run(args):
     layer_mode = getattr(args, "dino_layers", False)
     fusions = [m for m in args.methods if m in compression.FUSIONS]
     if bool(fusions) != bool(getattr(args, "component_runs", None)):
-        raise ValueError("--component-runs is required only for cached OpenZL fusions on --crops")
+        raise ValueError("--component-runs is required only for cached map fusions on --crops")
     if layer_mode and (not raw_export or "dinov2" not in args.methods):
         raise ValueError("--dino-layers requires --crops and --methods dinov2")
     if raw_export:
@@ -685,8 +686,8 @@ def run(args):
     if set(options)-allowed_methods:
         raise ValueError("Unknown method name in methods configuration")
     for method in args.methods:
-        if method in compression.METHODS and options.get(method):
-            raise ValueError(f"{method} uses fixed CD-011 settings")
+        if method in (*compression.METHODS, compression.LEARNED) and options.get(method):
+            raise ValueError(f"{method} uses fixed benchmark settings")
         if method.startswith("msdzip_") and not options.get(method, {}).get("checkpoint_path"):
             raise ValueError(f"{method} requires checkpoint_path in --methods-config")
         if raw_export and (method.startswith("arib_bps_") or method == "bcm_net_rgb"):
@@ -697,7 +698,9 @@ def run(args):
                Path(__file__).with_name("2026-10-14_temporal_experiment.py"),
                Path(__file__).with_name("2026-10-04_msdzip_h0.py"),
                Path(__file__).parent.parent / "scripts/real_eval/real_gt_metrics.py"]
-    with_compression = set(args.methods).intersection(compression.METHODS)
+    with_compression = set(args.methods).intersection((*compression.METHODS, compression.LEARNED))
+    if compression.LEARNED in args.methods:
+        modules.append(Path(learned.__file__))
     if with_compression:
         modules.extend([Path(compression.__file__), Path(__file__).with_name("alignment_session.py")])
     if layer_mode or with_compression:
@@ -785,7 +788,9 @@ def run(args):
                 report = _gpu_report(settings.get("device"))
                 if report:
                     store.event("gpu_preflight", method=method, report=report)
-                if method in cached_fusions:
+                if method == compression.LEARNED:
+                    scorer = learned.Head(cached_fusions[method], data, out, args.device, gate.prior())
+                elif method in cached_fusions:
                     scorer = cached_fusions[method]
                 elif method in ALIGNED_METHODS:
                     scorer = aligned_scorer(method, settings)
@@ -946,6 +951,8 @@ def run(args):
                             html_rows.append(_gallery_row(case, variant, reference, source, target, arrays[score_key], prediction))
                     eval_seconds[case["split"]] += time.monotonic() - case_started
                 case_seconds[method] = dict(calibration=calibration_seconds, evaluation=dict(eval_seconds))
+                if method == compression.LEARNED:
+                    case_seconds[method]["fit"] = scorer.timing
                 if method in ALIGNED_METHODS and str(settings["device"]).startswith("cuda"):
                     peak = torch.cuda.max_memory_allocated(settings["device"]) / 2**30
                     case_seconds[method]["peak_gib"] = peak
@@ -1029,7 +1036,7 @@ def parser():
                      help="With --crops: default train val test. VAL is required except for --smoke-pairs.")
     cli.add_argument("--methods", nargs="+", choices=EXPORT_METHODS, default=["rgb_diff", "ssim"])
     cli.add_argument("--component-runs", default=argparse.SUPPRESS,
-                     help="Directory of completed per-method runs for cached OpenZL fusions on --crops")
+                     help="Directory of completed per-method runs for cached map fusions on --crops")
     cli.add_argument("--dino-layers", action="store_true", default=argparse.SUPPRESS,
                      help="Add blocks 2/5/8, mean, fixed weights and diagnostic head. dinov2 is block 11.")
     cli.add_argument("--methods-config", help="Existing local source/weights/worker-Python method options")

@@ -749,8 +749,7 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with (self.root / "run/classes.csv").open() as stream:
             self.assertEqual(len(list(csv.DictReader(stream))), 36)
 
-    def test_crop_layers_share_one_archive_and_calibrate_separately(self):
-        calls = []
+    def layer_pool(self, calls):
         rgb = benchmark.make_scorer("rgb_diff")
 
         class Pool:
@@ -771,7 +770,11 @@ class FullCropBenchmarkTests(unittest.TestCase):
             def release(self):
                 pass
 
-        with patch.object(benchmark, "RemotePool", Pool):
+        return Pool
+
+    def test_crop_layers_share_one_archive_and_calibrate_separately(self):
+        calls = []
+        with patch.object(benchmark, "RemotePool", self.layer_pool(calls)):
             result = benchmark.run(self.args("--methods", "dinov2", "--dino-layers"))
         self.assertEqual(len(calls), 9)
         self.assertEqual(result["methods"], ["dinov2", *benchmark.LAYER_MAPS])
@@ -787,6 +790,44 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with np.load(run / rows[0]["score_path"], allow_pickle=False) as archive:
             self.assertEqual(set(archive.files), {r["score_key"] for r in rows})
             np.testing.assert_array_equal(archive["dinov2_block_2"], archive["scores"] / 8)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "optional torch dependency is unavailable")
+    def test_train_fusion_from_verified_maps_and_replay_frozen_head(self):
+        calls = []
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        name = "dinov2_learned"
+        self.assertEqual(cd.methods([name], full=True), ["dinov2", name])
+        self.assertNotIn(name, cd.methods(None, ["dinov2"], full=True))
+        dev = self.root / "dev"
+        for root, parts in ((dev, ["train", "val"]), (self.root / "held", ["test"])):
+            root.mkdir()
+            prior = parts == ["test"]
+            with benchmark.gate.policy(prior, dev / "dinov2" if prior else None), \
+                    patch.object(benchmark, "RemotePool", self.layer_pool(calls)):
+                benchmark.run(self.args("--out", str(root / "dinov2"), "--splits", *parts,
+                                        "--methods", "dinov2", "--dino-layers"))
+            with benchmark.gate.policy(prior, dev / name if prior else None):
+                benchmark.run(self.args("--out", str(root / name), "--splits", *parts,
+                                        "--methods", name, "--component-runs", str(root)))
+            fit = read_json(root / name / f"method_contracts/{name}.json")["settings"]["fit"]
+            self.assertEqual((fit["samples"], fit["known_pixels"], fit["changed_pixels"]), (2, 480, 120))
+            self.assertNotEqual(fit["parameter_sha256"], fit["initial_sha256"])
+            cuts = read_json(root / name / "threshold_selection.json")["methods"]
+            if prior:
+                self.assertEqual(fit, saved)
+                self.assertEqual(cuts, selected)
+            else:
+                saved, selected = fit, cuts
+                self.assertEqual(cuts[name]["real"]["selection_split"], "val")
+            with (root / name / "cases.csv").open() as f:
+                row = next(csv.DictReader(f))
+            uid = benchmark.digest(["dinov2", "real", row["case_id"]])
+            with np.load(root / "dinov2/maps" / f"{uid}.npz") as maps:
+                values = {k: maps["scores" if k == "dinov2" else k].ravel() for k in benchmark.learned.MAPS}
+                expected = benchmark.learned.predict(values, fit)
+            with np.load(root / name / row["score_path"]) as maps:
+                np.testing.assert_allclose(maps["scores"].ravel(), expected, atol=1e-6, equal_nan=True)
+        self.assertEqual(calls, ["dinov2"] * 9)
 
     def test_smoke_pairs_use_only_two_train_crops_without_calibration(self):
         args = self.args("--splits", "train", "--smoke-pairs", "2")
