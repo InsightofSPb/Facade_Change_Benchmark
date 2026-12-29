@@ -580,6 +580,11 @@ def run_history(cd, driver, name, module, args, methods=canonical.METHODS, *, de
     record = out / "run.json"
     previous = read_json(record) if record.exists() else {}
     if previous.get("status") == "completed":
+        if name == "classifiers-eval":
+            training = Path(args[args.index("--training-run") + 1]).resolve() / "models.json"
+            contract = read_json(artifact(out, previous, "experiment_contract.json", {}))
+            check(contract["inputs"].get(str(training)) == sha256(training),
+                  f"Сохранённая оценка относится к другому набору классификаторов · {out}")
         verify_history(out, previous)
         return "Готовый результат"
     if name == "history":
@@ -922,6 +927,9 @@ def main(argv=None):
     cli.add_argument("--exclude-methods", nargs="+", help="Skip matching methods and dependent fusions.")
     cli.add_argument("--pairs-only", action="store_true", help="Skip history stages")
     mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--audit", action="store_true", help="Проверить файлы и отчёты pipeline_full без запуска моделей")
+    mode.add_argument("--compare-msdzip", action="store_true",
+                      help="После --full сравнить контроль H0 с готовыми картами MSDZip Real на VAL")
     mode.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
     mode.add_argument("--check-rscd", action="store_true", help="Locate local RSCD files only, no GPU or network")
     mode.add_argument("--setup-rscd", action="store_true", help="Fetch missing author RSCD code and heads before CD")
@@ -935,6 +943,11 @@ def main(argv=None):
     cli.add_argument("--per-building", type=int, default=1, help="Переходов на здание для помех, 0 означает все")
     args = cli.parse_args(argv)
     args.study = args.preview or args.select or args.robustness or args.history_analysis
+    if args.audit or args.compare_msdzip:
+        if (args.test or args.study or args.smoke_epoch or args.smoke_extensions or args.smoke_pairs is not None
+                or args.methods or args.exclude_methods or args.pairs_only or args.no_training):
+            cli.error("--audit и --compare-msdzip используют pipeline_full только на TRAIN/VAL")
+        args.full = True
     if args.study:
         if (args.smoke_epoch or args.smoke_pairs is not None or args.smoke_extensions or args.pairs_only
                 or args.methods or args.exclude_methods or args.methods_config or args.per_building < 0
@@ -953,6 +966,9 @@ def main(argv=None):
 def launch(cli, args):
     try:
         root = args.root.expanduser().resolve()
+        if args.audit or args.compare_msdzip:
+            audit = importlib.import_module(".2026-12-29_cd_audit", __package__)
+            return (audit.audit if args.audit else audit.compare)(root, args.methods_config)
         if args.plan_only:
             print("Разрешены", ", ".join(gate.parts()), "·", "pipeline_full" if args.full or args.smoke_epoch
                   or args.smoke_extensions else "pipeline_full_tests")

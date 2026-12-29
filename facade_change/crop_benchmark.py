@@ -510,32 +510,67 @@ def _gpu_report(device):
     return result
 
 
-def _calibrate(rows, grid, *, split="train"):
-    """Building macro over clean ROIs from the protocol's calibration split."""
-    if split not in {"train", "val"}:
-        raise ValueError("Calibration split must be train or val")
-    positive, negative = defaultdict(list), defaultdict(list)
-    for case, counts in rows:
-        if case["split"] != split or case["nuisance_kind"] != "identity":
-            raise ValueError(f"Calibration accepts clean {split.upper()} only")
+def calibration_grid(method):
+    """Keep RSCD's low-probability grid. Count all millisteps in one pass for other maps."""
+    if method.startswith("rscd_"):
+        return _threshold_grid(method)
+    return np.linspace(0, 1, 1001, dtype=np.float32)
+
+
+class Calibration:
+    """Accumulate the VAL curves without keeping a pixel or a vector for every crop."""
+
+    def __init__(self, split):
+        if split not in {"train", "val"}:
+            raise ValueError("Calibration split must be train or val")
+        self.split = split
+        self.f1 = defaultdict(lambda: [0., 0])
+        self.fpr = defaultdict(lambda: [0., 0])
+
+    def add(self, case, counts):
+        if case["split"] != self.split or case["nuisance_kind"] != "identity":
+            raise ValueError(f"Calibration accepts clean {self.split.upper()} only")
         if case.get("sham_self_paste"):
-            continue
+            return
         tp, fp, fn, tn = counts
-        if np.any(tp+fn > 0):
-            positive[case["building_id"]].append(2*tp/np.maximum(2*tp+fp+fn, 1))
-        if np.any(fp+tn > 0):
-            negative[case["building_id"]].append(fp/np.maximum(fp+tn, 1))
-    if not positive or not negative:
-        raise ValueError(f"Clean {split.upper()} needs known positive and negative pixels. Check the subset and masks.")
-    f1 = np.mean([np.mean(v, axis=0) for v in positive.values()], axis=0)
-    fpr = np.mean([np.mean(v, axis=0) for v in negative.values()], axis=0)
-    tied = np.flatnonzero(np.isclose(f1, f1.max(), rtol=0, atol=1e-12))
-    tied = tied[np.isclose(fpr[tied], fpr[tied].min(), rtol=0, atol=1e-12)]
-    selected = int(tied[-1])
-    return dict(threshold=float(grid[selected]), selection_split=split, selection_scenario="identity",
-                criterion="max building-macro positive-ROI F1; then min building-macro known-negative FPR; then highest threshold",
-                prediction_rule="float32 score > threshold", positive_buildings=len(positive), negative_buildings=len(negative),
-                curve=[dict(threshold=float(t), f1=float(f1[i]), fpr=float(fpr[i])) for i, t in enumerate(grid)])
+        key = case["building_id"]
+        if np.any(tp + fn > 0):
+            self.f1[key][0] += 2 * tp / np.maximum(2 * tp + fp + fn, 1)
+            self.f1[key][1] += 1
+        if np.any(fp + tn > 0):
+            self.fpr[key][0] += fp / np.maximum(fp + tn, 1)
+            self.fpr[key][1] += 1
+
+    def choose(self, grid, *, refine=False):
+        split = self.split
+        if not self.f1 or not self.fpr:
+            raise ValueError(f"Clean {split.upper()} needs known positive and negative pixels. Check the subset and masks.")
+        f1 = np.mean([v / n for v, n in self.f1.values()], axis=0)
+        fpr = np.mean([v / n for v, n in self.fpr.values()], axis=0)
+
+        def best(ids):
+            tied = ids[np.isclose(f1[ids], f1[ids].max(), rtol=0, atol=1e-12)]
+            return int(tied[np.isclose(fpr[tied], fpr[tied].min(), rtol=0, atol=1e-12)][-1])
+
+        ids = np.arange(len(grid))
+        extra = {}
+        if refine:
+            coarse = ids[::10]
+            center = best(coarse)
+            ids = np.union1d(coarse, ids[max(0, center - 10):center + 11])
+            extra = dict(coarse_threshold=float(grid[center]), coarse_step=.01, local_step=.001)
+        selected = best(ids)
+        return dict(threshold=float(grid[selected]), selection_split=split, selection_scenario="identity",
+                    criterion="max building-macro positive-ROI F1; then min building-macro known-negative FPR; then highest threshold",
+                    prediction_rule="float32 score > threshold", positive_buildings=len(self.f1), negative_buildings=len(self.fpr),
+                    **extra, curve=[dict(threshold=float(grid[i]), f1=float(f1[i]), fpr=float(fpr[i])) for i in ids])
+
+
+def _calibrate(rows, grid, *, split="train"):
+    values = Calibration(split)
+    for case, counts in rows:
+        values.add(case, counts)
+    return values.choose(grid)
 
 
 class Macro:
@@ -790,7 +825,7 @@ def run(args):
                         print(f"{method}: checkpoint training/selection overlaps {parts}; "
                               "affected results are exploratory; continuing inference", flush=True)
                 native = scorer.metadata.get("output_kind") == "native_mask"
-                grid = _threshold_grid(adapter)
+                grid = calibration_grid(adapter) if raw_export else _threshold_grid(adapter)
                 method_hash = digest([snapshot_hash, selection_hash, method, settings, identity])
 
                 def score_case(case):
@@ -855,14 +890,14 @@ def run(args):
                         block_cases[identifier] = stats
                     return record, arrays, reference, source, target, layers
 
-                calibration = defaultdict(list)
+                calibration = defaultdict(lambda: Calibration(calibration_split))
                 loop_started = time.monotonic()
                 clean_cases = [c for c in data.cases if c["split"] == calibration_split and c["nuisance_kind"] == "identity"]
                 for case in (() if smoke or native else progress(clean_cases, f"{method}: {calibration_label}")):
                     record, arrays, _, _, labels, _ = score_case(case)
                     for variant, score_key in variants.items():
                         counts = _counts(arrays[score_key], labels, grid)
-                        calibration[variant, case["branch"]].append((case, counts))
+                        calibration[variant, case["branch"]].add(case, counts)
                 for variant in variants:
                     thresholds[variant] = {}
                     for branch in args.branches:
@@ -874,7 +909,8 @@ def run(args):
                             thresholds[variant][branch] = dict(threshold=.5, criterion=criterion,
                                                                selection_split=None, selection_scenario=None)
                         else:
-                            thresholds[variant][branch] = _calibrate(calibration[variant, branch], grid, split=calibration_split)
+                            thresholds[variant][branch] = calibration[variant, branch].choose(
+                                grid, refine=raw_export and not adapter.startswith("rscd_"))
                     store.event("thresholds_frozen", method=variant,
                                 thresholds={b: t["threshold"] for b, t in thresholds[variant].items()})
                 write_json(out / "threshold_selection.json", dict(protocol=protocol, methods=thresholds))

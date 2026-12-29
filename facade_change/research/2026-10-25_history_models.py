@@ -665,7 +665,7 @@ def train_models(args, *, progress=None):
     definition = {}
     if area is not None:
         cohort = digest([(s["split"], s["event_id"], s["label"]) for s in train + val])
-        if cohort != args.event_labels_sha256:
+        if cohort != getattr(args, "event_labels_sha256", cohort):
             raise ValueError("Training labels or event order differ from the area diagnostic")
         definition = dict(area_per_mille=area, event_labels_sha256=cohort)
     for split, rows in (("train", train), ("val", val)):
@@ -856,6 +856,9 @@ def parser():
             command.add_argument("--device", default="cpu")
             command.add_argument("--batch-size", type=int, default=64)
         if name == "train":
+            command.add_argument("--area-per-mille", type=int, choices=(5, 10, 20, 30, 50, 100),
+                                 default=argparse.SUPPRESS,
+                                 help="Minimum changed share of known COCO pixels per event, in thousandths")
             command.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS[:4]))
             command.add_argument("--time-modes", nargs="+", choices=("gaps", "none"), default=["gaps", "none"])
             command.add_argument("--width", type=int, default=128)

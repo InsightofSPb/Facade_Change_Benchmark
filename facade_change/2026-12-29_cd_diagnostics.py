@@ -1,4 +1,4 @@
-"""CPU diagnostics for saved CD masks on aligned crops, without threshold fitting."""
+"""CPU diagnostics for saved CD maps. VAL recalibration never edits a frozen benchmark."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,8 @@ from tqdm import tqdm
 
 from scripts.real_eval.real_gt_metrics import _metrics
 from .alignment_session import artifact
-from .crop_benchmark import FULL_PROTOCOL, METRICS
+from .crop_benchmark import Calibration, FULL_PROTOCOL, METRICS, calibration_grid
+from .hypothesis_benchmark import _counts
 from .history_features import cache_lock
 from .io import read_json, sha256
 
@@ -21,7 +22,8 @@ gate = importlib.import_module(".2026-12-29_cd_scope", __package__)
 PREFIX = "2026-12-29-cd-"
 COUNTS = ("tp", "fp", "fn", "tn", "positive_pixels", "stable_pixels", "positive_units", "units")
 QUANTILES = ("p05", "p50", "p95", "p99")
-DISTRIBUTION = (*QUANTILES, "p50_stable", "p50_change", "predicted_pct", "target_pct", "next_pct")
+DISTRIBUTION = (*QUANTILES, "p50_stable", "p50_change", "predicted_pct", "target_pct", "next_pct",
+                "ap", "roc_auc")
 
 
 def mean(values):
@@ -122,6 +124,19 @@ def saved_cases(out, targets, parts, events, categories):
     return runs, groups, skipped
 
 
+def ranking(scores, labels):
+    """Exact PR step integral and trapezoidal ROC, counting tied pixels together."""
+    order = np.argsort(scores)[::-1]
+    ordered = scores[order]
+    ends = np.r_[np.flatnonzero(ordered[:-1] != ordered[1:]), len(order) - 1]
+    tp = np.cumsum(labels[order], dtype=np.int64)[ends]
+    fp = ends + 1 - tp
+    recall = np.r_[0., tp / tp[-1]]
+    fpr = np.r_[0., fp / fp[-1]]
+    return (float(np.sum(np.diff(recall) * tp / (ends + 1))),
+            float(np.sum(np.diff(fpr) * (recall[1:] + recall[:-1]) / 2)))
+
+
 def score_case(row, arrays, native, rule, target, channels, pixels, positives, classes):
     method, part, building = row["method"], row["split"], row["building_id"]
     threshold = float(row["threshold"])
@@ -156,6 +171,8 @@ def score_case(row, arrays, native, rule, target, channels, pixels, positives, c
     if values.size:
         detail.update(predicted_pct=100 * (tp + fp) / values.size, target_pct=100 * changed / values.size)
     if not native:
+        if 0 < changed < values.size:
+            detail["ap"], detail["roc_auc"] = ranking(values, target[known])
         upper = None
         if part != "test":
             upper = next((x["threshold"] for x in rule["curve"] if x["threshold"] > threshold), None)
@@ -172,7 +189,7 @@ def score_case(row, arrays, native, rule, target, channels, pixels, positives, c
     return detail
 
 
-def analyze(out, targets, parts):
+def analyze(out, targets, parts, *, refine=False):
     record = read_json(targets / "run.json")
     index = read_json(artifact(targets, record, "index.json", {}))
     contract = index["contract"]
@@ -183,6 +200,7 @@ def analyze(out, targets, parts):
     events = {e["dataset_crop_id"]: e for e in index["events"] if e["split"] in parts}
     runs, groups, skipped = saved_cases(out, targets, parts, events, categories)
     classes, details = ClassReport(categories), []
+    curves = defaultdict(lambda: Calibration("val"))
     for key, rows in tqdm(groups.items(), desc="Проверка сохранённых карт", unit="пар"):
         event = events[key]
         path = artifact(targets, record, event["target_path"], {})
@@ -205,7 +223,14 @@ def analyze(out, targets, parts):
                     rule = cuts[row["method"]]["real"]
                     details.append(score_case(row, archive, native, rule, target, channels,
                                               pixels, positives, classes))
-    return details, classes.rows(), skipped
+                    if refine and row["split"] == "val" and not native:
+                        method = row["method"]
+                        counts = _counts(archive[row["score_key"]], target, calibration_grid(method))
+                        curves[method].add(dict(split="val", building_id=row["building_id"],
+                                                nuisance_kind="identity"), counts)
+    choices = {m: values.choose(calibration_grid(m), refine=not m.startswith("rscd_"))
+               for m, values in curves.items() if values.f1 and values.fpr}
+    return details, classes.rows(), skipped, choices
 
 
 def summarize(details):
@@ -229,7 +254,7 @@ def summarize(details):
     return results
 
 
-def display(out, details, classes, skipped, smoke):
+def display(out, details, classes, skipped, choices, smoke):
     summary = summarize(details)
     page = [report.STYLE, "<h1>Пары с опорным снимком · диагностика CD</h1>",
             "<p>Короткий прогон для проверки расчётов. Данных недостаточно для выбора метода.</p>" if smoke else "",
@@ -238,6 +263,27 @@ def display(out, details, classes, skipped, smoke):
             "Для непрерывных карт порог выбран на VAL. TEST открывается отдельно.</p>"]
     if skipped:
         page.append("<p>Не завершены · " + report.escape(", ".join(skipped)) + "</p>")
+    if choices:
+        rows = []
+        filename = PREFIX + "val-curves.csv"
+        with (out / filename).open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["method", "threshold", "f1", "fpr", "selected"])
+            print("\nVAL · подбор по сохранённым картам · исходные результаты сохранены")
+            for name, rule in sorted(choices.items()):
+                old = next(r for r in summary if r["split"] == "val" and r["method"] == name)
+                for point in rule["curve"]:
+                    selected = point["threshold"] == rule["threshold"]
+                    writer.writerow([name, point["threshold"], point["f1"], point["fpr"], int(selected)])
+                    if selected:
+                        rows.append({"Метод": name, "Порог исходный": old["threshold"], "F1 исходный": old["f1"],
+                                     "Порог VAL": point["threshold"], "F1 VAL": point["f1"], "FPR VAL": point["fpr"]})
+                        print(f"{name:<25} {old['threshold']:.6g} → {point['threshold']:.6g} · "
+                              f"F1 {old['f1']:.4f} → {point['f1']:.4f} · FPR {point['fpr']:.4f}")
+        page.extend(["<h2>Проверка порогов VAL по сохранённым картам</h2>",
+                     "<p>Основная сетка 0,01, уточнение с шагом 0,001 в пределах ±0,01. "
+                     "У RSCD своя сетка. Пороги исходного запуска и его маски сохранены.</p>",
+                     report.table(rows, list(rows[0])), f'<a href="{filename}">Кривые F1 и FPR</a><br>'])
     for label, rows in (("scores", summary), ("pairs", details), ("classes", classes)):
         filename = PREFIX + label + ".csv"
         path = out / filename
@@ -251,7 +297,8 @@ def display(out, details, classes, skipped, smoke):
     page.append("<p>Площади в процентах известных пикселей. Пустые и сплошные маски считаются на этой же области. "
                 "Средние сначала по кропам здания, затем по зданиям. Перекрытия кропов учитываются повторно. "
                 "Минимум и максимум по всем известным пикселям, процентили усреднены по кропам и зданиям. "
-                "В столбце «След. %» показана площадь выше следующей точки сетки без смены решения.</p>")
+                "В столбце «След. %» показана площадь выше следующей точки сетки без смены решения. "
+                "Для AP и ROC-AUC учитываются непрерывные карты на кропах с обоими классами пикселей.</p>")
     for part in ("val", "test", "train"):
         rows = [r for r in summary if r["split"] == part]
         if not rows:
@@ -270,7 +317,7 @@ def display(out, details, classes, skipped, smoke):
             masks.append({"Метод": r["method"], "Порог": cut, "С разметкой": f"{r['known_pairs']}/{r['pairs']}",
                           "COCO %": r["target_pct"], "Прогноз %": r["predicted_pct"], "Recall": r["recall"],
                           "FPR": r["fpr"], "Precision": r["precision"], "F1": r["f1"],
-                          "Пусто": r["empty"], "Сплошь": r["full"]})
+                          "AP": r["ap"], "ROC-AUC": r["roc_auc"], "Пусто": r["empty"], "Сплошь": r["full"]})
             if r["decision"] != "native":
                 ranges.append({"Метод": r["method"], "Min": v["minimum"], "P05": v["p05"],
                                "P50": v["p50"], "P95": v["p95"], "P99": v["p99"],
@@ -301,7 +348,10 @@ def main(argv=None):
     source.add_argument("--smoke-epoch", action="store_true", help="Сохранённые карты короткой эпохи")
     source.add_argument("--test", action="store_true", help="Только готовый TEST с зафиксированным VAL")
     cli.add_argument("--open", action="store_true", help="Открыть отчёт в браузере")
+    cli.add_argument("--refine", action="store_true", help="Проверить пороги на VAL по сохранённым картам")
     args = cli.parse_args(argv)
+    if args.refine and args.test:
+        cli.error("--refine доступен только на VAL")
     dataset = args.root.expanduser().resolve() / "pipeline_full"
     cd = dataset / "cd"
     out, targets = cd / gate.DEV, cd / "training/targets"
@@ -319,7 +369,8 @@ def main(argv=None):
                 if read_json(out / gate.LOCK) != plan:
                     raise ValueError("Для этого TEST сохранены другие настройки VAL")
                 targets = out / "targets"
-            path = display(out, *analyze(out, targets, gate.parts()), args.smoke_epoch or args.smoke_extensions)
+            path = display(out, *analyze(out, targets, gate.parts(), refine=args.refine),
+                           args.smoke_epoch or args.smoke_extensions)
         if args.open:
             importlib.import_module(".2026-12-28_class_balance", __package__).open_gallery(path)
     except (OSError, KeyError, ValueError, RuntimeError) as exc:

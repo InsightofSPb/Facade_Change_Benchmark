@@ -32,6 +32,19 @@ def check_features(out):
     print(f"DINOv2 · {len(expected)} историй от трёх лет · {path}")
 
 
+def selected_classifiers(shared):
+    """Prefer the active 5% fit, or a unique verified threshold study. Never remove the baseline."""
+    folder = shared / "classifiers"
+    if folder.is_symlink() or ((folder / "models.json").is_file()
+                               and read_json(folder / "models.json").get("area_per_mille") == 50):
+        return folder.resolve(strict=True)
+    if any(shared.glob("2026-12-29-classifier-thresholds-fit-*/models/5pct/models.json")):
+        results = importlib.import_module(".2026-12-29_cd_results", __package__)
+        fit, _ = results.comparison(shared, None)
+        return fit / "models/5pct"
+    return folder
+
+
 def history_stage(out, name, module, args, explicit, *, inputs=None):
     if name == "classifiers" and (out / name).is_symlink():
         check_models(out, name, args, inputs=inputs)
@@ -79,8 +92,10 @@ def check_models(out, name, args, *, inputs=None, folder=None):
                  "Классификаторы обучены с другими входными данными")
         expected = {f"{m}_{mode}" for m in args[args.index("--models") + 1:] for mode in ("none", "gaps")}
         models = bundle["models"]
-        if folder.is_symlink():
-            cd.check(bundle.get("area_per_mille") == 50, "В classifiers ожидались модели для порога 5%")
+        if folder.is_symlink() or "--area-per-mille" in args:
+            cd.check(bundle.get("area_per_mille") == 50 and bundle.get("event_labels_sha256"),
+                     f"Нужны классификаторы для 5% известных пикселей · {folder}. "
+                     "Проверьте workflow train classifier-thresholds")
     else:
         source = "2026-10-25_spatial_change_model.py"
         inputs_file = folder / "inputs.json"

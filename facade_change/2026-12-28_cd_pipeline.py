@@ -37,6 +37,9 @@ def trained_options(folder, method, smoke):
                  and row["checkpoint"] == str(path) and row["sha256"] == sha256(path),
                  f"Нужны актуальные веса {method} на реальных парах · {folder}")
         return options
+    if method in base.MSD:
+        cd.check(row.get("pair_policy") == base.msd.REAL_PAIR_POLICY,
+                 f"Smoke требует MSDZip на реальных парах · {folder}")
     config = read_json(folder / base.CONFIG)
     path = Path(row["checkpoint"])
     crop_run = Path(config["data_root"]) / "crops/run.json" if smoke else folder.parents[2] / "crops/run.json"
@@ -152,6 +155,8 @@ def run(root, args):
     print("Пары кропов", dict(sampled), "· все части", dict(full))
     if not args.pairs_only:
         print("Истории · 12 классификаторов · 4 пространственные модели · PREVIOUS / EARLIEST / HISTORY · fusion")
+        classifier_dir = out / "classifiers" if smoke else history.selected_classifiers(shared)
+        print("Классификаторы · 5% известных пикселей ·", classifier_dir)
     if args.plan_only:
         return 0
     sources = cd.config_sources(root, args.methods_config)
@@ -239,6 +244,12 @@ def run(root, args):
     def compare(method):
         if method in TRAINED:
             sources[0][method] = trained_options(training, method, smoke)
+            saved = out / "methods" / method / "run.json"
+            if saved.is_file() and read_json(saved)["status"] == "completed":
+                previous = read_json(out / "configs" / f"2026-12-28-{method}.local.json")["methods"][method]
+                field = "training_run" if method in SEMANTIC else "checkpoint_path"
+                cd.check(previous[field] == sources[0][method][field],
+                         f"Карты {method} относятся к другим весам · {saved.parent}")
         return cd.evaluate(source, rows, driver, parts, targets, method, sources, limit, output=out)
 
     def prepare_targets():
@@ -279,11 +290,16 @@ def run(root, args):
             for name in ("features", "labels", "classifiers", "spatial"):
                 module, argv = steps[name]
                 fit = name in ("classifiers", "spatial")
+                if name == "classifiers":
+                    argv[3:3] = ["--area-per-mille", "50"]
                 if fit and smoke:
                     argv[3:3] = ["--epochs", "1", "--timing-sample"]
                 folder = out if fit and smoke else shared
                 required = ("labels",) if fit else ("features",) if name == "labels" else ()
-                if fit and args.no_training:
+                if name == "classifiers" and (classifier_dir / "models.json").is_file():
+                    step(name, classifier_dir, lambda: history.check_models(
+                        folder, name, argv, inputs=shared, folder=classifier_dir), required)
+                elif fit and args.no_training:
                     step(name, folder / name, lambda: history.check_models(folder, name, argv, inputs=shared), required)
                 else:
                     step(name, folder / name, lambda: history.history_stage(
@@ -340,7 +356,7 @@ def run_histories(shared, out, driver, args, names, steps, stages, step):
         name = model + "-eval"
         module, original = steps[name]
         argv = list(original)
-        argv[argv.index("--training-run") + 1] = (out if smoke else shared) / model
+        argv[argv.index("--training-run") + 1] = (out / stages[model]["folder"]).resolve()
         if smoke:
             argv[3:3] = ["--timing-sample"]
         execute(name, module, argv, (model,))

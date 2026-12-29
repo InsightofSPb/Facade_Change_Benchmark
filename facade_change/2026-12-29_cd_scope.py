@@ -74,10 +74,10 @@ def freeze(source, out, shared, stages, names):
         if key in ("fusion", "fusion-fixed"):
             add(folder / FUSION)
         if key in ("classifiers", "spatial"):
-            add(shared / key / "run.json")
-            add(shared / key / "models.json")
+            add(folder / "run.json")
+            add(folder / "models.json")
             for pattern in ("*.pt", "*.pth", "*.npz"):
-                for file in (shared / key).rglob(pattern):
+                for file in folder.rglob(pattern):
                     add(file)
     if "features" in folders:
         add(shared / "features/index.json")
@@ -165,7 +165,7 @@ def holdout(cd, root, args):
                 if key == "fusion":
                     argv[argv.index("--run") + 1] = out / plan["stages"]["history"]
                 if key in ("classifiers-eval", "spatial-eval"):
-                    argv[argv.index("--training-run") + 1] = shared / key.split("-")[0]
+                    argv[argv.index("--training-run") + 1] = (clean / plan["stages"][key.split("-")[0]]).resolve()
                     if "--baselines" in argv:
                         argv.remove("--baselines")
                 with policy(True, parent):
