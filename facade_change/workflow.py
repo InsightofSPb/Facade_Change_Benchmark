@@ -79,6 +79,8 @@ COMMANDS = {
         "agentic": Command("facade_change.agentic.cli", "New RGB pairs, persistent regions and bounded Qwen tools", ("run",)),
         "cd-all": Command("facade_change.2026-12-28_cd_all",
                           "Pair CD and histories. Filter with --methods or --exclude-methods. Use --pairs-only to skip histories."),
+        "seg-all": Command("facade_change.2026-12-29_seg_all",
+                           "Sequential segmentation smoke on real TRAIN/VAL inputs, no TEST"),
         "crops": Command("facade_change.crop_benchmark", "RGB exports with VAL calibration or archived augmented controls"),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",
                                   "Shared spatial evaluation with DINO and AnyChange baselines", ("evaluate",)),

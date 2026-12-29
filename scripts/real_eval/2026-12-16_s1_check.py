@@ -830,9 +830,11 @@ def _clip_spec(config, kind, dataset):
     return spec
 
 
-def _compare_preflight(config, categories, dataset, variants, vocabulary_key):
+def _compare_preflight(config, categories, dataset, variants, vocabulary_key, *, methods=None):
     checks = {}
-    for plan, name, kind in _comparison_methods(config['selection']):
+    if methods is None:
+        methods = _comparison_methods(config['selection'])
+    for plan, name, kind in methods:
         if kind == GLA and not config['selection'].get('include_gla_clip'):
             continue
         check = dict(plan=plan, kind=kind, status='unavailable')
@@ -1301,10 +1303,10 @@ def _paired_differences(metrics, method=REFINED):
     return pairs
 
 
-def _frame_checks(config, categories, dataset, variants, vocabulary_key):
+def _frame_checks(config, categories, dataset, variants, vocabulary_key, *, methods=None):
     policy = config['selection'].get('refine_lposs')
     yoloe_policy = config['selection'].get('refine_yoloe')
-    checks = _compare_preflight(config, categories, dataset, variants, vocabulary_key)
+    checks = _compare_preflight(config, categories, dataset, variants, vocabulary_key, methods=methods)
     if policy or yoloe_policy:
         sam = dict(checks['sam3'], spatial_protocol=dict(protocol='whole RGB, positive boxes'),
                    decision_rule='max in class boxes, score > 0 and >= confidence')
@@ -1431,7 +1433,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
             else:
                 arrays, meta = _native_prediction(pool, check, frame['rgb'], run,
                                                   batch=batch, keep_worker=reuse, support=support)
-            if name == 'rns':
+            if check['kind'] == 'rns':
                 result['rns'] = rns.evidence(check, arrays, meta, run['rgb_sha256'])
             if evidence is not None:
                 prompts = _prompt_results(evidence, arrays, meta)
@@ -1440,7 +1442,7 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
                 result.update(accepted_masks=sum(c['accepted_masks'] for c in classes),
                               rejected_prompts=sum(c['rejected_prompts'] for c in classes))
         except Exception as error:
-            unsupported = (batch is not None or name == 'rns') and isinstance(
+            unsupported = (batch is not None or check['kind'] == 'rns') and isinstance(
                 error, NotImplementedError)
             result.update(status='blocked' if unsupported else 'failed',
                           reason=f'{type(error).__name__}: {error}',

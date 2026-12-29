@@ -283,6 +283,25 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 `pipeline_full/cd/2026-12-29-train-val/2026-12-28-report.html`.
 Флаг `--full` выбирает большой набор. По умолчанию доступны только TRAIN и VAL.
 
+### Проверка перед большим запуском
+
+Выполните отдельно из корня репозитория.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --audit
+python -s -u -m facade_change workflow benchmark seg-all --smoke
+```
+
+Первая команда проверяет сохранённые результаты CD без GPU. Вторая проверяет
+18 вариантов сегментации на одном снимке VAL. Недостающие обучаемые модели
+проходят одну короткую эпоху на TRAIN. Итоги и причины ошибок находятся в
+`pipeline_full/segmentation/*-smoke/2026-12-29-seg-smoke.json`.
+Для повтора отдельных методов добавьте, например, `--methods lposs_ft gla_clip`.
+Подробнее в [описании запуска](docs/2026-10-24-main-workflow.md#проверка-сегментации).
+
+Для отдельного сравнения MSDZip на синтетических и реальных парах после
+`cd-all --full` выполните `python -s -u -m facade_change workflow benchmark cd-all --compare-msdzip`.
+
 ### Устойчивость и вклад истории
 
 После `--full` запустите по очереди

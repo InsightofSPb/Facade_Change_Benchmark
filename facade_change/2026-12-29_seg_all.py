@@ -1,0 +1,344 @@
+"""One real-image integration check of the segmentation queue, isolated from full training."""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from datetime import datetime
+import importlib
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+import numpy as np
+from tqdm import tqdm
+
+from scripts.real_eval import semantic_routes as routes
+from . import cd_dino_variants_and_rscd_finetuning as base
+from .history_features import cache_lock
+from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
+from .segmentation import model_recipe
+from .segmentation.data import PreparedData
+
+cd = base.cd
+s1 = importlib.import_module("scripts.real_eval.2026-12-16_s1_check")
+settings = importlib.import_module(".2026-12-29_seg_config", __package__)
+HEADS = {**base.DINO, "dino_set": ("set", 0), "dino_spatial": ("spatial", 0), "maskclip_ft": ("maskclip_ft", 0)}
+RNS = {"rns_patch": "patch", "rns_sam21": "sam21", "rns_sam3": "sam3"}
+METHODS = (*HEADS, "maskclip_stock", "lposs_stock", "lposs_plus", "lposs_ft", "gla_clip",
+           "sam3", "lposs_sam3", "yoloe_sam3", "yoloe_visual_sam3", *RNS)
+DEPENDENCIES = {"lposs_ft": ("maskclip_ft",), "lposs_sam3": ("lposs_stock", "sam3"),
+                "yoloe_sam3": ("sam3",), "yoloe_visual_sam3": ("sam3", "yoloe_sam3")}
+REPORT = "2026-12-29-seg-smoke.json"
+CONFIG = "2026-12-29-segmentation.local.json"
+
+
+def requested(names):
+    wanted = set(names or METHODS)
+    for name in reversed(METHODS):
+        if name in wanted:
+            wanted.update(DEPENDENCIES.get(name, ()))
+    return [m for m in METHODS if m in wanted]
+
+
+def image_for(data, image_id):
+    val = [r for r in data.images.values() if r["split"] == "val"]
+    if image_id is not None:
+        matches = [r for r in val if str(r["image_id"]) == image_id]
+        if len(matches) != 1:
+            raise ValueError(f"--image-id должен однозначно задавать снимок VAL · {image_id}")
+        return matches[0]
+    # Exercise the largest native grid without selecting by labels or predictions.
+    return max(val, key=lambda r: (r.get("metadata_status") == "reviewed",
+                                   r["height"] * r["width"], str(r["image_id"])))
+
+
+def automatic_support(data, head, *, visual):
+    """Smoke-only, deterministic TRAIN samples. The production resolver checks lineage and leakage."""
+    by_class = defaultdict(lambda: defaultdict(float))
+    for key in data.image_ids("train"):
+        row = data.images[key]
+        if (row.get("metadata_status") != "reviewed" or not row.get("building_id")
+                or row.get("training_role") == "auxiliary_semantic_train" or row.get("identity_review_pending")
+                or row.get("physical_disjointness_verified") is False):
+            continue
+        for ann in data.annotations_by_image[key]:
+            if not ann.get("iscrowd") and not ann.get("ignore"):
+                by_class[ann["category_id"]][key] += float(ann.get("area") or 0) / (row["width"] * row["height"])
+    candidates = {}
+    for channel in head:
+        category = channel["category_id"]
+        ids = candidates[category] = []
+        bit = 1 << data.category_to_channel[category]
+        areas = by_class[category]
+        for key in sorted(areas, key=lambda k: (-areas[k], str(k))):
+            rgb, packed, opaque, valid = data.supervised_image(key)
+            mask = opaque & valid & ((packed & bit) != 0)
+            if not mask.any() or (not visual and not (mask & (packed == bit)).any()):
+                continue
+            if visual:
+                try:
+                    s1.visual.yoloe.visual_inputs(rgb, mask)
+                except ValueError:
+                    continue
+            ids.append(key)
+            if len(ids) == (5 if visual else 1):
+                break
+    return s1.visual.freeze(data, head, candidates, visual=visual)
+
+
+def support_set(data, head, image, out, path, *, visual):
+    if path:
+        path = path.expanduser().resolve(strict=True)
+    else:
+        path = out / ("2026-12-29-yoloe-train.json" if visual else "2026-12-29-rns-train.json")
+        write_json(path, automatic_support(data, head, visual=visual))
+    manifest = dict(path=str(path), sha256=sha256(path))
+    loader = s1.visual.SupportBank if visual else s1.rns.Support
+    return loader(data, head, [image], manifest)
+
+
+def verify_fit(folder, name, data, aug_hash, smoke):
+    run = read_json(folder / "run.json")
+    status = "completed_smoke" if smoke else "completed_exploratory"
+    cfg = run["config"]
+    cd.check(run.get("status") == status and cfg["smoke"] is smoke and cfg.get("coco_background")
+             and cfg["architecture"] == model_recipe(*HEADS[name])
+             and cfg["dataset_provenance"]["sha256"] == data.metadata["sha256"]
+             and cfg["augmentations"]["run_sha256"] == aug_hash and cfg["categories"] == data.categories,
+             f"Несовместимые веса, данные или режим обучения · {folder}")
+    for filename in ("config.json", "summary.json", "best.pth"):
+        cd.artifact(folder, run, filename, {})
+    cd.check(not read_json(folder / "summary.json")["test_evaluated"], f"В обучении использован TEST · {folder}")
+    return dict(training_run=str(folder), checkpoint_sha256=run["artifact_sha256"]["best.pth"],
+                status=run["status"], train_samples=cfg["training_samples"], epochs=cfg["epochs"])
+
+
+def prepare_heads(root, data, out, config, names, args, fits):
+    shared = root / "pipeline_full/cd/training/shared"
+    aug = shared / "augmentations"
+    dino = None
+    dino_error = None
+    stock = config["segmenters"]["lposs_stock"]
+    save = out / "2026-12-29-training.local.json"
+    write_json(save, config)
+    for name in tqdm([n for n in names if n in HEADS], desc="Обучение или проверка весов", unit="мод."):
+        started = time.monotonic()
+        print(f"\n{name} · проверка весов", flush=True)
+        try:
+            aug_hash = sha256(aug / "run.json")
+            cd.check(read_json(shared / base.INPUTS)["shared/augmentations"] == aug_hash,
+                     "Аугментации не совпадают с cd-base")
+            head, rank = HEADS[name]
+            folder = out / "training" / name
+            smoke = True
+            if name in base.DINO:
+                for candidate, partial in ((shared / name, False),
+                                           (shared.parents[1] / base.EPOCH_DIR / "training/shared" / name, True)):
+                    if (candidate / "run.json").is_file() and read_json(candidate / "run.json").get(
+                            "status", "").startswith("completed"):
+                        folder, smoke = candidate, partial
+                        break
+            if head == "maskclip_ft":
+                worker = stock["worker_python"]
+                options = ["--methods-config", str(save)]
+            else:
+                if dino is None and not dino_error:
+                    try:
+                        sources = cd.config_sources(root, args.methods_config)
+                        dino = cd.options_for("dinov2", sources, data.dataset_path, None)
+                    except Exception as exc:
+                        dino_error = str(exc)
+                if dino_error:
+                    raise ValueError(dino_error)
+                worker = dino["worker_python"]
+                options = ["--source-root", dino["source_root"], "--checkpoint", dino["checkpoint_path"]]
+            reused = folder != out / "training" / name
+            if not reused:
+                folder.parent.mkdir(exist_ok=True)
+                rate = .001 if name in base.DINO else .0001
+                cmd = [worker, "-s", "-B", "-u", "-m", "facade_change", "workflow", "train", "segmentation",
+                       "--dataset", str(data.dataset_path), "--augmentations", str(aug), "--coco-background",
+                       "--device", cd.DEVICE, "--head", head, "--lora-rank", str(rank), "--smoke",
+                       "--learning-rate", str(rate), "--out", str(folder), *options]
+                print(f"{name} · 1 короткая эпоха · {worker}", flush=True)
+                subprocess.run(cmd, check=True, cwd=cd.REPO)
+            fit = verify_fit(folder, name, data, aug_hash, smoke)
+            fits[name] = dict(fit, reused=reused, worker_python=worker)
+            print(f"{name} · {'из CD' if reused else 'обучено'} · {folder}", flush=True)
+            if name != "maskclip_ft":
+                config["segmenters"][name] = dict(kind=s1.DINO, training_run=str(folder), confidence=.5,
+                                                   worker_python=worker, device=cd.DEVICE, variants=["fixed"])
+        except Exception as exc:
+            detail = f"{type(exc).__name__} · {exc}"
+            print(name, detail, flush=True)
+            fits[name] = dict(status="failed", reason=detail)
+        fits[name]["seconds"] = round(time.monotonic() - started, 2)
+        write_json(out / "2026-12-29-training.json", fits)
+
+
+def frame_checks(data, image, out, config, names, args, fits):
+    head = s1._project_head(config["vocabularies"]["domain"], data.categories)
+    selection = config["selection"] = dict(
+        dataset=str(data.dataset_path), split="val", image_id=str(image["image_id"]), valid_mask=None,
+        coco_background=True, include_lposs_plus=True, include_gla_clip=True,
+        lposs_ft_run=fits.get("maskclip_ft", {}).get("training_run", str(out / "training/maskclip_ft")))
+    if "lposs_sam3" in names:
+        selection["refine_lposs"] = s1.refinement_policy(2)
+    if "yoloe_sam3" in names:
+        selection["refine_yoloe"] = s1.refinement_policy(2, source="yoloe")
+    methods = [("S1", n, s1.DINO) for n in names if n in HEADS and n != "maskclip_ft"]
+    methods.extend(row for row in s1._comparison_methods(selection) if row[1] in names)
+    print("S1 · проверка моделей в их окружениях", flush=True)
+    checks = s1._frame_checks(config, data.categories, data.metadata, routes.variants,
+                              routes.vocabulary_key, methods=methods)
+    for name in checks:
+        fit = fits.get("maskclip_ft" if name == "lposs_ft" else name, {})
+        if fit.get("reason"):
+            checks[name].update(status="unavailable", reason=fit["reason"])
+
+    bank = support = None
+    if "yoloe_visual_sam3" in names:
+        try:
+            bank = support_set(data, head, image, out, args.yoloe_visual_support, visual=True)
+            selection["yoloe_visual_support"] = bank.plan["manifest"]
+            write_json(out / "2026-12-29-yoloe-support.json", bank.plan)
+            for name, condition in bank.conditions.items():
+                checks[name] = dict(checks[s1.YOLOE_REFINED], visual=condition)
+                if not condition["active_channels"]:
+                    checks[name].update(status="unavailable", reason="Недостаточно проверенных примеров TRAIN")
+        except Exception as exc:
+            for name in s1.visual.MODES:
+                checks[name] = dict(plan="S1.9", kind="sam3", status="unavailable", reason=str(exc))
+
+    if set(RNS).intersection(names):
+        try:
+            support = support_set(data, head, image, out, args.rns_support, visual=False)
+            selection["rns_support"] = support.plan["manifest"]
+            write_json(out / "2026-12-29-rns-support.json", support.plan)
+        except Exception as exc:
+            error = str(exc)
+        env = {}
+        for name, variant in RNS.items():
+            if name not in names:
+                continue
+            try:
+                if support is None:
+                    raise ValueError(error)
+                spec = settings.rns_spec(config, variant, env)
+                config["rns_variants"][variant] = spec
+                checks[name] = s1.rns.check({"segmenters": {"rns": spec}}, head, support)
+            except Exception as exc:
+                checks[name] = dict(plan="S1.8", kind="rns", status="unavailable", reason=str(exc))
+    return checks, bank, support
+
+
+def results(out, names, fits):
+    metrics = read_json(out / "metrics.json")
+    rows = {r["segmenter"]: r for r in metrics["methods"]}
+    by_method = {}
+    for name in names:
+        keys = tuple(s1.visual.MODES) if name == "yoloe_visual_sam3" else (name,)
+        errors = []
+        seconds = fits.get(name, {}).get("seconds", 0)
+        for key in keys:
+            row = rows[key]
+            seconds += row.get("wall_seconds") or 0
+            if key in s1.YOLOE_METHODS:
+                seconds += row.get("proposal_seconds") or 0
+            if row["status"] != "completed":
+                errors.append(f"{key} · {row.get('reason') or row['status']}")
+            elif row.get("selected_proposals") == 0:
+                errors.append(f"{key} · нет рамок, вызов SAM3 с рамкой не проверен. Смените --image-id")
+            elif not any(c["segmenter"] == key and c["status"] == "evaluated" for c in metrics["classes"]):
+                errors.append(f"{key} · нет оценённых классов на VAL")
+        by_method[name] = dict(status="incomplete" if errors else "completed", seconds=round(seconds, 2),
+                               reason=" | ".join(errors), outputs=list(keys))
+    return by_method
+
+
+def execute(root, out, names, args):
+    started = time.monotonic()
+    data = PreparedData(root / "pipeline_full/crops", splits=("train", "val"), coco_background=True)
+    image = image_for(data, args.image_id)
+    print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
+    config = settings.resolve(root, data, args.config)
+    fits = {}
+    prepare_heads(root, data, out, config, names, args, fits)
+    checks, bank, support = frame_checks(data, image, out, config, names, args, fits)
+    config_path = out / CONFIG
+    write_json(config_path, config)
+    run = run_record("segmentation_smoke", config)
+    files = [Path(m.__file__) for m in (s1, s1.visual, s1.rns, routes, s1.adapters, s1.worker,
+                                       s1.remote, s1.adapters.yoloe, s1.adapters.gla_clip, settings)]
+    run.update(run_id=out.name, source_sha256={p.name: sha256(p) for p in [*files, Path(__file__)]},
+               input_config=dict(path=str(config_path), sha256=sha256(config_path)),
+               inference_performed=False, diagnostic_only=True, records=0, training=fits)
+    write_json(out / "run.json", run)
+
+    def event(kind, **fields):
+        s1._event(out, kind, **fields)
+        if kind in ("method_started", "method_failed", "method_blocked"):
+            print(f"{kind} · {fields['segmenter']} {fields.get('reason', '')}", flush=True)
+
+    for name, check in checks.items():
+        if check["status"] != "resources_checked":
+            print(f"{name} · недоступно · {check['reason']}", flush=True)
+    state = "failed"
+    try:
+        cache = s1.Cache(out / "cache", event=event)
+        status, _ = s1.compare_frame(out, cache, run, event, routes.variants, routes.vocabulary_key,
+                                     data=data, checks=checks, bank=bank, support=support)
+        for pool in (bank, support):
+            if pool:
+                pool.fingerprints.verify()
+        rows = results(out, names, fits)
+        complete = sum(r["status"] == "completed" for r in rows.values())
+        # A single successful method cannot form a cross-method comparison in S1.
+        passed = complete == len(names) and (len(checks) == 1 or status == "completed")
+        state = "completed_smoke" if passed else "incomplete"
+        if passed and len(checks) == 1:
+            run.pop("reason", None)
+        report = dict(status=state, methods=rows, completed=complete, requested=len(names),
+                      image_id=image["image_id"], seconds=round(time.monotonic() - started, 2),
+                      free_gib=round(shutil.disk_usage(out).free / 2**30, 2), test_used=False)
+        write_json(out / REPORT, report)
+        print(f"\nСегментация · {complete}/{len(names)} · {report['seconds']} с · свободно {report['free_gib']} ГиБ")
+        for name, row in rows.items():
+            print(f"{name:<22} {row['status']:<12} {row['seconds']:>7.1f} с  {row['reason']}")
+        print("Отчёт", out / REPORT, "\nКонфигурация", config_path)
+        if status != "completed" and isinstance(run.get("reason"), str):
+            print("S1 ·", run["reason"])
+        return int(state != "completed_smoke")
+    except KeyboardInterrupt:
+        state = "interrupted"
+        raise
+    finally:
+        finish_record(out, run, state)
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--smoke", action="store_true", help="Short TRAIN fit, native VAL prediction, no TEST")
+    mode.add_argument("--plan-only", action="store_true", help="List methods without reading local data")
+    cli.add_argument("--root", type=Path, default=cd.crops_all.DEFAULT_ROOT)
+    cli.add_argument("--config", type=Path, help="Local S1 segmenters, detectors, prompts and RNS variants")
+    cli.add_argument("--methods-config", type=Path, help="Local CD methods config for the DINOv2 backbone")
+    cli.add_argument("--methods", nargs="+", choices=METHODS)
+    cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
+    cli.add_argument("--yoloe-visual-support", type=Path)
+    cli.add_argument("--rns-support", type=Path)
+    args = cli.parse_args(argv)
+    names = requested(args.methods)
+    print(f"Сегментация · вариантов {len(names)} · TRAIN и VAL · без TEST")
+    print(", ".join(names))
+    if args.plan_only:
+        return 0
+    root = args.root.expanduser().resolve()
+    try:
+        with cache_lock(root / "pipeline_full/segmentation") as parent:
+            out = new_directory(parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-smoke"))
+            return execute(root, out, names, args)
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        cli.error(str(exc))
