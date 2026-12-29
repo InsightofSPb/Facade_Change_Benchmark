@@ -13,7 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import HEAD_DESCRIPTIONS, feature_description, model_recipe, saved_recipe
+from . import CLIP_HEADS, HEAD_DESCRIPTIONS, feature_description, model_recipe, saved_recipe
 
 
 class _LoRAQKV(nn.Module):
@@ -72,7 +72,7 @@ class FrozenDinoSegmenter(nn.Module):
         self.patch_size = int(patch_size)
         self.feature_channels = int(backbone.embed_dim) * self.intermediate_layers
         self.backbone.requires_grad_(False)
-        if head == "maskclip_ft":
+        if head in CLIP_HEADS:
             raise ValueError("MaskCLIP requires a local CLIP encoder, not DINOv2")
         self.multiscale = self.architecture.get("decoder") == "mask2former"
         if self.multiscale:

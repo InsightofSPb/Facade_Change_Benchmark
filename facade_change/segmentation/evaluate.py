@@ -15,7 +15,7 @@ import torch
 from ..augmentations import apply_nuisance
 from ..io import finish_record, new_directory, read_json, run_record, sha256, write_json
 from ..methods.dinov2 import _source_provenance
-from . import HEAD_DESCRIPTIONS, checkpoint_snapshot, saved_recipe
+from . import CLIP_HEADS, HEAD_DESCRIPTIONS, checkpoint_snapshot, saved_recipe
 from .data import PreparedData
 from .metrics import write_reports
 from .prepared import PreparedAugmentations
@@ -110,7 +110,7 @@ def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, he
     config = read_json(root / "config.json")
     if config != record.get("config"):
         raise ValueError("Training run/config mismatch")
-    if clip != ("maskclip" in config) or clip != (saved_recipe(config)["head"] == "maskclip_ft"):
+    if clip != ("maskclip" in config) or clip != (saved_recipe(config)["head"] in CLIP_HEADS):
         raise ValueError("Training run kind and model architecture disagree")
     provenance = record.get("model", {})
     sources, weights = provenance.get("sources", {}), provenance.get("checkpoint", {})
@@ -157,7 +157,7 @@ def _load_trained_model(saved, device, *, source_root=None, backbone_checkpoint=
 
     config, expected = saved["config"], saved["backbone_provenance"]
     recipe = saved_recipe(config)
-    if recipe["head"] == "maskclip_ft":
+    if recipe["head"] in CLIP_HEADS:
         from importlib import import_module
         clip = import_module(".2026-12-29_maskclip", __package__)
         model, provenance = clip.load_model(config, device)

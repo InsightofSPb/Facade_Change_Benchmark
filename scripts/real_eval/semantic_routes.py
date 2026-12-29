@@ -1064,7 +1064,9 @@ def _s1_check(args):
                 selection['include_lposs_plus'] = True
             if args.lposs_ft_run:
                 selection['lposs_ft_run'] = str(Path(args.lposs_ft_run).expanduser().resolve())
-            if args.coco_background or args.lposs_ft_run or args.include_lposs_plus:
+            if args.lposs_ft_depth1_run:
+                selection['lposs_ft_depth1_run'] = str(Path(args.lposs_ft_depth1_run).expanduser().resolve())
+            if args.coco_background or args.lposs_ft_run or args.lposs_ft_depth1_run or args.include_lposs_plus:
                 selection['coco_background'] = True
             if batch:
                 selection.update(image_ids=args.image_ids, valid_masks=dict(args.valid_mask))
@@ -1145,6 +1147,8 @@ def _comparison_options(compare, *, batch=False):
     compare.add_argument('--split', required=True, action=action, choices=('train', 'val'))
     compare.add_argument('--lposs-ft-run', metavar='DIR',
                          help='Добавить MaskCLIP, MaskCLIP FT и LPOSS FT из обучения --head maskclip_ft')
+    compare.add_argument('--lposs-ft-depth1-run', metavar='DIR',
+                         help='Одна выбранная на VAL модель Depth 1 для MaskCLIP и LPOSS')
     compare.add_argument('--include-lposs-plus', action='store_true',
                          help='Добавить LPOSS+ с пиксельным графом. Общая сетка LPOSS 512/384')
     compare.add_argument('--coco-background', action='store_true',

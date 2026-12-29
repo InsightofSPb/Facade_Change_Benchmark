@@ -13,7 +13,10 @@ import numpy as np
 
 
 def load(torch, source):
-    if "weights_only" in inspect.signature(torch.load).parameters:
+    # Only the old torch.load signature forwards weights_only to the pickle
+    # reader. Ordinary forwarding wrappers accept the restricted call directly.
+    parameters = inspect.signature(torch.load).parameters
+    if "weights_only" in parameters or "pickle_load_args" not in parameters:
         return torch.load(source, map_location="cpu", weights_only=True)
 
     # The lposs worker has PyTorch 1.12. Keep deserialization in the DINO
@@ -37,6 +40,9 @@ def _read_via_worker(torch, source, worker):
                 return {key: torch.from_numpy(data[key]) for key in data.files}
             result = json.loads(data["metadata"].item())
             result["head_state_dict"] = {"weight": torch.from_numpy(data["weight"])}
+            block = {k[6:]: torch.from_numpy(data[k]) for k in data.files if k.startswith("block.")}
+            if block:
+                result["last_block_state_dict"] = block
             return result
 
 
@@ -53,7 +59,12 @@ if __name__ == "__main__":
                 or saved.get("lora_state_dict") != {} or "adapter_state_dict" in saved):
             raise ValueError("Expected a MaskCLIP projection checkpoint")
         saved.pop("optimizer_state_dict", None)
-        np.savez(target, weight=head["weight"].detach().numpy(), metadata=json.dumps(saved))
+        block = saved.pop("last_block_state_dict", {})
+        depth1 = saved["config"]["architecture"]["head"] == "maskclip_ft_depth1"
+        if not isinstance(block, dict) or depth1 != bool(block):
+            raise ValueError("MaskCLIP depth does not match checkpoint tensors")
+        arrays = {f"block.{key}": tensor.detach().numpy() for key, tensor in block.items()}
+        np.savez(target, weight=head["weight"].detach().numpy(), metadata=json.dumps(saved), **arrays)
     else:
         state = saved.get("teacher", saved)
         np.savez(target, **{key: tensor.detach().numpy() for key, tensor in state.items()})

@@ -1,4 +1,4 @@
-"""One real-image integration check of the segmentation queue, isolated from full training."""
+"""One-frame segmentation smoke and a separate matched MaskCLIP/LPOSS experiment."""
 from __future__ import annotations
 
 import argparse
@@ -18,22 +18,24 @@ from scripts.real_eval import semantic_routes as routes
 from . import cd_dino_variants_and_rscd_finetuning as base
 from .history_features import cache_lock
 from .io import finish_record, new_directory, read_json, run_record, sha256, write_json
-from .segmentation import model_recipe
+from .segmentation import CLIP_HEADS, model_recipe
 from .segmentation.data import PreparedData
 
 cd = base.cd
 s1 = importlib.import_module("scripts.real_eval.2026-12-16_s1_check")
 settings = importlib.import_module(".2026-12-29_seg_config", __package__)
+clip_study = importlib.import_module(".2026-12-29_clip_protocol", __package__)
 HEADS = {**base.DINO, "dino_linear_last": ("linear_last", 0), "dino_linear_spaced": ("linear_spaced", 0),
          "dino_set": ("set", 0), "dino_spatial": ("spatial", 0),
          "dino_set_m2f": ("set_m2f", 0), "dino_spatial_m2f": ("spatial_m2f", 0),
-         "maskclip_ft": ("maskclip_ft", 0)}
+         **{name: (name, 0) for name in CLIP_HEADS}}
 ABLATIONS = {"dino_set_no_ao": "dino_set", "dino_set_m2f_no_ao": "dino_set_m2f"}
 RNS = {"rns_patch": "patch", "rns_sam21": "sam21", "rns_sam3": "sam3"}
-METHODS = (*HEADS, *ABLATIONS, "maskclip_stock", "lposs_stock", "lposs_plus", "lposs_ft", "gla_clip",
+METHODS = (*HEADS, *ABLATIONS, "maskclip_stock", "lposs_stock", "lposs_plus", "lposs_ft", "lposs_ft_depth1", "gla_clip",
            "sam3", "lposs_sam3", "yoloe_sam3", "yoloe_visual_sam3", *RNS)
 DEPENDENCIES = {**{k: (v,) for k, v in ABLATIONS.items()},
-                "lposs_ft": ("maskclip_ft",), "lposs_sam3": ("lposs_stock", "sam3"),
+                "lposs_ft": ("maskclip_ft",), "lposs_ft_depth1": ("maskclip_ft_depth1",),
+                "lposs_sam3": ("lposs_stock", "sam3"),
                 "yoloe_sam3": ("sam3",), "yoloe_visual_sam3": ("sam3", "yoloe_sam3")}
 REPORT = "2026-12-29-seg-smoke.json"
 CONFIG = "2026-12-29-segmentation.local.json"
@@ -170,10 +172,10 @@ def prepare_heads(root, data, out, config, names, args, fits):
                      "Аугментации не совпадают с cd-base")
             head, rank = HEADS[name]
             folder = out / "training" / name
-            smoke = True
+            smoke = args.smoke
             old = previous.get(name, {})
-            from_smoke = old.get("status") == "completed_smoke"
-            if from_smoke:
+            from_previous = old.get("status") == ("completed_smoke" if smoke else "completed_exploratory")
+            if from_previous:
                 folder = Path(old["training_run"]).resolve(strict=True)
                 cd.check(folder.name == name and folder.is_relative_to(root / "pipeline_full"),
                          f"Другая папка обучения · {folder}")
@@ -184,7 +186,7 @@ def prepare_heads(root, data, out, config, names, args, fits):
                             "status", "").startswith("completed"):
                         folder, smoke = candidate, partial
                         break
-            if head == "maskclip_ft":
+            if head in CLIP_HEADS:
                 worker = stock["worker_python"]
                 options = ["--methods-config", str(save)]
             else:
@@ -212,19 +214,21 @@ def prepare_heads(root, data, out, config, names, args, fits):
                 rate = .001 if head.startswith("linear") or head == "cnn" else .0001
                 cmd = [worker, "-s", "-B", "-u", "-m", "facade_change", "workflow", "train", "segmentation",
                        "--dataset", str(data.dataset_path), "--augmentations", str(aug), "--coco-background",
-                       "--device", cd.DEVICE, "--head", head, "--lora-rank", str(rank), "--smoke",
+                       "--device", cd.DEVICE, "--head", head, "--lora-rank", str(rank),
                        "--batch-size", "2" if head.endswith("_m2f") else "4",
                        "--learning-rate", str(rate), "--out", str(folder), *options]
-                print(f"{name} · 1 короткая эпоха · {worker}", flush=True)
+                if smoke:
+                    cmd.append("--smoke")
+                print(f"{name} · {'1 короткая эпоха' if smoke else 'TRAIN'} · {worker}", flush=True)
                 subprocess.run(cmd, check=True, cwd=cd.REPO)
             fit = verify_fit(folder, name, data, aug_hash, smoke)
-            if from_smoke:
+            if from_previous:
                 cd.check(fit["checkpoint_sha256"] == old["checkpoint_sha256"],
                          f"Изменились веса после прошлого запуска · {folder}")
             fits[name] = dict(fit, reused=reused, worker_python=worker)
-            action = "из прошлого smoke" if from_smoke else "из CD" if reused else "обучено"
+            action = "из прошлого запуска" if from_previous else "из CD" if reused else "обучено"
             print(f"{name} · {action} · {folder}", flush=True)
-            if name != "maskclip_ft":
+            if name not in CLIP_HEADS:
                 config["segmenters"][name] = dict(kind=s1.DINO, training_run=str(folder), confidence=.5,
                                                    worker_python=worker, device=cd.DEVICE, variants=["fixed"])
                 if head.endswith("_m2f"):
@@ -243,21 +247,25 @@ def prepare_heads(root, data, out, config, names, args, fits):
 def frame_checks(data, image, out, config, names, args, fits):
     head = s1._project_head(config["vocabularies"]["domain"], data.categories)
     selection = config["selection"] = dict(
-        dataset=str(data.dataset_path), split="val", image_id=str(image["image_id"]), valid_mask=None,
-        coco_background=True, include_lposs_plus=True, include_gla_clip=True,
+        dataset=str(data.dataset_path), split=image["split"], image_id=str(image["image_id"]), valid_mask=None,
+        coco_background=True, include_lposs_plus="lposs_plus" in names, include_gla_clip="gla_clip" in names,
         lposs_ft_run=fits.get("maskclip_ft", {}).get("training_run", str(out / "training/maskclip_ft")))
+    if "maskclip_ft_depth1" in names:
+        selection["lposs_ft_depth1_run"] = fits.get("maskclip_ft_depth1", {}).get(
+            "training_run", str(out / "training/maskclip_ft_depth1"))
     if "lposs_sam3" in names:
         selection["refine_lposs"] = s1.refinement_policy(2)
     if "yoloe_sam3" in names:
         selection["refine_yoloe"] = s1.refinement_policy(2, source="yoloe")
-    methods = [("S1", n, s1.DINO) for n in names if n in (*HEADS, *ABLATIONS) and n != "maskclip_ft"]
+    methods = [("S1", n, s1.DINO) for n in names if n in (*HEADS, *ABLATIONS) and n not in CLIP_HEADS]
     methods.extend(row for row in s1._comparison_methods(selection) if row[1] in names)
     print("S1 · проверка моделей в их окружениях", flush=True)
     with tqdm(methods, desc="S1 · проверка окружений", unit="мод.") as progress:
         checks = s1._frame_checks(config, data.categories, data.metadata, routes.variants,
                                  routes.vocabulary_key, methods=progress)
     for name in checks:
-        fit = fits.get("maskclip_ft" if name == "lposs_ft" else ABLATIONS.get(name, name), {})
+        parent = s1.adapters.clip_head(name) if name in s1.adapters.FITTED_CLIP else ABLATIONS.get(name, name)
+        fit = fits.get(parent, {})
         if fit.get("reason"):
             checks[name].update(status="unavailable", reason=fit["reason"])
 
@@ -321,13 +329,69 @@ def results(out, names, fits):
     return by_method
 
 
+def clip_split(root, out, args):
+    """Train once per depth on TRAIN or use the frozen VAL pair for TEST. Replays never fit."""
+    origin = args.clip_rescore or args.clip_test
+    replay = bool(args.clip_rescore)
+    old = read_json(origin / "run.json") if origin else None
+    split = old["clip_split"] if replay else "test" if args.clip_test else "val"
+    smoke = bool(replay and old["kind"] == "segmentation_smoke")
+    locked = previous = None
+    if split == "test":
+        val = Path(old["clip_val_run"]) if replay else origin
+        locked = clip_study.read_lock(val)
+    data = PreparedData(root / "pipeline_full/crops", splits=(split,), allow_test=split == "test",
+                        coco_background=True)
+    if origin:
+        if sha256(origin / CONFIG) != old["input_config"]["sha256"]:
+            raise ValueError(f"Изменилась конфигурация · {origin}")
+        config, fits = read_json(origin / CONFIG), old["training"]
+        if replay:
+            name = clip_study.PREFIX + "-comparison.json"
+            if old["artifact_sha256"].get(name) != sha256(origin / name):
+                raise ValueError("Повреждён индекс исходных оценок CLIP")
+            previous = read_json(origin / name)
+        write_json(out / TRAINING, fits)
+    else:
+        config = settings.resolve(root, data, args.config)
+        settings.stock_source(config["segmenters"]["lposs_stock"], setup=args.setup_lposs, plus=False)
+        fits = {}
+        prepare_heads(root, data, out, config, CLIP_HEADS, args, fits)
+    if smoke:
+        image = image_for(data, config["selection"]["image_id"])
+    else:
+        image = data.images[data.image_ids(split)[0]]
+    checks, _, _ = frame_checks(data, image, out, config, clip_study.METHODS, args, fits)
+    write_json(out / CONFIG, config)
+    run = run_record("clip_rescore" if replay else "clip_comparison", config)
+    code = [s1, s1.adapters, s1.worker, s1.remote, routes, clip_study]
+    sources = {Path(m.__file__).name: sha256(Path(m.__file__)) for m in code}
+    run.update(clip_split=split, categories=data.categories, category_to_channel=data.metadata["category_to_channel"],
+               dataset_provenance=data.metadata, training=fits, diagnostic_only=smoke, inference_performed=False,
+               input_config=dict(path=str(out / CONFIG), sha256=sha256(out / CONFIG)),
+               source_sha256=old["source_sha256"] if replay else sources)
+    if replay:
+        run.update(clip_parent=str(origin), rescore_source_sha256=sources)
+    if split == "test":
+        run.update(clip_val_run=str(val), frozen_thresholds_sha256=sha256(val / clip_study.LOCK))
+    write_json(out / "run.json", run)
+    try:
+        cache = s1.Cache((origin if replay else out) / "cache")
+        clip_study.compare(out, run, data, checks, cache=cache, smoke=smoke, locked=locked, previous=previous)
+    except BaseException as exc:
+        finish_record(out, run, "failed", error=str(exc))
+        raise
+    finish_record(out, run, "completed")
+    return 0
+
+
 def execute(root, out, names, args):
     started = time.monotonic()
     data = PreparedData(root / "pipeline_full/crops", splits=("train", "val"), coco_background=True)
     image = image_for(data, args.image_id)
     print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
     config = settings.resolve(root, data, args.config)
-    if set(names).intersection({"lposs_stock", "maskclip_stock", "maskclip_ft", "lposs_plus", "lposs_ft"}):
+    if set(names).intersection((*clip_study.METHODS, "lposs_plus")):
         try:
             settings.stock_source(config["segmenters"]["lposs_stock"], setup=args.setup_lposs,
                                   plus="lposs_plus" in names)
@@ -364,6 +428,9 @@ def execute(root, out, names, args):
                 pool.fingerprints.verify()
         rows = results(out, names, fits)
         complete = sum(r["status"] == "completed" for r in rows.values())
+        if all(rows.get(m, {}).get("status") == "completed" for m in clip_study.METHODS):
+            run["clip_split"] = "val"
+            clip_study.compare(out, run, data, checks, cache=cache, smoke=True)
         # A single successful method cannot form a cross-method comparison in S1.
         passed = complete == len(names) and (len(checks) == 1 or status == "completed")
         state = "completed_smoke" if passed else "incomplete"
@@ -391,6 +458,10 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = cli.add_mutually_exclusive_group(required=True)
     mode.add_argument("--smoke", action="store_true", help="Short TRAIN fit, native VAL prediction, no TEST")
+    mode.add_argument("--clip-val", action="store_true", help="Fit two CLIP depths and calibrate all six on VAL")
+    mode.add_argument("--clip-test", type=Path, metavar="VAL_DIR", help="Apply a frozen full VAL run on TEST")
+    mode.add_argument("--clip-rescore", type=Path, metavar="DIR", help="Read verified raw scores, no inference")
+    cli.add_argument("--clip-only", action="store_true", help="Smoke or list just the six CLIP variants")
     mode.add_argument("--plan-only", action="store_true", help="List methods without reading local data")
     cli.add_argument("--root", type=Path, default=cd.crops_all.DEFAULT_ROOT)
     cli.add_argument("--config", type=Path, help="Local S1 segmenters, detectors, prompts and RNS variants")
@@ -401,13 +472,23 @@ def main(argv=None):
     cli.add_argument("--setup-lposs", action="store_true",
                      help="Fetch pinned stock LPOSS sources into an isolated cache if missing")
     cli.add_argument("--resume-from", type=Path,
-                     help="Reuse verified training checkpoints from an earlier smoke folder or its name")
+                     help="Reuse verified training checkpoints from an earlier run in the same mode")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
     cli.add_argument("--yoloe-visual-support", type=Path)
     cli.add_argument("--rns-support", type=Path)
     args = cli.parse_args(argv)
-    names = requested(args.methods)
-    print(f"Сегментация · вариантов {len(names)} · TRAIN и VAL · без TEST")
+    full_clip = args.clip_val or args.clip_test or args.clip_rescore
+    if (args.clip_only or full_clip) and args.methods:
+        cli.error("Для общего протокола нужны все шесть вариантов. Уберите --methods.")
+    if full_clip and (args.image_id or args.clip_only):
+        cli.error("--image-id и --clip-only доступны в --smoke")
+    if (args.clip_test or args.clip_rescore) and (args.config or args.resume_from or args.setup_lposs):
+        cli.error("Для TEST и пересчёта используются сохранённые настройки и веса.")
+    names = requested(clip_study.METHODS if args.clip_only or full_clip else args.methods)
+    label = "сохранённые карты" if args.clip_rescore else "TRAIN и VAL · без TEST"
+    if args.clip_test:
+        label = "TEST · пороги VAL"
+    print(f"Сегментация · вариантов {len(names)} · {label}")
     print(", ".join(names))
     if args.plan_only:
         return 0
@@ -418,8 +499,20 @@ def main(argv=None):
                 folder = args.resume_from.expanduser()
                 folder = (parent / folder if len(folder.parts) == 1 else folder).resolve(strict=True)
                 cd.check(folder.parent == parent and (folder / TRAINING).is_file(),
-                         f"Укажите предыдущую папку smoke с {TRAINING} внутри {parent}")
+                         f"Укажите предыдущую папку с {TRAINING} внутри {parent}")
                 args.resume_from = folder
+            if full_clip:
+                for key in ("clip_test", "clip_rescore"):
+                    folder = getattr(args, key)
+                    if folder:
+                        folder = folder.expanduser()
+                        folder = (parent / folder if len(folder.parts) == 1 else folder).resolve(strict=True)
+                        if folder.parent != parent:
+                            raise ValueError(f"Укажите папку запуска в {parent}")
+                        setattr(args, key, folder)
+                stage = "test" if args.clip_test else "val" if args.clip_val else "rescore"
+                out = new_directory(parent / datetime.now().strftime(f"%Y-%m-%d-%H%M%S-%f-clip-{stage}"))
+                return clip_split(root, out, args)
             out = new_directory(parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-smoke"))
             return execute(root, out, names, args)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:

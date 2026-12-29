@@ -638,7 +638,7 @@ class SingleFrameCommandTests(unittest.TestCase):
         self.assertIn('worker', checks['partial']['reason'])
         self.assertEqual(checks['partial']['preflight']['files']['checkpoint']['sha256'], sha256(stub))
         rows = report['availability']
-        self.assertEqual({r['plan'] for r in rows}, {f'S1.{i}' for i in range(14)})
+        self.assertEqual({r['plan'] for r in rows}, {f'S1.{i}' for i in range(14)} | {'S1.set', 'S1.spatial'})
         self.assertTrue(all(r['scientific_result'] is None for r in rows))
         self.assertEqual(len({r['control'] for r in rows if r['plan'] == 'S1.13'}), 2)
         self.assertEqual(len([r for r in rows if r['plan'] == 'S1.8']), 2)
@@ -722,7 +722,7 @@ class SingleFrameCommandTests(unittest.TestCase):
                 code = self.cli('--preflight', '--config', config, '--out', out)
                 run, report = read_json(out / 'run.json'), read_json(out / 'preflight.json')
                 check = report['segmenters']['lposs']
-                row, = [r for r in report['availability'] if r['plan'] == 'S1.5']
+                row, = [r for r in report['availability'] if r['plan'] == 'S1.5' and r['kind'] == 'stock_lposs']
                 self.assertTrue(check['preflight']['ok'])
                 self.assertFalse(run['inference_performed'])
                 self.assertFalse(check['weights_loaded'])
@@ -783,8 +783,10 @@ class SingleFrameCommandTests(unittest.TestCase):
         result = s1.inventory(config, routes.variants, routes.vocabulary_key)
         self.assertTrue(result['segmenters']['old']['recipe_bound'])
         self.assertEqual(result['segmenters']['old']['class_names'], list(adapters.LEGACY_CLASSES))
-        self.assertEqual([row['status'] for row in result['availability'] if row['plan'] == 'S1.6'],
-                         ['not_implemented'])
+        fitted = [row for row in result['availability'] if row['plan'] == 'S1.6']
+        self.assertEqual({row['kind'] for row in fitted},
+                         {'maskclip_ft', 'lposs_ft', 'maskclip_ft_depth1', 'lposs_ft_depth1'})
+        self.assertTrue(all(row['status'] == 'opt_in' and row['segmenter'] is None for row in fitted))
 
 
 class ComponentStock(adapters._BaseSegmenter):

@@ -16,7 +16,7 @@ import torch
 from tqdm import tqdm
 
 from ..io import finish_record, new_directory, read_json, run_record, sha256, write_json
-from . import checkpoint_snapshot, model_recipe
+from . import CLIP_HEADS, checkpoint_snapshot, model_recipe
 from .data import PreparedData
 from .metrics import (aggregate_metrics, confusion_counts, group_confusion_counts,
                       loss_statistics, merge_loss_statistics, resolve_groups, write_reports,
@@ -318,6 +318,7 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
     layers = {name: {key: tensor.cpu() for key, tensor in layer.state_dict().items()}
               for name, layer in model.checkpoint_layers().items()}
     adapters = layers.pop("patch_adapters", None)
+    last_block = layers.pop("last_block", None)
     kind = "maskclip_semantic" if "maskclip" in config else "dinov2_semantic"
     value = {"schema_version": 2, "kind": kind, "epoch": epoch,
              "head_state_dict": layers.pop("head"), "lora_state_dict": layers,
@@ -327,6 +328,8 @@ def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, t
              "selection_metric": ("unselected_last_epoch" if path.name == "last.pth" else
                                   "original_train_facade_miou" if train_score is not None else
                                   "val_facade_miou")}
+    if last_block is not None:
+        value["last_block_state_dict"] = last_block
     if adapters is not None:
         value["adapter_state_dict"] = adapters
     if recovery is not None:
@@ -419,7 +422,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         raise ValueError("Training requires --augmentations from a completed --prepare-only run")
     train_evaluation_epochs(epochs, train_eval_fraction)
     data = PreparedData(dataset, coco_background=coco_background)
-    clip = head == "maskclip_ft"
+    clip = head in CLIP_HEADS
     if clip:
         maskclip = importlib.import_module(".2026-12-29_maskclip", __package__)
         root, weights, config_hashes, clip_config = maskclip.training_inputs(
@@ -522,6 +525,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         record["trainable_parameters"] = sum(p.numel() for p in trainable)
         record["model"] = provenance
         write_json(destination / "run.json", record)
+        audit = maskclip.SmokeAudit(model) if clip and smoke else None
         optimizer = torch.optim.AdamW(trainable, lr=learning_rate, weight_decay=.01)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
         scaler = (torch.amp.GradScaler("cuda", enabled=amp)
@@ -573,7 +577,11 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 norm = torch.nn.utils.clip_grad_norm_(trainable, 1.)
                 if not torch.isfinite(norm):
                     raise RuntimeError("Non-finite training gradients; try --no-amp")
+                if audit and not updates:
+                    audit.before_step(rgb)
                 scaler.step(optimizer)
+                if audit and not updates:
+                    audit.after_step()
                 updates += 1
                 scaler.update()
                 online.update(logits, target, valid)
@@ -658,7 +666,10 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                 raise ValueError(f"Selected best.pth differs in {key} (VAL epoch {best_epoch})")
         if saved["config"] != config or saved["backbone_provenance"] != provenance:
             raise ValueError(f"Selected best.pth differs from current training run (VAL epoch {best_epoch})")
-        model.restore_layers(saved)
+        if audit:
+            record["clip_smoke"] = audit.verify_reload(saved)
+        else:
+            model.restore_layers(saved)
         # Reuse the winning evaluation directly, without another model pass.
         final = selection["report"]
         write_json(destination / "metrics.json", final)

@@ -42,8 +42,7 @@ SCORES = {
     'stock_maskclip': 'vocabulary_softmax_uncalibrated',
     'stock_lposs': 'vocabulary_softmax_uncalibrated',
     'stock_lposs_plus': 'vocabulary_softmax_uncalibrated',
-    'maskclip_ft': 'independent_sigmoid',
-    'lposs_ft': 'independent_sigmoid',
+    **dict.fromkeys(adapters.FITTED_CLIP, 'independent_sigmoid'),
     'finetuned_maskclip': 'native_exclusive_probability',
     'sam3': 'max_instance_score_times_mask_probability',
 }
@@ -62,6 +61,8 @@ PLAN = (
     (5, 'LPOSS+', 'stock_lposs_plus', 'text', 'Patch graph and pixel refinement'),
     (6, 'MaskCLIP FT', 'maskclip_ft', 'fixed', 'Fitted visual projection, graph disabled'),
     (6, 'LPOSS FT', 'lposs_ft', 'fixed', 'Same fitted visual projection with the DINO graph'),
+    (6, 'MaskCLIP FT Depth 1', 'maskclip_ft_depth1', 'fixed', 'Projection and last visual value block'),
+    (6, 'LPOSS FT Depth 1', 'lposs_ft_depth1', 'fixed', 'Same Depth 1 weights with the DINO graph'),
     (7, 'SAM3', 'sam3', 'text', 'Independent text queries, instance score times mask probability'),
     (8, 'RNS + SAM 2.1', None, 'few_shot', 's1-compare-batch --rns-support, variant sam21'),
     (8, 'RNS + SAM3', None, 'few_shot', 's1-compare-batch --rns-support, project variant sam3'),
@@ -161,8 +162,9 @@ def _inspect(spec, kind, config, variants, vocabulary_key, *, resolve=None):
                     'stock_maskclip': ('source_root', 'clip_checkpoint'),
                     'stock_lposs': ('source_root', 'clip_checkpoint', 'dino_source_root', 'dino_checkpoint')}
         required['stock_lposs_plus'] = required['stock_lposs']
-        required['lposs_ft'] = (*required['stock_lposs'], 'training_run')
-        required['maskclip_ft'] = (*required['stock_maskclip'], 'training_run')
+        for fitted in adapters.FITTED_CLIP:
+            stock = 'stock_lposs' if fitted.startswith('lposs') else 'stock_maskclip'
+            required[fitted] = (*required[stock], 'training_run')
         for field in required[kind]:
             if not isinstance(spec.get(field), str) or not spec[field].strip():
                 raise ValueError(f'Missing local path: {field}')
@@ -804,10 +806,12 @@ def _comparison_methods(selection):
         if row[1] == 'lposs_stock':
             if selection.get('include_lposs_plus'):
                 yield 'S1.5+', 'lposs_plus', 'stock_lposs_plus'
-            if selection.get('lposs_ft_run'):
+            if selection.get('lposs_ft_run') or selection.get('lposs_ft_depth1_run'):
                 yield 'S1.4', 'maskclip_stock', 'stock_maskclip'
-                yield 'S1.6', 'maskclip_ft', 'maskclip_ft'
-                yield 'S1.6', 'lposs_ft', 'lposs_ft'
+            for suffix in ('', '_depth1'):
+                if selection.get(f'lposs_ft{suffix}_run'):
+                    for method in ('maskclip_ft', 'lposs_ft'):
+                        yield 'S1.6', method + suffix, method + suffix
 
 
 def _clip_spec(config, kind, dataset):
@@ -816,13 +820,14 @@ def _clip_spec(config, kind, dataset):
     if not isinstance(spec, dict) or spec.get('kind') != 'stock_lposs':
         raise ValueError('Require segmenters.lposs_stock with kind=stock_lposs')
     selected = config['selection']
-    if not (selected.get('lposs_ft_run') or selected.get('include_lposs_plus')):
+    if not (selected.get('lposs_ft_run') or selected.get('lposs_ft_depth1_run') or selected.get('include_lposs_plus')):
         return spec
     spec = dict(spec, kind=kind, tiling={'size': 512, 'stride': 384})
     if kind == 'stock_lposs_plus':
         spec['model_config'] = 'configs/stock_lposs_plus.yaml'
     if kind in adapters.FITTED_CLIP:
-        spec.update(training_run=selected['lposs_ft_run'], dataset_sha256=dataset['sha256'],
+        run_key = 'lposs_ft_depth1_run' if kind.endswith('_depth1') else 'lposs_ft_run'
+        spec.update(training_run=selected[run_key], dataset_sha256=dataset['sha256'],
                     confidence=.5, variants=['domain'])
     if adapters.CLIP_MODES[kind] == 'maskclip_raw':
         for field in ('dino_source_root', 'dino_checkpoint', 'graph', 'trust_checkpoint'):
@@ -1488,8 +1493,11 @@ def _compare_methods(out, cache, run, event, pool, frame, checks, bank=None, sup
             if name == DINO:
                 run['checkpoint_origin_audit'] = meta['method_metadata']['checkpoint_origin_audit']
             if name in adapters.FITTED_CLIP:
-                run['maskclip_origin_audit'] = check['training_origin']
-                run['maskclip_training_smoke'] = check['training_smoke']
+                run.setdefault('clip_audits', {})[name] = dict(origin=check['training_origin'],
+                                                                smoke=check['training_smoke'])
+                if not name.endswith('_depth1'):
+                    run['maskclip_origin_audit'] = check['training_origin']
+                    run['maskclip_training_smoke'] = check['training_smoke']
             result['diagnostic_only'] = _diagnostic_only(run, name)
             run['diagnostic_only'] |= result['diagnostic_only']
         result.update(status='completed', covered_pixels=int(covered.sum()),
@@ -1556,8 +1564,9 @@ def _diagnostic_only(run, method):
     if run['image']['split'] == 'train' or _building(run['image']) is None:
         return True
     if method in adapters.FITTED_CLIP:
-        audit = run.get('maskclip_origin_audit', {})
-        return (run.get('maskclip_training_smoke', False)
+        details = run.get('clip_audits', {}).get(method, {})
+        audit = details.get('origin', run.get('maskclip_origin_audit', {}))
+        return (details.get('smoke', run.get('maskclip_training_smoke', False))
                 or not audit.get('checkpoint_train_holdout_identity_disjointness_verified', False))
     audit = run.get('checkpoint_origin_audit', {})
     return method == DINO and not audit.get(

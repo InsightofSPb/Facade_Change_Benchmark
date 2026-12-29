@@ -1,5 +1,6 @@
 """CPU training integration and native-pixel validation ownership contracts."""
 import importlib.util
+import inspect
 import io
 import json
 import subprocess
@@ -52,6 +53,77 @@ def make_grid(width, height, size, xs, ys):
 
 @unittest.skipUnless(HAS_TORCH, "optional torch dependency is unavailable")
 class OwnershipTests(unittest.TestCase):
+    def test_maskclip_depth_paths_and_checkpoint(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+
+        from facade_change.segmentation import checkpoint_snapshot
+        from facade_change.segmentation.train import _save_checkpoint
+
+        mc = importlib.import_module("facade_change.segmentation.2026-12-29_maskclip")
+        loader = importlib.import_module("facade_change.segmentation.2026-12-29_clip_weights")
+
+        class Encoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.clip = nn.Module()
+                v = self.clip.visual = nn.Module()
+                v.proj = nn.Parameter(torch.randn(8, 4))
+                v.ln_post = nn.LayerNorm(8)
+                v.transformer = nn.Module()
+                b = nn.Module()
+                b.attn = nn.MultiheadAttention(8, 2)
+                b.ln_1, b.ln_2 = nn.LayerNorm(8), nn.LayerNorm(8)
+                b.mlp = nn.Sequential(nn.Linear(8, 16), nn.GELU(), nn.Linear(16, 8))
+                v.transformer.resblocks = nn.ModuleList([b])
+                self.prefix = nn.Linear(3, 8)
+
+            @torch.no_grad()
+            def clip_dense(self, rgb):
+                v = self.clip.visual
+                b = v.transformer.resblocks[-1]
+                tokens = self.prefix(rgb.flatten(2).transpose(1, 2))
+                x = torch.cat([tokens[:, :1], tokens], dim=1)
+                self._hook = {"v": x}
+                qkv = nn.functional.linear(b.ln_1(x), b.attn.in_proj_weight, b.attn.in_proj_bias)
+                y = x + b.attn.out_proj(qkv.chunk(3, dim=-1)[2])
+                raw = v.ln_post(y + b.mlp(b.ln_2(y)))[:, 1:] @ v.proj
+                return raw.transpose(1, 2).reshape(len(x), -1, *rgb.shape[-2:])
+
+        with torch.random.fork_rng(devices=[]), tempfile.TemporaryDirectory() as folder:
+            torch.manual_seed(4)
+            source, inputs = Encoder(), torch.rand(2, 3, 3, 4)
+            text = nn.functional.normalize(torch.randn(3, 4))
+            for name in ("maskclip_ft", "maskclip_ft_depth1"):
+                stock = SimpleNamespace(model=deepcopy(source), prototypes=SimpleNamespace(prototypes=text))
+                model = mc.MaskClipProjection(stock, name)
+                audit = mc.SmokeAudit(model)
+                optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=.001)
+                model(inputs).square().mean().backward()
+                audit.before_step(inputs)
+                optimizer.step()
+                audit.after_step()
+                config = dict(maskclip={}, architecture=model.architecture)
+                picked = {}
+                path = Path(folder) / "best.pth"
+                _save_checkpoint(path, model, optimizer, 1, config, {}, .25, selection=picked)
+                snapshot, _ = checkpoint_snapshot(path, picked["sha256"])
+                if "weights_only" in inspect.signature(torch.load).parameters:
+                    saved = loader._read_via_worker(torch, snapshot, sys.executable)
+                else:
+                    saved = loader.load(torch, snapshot)
+                self.assertTrue(audit.verify_reload(saved)["frozen_unchanged"])
+                restored = deepcopy(source)
+                mc.restore_visual(saved, restored.clip.visual, name)
+                actual = restored.clip_dense(inputs).movedim(1, -1)
+                expected = (nn.functional.normalize(actual, dim=-1) @ text.T).movedim(-1, 1) * 100
+                torch.testing.assert_close(model(inputs), expected, atol=1e-4, rtol=1e-5)
+                old = source.clip.visual.transformer.resblocks[-1].attn
+                new = restored.clip.visual.transformer.resblocks[-1].attn
+                self.assertTrue(torch.equal(old.in_proj_weight[:16], new.in_proj_weight[:16]))
+                self.assertEqual(torch.equal(old.in_proj_weight[16:], new.in_proj_weight[16:]),
+                                 name == "maskclip_ft")
+
     def test_layer_probes_and_set_attention_share_weights(self):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(42)
@@ -107,7 +179,8 @@ class OwnershipTests(unittest.TestCase):
             if row["x"] == 0:
                 target[:, 1:3, 2:4] = True
             return rgb, target, target.any(0)
-        data = SimpleNamespace(categories=categories, crop_size=32,
+        data = SimpleNamespace(categories=categories, crop_size=32, coco_background=False,
+                               metadata={"supervision": "only annotated pixels"},
                                images={1: {"split": "test", "building_id": "test-facade", "width": 64, "height": 32}},
                                crops_by_image={1: rows}, crop=crop)
         report = evaluate(PositiveModel(), data, [1], "cpu", 1, split="test",
@@ -1428,6 +1501,95 @@ class RobustnessTransformTests(unittest.TestCase):
         self.assertTrue((translated[1][0] & translated[1][1]).any())
         np.testing.assert_array_equal(bernoulli_entropy(np.array([[[0., .5, 1.]], [[1., .5, 0.]]])),
                                       [[0., 1., 0.]])
+
+
+class ClipComparisonTests(unittest.TestCase):
+    def test_exact_tied_ap_and_building_weighting(self):
+        study = importlib.import_module("facade_change.2026-12-29_clip_protocol")
+        cuts = np.array([.1, .2, .3])
+        a = study.curve(np.array([.2, .2, .1]), np.array([True, False, True]), cuts)
+        b = study.curve(np.repeat(.3, 10), np.ones(10, bool), cuts)
+        c = study.curve(np.array([.1, .1]), np.zeros(2, bool), cuts)
+        self.assertAlmostEqual(a["ap"], (.5 + 2 / 3) / 2)
+        result, _ = study.reduce_class(dict(a=a, b=b, c=c), cuts, select=True)
+        self.assertAlmostEqual(result["ap"], (a["ap"] + 1) / 2)
+        self.assertAlmostEqual(result["f1"], .9)
+        self.assertAlmostEqual(result["fpr_empty"], 1.)
+        self.assertIsNone(study.reduce_class(dict(c=c), cuts, select=True)[0]["threshold"])
+        with self.assertRaises(ValueError):
+            study.reduce_class(dict(a=a), cuts, select=False)
+
+    def test_six_variants_share_two_fits_and_replay_raw_scores(self):
+        from types import SimpleNamespace
+
+        seg = importlib.import_module("facade_change.2026-12-29_seg_all")
+        study, s1 = seg.clip_study, seg.s1
+        self.assertEqual(len(seg.METHODS), 26)
+        self.assertEqual(set(seg.requested(study.METHODS)) & seg.HEADS.keys(), set(seg.CLIP_HEADS))
+        self.assertIn("maskclip_ft_depth1", seg.requested(["lposs_ft_depth1"]))
+        rgb = np.zeros((2, 2, 3), np.uint8)
+        packed = np.array([[1, 0], [1, 0]], np.uint16)
+        mask = np.array([[1, 1], [1, 0]], bool)
+        categories = [dict(id=11, name="CRACK")]
+        data = SimpleNamespace(categories=categories, coco_background=True, metadata=dict(sha256={"split": "v1"}),
+                               images={7: dict(metadata_status="reviewed", building_id="house1")},
+                               image_ids=lambda split: [7], supervised_image=lambda _: (rgb, packed, mask, mask))
+        train = {h: dict(training_run=h, checkpoint_sha256=h) for h in seg.CLIP_HEADS}
+        run = dict(clip_split="val", training=train, source_sha256={"source": "1"}, categories=categories,
+                   category_to_channel=[dict(category_id=11, channel=0)], config=dict(selection=dict(image_id="7")))
+        selection = dict(lposs_ft_run="maskclip_ft", lposs_ft_depth1_run="maskclip_ft_depth1")
+        config = dict(selection=selection, segmenters=dict(lposs_stock=dict(kind="stock_lposs", source_root=".")))
+        checks = {}
+        for _, name, kind in s1._comparison_methods(selection):
+            if name not in study.METHODS:
+                continue
+            cfg = s1._clip_spec(config, kind, data.metadata)
+            files = dict(clip_checkpoint="clip", model_config="yaml", dino_checkpoint="dino")
+            if "training_run" in cfg:
+                files["best.pth"] = dict(sha256=cfg["training_run"])
+            assets = dict(config=cfg, files=files, sources=dict(dino="1"))
+            checks[name] = dict(status="resources_checked", preflight=assets, training_smoke=False,
+                                head=categories, vocabulary=[dict(name="CRACK", prompts=["crack"])],
+                                kind=kind, spatial_protocol="tiles", score_kind=s1.SCORES[kind],
+                                decision_rule="native", confidence=.5)
+        self.assertEqual(set(checks), set(study.METHODS))
+
+        def fake(pool, check, *args, **kwargs):
+            cfg = check["preflight"]["config"]
+            meta = dict(mode=s1.adapters.CLIP_MODES[cfg["kind"]], tiling=cfg["tiling"],
+                        checkpoint_sha256=cfg.get("training_run"))
+            score = np.array([[[.5, .25], [.4, .9]]], np.float32)
+            if meta["mode"] == "lposs":
+                score = -score
+            arrays = {study.RAW: score, "scores": np.zeros_like(score), "covered": np.ones_like(mask),
+                      "predictions": np.zeros_like(score, dtype=bool)}
+            return arrays, dict(method_metadata=meta, class_names=["CRACK"])
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(s1, "_native_prediction", side_effect=fake) as infer:
+            out = Path(folder)
+            cache = s1.Cache(out / "cache")
+            first = study.compare(out, run, data, checks, cache=cache, smoke=False)
+            self.assertEqual(infer.call_count, 6)
+            self.assertEqual(first["summary"][0]["ap"], 1.)
+            self.assertLess(first["summary"][1]["ap"], 1.)
+            second = study.compare(out, run, data, checks, cache=s1.Cache(out / "cache"),
+                                   smoke=False, previous=first)
+            self.assertEqual(first, second)
+            self.assertEqual(infer.call_count, 6)
+            write_json(out / "run.json", dict(run, status="completed_smoke", diagnostic_only=True))
+            with self.assertRaises(ValueError):
+                study.read_lock(out)
+            write_json(out / "run.json", dict(run, status="completed", diagnostic_only=False))
+            locked = study.read_lock(out)
+            run["clip_split"] = "test"
+            data.images[7]["building_id"] = "house2"
+            packed[:] = 1 - packed
+            test = study.compare(out, run, data, checks, cache=cache, smoke=False, locked=locked)
+            self.assertEqual(first["thresholds"], test["thresholds"])
+            self.assertEqual(test["summary"][0]["f1"], 0.)
+            checks["lposs_ft_depth1"]["preflight"]["files"]["best.pth"]["sha256"] = "old"
+            with self.assertRaisesRegex(ValueError, "checkpoint"):
+                study.compare(out, run, data, checks, cache=cache, smoke=False, locked=locked)
 
 
 if __name__ == "__main__":

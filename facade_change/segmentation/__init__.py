@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 
+CLIP_HEADS = ("maskclip_ft", "maskclip_ft_depth1")
+
 # Keep the recipe readable by the CPU preflight without importing torch.
 HEAD_DESCRIPTIONS = {
     "linear": "BatchNorm2d + Conv2d(kernel_size=1)",
@@ -15,6 +17,7 @@ HEAD_DESCRIPTIONS = {
     "spatial": "Matched spatial tokens + linear probe",
     "set_m2f": "SET amplitude/phase tokens + class-query Mask2Former",
     "spatial_m2f": "Matched spatial tokens + class-query Mask2Former",
+    "maskclip_ft_depth1": "MaskCLIP visual projection and final ViT value path",
     "maskclip_ft": "MaskCLIP visual projection fine-tuning with fixed text prototypes",
 }
 
@@ -37,6 +40,9 @@ def model_recipe(head="linear", lora_rank=0):
         raise ValueError("--lora-rank must be a non-negative integer")
     if lora_rank and head != "linear":
         raise ValueError("LoRA requires --head linear")
+    if head == "maskclip_ft_depth1":
+        return dict(head=head, lora_rank=0, encoder="ViT-B-16", trainable="visual.proj + final value path",
+                    depth=1, cosine_scale=100.0, patch_size=16)
     if head == "maskclip_ft":
         return dict(head=head, lora_rank=0, encoder="ViT-B-16", trainable="visual.proj",
                     cosine_scale=100.0, patch_size=16)

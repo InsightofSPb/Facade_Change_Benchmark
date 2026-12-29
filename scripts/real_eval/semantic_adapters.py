@@ -29,9 +29,14 @@ LEGACY_CLASSES = (
     "REPAIRS", "TEXT_OR_IMAGES",
 )
 CLIP_MODES = {"stock_maskclip": "maskclip_raw", "stock_lposs": "lposs",
-              "stock_lposs_plus": "lposs_plus", "maskclip_ft": "maskclip_raw", "lposs_ft": "lposs"}
-FITTED_CLIP = ("maskclip_ft", "lposs_ft")
+              "stock_lposs_plus": "lposs_plus", "maskclip_ft": "maskclip_raw", "lposs_ft": "lposs",
+              "maskclip_ft_depth1": "maskclip_raw", "lposs_ft_depth1": "lposs"}
+FITTED_CLIP = ("maskclip_ft", "lposs_ft", "maskclip_ft_depth1", "lposs_ft_depth1")
 KINDS = ("dino_semantic", "semantic_dino", "sam3", *CLIP_MODES, "finetuned_maskclip", "gla_clip")
+
+
+def clip_head(kind):
+    return "maskclip_ft_depth1" if kind.endswith("_depth1") else "maskclip_ft"
 
 
 @lru_cache(maxsize=128)
@@ -165,9 +170,9 @@ def preflight(config):
                         result["files"][name] = _file_info(run / name)
                     package = Path(__file__).resolve().parents[2] / "facade_change/segmentation"
                     result["sources"]["projection"] = _source_info(
-                        package, ["2026-12-29_maskclip.py", "__init__.py", "evaluate.py"])
+                        package, ["2026-12-29_maskclip.py", "2026-12-29_clip_weights.py", "__init__.py", "evaluate.py"])
                     training = json.loads((run / "config.json").read_text(encoding="utf-8"))
-                    if (training.get("architecture", {}).get("head") != "maskclip_ft"
+                    if (training.get("architecture", {}).get("head") != clip_head(kind)
                             or not cfg.get("dataset_sha256")
                             or training["dataset_provenance"]["sha256"] != cfg["dataset_sha256"]):
                         raise ValueError("MaskCLIP FT needs a matching training run, dataset and split")
@@ -587,10 +592,11 @@ class _StockSegmenter(_BaseSegmenter):
         self.metadata.update(mode=self.mode, tiling=self.tiling, graph=graph if propagator else None)
         if self.fitted:
             self.metadata.update(probability="independent sigmoid", training_run=config["training_run"],
-                                 trainable="visual.proj", raw_scores="fine-tuned cosine / propagated cosine")
+                                 trainable=self.clip_recipe["trainable"], depth=self.clip_recipe.get("depth", 0),
+                                 checkpoint_sha256=self.checkpoint_sha256,
+                                 raw_scores="fine-tuned cosine / propagated cosine")
 
     def _restore_projection(self, config, entries):
-        import torch
         from facade_change.segmentation.evaluate import _checked_run
         clip = importlib.import_module("facade_change.segmentation.2026-12-29_maskclip")
         _, record, training, saved = _checked_run(config["training_run"], allow_maskclip=True)
@@ -601,10 +607,10 @@ class _StockSegmenter(_BaseSegmenter):
                 or record["model"]["checkpoint"]["sha256"] != _file_info(config["clip_checkpoint"])["sha256"]
                 or Path(training["source_root"]).resolve() != Path(config["source_root"]).resolve()):
             raise ValueError("MaskCLIP FT source, weights, dataset or prompt order differ from training")
-        visual = self.model.clip.visual.proj
-        with torch.no_grad():
-            visual.copy_(clip.projection(saved, visual.T).T)
-        self.scale_ft = training["architecture"]["cosine_scale"]
+        self.clip_recipe = training["architecture"]
+        self.checkpoint_sha256 = saved["head_checkpoint"]["sha256"]
+        clip.restore_visual(saved, self.model.clip.visual, clip_head(config["kind"]))
+        self.scale_ft = self.clip_recipe["cosine_scale"]
 
     @staticmethod
     def _starts(length, size, stride):
