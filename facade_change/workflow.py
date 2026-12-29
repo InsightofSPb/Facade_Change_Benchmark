@@ -103,6 +103,8 @@ COMMANDS = {
                                       "Cache-only raw-pair or directed-delta event fusion"),
     },
     "gallery": {
+        "classifier-thresholds": Command("facade_change.2026-12-29_classifier_thresholds",
+                                         "Compare six change-area thresholds with plots and a TRAIN/VAL gallery"),
         "classifier-balance": Command("facade_change.2026-12-29_classifier_balance",
                                       "Check TRAIN/VAL event balance and saved classifier metrics without inference"),
         "class-balance": Command("facade_change.2026-12-28_class_balance",

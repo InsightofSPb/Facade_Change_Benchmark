@@ -11,19 +11,23 @@ import numpy as np
 from PIL import Image
 
 
-def example(event, target, area):
+def mask_layer(target):
     # Transparent stable pixels let the same lossless layer serve as a mask and two overlays.
     layer = Image.fromarray(np.minimum(target, 2))
     layer.putpalette([20, 50, 59, 255, 88, 59, 151, 167, 183])
     stream = io.BytesIO()
     layer.save(stream, "PNG", bits=2, transparency=0)
+    return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def example(event, target, area):
     return dict(id=event["dataset_crop_id"], split=event["split"], building=event["building_id"],
                 view=event["view_id"], method=event["alignment_method"], area=area,
                 earlier=event["previous_year"], later=event["current_year"],
                 before="crops/" + quote(event["reference_rgb"]), after="crops/" + quote(event["source_rgb"]),
                 changed=event["changed_pixels"], known=event["known_pixels"], unknown=event["unknown_pixels"],
                 classes=event["changed_categories"].split("|") if event["changed_categories"] else [],
-                mask=base64.b64encode(stream.getvalue()).decode("ascii"))
+                mask=mask_layer(target))
 
 
 def render(cases, labels):

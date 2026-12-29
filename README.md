@@ -205,6 +205,13 @@ AP постоянного прогноза и число ошибок на VAL.
 python -s -u -m facade_change workflow gallery classifier-balance
 ```
 
+Графики и галерея для шести порогов площади изменения от 0,5 до 10%.
+Команда использует готовые маски и прогнозы классификаторов.
+
+```bash
+python -s -u -m facade_change workflow gallery classifier-thresholds --open
+```
+
 ### Сравнение методов
 
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD

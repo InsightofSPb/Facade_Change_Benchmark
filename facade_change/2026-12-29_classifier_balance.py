@@ -57,13 +57,13 @@ def load_events(cd):
     return run, bundle, splits, omitted
 
 
-def validation_scores(folder, run, bundle, rows):
+def validated_predictions(folder, run, bundle, rows, fingerprints=None):
     ids = [r["event_id"] for r in rows]
     labels = np.array([r["label"] for r in rows])
     weights = history.building_weights(rows)
-    results = []
     for name, info in bundle["models"].items():
-        path = artifact(folder, run, f"{name}/val_predictions.npz", {})
+        path = artifact(folder, run, f"{name}/val_predictions.npz",
+                        fingerprints if fingerprints is not None else {})
         with np.load(path, allow_pickle=False) as arrays:
             scores = arrays["probabilities"]
             if (arrays["event_ids"].tolist() != ids or scores.shape != labels.shape
@@ -75,8 +75,16 @@ def validation_scores(folder, run, bundle, rows):
                 not np.isclose(metrics[k], info["val"][k], atol=1e-10, rtol=0)
                 for k in ("building_weighted_ap", "recall", "actual_fpr"))):
             raise ValueError(f"{name} · порог или метрики VAL не совпадают с models.json")
+        yield name, scores, metrics
+
+
+def validation_scores(folder, run, bundle, rows):
+    results = []
+    labels = np.array([r["label"] for r in rows])
+    weights = history.building_weights(rows)
+    for name, scores, metrics in validated_predictions(folder, run, bundle, rows):
         stable_ap = history.average_precision(1 - labels, 1 - scores.astype(float), weights)
-        predicted = scores >= threshold
+        predicted = scores >= metrics["threshold"]
         fp = int(np.sum(predicted & (labels == 0)))
         fn = int(np.sum(~predicted & (labels == 1)))
         results.append((name, metrics["building_weighted_ap"], stable_ap, metrics["recall"],
