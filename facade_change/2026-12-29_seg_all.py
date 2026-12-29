@@ -40,6 +40,7 @@ DEPENDENCIES = {**{k: (v,) for k, v in ABLATIONS.items()},
 REPORT = "2026-12-29-seg-smoke.json"
 CONFIG = "2026-12-29-segmentation.local.json"
 TRAINING = "2026-12-29-training.json"
+YOLOE_SCAN = "2026-12-29-yoloe-val"
 
 
 def requested(names):
@@ -264,7 +265,7 @@ def prepare_heads(root, data, out, config, names, args, fits):
 def frame_checks(data, image, out, config, names, args, fits):
     head = s1._project_head(config["vocabularies"]["domain"], data.categories)
     selection = config["selection"] = dict(
-        dataset=str(data.dataset_path), split=image["split"], image_id=str(image["image_id"]), valid_mask=None,
+        dataset=str(data.dataset_path), split="val", image_id=str(image["image_id"]) if image else None, valid_mask=None,
         coco_background=True, include_lposs_plus="lposs_plus" in names, include_gla_clip="gla_clip" in names,
         lposs_ft_run=fits.get("maskclip_ft", {}).get("training_run", str(out / "training/maskclip_ft")))
     if "maskclip_ft_depth1" in names:
@@ -322,6 +323,81 @@ def frame_checks(data, image, out, config, names, args, fits):
     return checks, bank, support
 
 
+def scan_yoloe(data, out, check, run):
+    """Scan text proposals with one worker. Only the configured cutoff can qualify a smoke frame."""
+    if check["status"] != "resources_checked":
+        raise ValueError(f"YOLOE → SAM3 · {check['reason']}")
+    detector = check["detector"]
+    checked = detector["preflight"]
+    bound = s1.adapters.asset_fingerprint(checked)
+    options = dict(checked["config"], s1_assets_sha256=bound)
+    threshold = detector["confidence"]
+    cap = check["policy"]["max_per_class"]
+    levels = sorted({.01, .05, .1, .15, .2, .25, threshold})
+    images, outputs = [], []
+    selected = None
+    ids = sorted(data.image_ids("val"), key=str)
+    if not ids:
+        raise ValueError("Нет снимков VAL для проверки YOLOE")
+    print(f"YOLOE · {len(ids)} фото VAL · порог {threshold:g} · до {cap} рамок на класс", flush=True)
+    run["dataset_provenance"] = data.metadata
+    with s1.remote.SemanticPool(log_dir=out / "logs") as pool:
+        for key in tqdm(ids, desc="YOLOE · текст · VAL", unit="фото"):
+            image = data.images[key]
+            rgb = data.load_image(key)[0]
+            arrays, meta = pool.detect_boxes(options, check["vocabulary"], rgb.copy())
+            run["inference_performed"] = True
+            info = meta["method_metadata"]
+            if s1.adapters.asset_fingerprint(info["provenance"]) != bound:
+                raise ValueError(f"YOLOE · изменились ресурсы модели · {key}")
+            # SemanticPool has validated the detections and RGB. Use the same selection as S1.
+            det = arrays["detections"]
+            raw, boxes, classes, unions = s1.adapters.yoloe.select(
+                det, rgb.shape[:2], check["head"], check["vocabulary"], threshold, cap)
+            del arrays, unions
+            best = max(raw, key=lambda x: x["score"], default={})
+            row = dict(image_id=key, building_id=s1._building(image), candidates=len(raw),
+                       max_score=best.get("score"), top_class=best.get("name"), selected=len(boxes),
+                       **{f"at_{t}": int((det[:, 4] >= det.dtype.type(t)).sum()) for t in levels})
+            images.append(row)
+            outputs.append(dict(**row, rgb_sha256=info["rgb_sha256"], raw=raw, classes=classes))
+            if selected is None and boxes:
+                selected = key
+            s1._event(out, "yoloe_scan_image", **row)
+    summary = []
+    proposed = sum(r["candidates"] > 0 for r in images)
+    print(f"До отбора · {sum(r['candidates'] for r in images)} кандидатов на {proposed}/{len(images)} фото")
+    print("Порог     Фото с рамками    Рамок до лимита")
+    for level in levels:
+        counts = [r[f"at_{level}"] for r in images]
+        hits = sum(n > 0 for n in counts)
+        summary.append(dict(confidence=level, images=hits, proposals=sum(counts)))
+        marker = "  ← рабочий" if level == threshold else ""
+        print(f"{level:>6g}    {hits:>5}/{len(images):<5}       {sum(counts):>7}{marker}")
+    top = max(images, key=lambda r: r["max_score"] if r["candidates"] else -1)
+    if top["candidates"]:
+        print(f"Максимум · {top['max_score']:.6g} · {top['top_class']} · фото {top['image_id']}")
+    else:
+        print("YOLOE не вернул ни одного кандидата до отбора")
+    print("Класс                    Фото с рамками    Выбрано рамок    Макс. оценка")
+    class_rows = []
+    for channel, head in enumerate(check["head"]):
+        counts = [r["classes"][channel]["selected"] for r in outputs]
+        peak = max((x["score"] for r in outputs for x in r["raw"] if x["channel"] == channel), default=None)
+        hits = sum(n > 0 for n in counts)
+        class_rows.append(dict(**head, images_with_boxes=hits, selected=sum(counts), max_score=peak))
+        value = "—" if peak is None else f"{peak:.6g}"
+        print(f"{head['name']:<24} {hits:>5}/{len(images):<5}      {sum(counts):>6}          {value:>10}")
+    report = dict(split="val", diagnostic_only=True, images=len(images), confidence=threshold,
+                  max_per_class=cap, images_with_boxes=sum(r["selected"] > 0 for r in images),
+                  images_with_candidates=proposed, selected_image_id=selected, thresholds=summary, classes=class_rows)
+    s1.report._write_csv(out / f"{YOLOE_SCAN}.csv", images)
+    write_json(out / f"{YOLOE_SCAN}.json", dict(**report, detector=detector, detections=outputs))
+    print("Диагностика", out / f"{YOLOE_SCAN}.csv", flush=True)
+    run["yoloe_scan"] = report
+    return selected
+
+
 def results(out, names, fits):
     metrics = read_json(out / "metrics.json")
     rows = {r["segmenter"]: r for r in metrics["methods"]}
@@ -338,7 +414,8 @@ def results(out, names, fits):
             if row["status"] != "completed":
                 errors.append(f"{key} · {row.get('reason') or row['status']}")
             elif row.get("selected_proposals") == 0:
-                errors.append(f"{key} · нет рамок, вызов SAM3 с рамкой не проверен. Смените --image-id")
+                hint = "Проверьте --smoke --yoloe-scan" if key == s1.YOLOE_REFINED else "Смените --image-id"
+                errors.append(f"{key} · нет рамок, вызов SAM3 с рамкой не проверен. {hint}")
             elif not any(c["segmenter"] == key and c["status"] == "evaluated" for c in metrics["classes"]):
                 errors.append(f"{key} · нет оценённых классов на VAL")
         by_method[name] = dict(status="incomplete" if errors else "completed", seconds=round(seconds, 2),
@@ -404,12 +481,15 @@ def clip_split(root, out, args):
 
 def execute(root, out, names, args):
     started = time.monotonic()
-    data = PreparedData(root / "pipeline_full/crops", splits=("train", "val"), coco_background=True)
-    image = image_for(data, args.image_id)
-    print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
+    splits = ("val",) if args.yoloe_scan else ("train", "val")
+    data = PreparedData(root / "pipeline_full/crops", splits=splits, coco_background=True)
+    image = None if args.yoloe_scan else image_for(data, args.image_id)
+    if image is not None:
+        print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
     config = settings.resolve(root, data, args.config)
+    dependencies = requested(names)
     if args.setup_sources or args.setup_workers:
-        settings.setup_sources(config, names, s1, setup_workers=args.setup_workers)
+        settings.setup_sources(config, dependencies, s1, setup_workers=args.setup_workers)
     if args.resume_from:
         resume_support(args, names)
     out = new_directory(out)
@@ -420,8 +500,12 @@ def execute(root, out, names, args):
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             print(f"LPOSS · {exc}", flush=True)
     fits = {}
-    prepare_heads(root, data, out, config, names, args, fits)
-    checks, bank, support = frame_checks(data, image, out, config, names, args, fits)
+    if not args.yoloe_scan:
+        prepare_heads(root, data, out, config, names, args, fits)
+    checks, bank, support = frame_checks(data, image, out, config, dependencies, args, fits)
+    if args.yoloe_scan:
+        checks = {s1.YOLOE_REFINED: checks[s1.YOLOE_REFINED]}
+        config["selection"]["yoloe_scan"] = "first nonempty VAL by string image ID at configured confidence"
     config_path = out / CONFIG
     write_json(config_path, config)
     run = run_record("segmentation_smoke", config)
@@ -444,6 +528,26 @@ def execute(root, out, names, args):
             print(f"{name} · недоступно · {check['reason']}", flush=True)
     state = "failed"
     try:
+        if args.yoloe_scan:
+            target = scan_yoloe(data, out, checks[s1.YOLOE_REFINED], run)
+            if target is None:
+                reason = "На VAL нет рамок при рабочем пороге. SAM3 с рамкой не проверен."
+                run["reason"] = reason
+                report = dict(status="incomplete", requested=1, completed=0, image_id=None,
+                              methods={s1.YOLOE_REFINED: dict(status="incomplete", reason=reason)},
+                              seconds=round(time.monotonic() - started, 2), test_used=False,
+                              yoloe_scan=run["yoloe_scan"])
+                write_json(out / REPORT, report)
+                state = "incomplete"
+                print(reason, "\nОтчёт", out / REPORT)
+                return 1
+            image = data.images[target]
+            print(f"Проверяю всю цепочку YOLOE → SAM3 на снимке VAL · {target}", flush=True)
+            config["selection"]["image_id"] = str(target)
+            write_json(config_path, config)
+            run["input_config"]["sha256"] = sha256(config_path)
+            run["config_sha256"] = run_record(run["kind"], config)["config_sha256"]
+            write_json(out / "run.json", run)
         cache = s1.Cache(out / "cache", event=event)
         status, _ = s1.compare_frame(out, cache, run, event, routes.variants, routes.vocabulary_key,
                                      data=data, checks=checks, bank=bank, support=support)
@@ -463,6 +567,14 @@ def execute(root, out, names, args):
         report = dict(status=state, methods=rows, completed=complete, requested=len(names),
                       image_id=image["image_id"], seconds=round(time.monotonic() - started, 2),
                       free_gib=round(shutil.disk_usage(out).free / 2**30, 2), test_used=False)
+        if args.yoloe_scan:
+            report["yoloe_scan"] = run["yoloe_scan"]
+            result, = read_json(out / "metrics.json")["methods"]
+            if result["status"] == "completed":
+                report["yoloe_scan"]["smoke"] = {k: result[k] for k in (
+                    "selected_proposals", "accepted_masks", "rejected_prompts")}
+                print(f"YOLOE → SAM3 · рамок {result['selected_proposals']} · "
+                      f"принято масок {result['accepted_masks']} · отклонено рамок {result['rejected_prompts']}")
         write_json(out / REPORT, report)
         print(f"\nСегментация · {complete}/{len(names)} · {report['seconds']} с · свободно {report['free_gib']} ГиБ")
         for name, row in rows.items():
@@ -503,9 +615,14 @@ def main(argv=None):
     cli.add_argument("--resume-from", type=Path,
                      help="Reuse verified training checkpoints from an earlier run in the same mode")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
+    cli.add_argument("--yoloe-scan", action="store_true",
+                     help="Smoke only. Inspect text YOLOE on VAL and test SAM3 on the first frame with boxes")
     cli.add_argument("--yoloe-visual-support", type=Path)
     cli.add_argument("--rns-support", type=Path)
     args = cli.parse_args(argv)
+    if args.yoloe_scan and (not args.smoke or args.methods or args.image_id is not None
+                           or args.clip_only or args.resume_from):
+        cli.error("--yoloe-scan требует --smoke без --methods, --image-id, --clip-only и --resume-from")
     if (args.setup_sources or args.setup_workers) and not args.smoke:
         cli.error("--setup-sources и --setup-workers доступны только с --smoke")
     full_clip = args.clip_val or args.clip_test or args.clip_rescore
@@ -517,6 +634,9 @@ def main(argv=None):
         cli.error("Для TEST и пересчёта используются сохранённые настройки и веса.")
     names = requested(clip_study.METHODS if args.clip_only or full_clip else args.methods)
     label = "сохранённые карты" if args.clip_rescore else "TRAIN и VAL · без TEST"
+    if args.yoloe_scan:
+        names = [s1.YOLOE_REFINED]
+        label = "диагностика YOLOE на VAL · без обучения и TEST"
     if args.clip_test:
         label = "TEST · пороги VAL"
     print(f"Сегментация · вариантов {len(names)} · {label}")

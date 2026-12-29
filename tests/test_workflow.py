@@ -264,7 +264,8 @@ class SegSourceTests(unittest.TestCase):
     def test_missing_dependencies_stop_before_fit_or_run_creation(self):
         out = self.root / "2026-12-29-smoke"
         image = {"image_id": "319", "width": 100, "height": 50}
-        args = argparse.Namespace(image_id="319", config=None, setup_sources=True, setup_workers=False)
+        args = argparse.Namespace(image_id="319", config=None, setup_sources=True, setup_workers=False,
+                                  yoloe_scan=False)
         with patch.object(self.seg, "PreparedData"), patch.object(self.seg, "image_for", return_value=image), \
                 patch.object(self.settings, "resolve"), patch.object(self.seg, "prepare_heads") as fit, \
                 patch.object(self.settings, "setup_sources", side_effect=ValueError("missing worker")):
@@ -272,6 +273,39 @@ class SegSourceTests(unittest.TestCase):
                 self.seg.execute(self.root, out, self.seg.METHODS, args)
         self.assertFalse(out.exists())
         fit.assert_not_called()
+
+    def test_yoloe_scan_uses_configured_threshold_and_all_val_images(self):
+        import numpy as np
+
+        s1 = self.seg.s1
+        data = Mock(metadata={}, images={i: dict(image_id=i) for i in [3, 1, 2]})
+        data.image_ids.return_value = [3, 1, 2]
+        data.load_image.return_value = (np.zeros((4, 4, 3), np.uint8),)
+        checked = dict(files={}, sources={}, implementation_version="test", config={"kind": "yoloe"})
+        check = dict(status="resources_checked", detector=dict(confidence=.5, preflight=checked),
+                     vocabulary=[dict(name="A", prompts=["a"])], head=[dict(name="A", category_id=17, channel=0)],
+                     policy=s1.refinement_policy(2, source="yoloe"))
+
+        def detect(scores):
+            det = np.array([[0, 0, 3, 3, s, 0] for s in scores], np.float32).reshape(-1, 6)
+            return dict(detections=det), dict(method_metadata=dict(provenance=checked, rgb_sha256="fixture"))
+
+        with patch.object(s1.remote, "SemanticPool") as pool:
+            worker = pool.return_value.__enter__.return_value
+            worker.detect_boxes.side_effect = [detect([]), detect([.5, .8, .7]), detect([.95])]
+            run = {}
+            self.assertEqual(self.seg.scan_yoloe(data, self.root, check, run), 2)
+            data.image_ids.assert_called_once_with("val")
+            self.assertEqual(worker.detect_boxes.call_count, 3)
+            pool.assert_called_once()
+            report = read_json(self.root / f"{self.seg.YOLOE_SCAN}.json")
+            self.assertEqual([r["selected"] for r in report["detections"]], [0, 2, 1])
+            self.assertEqual(report["thresholds"][-1], dict(images=2, confidence=.5, proposals=4))
+            self.assertEqual(report["classes"][0]["selected"], 3)
+            worker.detect_boxes.side_effect = [detect([.3]), detect([]), detect([.49])]
+            self.assertIsNone(self.seg.scan_yoloe(data, self.root, check, run))
+            self.assertEqual(run["yoloe_scan"]["images_with_boxes"], 0)
+            self.assertEqual(run["yoloe_scan"]["images_with_candidates"], 2)
 
     def test_resume_reuses_verified_support_after_interrupted_smoke(self):
         support = self.root / "2026-12-29-yoloe-train.json"
