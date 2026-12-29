@@ -216,6 +216,9 @@ def _load_session(root, fingerprints, quality_report=None):
     if manual:
         allowed_methods.update({"cascade", "superpoint_lightglue"})
     prepared = {(str(p["reference_id"]), str(p["source_id"])) for p in manifest.get("pairs", [])}
+    from importlib import import_module
+
+    allowed_parts = import_module("facade_change.2026-12-29_cd_scope").parts()
     for pair in tqdm(pairs, desc="Validate saved alignments", unit="pair", dynamic_ncols=True):
         pid = pair["pair_id"]
         if pid in seen:
@@ -234,6 +237,8 @@ def _load_session(root, fingerprints, quality_report=None):
                 raise ValueError(f"Session pair {name} differs from the manifest")
         if pair["reference_year"] != reference["year"] or pair["source_year"] != source["year"]:
             raise ValueError("Session pair years differ from the manifest")
+        if pair["split"] not in allowed_parts:
+            continue
         method = pair["selected_method"]
         if method is None:
             if pair.get("selection_status") != "unresolved":
@@ -309,4 +314,4 @@ def _load_session(root, fingerprints, quality_report=None):
     if qroot is not None:
         remember(qroot / "run.json", hashes)
     return AlignmentSession(root, manifest_path, {**manifest, "images": list(images.values())},
-                            pairs, selected, hashes, quality, completion)
+                            [p for p in pairs if p["split"] in allowed_parts], selected, hashes, quality, completion)

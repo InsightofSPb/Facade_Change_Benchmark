@@ -16,6 +16,7 @@ from .io import read_json, sha256, write_json
 from .methods.dinov2 import LAYER_MAPS
 from .methods.registry import ALIGNED_METHODS
 
+gate = importlib.import_module('facade_change.2026-12-29_cd_scope')
 crops_all = importlib.import_module(".2026-12-28_crops_all", __package__)
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
 rscd = importlib.import_module(".2026-12-28_rscd_setup", __package__)
@@ -309,8 +310,10 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
     config = cd / "configs" / f"2026-12-28-{name}.local.json"
     current = read_json(crops / "run.json")["config"]["manifest_path"]
     device = "cpu" if name in CLASSICAL else DEVICE
-    if name in ALIGNED_METHODS:
-        fit_out = cd if output else sources[3] / "pipeline_full/cd"
+    if gate.prior():
+        options = read_json(gate.prior().parents[1] / 'configs' / config.name)['methods'][name]
+    elif name in ALIGNED_METHODS:
+        fit_out = cd if output else sources[3] / 'pipeline_full/cd' / gate.DEV
         options = extensions.inference(sources[3], fit_out, name)
         if (out / "run.json").is_file() and read_json(out / "run.json")["status"] == "completed":
             check(read_json(config) == {"methods": {name: options}}, f"Настройки {name} изменились · {out}")
@@ -332,13 +335,13 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
             except RuntimeError as exc:
                 raise RuntimeError("Установите openzl==0.3.0 в окружение CD. " + str(exc)) from exc
         adapter = TRAINED_ADAPTERS.get(name, name)
-        if name != adapter:
+        if name != adapter and not gate.prior():
             sources = ({**sources[0], adapter: sources[0][name]}, *sources[1:])
         if adapter == "semantic_dino" and (crops / "semantic_manifest.json").is_file():
             current = crops / "semantic_manifest.json"
         if name in ALIGNED_METHODS:
             driver = extensions.python(sys.modules[__name__], name)
-        else:
+        elif not gate.prior():
             options = {} if name in compression.METHODS else options_for(adapter, sources, current, driver, smoke)
         config.parent.mkdir(parents=True, exist_ok=True)
         content = {"methods": {name: options}}
@@ -367,6 +370,8 @@ def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
     saved = read_json(out / "run.json")
     check(saved["kind"] == "crop_export_benchmark" and saved["status"] == "completed", f"Ошибка этапа {out}")
     result = read_json(artifact(out, saved, "summary.json", {}))
+    check(set(result['overall_by_split']) <= set(gate.parts()) and result['test_used'] == ('test' in gate.parts()),
+          f'Другие части выборки · {out}')
     check(smoke or result["protocol"] == FULL_PROTOCOL, f"У {name} другой протокол подбора порогов.")
     check(saved["config"].get("smoke_pairs") == (count if smoke else None),
           f"Режим проверки {name} не совпадает с текущим запуском.")
@@ -402,12 +407,12 @@ def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
     return result
 
 
-def history_steps(cd, parts, smoke=False, no_training=False, selected=None):
+def history_steps(cd, parts, smoke=False, no_training=False, selected=None, crops=None):
     """Dependency order for the public history commands. Each owns its checkpoints."""
     history_methods = [m for m in canonical.METHODS if selected is None or m in selected]
     if not history_methods:
         return
-    crops = (cd.parent.parent if smoke else cd.parent) / "crops"
+    crops = crops or (cd.parent.parent if smoke else cd.parent) / "crops"
     subset = ["--smoke-histories"] if smoke else []
     features, labels = cd / "features", cd / "labels"
     model_config = cd / "configs/2026-12-28-history.local.json"
@@ -458,6 +463,9 @@ def history_steps(cd, parts, smoke=False, no_training=False, selected=None):
     yield "spatial-eval", ("spatial",), wf, [
         "workflow", "benchmark", "spatial-change", *spatial, "--training-run", cd / "spatial",
         *splits, "--baselines"]
+    # Legacy scenario runners include holdout-only diagnostics and fitting in one call.
+    if gate.parts() != PARTS:
+        return
     yield "memory", ("fusion",), analysis, [
         "variability-memory", "--run", cd / "history", "--fusion", cd / "fusion", "--seeds", "13", *gpu]
     yield "memory-eval", ("memory",), analysis, [
@@ -519,7 +527,7 @@ def previous_results(cd, count, smoke):
         record = cd / folder / "run.json"
         if not record.is_file() or read_json(record).get("status") != "completed":
             continue
-        summary = pair_summary(cd, method, count, smoke)
+        summary = pair_summary(cd, method, count, smoke, crops=(cd.parents[2] if smoke else cd.parents[1]) / 'crops')
         for values in summary["overall_by_split"].values():
             results.extend(values)
         detail = "Из предыдущего запуска"
@@ -640,7 +648,7 @@ def _history_rows(cd, stages):
             continue
         with path.open(encoding="utf-8-sig", newline="") as stream:
             for row in csv.DictReader(stream):
-                if row["slice_type"] == "overall":
+                if row["split"] in gate.parts() and row["slice_type"] == "overall":
                     rows[row["method"], row["mode"], row["split"]] = row
     return sorted(rows.values(), key=_rank)
 
@@ -691,9 +699,10 @@ def report(cd, stages, results, total, covered, count, smoke=False, no_training=
              'По этим метрикам нельзя сравнивать качество моделей.</p>' if smoke else
              f'<p>Пары с общими кропами <b>{covered}/{total}</b> · Пар кропов <b>{count}</b></p>'
              '<p>Цели получены из разности разметки COCO. Модели могли видеть здания при обучении. '
-             'TRAIN используется для обучения, VAL для подбора порогов и гиперпараметров, TEST для итоговой оценки. '
+             'Параметры фиксируются на TRAIN/VAL. Отдельная оценка требует --test. '
              'Метрики разных протоколов показаны отдельно.</p>'),
             '<h2>Этапы и галереи</h2><table><tr><th>Этап</th><th>Статус</th><th>Отчёт</th></tr>']
+    page.insert(-1, "<p>Части оценки · " + " / ".join(gate.parts()).upper() + "</p>")
     if stages and any("timing" in row for row in stages.values()):
         page.insert(-1, '<p><a href="2026-12-28-pipeline-time.json">Замеры и прогноз времени</a></p>')
     for name, row in stages.items():
@@ -766,7 +775,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
     filtered = bool(include or exclude or pairs_only)
     no_training = no_training or filtered
     small, base = root / "pipeline_full_tests", root / "pipeline_full"
-    cd = small / "cd"
+    cd = small / "cd" / gate.DEV
     full = crops_all.full_selection(base, None)
     selected = load_session(small / "alignment/selected-from-full")
     source = read_json(selected.path / "run.json")["config"]
@@ -796,7 +805,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
     # Sources added solely for a fusion need pair maps, never a separate history run.
     requested = [m for m in names if not include or any(fnmatchcase(m, p) for p in include)]
     history = [] if pairs_only else list(history_steps(
-        cd, parts, smoke=bool(limit), no_training=no_training, selected=requested if filtered else None))
+        cd, parts, smoke=bool(limit), no_training=no_training, selected=requested if filtered else None, crops=small / "crops"))
     print(f"Парные методы ({len(names)})", ", ".join(names))
     if "dinov2" in names:
         print("Для DINOv2 также считаются", ", ".join(LAYER_MAPS))
@@ -804,7 +813,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
     if limit and history:
         print("Две истории (TRAIN и VAL) · PREVIOUS, EARLIEST, HISTORY · без обучения и калибровки")
     elif not limit:
-        print(f"{len(rows)} пар кропов · TRAIN для обучения · VAL для выбора порогов · TEST для оценки")
+        print(f"{len(rows)} пар кропов · TRAIN для обучения · VAL для выбора порогов")
         if no_training:
             print("Без обучения моделей." + (" Истории от трёх лет · PREVIOUS, EARLIEST, HISTORY" if history else ""))
     print("За пределами протокола --crops", ", ".join(sorted(UNSUPPORTED)))
@@ -825,6 +834,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
         if not limit:
             binding["pair_protocol"] = FULL_PROTOCOL
         write_settings(cd / "2026-12-28-inputs.json", binding)
+        pinned = list(names)
         stages, results = previous_results(cd, len(rows), bool(limit))
         names = [name for name in names if name not in stages]
         history = [s for s in history if not s[0].startswith("history-parts/") or s[0] not in stages]
@@ -884,6 +894,8 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
         print("Отчёт", cd / "2026-12-28-report.html")
         if missing:
             print("Не завершено", ", ".join(missing), file=sys.stderr)
+        elif not limit:
+            gate.freeze(small, cd, cd, {k: v for k, v in stages.items() if k in current or k in pinned}, pinned)
         return int(bool(missing))
 
 
@@ -910,9 +922,28 @@ def main(argv=None):
     mode.add_argument("--setup-rscd", action="store_true", help="Fetch missing author RSCD code and heads before CD")
     mode.add_argument("--setup-extensions", action="store_true",
                       help="Подготовить локальные исходники и недостающие веса AnomalyDINO, Dinomaly2-B и GeSCF")
+    cli.add_argument("--test", action="store_true", help="Отдельная оценка по сохранённому выбору TRAIN/VAL")
     args = cli.parse_args(argv)
+    if args.test and (args.smoke_epoch or args.smoke_pairs is not None or args.smoke_extensions
+                      or args.setup_extensions or args.setup_rscd or args.check_rscd):
+        cli.error("--test несовместим с малыми режимами и установкой")
+    with gate.policy(args.test):
+        return launch(cli, args)
+
+
+def launch(cli, args):
     try:
         root = args.root.expanduser().resolve()
+        if args.plan_only:
+            print("Разрешены", ", ".join(gate.parts()), "·", "pipeline_full" if args.full or args.smoke_epoch
+                  or args.smoke_extensions else "pipeline_full_tests")
+            print("Методы", "из зафиксированного VAL" if args.test else ", ".join(
+                ALIGNED_METHODS if args.smoke_extensions else methods(args.methods, args.exclude_methods,
+                                                                     full=args.full or args.smoke_epoch)))
+            print("Только пары" if args.pairs_only or args.smoke_extensions else "Пары и доступные этапы истории")
+            return 0
+        if args.test:
+            return gate.holdout(sys.modules[__name__], root, args)
         if args.setup_extensions:
             extensions.setup(sys.modules[__name__], config_sources(root, args.methods_config))
             return 0

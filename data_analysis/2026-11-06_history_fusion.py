@@ -21,7 +21,8 @@ metrics, data_module = benchmark.metrics, benchmark.data_module
 METHODS, MODES = benchmark.METHODS, benchmark.MODES
 DATE = "2026-11-06"
 PREFIX = DATE + "_"
-SPLITS = ("train", "val", "test")
+gate = data_module.gate
+SPLITS = gate.parts()
 training = importlib.import_module("data_analysis.2026-11-08_fusion_training")
 
 
@@ -548,12 +549,15 @@ def check_baseline_parity(source, aggregates, building_rows):
     return checked
 
 
-def comparisons(aggregates, rows, seed):
+def comparisons(aggregates, rows, seed, frozen=None):
     """Paired building bootstrap; thresholds and comparison identities stay frozen."""
     overall = [r for r in aggregates if r["slice_type"] == "overall"]
     val = [r for r in overall if r["split"] == "val" and r["method"] in METHODS]
-    best = max(val, key=lambda r: (r["f1"], -r["fpr"], r["method"], r["mode"]))
-    baseline = (best["method"], best["mode"])
+    if frozen:
+        baseline = (frozen["method"], frozen["mode"])
+    else:
+        best = max(val, key=lambda r: (r["f1"], -r["fpr"], r["method"], r["mode"]))
+        baseline = (best["method"], best["mode"])
     pairs = []
     identities = sorted({(r["method"], r["mode"]) for r in overall})
     pairs.extend((identity, baseline, "versus_VAL_selected_single") for identity in identities if identity != baseline)
@@ -592,6 +596,8 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
 
     for name, data in (("metrics", aggregates), ("per_building", rows), ("comparisons", deltas),
                        ("fpr05", operating)):
+        if not data:
+            continue
         path = store.out / (PREFIX + name + ".csv")
         with path.open("w", newline="", encoding="utf-8-sig") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(data[0]))
@@ -599,9 +605,9 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
             writer.writerows(data)
     def value(v):
         return "NA" if v is None else f"{100 * v:.2f}"
-    lines = ["S192 FUSION: TRAIN / VAL / TEST",
-             ("Fixed fusion, TRAIN quantiles for mean_scaled, VAL thresholds, all TEST results reported."
-              if fixed_only else "Fit on TRAIN, output thresholds on VAL, all TEST results reported."),
+    lines = ["S192 FUSION · " + " / ".join(SPLITS),
+             ("Fixed fusion, TRAIN quantiles for mean_scaled, VAL thresholds."
+              if fixed_only else "Fit on TRAIN, output thresholds on VAL."),
              "Scores below are percentages, equal building weights; AP is binned.",
              "Classes/groups: annotation-conditioned change localisation, not semantic mIoU.",
              ("Saved maps only. No training or additional semantic inference." if fixed_only else
@@ -626,7 +632,7 @@ def write_outputs(store, aggregates, rows, deltas, baseline, selection, operatin
                          f"delta F1={100 * item['f1_delta']:+.2f} pp; "
                          f"95% CI [{100 * item['ci_low']:+.2f}, {100 * item['ci_high']:+.2f}]")
     lines.extend(["", "Operating points selected at VAL FPR <= 5% are in " + PREFIX + "fpr05.csv.",
-                  "Their actual TRAIN/TEST FPR is reported; the budget is not imposed using TEST labels."])
+                  "Their actual FPR is reported; the budget is not imposed using TEST labels."])
     if pilot:
         lines.pop()
     text = "\n".join(lines) + "\n"
@@ -658,9 +664,14 @@ def run(args):
         raise ValueError("Output must be separate from preparation")
     if args.sample_per_building < 0 or args.l2 <= 0:
         raise ValueError("--sample-per-building must be >= 0 (0 means all); --l2 must be positive")
+    prior = gate.prior()
     config = dict(source=str(source.root), source_sha256=source.hashes,
         seed=args.seed, sample_per_building=args.sample_per_building, l2=args.l2,
         semantic_device=args.semantic_device, all_pairs=args.all_pairs)
+    if len(SPLITS) < 3:
+        config["parts"] = list(SPLITS)
+    if prior:
+        config["frozen_sha256"] = sha256(prior / gate.FUSION)
     if fixed_only:
         config["fixed_only"] = True
     if pilot or subset:
@@ -689,7 +700,7 @@ def run(args):
             specifications = [v for v in specifications if v["kind"] in allowed]
         fit_split = None if fixed_only else "train"
         print(f"Fusion variants: {len(specifications)}; semantic observations: "
-              f"{0 if fixed_only else len(source.data.observations)}; TRAIN/VAL/TEST buildings: "
+              f"{0 if fixed_only else len(source.data.observations)}; buildings {SPLITS}: "
               f"{[sum(p == split for p in source.assignments.values()) for split in SPLITS]}", flush=True)
         semantic_file = Path(benchmark.__file__).parents[1] / "methods/2026-10-14_semantic_dino.py"
         store.contract(dict(protocol="canonical-history-fusion-v1", config=config,
@@ -698,7 +709,7 @@ def run(args):
                   semantic_file.name: sha256(semantic_file), Path(training.__file__).name: sha256(training.__file__)},
             numeric_environment=numeric_environment, variants=specifications,
             fit_split=fit_split, normalization_split="train", threshold_split="val",
-            test_previously_inspected=not pilot, checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
+            test_previously_inspected=True if not pilot and len(SPLITS) == 3 else None, evaluated_parts=list(SPLITS), checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
             semantic_input=None if fixed_only else "max endpoint sigmoid; EARLIEST uses first/current, others previous/current",
             test_used_for_fit=False, target_scope=source.summary["target_scope"]))
         context_start = time.monotonic()
@@ -711,29 +722,43 @@ def run(args):
             context = semantic_context(source, store, args.semantic_device)
         context_seconds = time.monotonic() - context_start
         context_reader = cached_context or store
-        sample = training_sample(source, store, args.sample_per_building, args.seed, context_reader)
-        if fixed_only:
-            normalizer, groups, models = score_normalizer(source, sample), [], {}
+        if prior:
+            state = read_json(prior / gate.FUSION)
+            if state["variants"] != specifications or state["methods"] != list(source.methods):
+                raise ValueError("Frozen VAL variants differ from requested fusion")
+            normalizer = {k: np.asarray(v) for k, v in state["normalizer"].items()}
+            groups = state["groups"]
+            models = {k: {p: np.asarray(a) for p, a in model.items()} for k, model in state["models"].items()}
         else:
-            normalizer, groups, models = fit_models(source, store, specifications, sample, args.l2)
+            sample = training_sample(source, store, args.sample_per_building, args.seed, context_reader)
+            if fixed_only:
+                normalizer, groups, models = score_normalizer(source, sample), [], {}
+            else:
+                normalizer, groups, models = fit_models(source, store, specifications, sample, args.l2)
         write_json(out / (PREFIX + "normalizer.json"),
                    {k: v.tolist() for k, v in normalizer.items()})
         maps_start = time.monotonic()
-        val_units, overall = building_histograms(
-            source, store, specifications, normalizer, groups, models, "val", context_reader)
-        selected = select_thresholds(source, specifications, overall)
-        write_json(out / (PREFIX + "thresholds.json"), selected)
-        fpr_selected = select_fpr_thresholds(specifications, overall, selected)
-        write_json(out / (PREFIX + "fpr05_thresholds.json"), fpr_selected)
-        operating = operating_points(store, specifications, val_units, fpr_selected, "val")
-        aggregates, rows = reports(source, store, specifications, val_units, selected, "val")
-        eligible = [r for r in aggregates if r["slice_type"] == "overall" and r["method"] not in METHODS]
-        winner = max(eligible, key=lambda r: (r["f1"], -r["fpr"], r["method"], r["mode"]))
-        selection = dict(method=winner["method"], mode=winner["mode"], selected_on="VAL",
-                         criterion="building macro F1; minimum FPR; deterministic name tie break")
-        write_json(out / (PREFIX + "selection.json"), selection)
-        store.event("selection_frozen_before_test", selection=selection)
-        for split in (("train",) if pilot else ("train", "test")):
+        if prior:
+            selected, fpr_selected, selection = (state[k] for k in ("thresholds", "fpr", "selection"))
+            aggregates, rows, operating = [], [], []
+            for key, data in (("thresholds", selected), ("fpr05_thresholds", fpr_selected), ("selection", selection)):
+                write_json(out / (PREFIX + key + ".json"), data)
+        else:
+            val_units, overall = building_histograms(
+                source, store, specifications, normalizer, groups, models, "val", context_reader)
+            selected = select_thresholds(source, specifications, overall)
+            write_json(out / (PREFIX + "thresholds.json"), selected)
+            fpr_selected = select_fpr_thresholds(specifications, overall, selected)
+            write_json(out / (PREFIX + "fpr05_thresholds.json"), fpr_selected)
+            operating = operating_points(store, specifications, val_units, fpr_selected, "val")
+            aggregates, rows = reports(source, store, specifications, val_units, selected, "val")
+            eligible = [r for r in aggregates if r["slice_type"] == "overall" and r["method"] not in METHODS]
+            winner = max(eligible, key=lambda r: (r["f1"], -r["fpr"], r["method"], r["mode"]))
+            selection = dict(method=winner["method"], mode=winner["mode"], selected_on="VAL",
+                             criterion="building macro F1; minimum FPR; deterministic name tie break")
+            write_json(out / (PREFIX + "selection.json"), selection)
+            store.event("selection_frozen_before_test", selection=selection)
+        for split in (("train",) if pilot else [s for s in SPLITS if s != "val"]):
             units, _ = building_histograms(source, store, specifications, normalizer, groups, models, split,
                                           context_reader)
             a, r = reports(source, store, specifications, units, selected, split)
@@ -742,7 +767,13 @@ def run(args):
             operating.extend(operating_points(store, specifications, units, fpr_selected, split))
         maps_seconds = time.monotonic() - maps_start
         parity = check_baseline_parity(source, aggregates, rows)
-        deltas, baseline = comparisons(aggregates, rows, args.seed)
+        deltas, baseline = comparisons(aggregates, rows, args.seed, state["baseline"] if prior else None)
+        if not prior and not pilot:
+            write_json(out / gate.FUSION, dict(
+                fixed=fixed_only, methods=list(source.methods), variants=specifications, groups=groups,
+                normalizer={k: v.tolist() for k, v in normalizer.items()},
+                models={k: {p: np.asarray(a).tolist() for p, a in model.items()} for k, model in models.items()},
+                thresholds=selected, fpr=fpr_selected, selection=selection, baseline=baseline))
         source.verify()
         if cached_context:
             cached_context.verify()
@@ -751,7 +782,7 @@ def run(args):
             rows=len(aggregates), context=context, selection=selection, baseline=baseline,
             baseline_parity_rows=parity, fit_split=fit_split, normalization_split="train", threshold_split="val",
             checkpoint_exposure=source.summary.get("checkpoint_exposure", {}),
-            independent_event_labels=False, test_previously_inspected=not pilot,
+            independent_event_labels=False, test_previously_inspected=True if not pilot and len(SPLITS) == 3 else None, evaluated_parts=list(SPLITS),
             timing_pilot=pilot, methods=list(source.methods), context_seconds=context_seconds, maps_seconds=maps_seconds,
             results=aggregates, comparisons=deltas, fpr05=operating)
         write_json(out / (PREFIX + "summary.json"), summary)

@@ -262,6 +262,9 @@ class FrozenCrops:
         return reference, source, support, target, layers
 
 
+gate = importlib.import_module('facade_change.2026-12-29_cd_scope')
+
+
 class ExportCrops(FrozenCrops):
     """Read every requested native crop, retaining stable and unknown examples."""
 
@@ -272,7 +275,8 @@ class ExportCrops(FrozenCrops):
         if smoke:
             self.protocol = SMOKE_PROTOCOL
         if (not splits or len(set(splits)) != len(splits)
-                or set(splits) - {"train", "val", "test"} or (not smoke and "val" not in splits)):
+                or set(splits) - {"train", "val", "test"} or (not smoke and "val" not in splits
+                and not (gate.prior() and list(splits) == ["test"]))):
             raise ValueError("Full crop evaluation needs unique --splits including val for threshold calibration")
         self.root = Path(crops).expanduser().resolve()
         self.fp = Fingerprints()
@@ -367,8 +371,8 @@ class ExportCrops(FrozenCrops):
         self.validation_seconds = time.monotonic() - validation_start
         self.selection = dict(protocol=self.protocol, max_pairs_per_split=max_pairs_per_split,
             requested_splits=list(splits), pair_ids=sorted(self.pairs), case_ids={"real": [c["case_id"] for c in self.cases]},
-            source_pair_count=len(pairs), selected_pair_count=len(self.pairs),
-            source_by_split=dict(Counter(r["split"] for r in pairs.values())),
+            source_pair_count=sum(r["split"] in splits for r in pairs.values()), selected_pair_count=len(self.pairs),
+            source_by_split=dict(Counter(r["split"] for r in pairs.values() if r["split"] in splits)),
             selected_by_split=dict(Counter(r["split"] for r in self.pairs.values())),
             complete_requested_splits=max_pairs_per_split == 0,
             algorithm="All exported crop IDs in requested splits; optional SHA256-ranked smoke limit; no annotation selection")
@@ -744,6 +748,13 @@ def run(args):
                 scorer_identity = _identity(scorer.metadata)
                 identity = (dict(scorer_identity, method=method, adapter=adapter)
                             if adapter != method else scorer_identity)
+                if gate.prior():
+                    old = read_json(gate.prior() / "method_contracts" / (method + ".json"))
+                    # Component predictions are necessarily different on disjoint inputs.
+                    if method in compression.FUSIONS:
+                        old["settings"]["run_sha256"] = identity["settings"]["run_sha256"]
+                    if old != identity:
+                        raise ValueError(f"{method} · конфигурация или веса отличаются от VAL")
                 block_mode = identity.get("implementation_version") == compression.BLOCK_VERSION
                 block_cases = {}
                 method_contract = out / "method_contracts" / (method+".json")
@@ -835,7 +846,10 @@ def run(args):
                 for variant in variants:
                     thresholds[variant] = {}
                     for branch in args.branches:
-                        if smoke or native:
+                        if gate.prior():
+                            frozen = read_json(gate.prior() / "threshold_selection.json")["methods"]
+                            thresholds[variant][branch] = frozen[variant][branch]
+                        elif smoke or native:
                             criterion = "smoke preview only" if smoke else "author native binary mask; no calibration"
                             thresholds[variant][branch] = dict(threshold=.5, criterion=criterion,
                                                                selection_split=None, selection_scenario=None)

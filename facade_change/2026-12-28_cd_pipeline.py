@@ -84,7 +84,7 @@ def forecast(name, folder, wall, result, sampled, full, counts, output):
         sizes = read_json(folder / "models.json")["timing_counts"]
         return clock.history_epoch_projection(folder, wall, sizes["full"], sizes["sampled"], 100, 15, 12)
     total = counts["all"]["candidates"]
-    selected = total - counts["test"]["candidates"]
+    selected = total
     if name == "spatial":
         info = read_json(folder / "summary.json")
         total_by_split = {p: counts[p]["candidates"] for p in clock.LIMITS}
@@ -132,9 +132,11 @@ def run(root, args):
     source = root / "pipeline_full"
     shared = source / "cd"
     smoke = args.smoke_epoch
-    out = shared / base.EPOCH_DIR if smoke else shared
+    out = shared / cd.gate.DEV
+    if smoke:
+        out = out / base.EPOCH_DIR
     if getattr(args, "smoke_extensions", False):
-        out = shared / cd.extensions.SMOKE
+        out = shared / cd.gate.DEV / cd.extensions.SMOKE
     names = cd.methods(args.methods, args.exclude_methods, full=True)
     session = cd.crops_all.full_selection(source, None)
     all_rows = cd.crops_all.crop_rows(source, session)
@@ -143,8 +145,8 @@ def run(root, args):
     full = Counter(r["split"] for r in all_rows)
     manifest = source / "crops/manifest.json"
     data = cd.canonical.data_module
-    counts = data.counts(data.select_tracks(read_json(manifest)))
-    print("Замер на одной сокращённой эпохе · без TEST" if smoke else "Полный прогон · TRAIN → VAL → TEST")
+    counts = data.counts([t for t in data.select_tracks(read_json(manifest)) if t['split'] in cd.gate.parts()])
+    print("Замер на одной сокращённой эпохе · без TEST" if smoke else "Полный прогон · TRAIN → VAL")
     print("Парные методы", ", ".join(names))
     print("Пары кропов", dict(sampled), "· все части", dict(full))
     if not args.pairs_only:
@@ -160,9 +162,9 @@ def run(root, args):
     if authors:
         cd.rscd.prepare(sources, cd.REPO, cd.PRIOR, cd.DRIVE, cd.checkpoint,
                         setup=args.setup_rscd, methods=authors)
-    parts = ("train", "val") if smoke else cd.PARTS
-    targets = shared / "training/targets" if smoke else out / "targets"
-    training = out / "training/shared"
+    parts = cd.gate.parts()
+    targets = shared / "training/targets"
+    training = (shared / base.EPOCH_DIR if smoke else shared) / "training/shared"
     limit = ["--max-pairs-per-split", str(PAIR_LIMIT)] if smoke else []
     stages, results, times, scores = {}, [], {}, []
     started = time.monotonic()
@@ -242,7 +244,7 @@ def run(root, args):
         cd.prepare_cd(source, expected, driver, parts, targets, [])
 
     with cache_lock(shared):
-        out.mkdir(exist_ok=True)
+        out.mkdir(parents=True, exist_ok=True)
         cd.write_settings(out / "2026-12-28-pipeline.json", dict(
             smoke_epoch=smoke, crops=sha256(source / "crops/run.json"), manifest=sha256(manifest),
             limits=clock.LIMITS if smoke else {}, pair_limit=PAIR_LIMIT if smoke else 0,
@@ -271,10 +273,10 @@ def run(root, args):
                 fit = name in ("classifiers", "spatial")
                 if fit and smoke:
                     argv[3:3] = ["--epochs", "1", "--timing-sample"]
-                folder = out if fit else shared
+                folder = out if fit and smoke else shared
                 required = ("labels",) if fit else ("features",) if name == "labels" else ()
                 if fit and args.no_training:
-                    step(name, out / name, lambda: history.check_models(out, name, argv, inputs=shared), required)
+                    step(name, folder / name, lambda: history.check_models(folder, name, argv, inputs=shared), required)
                 else:
                     step(name, folder / name, lambda: history.history_stage(
                         folder, name, module, argv, args.methods_config, inputs=shared), required)
@@ -311,6 +313,8 @@ def run(root, args):
             print("Не завершено ·", ", ".join(summary["incomplete"]), file=sys.stderr)
         if summary["missing_estimates"]:
             print("Нет прогноза ·", ", ".join(summary["missing_estimates"]), file=sys.stderr)
+        if not smoke and not summary["incomplete"]:
+            cd.gate.freeze(source, out, shared, stages, names)
         return int(bool(summary["incomplete"] or summary["missing_estimates"]))
 
 
@@ -323,27 +327,15 @@ def run_histories(shared, out, driver, args, names, steps, stages, step):
             out, driver, name, module, argv, methods, destination=target), requires)
 
     module, argv = steps["history-scores"]
-    execute("history-scores", module, argv if smoke else [*argv, "test"], ("features",))
-    if not smoke:
-        module, argv = steps["labels"]
-        test = [*argv[:argv.index("--splits")], "--splits", "test", *argv[argv.index("--coco-background"):]]
-        execute("labels-test", module, test, ("features",))
+    execute("history-scores", module, argv, ("features",))
     for model in ("classifiers", "spatial"):
         name = model + "-eval"
         module, original = steps[name]
         argv = list(original)
-        argv[argv.index("--training-run") + 1] = out / model
+        argv[argv.index("--training-run") + 1] = (out if smoke else shared) / model
         if smoke:
             argv[3:3] = ["--timing-sample"]
         execute(name, module, argv, (model,))
-        if not smoke:
-            labels = out / "labels-test"
-            argv[argv.index("--splits") + 1:argv.index("--splits") + 3] = ["test"]
-            if model == "classifiers":
-                argv[argv.index("--labels") + 1] = labels / "labels.csv"
-            else:
-                argv[argv.index("--targets") + 1] = labels
-            execute(name, module, argv, (model, "labels-test"), folder=name + "-test")
 
     requested = [m for m in cd.canonical.METHODS if m in names]
     if not requested:
@@ -352,7 +344,7 @@ def run_histories(shared, out, driver, args, names, steps, stages, step):
     if not ready:
         print("Нет готовых методов для сравнения карт историй.")
         return
-    canonical = {k: (mod, argv) for k, _, mod, argv in cd.history_steps(out, cd.PARTS, smoke=smoke)
+    canonical = {k: (mod, argv) for k, _, mod, argv in cd.history_steps(out, cd.gate.parts(), smoke=smoke, crops=shared.parent / "crops")
                  if k in ("prepared", "history")}
     module, argv = canonical["prepared"]
     if smoke:

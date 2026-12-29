@@ -261,7 +261,7 @@ def fusion_report(store, data, maps, thresholds):
                 values = [reader(row) for reader in readers]
                 return np.stack([value[0] for value in values]), np.logical_and.reduce([value[1] for value in values])
 
-            for split in data_module.SPLITS:
+            for split in data_module.gate.parts():
                 samples = [row for row in data.samples if row["split"] == split]
                 if not samples:
                     continue
@@ -429,6 +429,9 @@ def run(args):
                 startup[method] = time.perf_counter() - started
                 identity = _identity(scorer.metadata)
                 path = out / "method_contracts" / (method + ".json")
+                prior = data_module.gate.prior()
+                if prior and read_json(prior / "method_contracts" / path.name) != identity:
+                    raise ValueError(f"History {method} differs from VAL")
                 if path.exists() and read_json(path) != identity:
                     raise ValueError("Model/worker identity changed since the interrupted run")
                 path.parent.mkdir(exist_ok=True)
@@ -455,14 +458,19 @@ def run(args):
                             record, _ = cache.score(a, b, sa & sb)
                             index[row["event_id"]] = {k: record[k] for k in ("unit_id", "artifact_sha256")}
                     maps[method][mode] = index
-                    hist = histograms(store, data, method, mode, index, cache.native, splits=("val",))
-                    selected = threshold(hist, pilot, cache.native)
+                    if prior:
+                        hist = {}
+                        selected = read_json(prior / "thresholds.json")[method][mode]
+                    else:
+                        hist = histograms(store, data, method, mode, index, cache.native, splits=("val",))
+                        selected = threshold(hist, pilot, cache.native)
                     if mode == "history":
                         selected.update(memory_threshold=reset,
                             memory_rule="PREVIOUS threshold fixed before history; heuristic, no separate search")
                     thresholds[method][mode] = selected
                     # Do not even collect TEST target histograms before this decision is frozen.
-                    hist.update(histograms(store, data, method, mode, index, cache.native, splits=("train", "test")))
+                    parts = tuple(p for p in data_module.gate.parts() if p != "val")
+                    hist.update(histograms(store, data, method, mode, index, cache.native, splits=parts))
                     for split, (values, coverage) in hist.items():
                         results.append(dict(method=method, mode=mode, split=split, coverage=coverage,
                             metrics=metrics.report(data, values, selected["threshold"], cache.native)))

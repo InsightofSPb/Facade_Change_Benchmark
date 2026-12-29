@@ -1051,7 +1051,8 @@ def extract_features(histories, out, settings, device="cpu", batch_size=32,
         raise ValueError("Use a separate features directory, e.g. histories/features")
     with cache_lock(out) as root:
         fingerprints = Fingerprints()
-        config = {"histories": str(history_root), "settings": settings, "device": device,
+        parts = importlib.import_module(".2026-12-29_cd_scope", __package__).parts()
+        config = {"histories": str(history_root), "settings": settings, "device": device, "splits": list(parts),
                   "batch_size": batch_size, "min_years": min_years,
                   "save_patch_tokens": save_patch_tokens, "module_sha256": sha256(__file__)}
         if smoke_histories:
@@ -1060,7 +1061,7 @@ def extract_features(histories, out, settings, device="cpu", batch_size=32,
         encoder = None
         try:
             document, history_sha = _history_document(history_root, fingerprints)
-            tracks = [t for t in document["tracks"] if t["distinct_years"] >= min_years]
+            tracks = [t for t in document["tracks"] if t["distinct_years"] >= min_years and t["split"] in parts]
             if smoke_histories:
                 tracks = smoke_tracks(tracks)
             if not tracks:

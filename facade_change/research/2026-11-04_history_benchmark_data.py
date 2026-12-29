@@ -17,6 +17,7 @@ from ..io import environment, load_rgb, read_json, sha256, write_json
 
 
 PROTOCOL = "canonical-history-val-calibration-v1"
+gate = importlib.import_module('facade_change.2026-12-29_cd_scope')
 SPLITS = ("train", "val", "test")
 Store = importlib.import_module("facade_change.2026-10-14_temporal_experiment").RunStore
 
@@ -135,7 +136,7 @@ def prepare(args):
     preparation = read_json(summary_path)
     if preparation.get("limited"):
         raise ValueError("History export used limit_views; prepare a complete export first")
-    tracks = select_tracks(document)
+    tracks = [t for t in select_tracks(document) if t["split"] in gate.parts()]
     full_counts = counts(tracks)
     smoke = getattr(args, "smoke_histories", False)
     timing_tracks = getattr(args, "timing_tracks", 0)
@@ -144,8 +145,8 @@ def prepare(args):
         smoke = True
     elif smoke:
         tracks = smoke_tracks(tracks)
-    elif not tracks or set(t["split"] for t in tracks) != set(SPLITS):
-        raise ValueError("Need at least one >=3-year history in each of TRAIN/VAL/TEST")
+    elif not tracks or set(t["split"] for t in tracks) != set(gate.parts()):
+        raise ValueError("Need at least one >=3-year history in each requested split")
     summary = counts(tracks)
     if args.expected_candidates is not None and summary["all"]["candidates"] != args.expected_candidates:
         raise ValueError(f"Expected {args.expected_candidates} candidates, found {summary['all']['candidates']}")
@@ -170,6 +171,8 @@ def prepare(args):
                 fp.add(_inside(root, row[field]), row[field + "_sha256"])
             jobs[row["image_sha256"]].append((track, row))
     config = {k: v for k, v in vars(args).items() if k != "resume"}
+    if gate.parts() != SPLITS:
+        config["splits"] = list(gate.parts())
     out = Path(args.out).expanduser().resolve()
     if root == out or root in out.parents or out in root.parents:
         raise ValueError("Prepared output must be separate from the RGB history directory")
@@ -281,7 +284,7 @@ class Dataset:
         self.fp.add(self.root / "run.json")
         self.history_root = Path(self.index["history_root"])
         self.categories, self.groups = self.index["categories"], self.index["groups"]
-        tracks = self.index["tracks"]
+        tracks = [t for t in self.index["tracks"] if t["split"] in gate.parts()]
         self.full_counts = self.index["full_counts"]
         if pilot:
             tracks = select_pilot_tracks(tracks, pilot_tracks)

@@ -158,7 +158,7 @@ def inference(data, out, method):
     if method in FITTED:
         folder = out / "training" / method
         record = read_json(folder / "run.json")
-        expected_smoke = out.resolve() != (data / "pipeline_full/cd").resolve()
+        expected_smoke = out.name in {SMOKE, "2026-12-28-smoke-epoch"}
         expected = importlib.import_module(FIT).request(data / "pipeline_full", method, expected_smoke)
         if record["status"] != "completed" or record["config"] != expected:
             raise ValueError(f"Нужна завершённая подготовка · {folder}")

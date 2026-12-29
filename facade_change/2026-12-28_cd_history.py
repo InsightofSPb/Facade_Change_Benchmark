@@ -21,7 +21,8 @@ def check_features(out):
     record = read_json(_inside(path.parent, index["report"]) / "run.json")
     manifest = out.parent / "crops/manifest.json"
     encoder = index["encoder"]
-    expected = {t["track_id"] for t in read_json(manifest)["tracks"] if t["distinct_years"] >= 3}
+    expected = {t["track_id"] for t in read_json(manifest)["tracks"] if t["distinct_years"] >= 3
+                and t["split"] in cd.gate.parts()}
     cd.check(record["status"] == "completed" and record["index_sha256"] == sha256(path)
              and index["history_manifest_sha256"] == sha256(manifest)
              and not index.get("smoke_histories") and encoder.get("save_patch_tokens")

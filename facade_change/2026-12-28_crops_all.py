@@ -143,7 +143,8 @@ def crop_rows(root, session):
           f"Кропы {folder} требуют обновления. Запустите prepare crops-all.")
     summary = read_json(artifact(folder, rec, "summary.json", {}))
     index = read_json(artifact(folder, rec, summary["index_path"], {}))
-    rows = index["crops"]
+    allowed = importlib.import_module(".2026-12-29_cd_scope", __package__).parts()
+    rows = [r for r in index["crops"] if r["split"] in allowed]
     covered = {r["pair_id"] for r in rows}
     missing = sorted(session.selected.keys() - covered)
     check(covered <= session.selected.keys(), "В индекс попала посторонняя пара.")
