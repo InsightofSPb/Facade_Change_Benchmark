@@ -273,6 +273,23 @@ python -s -u -m facade_change workflow benchmark cd-all --full
 объединение карт и оценка классификаторов и пространственных моделей.
 Время и метрики каждого этапа доступны в `pipeline_full/cd/2026-12-28-report.html`.
 
+### AnomalyDINO, Dinomaly2-B и GeSCF
+
+После подготовки кропов и `cd-base --prepare-only` один раз скачайте недостающие
+веса и исходники. Вторая команда проверяет только новые методы на GPU.
+
+```bash
+python -s -u -m facade_change workflow benchmark cd-all --setup-extensions
+python -s -u -m facade_change workflow benchmark cd-all --smoke-extensions
+```
+
+Для проверки берутся 4 пары TRAIN и 4 VAL. Веса короткого обучения и отчёт
+сохраняются отдельно в `pipeline_full/cd/2026-12-29-smoke-extensions/`.
+В полном запуске методы включены по умолчанию.
+[Варианты AnomalyDINO и правила сравнения](docs/2026-10-24-main-workflow.md#anomalydino-dinomaly2-b-и-gescf).
+
+### Выбор парных методов
+
 По умолчанию CD пропускает `geoscd`, `jpegls_abs`, `jpegls_mod256`, `h264_rgb`
 и `msdzip_mod256`. Их можно выбрать явно через `--methods`. Для обучения обоих
 вариантов MSDZip добавьте `--with-mod256` при первом запуске обучения `cd-base`.

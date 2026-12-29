@@ -19,6 +19,9 @@ EXTERNAL_METHODS = (
 )
 ALL_METHODS = LEGACY_METHODS + EXTERNAL_METHODS
 
+# Run in an isolated crop-benchmark process, never on synthetic H0/H1 records.
+ALIGNED_METHODS = ("anomalydino", "anomalydino_train", "anomalydino_history", "dinomaly2_b", "gescf")
+
 LEGACY_OPTIONS = {
     "compression_tile_size", "compression_stride", "zstd_level", "lzma_preset",
     "checkpoint_path", "device", "dataset_fingerprint", "trust_checkpoint", "evaluation_split",
@@ -76,3 +79,14 @@ def make_method(method, **options):
     if method.startswith(("rscd_", "jpegls_", "arib_bps_")) or method in {"h264_rgb", "bcm_net_rgb"}:
         return adapter(method=method, **options)
     return adapter(**options)
+
+
+def aligned_scorer(method, settings):
+    if method not in ALIGNED_METHODS:
+        raise ValueError(f"Unknown aligned crop method: {method}")
+    if method == "gescf":
+        return importlib.import_module(".2026-12-29_gescf", __package__).GeSCF(settings)
+    module = importlib.import_module(".2026-12-29_anomaly", __package__)
+    if method == "dinomaly2_b":
+        return module.DinomalyPair(settings)
+    return module.AnomalyDINO(method, settings)

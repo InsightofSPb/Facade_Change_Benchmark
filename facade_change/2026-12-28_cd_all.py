@@ -14,10 +14,12 @@ from .alignment_session import artifact, load_session
 from .history_features import cache_lock, digest
 from .io import read_json, sha256, write_json
 from .methods.dinov2 import LAYER_MAPS
+from .methods.registry import ALIGNED_METHODS
 
 crops_all = importlib.import_module(".2026-12-28_crops_all", __package__)
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
 rscd = importlib.import_module(".2026-12-28_rscd_setup", __package__)
+extensions = importlib.import_module(".2026-12-29_cd_extensions", __package__)
 canonical = importlib.import_module(".research.2026-11-04_history_benchmark", __package__)
 check = crops_all.check
 REPO = Path(__file__).resolve().parents[1]
@@ -41,7 +43,7 @@ MSD_REAL = {"abs": "msdzip-9x9-real", "mod256": "msdzip-9x9-real-mod256"}
 def methods(include=None, exclude=None, *, full=False):
     from facade_change.methods.registry import ALL_METHODS
 
-    supported = [m for m in (*ALL_METHODS, *compression.METHODS) if m not in UNSUPPORTED]
+    supported = [m for m in (*ALL_METHODS, *compression.METHODS, *ALIGNED_METHODS) if m not in UNSUPPORTED]
     if full:
         from .crop_benchmark import TRAINED_ADAPTERS
 
@@ -64,6 +66,9 @@ def methods(include=None, exclude=None, *, full=False):
         return names
 
     wanted = expand(include) if include else set(order) - OPT_IN
+    if not full and not include:
+        # Keep the previous subset queue independent of the additional model downloads.
+        wanted.difference_update(ALIGNED_METHODS)
     skipped = expand(exclude)
     # Dependencies precede their fusions. An excluded source must never be relaunched.
     for name in order:
@@ -304,6 +309,11 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
     config = cd / "configs" / f"2026-12-28-{name}.local.json"
     current = read_json(crops / "run.json")["config"]["manifest_path"]
     device = "cpu" if name in CLASSICAL else DEVICE
+    if name in ALIGNED_METHODS:
+        fit_out = cd if output else sources[3] / "pipeline_full/cd"
+        options = extensions.inference(sources[3], fit_out, name)
+        if (out / "run.json").is_file() and read_json(out / "run.json")["status"] == "completed":
+            check(read_json(config) == {"methods": {name: options}}, f"Настройки {name} изменились · {out}")
     if not (out / "run.json").exists() or read_json(out / "run.json")["status"] != "completed":
         if name.startswith("zstd_"):
             # Resume must retain the original runtime recorded in experiment_contract.json.
@@ -326,7 +336,10 @@ def evaluate(root, rows, driver, parts, targets, name, sources, limit=(), *, out
             sources = ({**sources[0], adapter: sources[0][name]}, *sources[1:])
         if adapter == "semantic_dino" and (crops / "semantic_manifest.json").is_file():
             current = crops / "semantic_manifest.json"
-        options = {} if name in compression.METHODS else options_for(adapter, sources, current, driver, smoke)
+        if name in ALIGNED_METHODS:
+            driver = extensions.python(sys.modules[__name__], name)
+        else:
+            options = {} if name in compression.METHODS else options_for(adapter, sources, current, driver, smoke)
         config.parent.mkdir(parents=True, exist_ok=True)
         content = {"methods": {name: options}}
         if (out / "experiment_contract.json").exists():
@@ -358,6 +371,12 @@ def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
     check(saved["config"].get("smoke_pairs") == (count if smoke else None),
           f"Режим проверки {name} не совпадает с текущим запуском.")
     inputs = read_json(artifact(out, saved, "verified_inputs.json", {}))
+    if name in ALIGNED_METHODS:
+        opts = read_json(config)["methods"][name]
+        extensions.verify(opts)
+        if name in extensions.FITTED:
+            check(inputs.get(opts["head_checkpoint"]) == opts["head_sha256"] == sha256(opts["head_checkpoint"]),
+                  f"Изменились веса или банк · {name}")
     if name.startswith("msdzip_"):
         contract = read_json(artifact(out, saved, f"method_contracts/{name}.json", {}))
         stats = result.get("msdzip_blocks", {}).get(name, {})
@@ -874,6 +893,8 @@ def main(argv=None):
     cli.add_argument("--methods-config", type=Path, help="Local methods JSON, highest priority")
     scope = cli.add_mutually_exclusive_group()
     scope.add_argument("--smoke-epoch", action="store_true", help="По одной эпохе и замер сравнения TRAIN/VAL")
+    scope.add_argument("--smoke-extensions", action="store_true",
+                       help="Только AnomalyDINO, Dinomaly2-B и GeSCF на малой части TRAIN/VAL")
     scope.add_argument("--full", action="store_true", help="Обучение и сравнение на pipeline_full")
     scope.add_argument("--smoke-pairs", type=int, help="Check N TRAIN crop pairs and two histories without training")
     cli.add_argument("--no-training", action="store_true",
@@ -887,9 +908,19 @@ def main(argv=None):
     mode.add_argument("--plan-only", action="store_true", help="Check subset and list steps without writes or inference")
     mode.add_argument("--check-rscd", action="store_true", help="Locate local RSCD files only, no GPU or network")
     mode.add_argument("--setup-rscd", action="store_true", help="Fetch missing author RSCD code and heads before CD")
+    mode.add_argument("--setup-extensions", action="store_true",
+                      help="Подготовить локальные исходники и недостающие веса AnomalyDINO, Dinomaly2-B и GeSCF")
     args = cli.parse_args(argv)
     try:
         root = args.root.expanduser().resolve()
+        if args.setup_extensions:
+            extensions.setup(sys.modules[__name__], config_sources(root, args.methods_config))
+            return 0
+        if args.smoke_extensions:
+            if args.methods or args.exclude_methods or args.setup_rscd or args.check_rscd:
+                cli.error("--smoke-extensions использует фиксированный состав методов")
+            args.smoke_epoch = args.pairs_only = True
+            args.methods = list(ALIGNED_METHODS)
         if args.check_rscd:
             sources = config_sources(root, args.methods_config)
             return int(bool(rscd.prepare(sources, REPO, PRIOR, DRIVE, checkpoint)))

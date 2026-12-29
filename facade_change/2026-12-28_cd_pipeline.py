@@ -62,6 +62,19 @@ def forecast(name, folder, wall, result, sampled, full, counts, output):
     """Return two runtime scenarios and their inputs, never a quality prediction."""
     if name == "cd-base":
         return clock.base_epoch_projection(folder, base)
+    if name == "dinomaly2_b-fit":
+        elapsed = result["epochs"][0]["seconds"]
+        epochs = result["full_epochs"]
+        # A prefix cannot predict normal prevalence exactly. Give the observed
+        # yield and the all-candidates upper scenario, separately from CD scoring.
+        used = sum(result["samples"].values())
+        totals = result["candidates"]
+        expected = sum(n * result["samples"][p] / result["examined"][p] for p, n in totals.items())
+        fixed = max(0., wall - elapsed)
+        return (fixed + elapsed * epochs * expected / used,
+                fixed + elapsed * epochs * sum(totals.values()) / used, dict(candidate_counts=totals, epochs=epochs))
+    if name == "anomalydino_train-fit":
+        return wall, wall * max(1, 128 / result["samples"]["train"]), dict(bank_limit=128)
     if name == "targets":
         record = read_json(folder / "run.json")
         elapsed = (datetime.fromisoformat(record["finished_utc"]) -
@@ -120,6 +133,8 @@ def run(root, args):
     shared = source / "cd"
     smoke = args.smoke_epoch
     out = shared / base.EPOCH_DIR if smoke else shared
+    if getattr(args, "smoke_extensions", False):
+        out = shared / cd.extensions.SMOKE
     names = cd.methods(args.methods, args.exclude_methods, full=True)
     session = cd.crops_all.full_selection(source, None)
     all_rows = cd.crops_all.crop_rows(source, session)
@@ -182,6 +197,11 @@ def run(root, args):
             wall = time.monotonic() - start
             entry = times[name] = dict(seconds=wall, folder=stage["folder"])
             stage["timing"] = clock.duration(wall)
+            if name in cd.ALIGNED_METHODS or name in {m + "-fit" for m in cd.extensions.FITTED}:
+                peak = result.get("peak_gib", result.get("case_seconds", {}).get(name, {}).get("peak_gib"))
+                if peak is not None:
+                    entry["peak_gib"] = peak
+                    stage["timing"] += f" · пик {peak:.2f} GiB"
             if smoke:
                 try:
                     # Recompute the base forecast from saved epochs and the current full byte budgets.
@@ -241,7 +261,7 @@ def run(root, args):
                 stages[method] = dict(folder="methods/" + method, status="completed", detail="Из предыдущего запуска")
                 for values in saved["overall_by_split"].values():
                     results.extend(values)
-        if not args.no_training:
+        if not args.no_training and (set(names).intersection(TRAINED) or not args.pairs_only):
             step("cd-base", training, lambda: history.train_base(
                 root, args.methods_config, smoke_epoch=smoke, with_mod256="msdzip_mod256" in names))
         if not args.pairs_only:
@@ -261,6 +281,11 @@ def run(root, args):
         step("targets", targets, prepare_targets)
         for name in names:
             required = ["targets", *cd.compression.FUSIONS.get(name, ())]
+            if name in cd.extensions.FITTED:
+                prepare = name + "-fit"
+                step(prepare, out / "training" / name, lambda: cd.extensions.fit(
+                    cd, source, out, name, smoke, args.no_training), ("targets",))
+                required.append(prepare)
             if name in TRAINED and not args.no_training:
                 required.append("cd-base")
             step(name, out / "methods" / name, lambda: compare(name), required)
