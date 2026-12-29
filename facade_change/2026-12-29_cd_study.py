@@ -47,8 +47,9 @@ def reuse_index(base, plan, jobs):
     matching = {}
     for row in prepared["events"]:
         track = tracks[row["track_id"]]
-        ids = track["observations"][row["frame"]-1:row["frame"]+1]
-        matching[track["track_id"], *(o["image_sha256"] for o in ids)] = row["event_id"]
+        previous, current = track["observations"][row["frame"] - 1:row["frame"] + 1]
+        key = (track["track_id"], previous["image_sha256"], current["image_sha256"])
+        matching[key] = row["event_id"]
     result = {}
     for method, variants in index.items():
         if method in {"dinov2", "semantic_dino"}:
@@ -514,8 +515,6 @@ def contributions(study, selected, jobs, clean):
 
 def run(root, args):
     source = root / "pipeline_full"
-    if args.preview:
-        return report.preview(source, inputs)
     with cache_lock(source / "cd"):
         plan, test_path = cd.gate.locked(source)
         base = test_path if args.test else source / "cd" / cd.gate.DEV

@@ -964,6 +964,10 @@ def launch(cli, args):
                                                                      full=args.full or args.smoke_epoch)))
             print("Только пары" if args.pairs_only or args.smoke_extensions else "Пары и доступные этапы истории")
             return 0
+        if args.preview:
+            inputs = importlib.import_module(".2026-12-29_cd_interventions", __package__)
+            report = importlib.import_module(".2026-12-29_cd_report", __package__)
+            return report.preview(root / "pipeline_full", inputs)
         if args.study:
             return importlib.import_module(".2026-12-29_cd_study", __package__).run(root, args)
         if args.test:
