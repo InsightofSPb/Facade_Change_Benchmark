@@ -318,6 +318,13 @@ python -s -u -m facade_change workflow benchmark cd-all --smoke-extensions
 После подготовки методы работают локально. Для GeSCF нужны совместимые
 CUDA-сборки torch и torchvision, OpenCV, SciPy, einops, scikit-image и matplotlib.
 
+Если загрузка весов прервалась, повторите ту же команду с `--setup-extensions`.
+После 15 секунд без данных загрузчик переключается между `dl.fbaipublicfiles.com`
+и тем же хранилищем Meta на S3. На файл даётся до четырёх попыток за запуск.
+Полученные байты сохраняются рядом с весами в `.pth.part`. Если сервер игнорирует
+запрос на докачку, загрузка начинается заново. Готовый файл получает имя `.pth`
+только после проверки размера, SHA-256 и архива.
+
 Второй вызов читает готовые `pipeline_full/crops`, `cd/training/targets`
 и `cd/training/shared/augmentations`. Последние два каталога создаёт
 `workflow train cd-base --prepare-only`. Для проверки выбираются одни и те же

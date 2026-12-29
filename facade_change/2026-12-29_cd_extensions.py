@@ -1,11 +1,16 @@
 """Offline paths for the aligned CD baselines. Only --setup-extensions can fetch assets."""
 from __future__ import annotations
 
+from http.client import HTTPException
 import importlib
 from pathlib import Path
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
+from urllib.error import URLError
 import urllib.request
 import zipfile
 
@@ -14,16 +19,35 @@ from tqdm import tqdm
 from .io import read_json, sha256, write_json
 from .methods.dinov2 import _source_provenance
 
+
+class Weight(NamedTuple):
+    relative: str
+    offline_key: str | None
+    size: int
+    sha256: str
+
+
 SOURCES = {
     "dinov2": ("facebookresearch/dinov2", "7764ea0f912e53c92e82eb78a2a1631e92725fc8"),
     "dinomaly2_b": ("guojiajeremy/Dinomaly2", "d03187ac76e167e81d4711dc0c4ae3bb0c8f5c17"),
     "gescf": ("AutoCompSysLab/towards-generalizable-scene-change-detection",
               "98e5987fae51327197d5c292448487ec1b21e1ca"),
 }
+# The CDN and the public Meta bucket serve identical objects. Pins apply to downloads only.
+DOWNLOAD_ROOTS = (
+    "https://dl.fbaipublicfiles.com/",
+    "https://s3.us-west-2.amazonaws.com/dl.fbaipublicfiles.com/",
+)
 WEIGHTS = {
-    "dinov2": ("dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth", "d2"),
-    "dinomaly2_b": ("dinov2/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth", None),
-    "gescf": ("segment_anything/sam_vit_h_4b8939.pth", "vit-h"),
+    "dinov2": Weight(
+        "dinov2/dinov2_vits14/dinov2_vits14_pretrain.pth", "d2", 88_283_115,
+        "b938bf1bc15cd2ec0feacfe3a1bb553fe8ea9ca46a7e1d8d00217f29aef60cd9"),
+    "dinomaly2_b": Weight(
+        "dinov2/dinov2_vitb14/dinov2_vitb14_reg4_pretrain.pth", None, 346_393_545,
+        "73182a088cf94833c94b1666d1c99e02fe87e2007bff57b564fb6206e25dba71"),
+    "gescf": Weight(
+        "segment_anything/sam_vit_h_4b8939.pth", "vit-h", 2_564_550_879,
+        "a7bf3b02f3ebf1267aba913ff637d9a2d5c33d3173bb679e46d9f338c26f262e"),
 }
 FITTED = {"dinomaly2_b": "2026-12-29-best.pt", "anomalydino_train": "2026-12-29-bank.pt"}
 SMOKE = "2026-12-29-smoke-extensions"
@@ -49,22 +73,57 @@ def _checkout(name, cache):
     return folder
 
 
-def _download(relative, path):
-    url = "https://dl.fbaipublicfiles.com/" + relative
-    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-        staged = Path(tmp) / path.name
-        with urllib.request.urlopen(url, timeout=120) as stream, staged.open("wb") as out:
-            size = int(stream.headers.get("Content-Length", 0))
-            with tqdm(desc=path.name, total=size or None, unit="B", unit_scale=True) as bar:
-                while chunk := stream.read(1024 * 1024):
-                    out.write(chunk)
-                    bar.update(len(chunk))
-        if (size and staged.stat().st_size != size) or not zipfile.is_zipfile(staged):
-            raise ValueError(f"Неполный файл весов · {url}")
-        with zipfile.ZipFile(staged) as archive:
+def _transfer(url, part, size):
+    offset = part.stat().st_size if part.exists() else 0
+    request = urllib.request.Request(url)
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+    with urllib.request.urlopen(request, timeout=15) as stream:
+        if stream.status == 200:
+            offset = 0  # A server ignoring Range sent the entire file. Never append it.
+        elif stream.status != 206 or stream.headers.get("Content-Range") != f"bytes {offset}-{size - 1}/{size}":
+            raise ValueError("Сервер вернул неверный диапазон байтов")
+        if int(stream.headers.get("Content-Length", size - offset)) != size - offset:
+            raise ValueError("Сервер вернул неверный размер весов")
+        with part.open("ab" if offset else "wb") as out, tqdm(
+                desc=part.stem, initial=offset, total=size, unit="B", unit_scale=True) as bar:
+            received = offset
+            while received < size:
+                chunk = stream.read1(min(64 * 1024, size - received))
+                if not chunk:
+                    raise HTTPException(f"Получено {received} из {size} байт")
+                out.write(chunk)
+                bar.update(len(chunk))
+                if received == offset:
+                    bar.refresh()  # Show the first bytes even if the next read stalls.
+                received += len(chunk)
+
+
+def _download(weight, path):
+    part = path.with_name(path.name + ".part")
+    attempts = DOWNLOAD_ROOTS * 2
+    for attempt, base in enumerate(attempts, 1):
+        try:
+            if not part.exists() or part.stat().st_size < weight.size:
+                url = base + weight.relative
+                print(f"Загрузка {attempt}/{len(attempts)} · {url}", flush=True)
+                _transfer(url, part, weight.size)
+            print(f"Проверка SHA-256 и архива · {path.name}", flush=True)
+            if part.stat().st_size != weight.size or sha256(part) != weight.sha256:
+                part.unlink()
+                raise ValueError("Размер или SHA-256 весов не совпадает, загрузка с начала")
+            break
+        except (URLError, HTTPException, ConnectionError, TimeoutError, socket.timeout, ssl.SSLError, ValueError) as exc:
+            print(f"{path.name} · {exc}", file=sys.stderr, flush=True)
+            if attempt == len(attempts):
+                raise RuntimeError(f"Не удалось скачать {path.name}. Повторите --setup-extensions.") from exc
+    try:
+        with zipfile.ZipFile(part) as archive:
             if not any(n.endswith("/data.pkl") for n in archive.namelist()) or archive.testzip():
-                raise ValueError(f"Ошибка архива · {url}")
-        staged.rename(path)
+                raise ValueError(f"Ошибка архива · {path.name}")
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Ошибка архива · {path.name}") from exc
+    part.rename(path)
 
 
 def index_path(data):
@@ -77,19 +136,21 @@ def setup(cd, sources):
     cache = parent / "2026-12-29-cd"
     cache.mkdir(parents=True, exist_ok=True)
     index = {}
-    for name, (relative, key) in WEIGHTS.items():
+    for name, weight in WEIGHTS.items():
         local = [options.get(name, {}) for options in (configured, defaults)]
         files = [opt.get("checkpoint_path") for opt in local]
         if name == "gescf":
             files += [configured.get("anychange", {}).get("checkpoint_path"),
                       configured.get("geoscd", {}).get("sam_checkpoint")]
-        filename = Path(relative).name
+        filename = Path(weight.relative).name
         files.append(cache / filename)
         try:
-            path = Path(cd.checkpoint(data, filename, files, offline, key))
+            path = Path(cd.checkpoint(data, filename, files, offline, weight.offline_key))
         except FileNotFoundError:
             path = cache / filename
-            _download(relative, path)
+            with cd.cache_lock(cache):
+                if not path.is_file():
+                    _download(weight, path)
         folder = None
         if name == "dinov2":
             dirs = [Path(opt["source_root"]) for opt in local if opt.get("source_root")]

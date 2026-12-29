@@ -2,21 +2,118 @@
 import argparse
 import contextlib
 import csv
+import hashlib
 import importlib.util
 import io
 import json
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 from facade_change import cli, workflow
 from facade_change.io import read_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class ExtensionDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.cd = importlib.import_module(workflow.COMMANDS["benchmark"]["cd-all"].module)
+        self.ext = self.cd.extensions
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "fixture.pth"
+        self.part = self.root / "fixture.pth.part"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("fixture/data.pkl", b"fixture")
+        self.data = buf.getvalue()
+        self.weight = self.ext.Weight(self.path.name, None, len(self.data), hashlib.sha256(self.data).hexdigest())
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.urlopen = stack.enter_context(patch.object(self.ext.urllib.request, "urlopen"))
+
+    def response(self, start=0):
+        response = io.BytesIO(self.data[start:])
+        response.status = 206 if start else 200
+        response.headers = {"Content-Length": str(len(self.data) - start)}
+        if start:
+            response.headers["Content-Range"] = f"bytes {start}-{len(self.data) - 1}/{len(self.data)}"
+        return response
+
+    def test_timeout_switches_hosts_and_continues_from_last_byte(self):
+        stalled = self.response()
+        stalled.read1 = Mock(side_effect=[self.data[:17], socket.timeout("idle")])
+        self.urlopen.side_effect = [stalled, self.response(17)]
+        self.ext._download(self.weight, self.path)
+        first, second = self.urlopen.call_args_list
+        self.assertLessEqual(first.kwargs["timeout"], 20)
+        self.assertNotEqual(first.args[0].host, second.args[0].host)
+        self.assertEqual(second.args[0].get_header("Range"), "bytes=17-")
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assertFalse(self.part.exists())
+
+    def test_stalled_first_byte_and_short_response_do_not_lose_progress(self):
+        stalled = self.response()
+        stalled.read1 = Mock(side_effect=socket.timeout("idle"))
+        truncated = self.response()
+        truncated.read1 = Mock(side_effect=[self.data[:11], b""])
+        self.urlopen.side_effect = [stalled, truncated, self.response(11)]
+        self.ext._download(self.weight, self.path)
+        self.assertIsNone(self.urlopen.call_args_list[1].args[0].get_header("Range"))
+        self.assertEqual(self.urlopen.call_args.args[0].get_header("Range"), "bytes=11-")
+        self.assertEqual(self.path.read_bytes(), self.data)
+
+    def test_setup_restarts_after_interrupt_and_reuses_verified_file(self):
+        args = ["workflow", "benchmark", "cd-all", "--root", str(self.root), "--setup-extensions"]
+        (self.root / "model.py").write_text("# source", encoding="utf-8")
+        interrupted = self.response()
+        interrupted.read1 = Mock(side_effect=[self.data[:7], KeyboardInterrupt])
+        self.urlopen.side_effect = [interrupted, self.response(7)]
+        with patch.object(self.cd, "DRIVE", self.root), patch.object(self.ext, "_checkout", return_value=self.root), \
+                patch.dict(self.ext.WEIGHTS, {"dinomaly2_b": self.weight}, clear=True):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.main(args)
+            self.assertFalse(self.ext.index_path(self.root).exists())
+            self.assertFalse(list(self.root.rglob(self.path.name)))
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(self.urlopen.call_args.args[0].get_header("Range"), "bytes=7-")
+            self.assertEqual(cli.main(args), 0)
+            self.assertEqual(self.urlopen.call_count, 2)
+            entry = read_json(self.ext.index_path(self.root))["dinomaly2_b"]
+            self.assertEqual(entry["checkpoint_sha256"], self.weight.sha256)
+            self.ext.verify(entry)
+
+    def test_bad_range_never_appends_or_publishes_partial_file(self):
+        self.part.write_bytes(self.data[:8])
+        self.urlopen.side_effect = lambda *a, **kw: self.response(7)
+        with self.assertRaisesRegex(RuntimeError, "--setup-extensions"):
+            self.ext._download(self.weight, self.path)
+        self.assertEqual(self.urlopen.call_count, 4)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.part.read_bytes(), self.data[:8])
+
+    def test_full_response_to_range_restarts_without_appending(self):
+        self.part.write_bytes(self.data[:5])
+        self.urlopen.side_effect = [self.response()]
+        self.ext._download(self.weight, self.path)
+        self.assertEqual(self.path.read_bytes(), self.data)
+
+    def test_incorrect_hash_discards_bad_prefix_before_retry(self):
+        self.part.write_bytes(b"bad")
+        self.urlopen.side_effect = [self.response(3), self.response()]
+        self.ext._download(self.weight, self.path)
+        self.assertIsNone(self.urlopen.call_args.args[0].get_header("Range"))
+        self.assertEqual(self.path.read_bytes(), self.data)
 
 
 class WorkflowCLITests(unittest.TestCase):
