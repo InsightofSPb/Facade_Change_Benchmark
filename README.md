@@ -222,6 +222,15 @@ python -s -u -m facade_change workflow train classifier-thresholds --open
 
 Для продолжения повторите команду. Исходные веса и разметка сохраняются.
 
+Чтобы повторно проверить VAL при доле изменений от 3% до 5% (не включая 5%),
+укажите имя готового каталога из `pipeline_full/cd`. Рядом с отчётом появится
+`2026-12-29-classifier-thresholds-review.html` с масками обоих лет и цветной
+разностью. Веса, прогнозы и пороги сохраняются без пересчёта.
+
+```bash
+python -s -u -m facade_change workflow gallery classifier-thresholds --from-run ИМЯ_КАТАЛОГА --open
+```
+
 ### Сравнение методов
 
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD

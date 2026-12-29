@@ -36,18 +36,32 @@ th{color:#4b6069;font-size:13px}tr.active{background:#e4f5ef;font-weight:600}td 
 background:transparent;color:#05695e;border:none;padding:0;text-decoration:underline;text-underline-offset:3px}
 #filters{display:grid;grid-template-columns:1fr 1.8fr 1.5fr 1.2fr 1.8fr auto;gap:10px;align-items:end;margin:16px 0}
 #filters select{display:block;width:100%;margin-top:4px}#cases{margin-top:18px;scroll-margin-top:100px}
+.photos{grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+.photos .legend{font-size:12px;gap:3px 9px;overflow-wrap:anywhere}
+#review,#printBand{font-size:14px;color:#05695e;background:#eef8f7;border-color:#94bdb9}
+#changes{margin:0 0 10px;font-size:14px;overflow-wrap:anywhere}
 .photo{position:relative;background:#14323b;aspect-ratio:1;overflow:hidden;border-radius:7px;margin:6px 0}
 .photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;image-rendering:pixelated}
-.photo .layer{opacity:var(--opacity,.25)}.photo.bad:after{content:'Не найден RGB-кроп';position:absolute;top:40%;
+.photo .layer{opacity:var(--opacity,0)}.photo.bad:after{content:'Не найден RGB-кроп';position:absolute;top:40%;
 width:100%;background:#862f25;color:white;text-align:center;padding:8px 0}
 figcaption{min-height:32px;display:flex;align-items:center;gap:8px}figcaption select{padding:3px 6px}
 #description,#meta{overflow-wrap:anywhere}input{accent-color:#096b63;vertical-align:middle}
 #decision{background:#eef6f5;padding:10px 12px;border-radius:7px;font-variant-numeric:tabular-nums}
 .miss{color:#ac381a}.hit{color:#076153}
 footer{padding:16px 0}details{margin-top:12px}summary{cursor:pointer;color:#06665d;font-weight:600}
-@media(max-width:950px){.charts{grid-template-columns:1fr 1fr}#filters{grid-template-columns:repeat(3,1fr)}
+@media(max-width:950px){.charts,.photos{grid-template-columns:1fr 1fr}#filters{grid-template-columns:repeat(3,1fr)}
 .controls{position:static}.comparison{grid-template-columns:1fr}}@media(max-width:680px){.grid{grid-template-columns:1fr}#filters{grid-template-columns:1fr 1fr}
 nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
+#paper{display:none}
+@media print{
+  body.printing{background:white;color:#142e38;font:9pt/1.3 system-ui,sans-serif;
+    -webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .printing main{display:none}.printing #paper{display:block}
+  #paper article{break-inside:avoid;padding:2mm 0;border-bottom:1px solid #aac2c6}
+  #paper .strip{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2mm;margin:1mm 0}
+  #paper img{width:100%;display:block;margin:1mm 0}
+  #paper .map{background:#14323b}
+}
 </style></head>
 <body><main>
 <header class="row"><div><h1>Порог изменения участка фасада</h1>
@@ -92,7 +106,9 @@ nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
 <th>FP</th><th>FN</th></tr></thead><tbody id="allRules"></tbody></table></div></details>
 </section>
 <section class="card" id="cases"><div class="row"><h2>Проверка по снимкам</h2>
-<p class="hint">Сначала ближайшие к выбранному порогу. Фильтры действуют только на галерею.</p></div>
+<nav><button id="review">Проверить VAL · 3% ≤ доля &lt; 5%</button>
+<button id="printBand" title="Все события VAL от 3% до 5%, без прогнозов моделей">Печать / PDF · VAL 3–5%</button></nav></div>
+<p class="hint">Фильтры действуют только на галерею. Переключайте пороги 3% и 5%, чтобы сравнить решения на одном событии.</p>
 <div id="filters">
 <label>Выборка<select id="split"><option value="">Обе</option><option value="train">TRAIN</option>
 <option value="val" selected>VAL</option></select></label>
@@ -107,27 +123,39 @@ nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
 <div class="row"><div><h3 id="description"></h3><p id="meta" class="hint"></p></div>
 <nav><button id="back">← Назад</button><span id="counter"></span><button id="next">Далее →</button></nav></div>
 <div id="example">
-<div class="grid">
+<div class="grid photos">
 <figure><figcaption><span id="from"></span><select id="old" aria-label="Предыдущий кадр"></select></figcaption>
 <div class="photo"><img alt="Предыдущий год" id="before"><img alt="" class="layer"></div></figure>
+<figure><figcaption id="beforeTitle"></figcaption><div class="photo">
+<img id="beforeMask" alt="Разметка предыдущего снимка"></div><div class="legend" id="beforeLegend"></div></figure>
 <figure><figcaption><span id="to"></span><select id="new" aria-label="Текущий кадр"></select></figcaption>
 <div class="photo"><img alt="Текущий год" id="after"><img alt="" class="layer"></div></figure>
-<figure><figcaption>Разность разметки COCO · все классы</figcaption><div class="photo">
+<figure><figcaption id="afterTitle"></figcaption><div class="photo">
+<img id="afterMask" alt="Разметка текущего снимка"></div><div class="legend" id="afterLegend"></div></figure>
+<figure><figcaption>Разность · все классы</figcaption><div class="photo">
 <img id="mask" alt="Маска изменения"></div></figure>
 </div>
-<div class="row"><div class="legend"><span style="--swatch:#ff583b">Изменилось</span>
+<div class="row"><div class="legend"><strong>Разность, пикс.</strong>
+<span style="--swatch:#ff583b" id="added"></span><span style="--swatch:#3291ff" id="removed"></span>
+<span style="--swatch:#af55e3" id="replaced"></span>
 <span style="--swatch:#14323b">Без изменения</span><span style="--swatch:#97a7b7">Неизвестно</span></div>
-<label>Наложение <input id="opacity" type="range" min="0" max="100" value="25"><output id="alpha">25%</output></label></div>
-<p class="stat" id="ratio"></p><p id="decision"></p><p id="categories"></p>
+<label>Маска кадра на его фото <input id="opacity" type="range" min="0" max="100" value="0">
+<output id="alpha">0%</output></label></div>
+<p class="stat" id="ratio"></p><p id="changes"></p>
+<p id="consensus" class="hint" hidden>Есть несколько кадров за год. Выбор кадра меняет его фото и маску.
+Разность учитывает только пиксели, где разметка всех кадров одного года согласуется.</p>
+<p id="decision"></p>
 <div class="scroll" id="verdicts"><table><thead>
 <tr><th>Сценарий</th><th>P(1)</th><th>Порог модели</th><th>Прогноз</th><th>Метка</th><th>Решение на VAL</th></tr>
 </thead><tbody id="caseRows"></tbody></table></div>
 <p class="hint" id="identity"></p></div></section>
-<footer class="hint">Доля считается по объединению изменений всех классов. Фильтр класса выбирает примеры, где этот класс
-изменился. При нескольких снимках одного года маска отражает согласованную разметку за год.
+<footer class="hint">Цвета под масками обозначают классы COCO. При пересечении классов цвета смешиваются.
+На карте разности фиолетовый означает, что в одном пикселе одна метка исчезла и другая появилась.
+Доля учитывает каждый изменившийся пиксель один раз с прежним допуском на границах.
+Фильтр класса отбирает события, на карте остаются изменения всех классов.
 Небольшой участок может содержать реальную трещину. Различия COCO также могут возникать при неточном совмещении
 и разметке. Сравнение показывает чувствительность к определению события. TEST не использован.</footer>
-</main><script>
+</main><section id="paper"></section><script>
 "use strict";
 const data=__DATA__, $=id=>document.getElementById(id);
 const fmt=(x,n=4)=>x==null?"—":x.toFixed(n).replace(".",",");
@@ -142,7 +170,8 @@ const full=data.scenarios.includes("retrained");
 const results=(name,mode=$("scenario").value)=>data.metrics.filter(m=>
   m.model===name && (m.rule==="original" || m.scenario===mode));
 const categories=r=>r.changed_categories?r.changed_categories.split("|"):[];
-let rule=data.areas.indexOf(3)+1, selection=[], position=0;
+const low=data.areas.indexOf(3)+1, high=data.areas.indexOf(5)+1;
+let rule=low, selection=[], position=0;
 const selected=()=>rule?$("scenario").value:"fixed";
 const available=()=>rule?data.scenarios:["fixed"];
 const probability=(r,name,mode)=>mode==="retrained" && rule?r.fitted[rule-1][name]:r.scores[name];
@@ -152,7 +181,7 @@ function node(parent,tag,text,cls){
   if(cls)child.className=cls;
   parent.append(child); return child;
 }
-function choose(i){rule=i; update()}
+function choose(i){rule=i; update(true)}
 function switchMode(mode){$("scenario").value=mode; update(true)}
 titles.forEach((value,i)=>{node($("rules"),"button",value).onclick=()=>choose(i)});
 for(const mode of data.scenarios)$("scenario").add(new Option(modes[mode],mode));
@@ -282,16 +311,24 @@ function filter(keepEvent=false){
     a.event_id.localeCompare(b.event_id));
   position=keepEvent?Math.max(0,selection.indexOf(previous)):0; show();
 }
-function picture(id,select,paths){
+function picture(id,select,frames,year){
   const input=$(select), img=$(id);
   const previous=input.value;
-  input.replaceChildren(); input.hidden=paths.length===1;
-  paths.forEach((_,i)=>input.add(new Option("Кадр "+(i+1)+" / "+paths.length,i)));
-  if(previous && paths[Number(previous)]===img.getAttribute("src"))input.value=previous;
+  $(id+"Title").textContent="Маска COCO · "+year;
+  input.replaceChildren(); input.hidden=frames.length===1;
+  frames.forEach((_,i)=>input.add(new Option("Кадр "+(i+1)+" / "+frames.length,i)));
+  if(previous && frames[Number(previous)]?.src===img.getAttribute("src"))input.value=previous;
   input.onchange=()=>{
+    const frame=frames[Number(input.value)], legend=$(id+"Legend");
     img.parentElement.classList.remove("bad");
     img.onerror=()=>img.parentElement.classList.add("bad");
-    img.src=paths[Number(input.value)];
+    img.src=frame.src;
+    img.nextElementSibling.src=$(id+"Mask").src="data:image/png;base64,"+frame.mask;
+    legend.replaceChildren();
+    for(const [name,rgb] of frame.classes){
+      node(legend,"span",name).style.setProperty("--swatch","rgb("+rgb.join(",")+")");
+    }
+    if(!frame.classes.length)legend.textContent="Нет размеченных классов";
   };
   input.onchange();
 }
@@ -303,13 +340,19 @@ function show(){
   $("description").textContent=r?r.building_id+" · "+r.previous_year+" → "+r.current_year:"Нет событий с этими фильтрами";
   $("meta").textContent=r?r.split.toUpperCase()+" · "+r.view_id+" · "+titles[rule]:"";
   if(!r)return;
-  $("from").textContent="Предыдущий год · "+r.previous_year;
-  $("to").textContent="Текущий год · "+r.current_year;
-  picture("before","old",r.before); picture("after","new",r.after);
-  document.querySelectorAll(".layer,#mask").forEach(img=>img.src="data:image/png;base64,"+r.mask);
+  $("from").textContent="Фото · "+r.previous_year;
+  $("to").textContent="Фото · "+r.current_year;
+  picture("before","old",r.before,r.previous_year); picture("after","new",r.after,r.current_year);
+  $("consensus").hidden=r.before.length===1 && r.after.length===1;
+  $("mask").src="data:image/png;base64,"+r.mask;
+  $("added").textContent="Появилось "+r.counts[0];
+  $("removed").textContent="Исчезло "+r.counts[1];
+  $("replaced").textContent="Смена класса "+r.counts[2];
+  $("changes").textContent=classChanges(r);
   $("ratio").textContent=fmt(r.area_pct,4)+"% · "+r.changed_pixels+" из "+r.known_pixels+
     " известных пикселей · неизвестно "+r.unknown_pixels;
   let description="Метка COCO · исходная "+r.levels[original]+" → выбранная "+r.levels[rule];
+  description+=" · при 3% "+r.levels[low]+" · при 5% "+r.levels[high];
   $("caseRows").replaceChildren();
   $("verdicts").hidden=r.split!=="val";
   if(r.split==="val"){
@@ -323,8 +366,11 @@ function show(){
     }
   }else description+=" · для TRAIN показана только разметка";
   $("decision").textContent=description;
-  $("categories").textContent=categories(r).join(" · ")||"Нет изменившихся классов";
   $("identity").textContent="ID события · "+r.event_id;
+}
+function classChanges(r){
+  return r.changes.length?"По классам, пикс. · "+
+    r.changes.map(([name,plus,minus])=>name+" +"+plus+" / −"+minus).join("  ·  "):"Нет изменившихся классов";
 }
 $("model").onchange=()=>update(true);
 $("scenario").onchange=()=>update(true);
@@ -338,6 +384,53 @@ for(const s of filters)s.onchange=()=>{
   filter();
 };
 $("reset").onclick=()=>{for(const s of filters)s.value=""; filter()};
+$("review").textContent+=" · "+(val[low].positive-val[high].positive);
+function reviewBand(){
+  for(const s of filters)s.value="";
+  $("split").value="val";
+  $("area").value=String(low+1);
+  rule=low;
+  update();
+  $("cases").scrollIntoView();
+}
+$("review").onclick=reviewBand;
+$("printBand").disabled=val[low].positive===val[high].positive;
+$("printBand").onclick=async()=>{
+  const paper=$("paper"), button=$("printBand"), title=document.title;
+  button.disabled=true;
+  const band=data.cases.filter(r=>r.split==="val" && r.levels[low] && !r.levels[high])
+    .sort((a,b)=>a.area_pct-b.area_pct || a.event_id.localeCompare(b.event_id));
+  node(paper,"strong","VAL · 3% ≤ доля < 5% · "+band.length+" событий");
+  node(paper,"p","Красный — появление, синий — исчезновение, фиолетовый — смена класса, серый — неизвестно. "+
+    "Для нескольких кадров одного года разность учитывает согласованную разметку.");
+  for(const [i,r] of band.entries()){
+    const article=node(paper,"article","");
+    node(article,"strong",(i+1)+" · "+r.view_id+" · "+r.previous_year+" → "+r.current_year+
+      " · "+fmt(r.area_pct,4)+"% · "+r.changed_pixels+" / "+r.known_pixels+" пикс.");
+    const strip=node(article,"div","","strip");
+    for(const [frames,year] of [[r.before,r.previous_year],[r.after,r.current_year]]){
+      const photo=node(strip,"div","Фото "+year), mask=node(strip,"div","Маска "+year);
+      for(const frame of frames){
+        node(photo,"img","").src=frame.src;
+        node(mask,"img","","map").src="data:image/png;base64,"+frame.mask;
+      }
+    }
+    node(node(strip,"div","Разность"),"img","","map").src="data:image/png;base64,"+r.mask;
+    node(article,"div",classChanges(r));
+    node(article,"div",r.event_id);
+  }
+  try{
+    await Promise.all([...paper.querySelectorAll("img")].map(img=>img.decode()));
+    document.body.classList.add("printing");
+    document.title=data.prefix+"-val-3-5";
+    window.print();
+  }catch{
+    alert("Не удалось подготовить снимки к печати. Проверьте доступ к исходным кропам.");
+  }finally{
+    document.title=title;
+    document.body.classList.remove("printing"); paper.replaceChildren(); button.disabled=false;
+  }
+};
 $("back").onclick=()=>{if(position>0){position--;show()}};
 $("next").onclick=()=>{if(position+1<selection.length){position++;show()}};
 $("opacity").oninput=()=>{
@@ -349,5 +442,5 @@ document.addEventListener("keydown",e=>{
   if(e.key==="ArrowLeft")$("back").click();
   if(e.key==="ArrowRight")$("next").click();
 });
-update();
+if(data.review)reviewBand();else update();
 </script></body></html>"""

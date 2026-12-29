@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
+from functools import lru_cache
 import importlib
+import io
 import os
 from pathlib import Path
 import time
 from urllib.parse import quote
 
 import numpy as np
+from PIL import Image
 from tqdm import tqdm
 
+from . import annotation_targets as masks
 from .alignment_session import artifact
 from .history_features import Fingerprints, _inside, digest, progress
 from .io import read_json, sha256
@@ -18,9 +24,10 @@ from .io import read_json, sha256
 balance = importlib.import_module(".2026-12-29_classifier_balance", __package__)
 history = balance.history
 gallery = importlib.import_module(".gallery.2026-12-29_classifier_thresholds", __package__)
-masks = importlib.import_module(".gallery.2026-12-28_coco_changes", __package__)
 PER_MILLE = (5, 10, 20, 30, 50, 100)
 PREFIX = "2026-12-29-classifier-thresholds"
+CHANGE_COLORS = np.array([(0, 0, 0), (255, 88, 59), (50, 145, 255), (175, 85, 227),
+                          (151, 167, 183)], dtype=np.uint8)
 
 
 def weighted_auc(labels, scores, weights):
@@ -72,20 +79,65 @@ def compare(splits, omitted, predictions, fitted, budget):
     return balances, metrics
 
 
-def frames(data, event, year, out):
-    paths = []
-    for obs in data.tracks[event["track_id"]]["observations"]:
-        if obs["year"] == year:
-            path = _inside(data.history_root, obs["rgb"])
-            data.fingerprints.add(path, obs["rgb_sha256"])
-            paths.append(quote(Path(os.path.relpath(path, out)).as_posix()))
-    if not paths:
-        raise ValueError(f"Нет снимка для события {event['event_id']} за {year}")
-    return paths
+def png(pixels):
+    buffer = io.BytesIO()
+    Image.fromarray(pixels).save(buffer, "PNG", transparency=(0, 0, 0), compress_level=2)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def directional_change(target, layers, old, new, channels, categories):
+    """Keep the saved boundary tolerance and count each changed pixel once."""
+    cls, y, x = np.nonzero(layers == 1)
+    bits = np.array([1 << i for i in channels], dtype=np.uint16)[cls]
+    added = (new[y, x] & bits) != 0
+    removed = (old[y, x] & bits) != 0
+    codes = np.zeros_like(target)
+    codes[y[added], x[added]] = 1
+    codes[y[removed], x[removed]] |= 2
+    if not (added ^ removed).all() or not np.array_equal(codes != 0, target == 1):
+        raise ValueError("Разность масок по годам не совпадает с сохранённой разметкой события")
+    codes[target == 255] = 4
+    counts = np.bincount(codes.ravel(), minlength=5)[1:4].tolist()
+    plus = np.bincount(cls[added], minlength=len(channels))
+    minus = np.bincount(cls[removed], minlength=len(channels))
+    changes = [[categories[ch]["name"], int(plus[i]), int(minus[i])]
+               for i, ch in enumerate(channels) if plus[i] or minus[i]]
+    return dict(mask=png(CHANGE_COLORS[codes]), counts=counts, changes=changes)
 
 
 def collect(cd, out, data, record, index, splits, predictions):
     """Join by event ID, retaining the validated VAL order for the saved probabilities."""
+    categories = index["contract"]["categories"]
+    channels = index["contract"]["target_channels"]
+    category_ids = [categories[i]["id"] for i in channels]
+    palette = masks.mask_rgb(np.arange(1 << len(categories), dtype=np.uint16)[None, :], categories)[0]
+    palette[0] = 0
+
+    @lru_cache(maxsize=24)
+    def frames(track, year):
+        items, states = [], []
+        for obs in data.tracks[track]["observations"]:
+            if obs["year"] != year:
+                continue
+            rgb = _inside(data.history_root, obs["rgb"])
+            data.fingerprints.add(rgb, obs["rgb_sha256"])
+            saved = index["observations"][obs["observation_id"]]
+            path = artifact(cd / "labels", record, saved["artifact_path"], data.fingerprints.files)
+            with np.load(path, allow_pickle=False) as arrays:
+                state = dict(arrays)
+            states.append(state)
+            valid = state["support"] & masks.known_mask(state)
+            pixels = palette[state["packed"]]
+            pixels[~valid] = CHANGE_COLORS[4]
+            present = np.bitwise_or.reduce(state["packed"][valid], initial=0)
+            classes = [[cat["name"], palette[1 << i].tolist()] for i, cat in enumerate(categories)
+                       if present & (1 << i)]
+            items.append(dict(src=quote(Path(os.path.relpath(rgb, out)).as_posix()),
+                              mask=png(pixels), classes=classes))
+        if not items:
+            raise ValueError(f"Нет снимка участка {track} за {year}")
+        return items, masks.year_consensus(states)["packed"]
+
     targets = {r["event_id"]: r for r in index["events"] if r["split"] in splits}
     samples = {r["event_id"]: r for r in data.samples}
     fields = ("track_id", "prefix_sha256", "split", "building_id", "view_id", "previous_year", "current_year")
@@ -100,6 +152,9 @@ def collect(cd, out, data, record, index, splits, predictions):
             path = artifact(cd / "labels", record, event["target_path"], data.fingerprints.files)
             with np.load(path, allow_pickle=False) as arrays:
                 target = arrays["target"]
+                layers = arrays["class_targets"]
+                if arrays["category_ids"].tolist() != category_ids or layers.shape != (len(channels), *target.shape):
+                    raise ValueError(f"Не совпадают каналы масок COCO · {key}")
             known = int((target != 255).sum())
             changed = int((target == 1).sum())
             if (data.fingerprints.files[str(path)] != event["target_sha256"]
@@ -108,13 +163,14 @@ def collect(cd, out, data, record, index, splits, predictions):
                 raise ValueError(f"Повреждена маска или неверное число пикселей · {key}")
             # Never round ratios for decisions. Excluded events do not enter any scenario.
             row["levels"] = [row["label"], *(history.area_label(changed, known, t) for t in PER_MILLE)]
+            before, old = frames(event["track_id"], event["previous_year"])
+            after, new = frames(event["track_id"], event["current_year"])
             cases.append(dict(
                 event_id=key, split=part, building_id=event["building_id"], view_id=event["view_id"],
                 track_id=event["track_id"], previous_year=event["previous_year"], current_year=event["current_year"],
                 changed_pixels=changed, known_pixels=known, unknown_pixels=target.size - known,
                 area_pct=100 * changed / known, levels=row["levels"], changed_categories=event["changed_categories"],
-                before=frames(data, event, event["previous_year"], out),
-                after=frames(data, event, event["current_year"], out), mask=masks.mask_layer(target),
+                before=before, after=after, **directional_change(target, layers, old, new, channels, categories),
                 scores={name: float(values[j]) for name, (values, _) in predictions.items()} if part == "val" else {}))
     return cases
 
@@ -190,6 +246,58 @@ def export_events(path, cases, models, fitted):
     history.write_csv(path, rows, (*fields, *labels, *probabilities, *new_columns))
 
 
+def refresh_gallery(cd, folder):
+    """Redraw a completed comparison from its exact CSV predictions, without fitting or calibration."""
+    out = (cd / folder.expanduser()).resolve()
+    saved = read_json(out / "run.json")
+    config = saved["config"]
+    if (saved["status"] != "completed" or config.get("kind") != "classifier_thresholds"
+            or config["per_mille"] != list(PER_MILLE) or config["splits"] != ["train", "val"]
+            or config["classifiers"] != sha256(cd / "classifiers/run.json")
+            or config["labels"] != sha256(cd / "labels/run.json")):
+        raise ValueError(f"Нужен готовый отчёт для тех же классификаторов и масок · {out}")
+    _, bundle, splits, _ = balance.load_events(cd)
+    data = history.load_histories(cd / "features", ("train", "val"), bundle["min_years"])
+    fp = data.fingerprints
+    fp.add(data.index_path, bundle["feature_index_sha256"])
+    fp.add(cd / "labels/run.json", config["labels"])
+    fp.add(cd / "classifiers/run.json", config["classifiers"])
+    record = read_json(cd / "labels/run.json")
+    index = read_json(artifact(cd / "labels", record, "index.json", fp.files))
+    contract = read_json(artifact(out, saved, "experiment_contract.json", fp.files))
+    summary = read_json(artifact(out, saved, "summary.json", fp.files))
+    models = summary["models"]
+    cases = collect(cd, out, data, record, index, splits, {})
+    events = artifact(out, saved, f"{PREFIX}-events.csv", fp.files)
+    with events.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if len(cases) != len(rows):
+        raise ValueError("Число событий не совпадает с сохранённым отчётом")
+    for case, row in zip(cases, rows):
+        levels = [int(row["original"]), *(int(row[f"label_{t/10:g}pct"]) for t in PER_MILLE)]
+        if (case["event_id"] != row["event_id"] or case["split"] != row["split"] or case["levels"] != levels
+                or case["changed_pixels"] != int(row["changed_pixels"])
+                or case["known_pixels"] != int(row["known_pixels"])):
+            raise ValueError(f"Событие не совпадает с сохранённым отчётом · {case['event_id']}")
+        if case["split"] == "val":
+            case["scores"] = {name: float(row[f"probability_{name}"]) for name in models}
+            if "retrained" in config["scenarios"]:
+                case["fitted"] = [{name: float(row[f"probability_{name}_{t/10:g}pct"]) for name in models}
+                                  for t in PER_MILLE]
+    metrics_path = artifact(out, saved, f"{PREFIX}-val.csv", fp.files)
+    with metrics_path.open(encoding="utf-8-sig", newline="") as stream:
+        metrics = [{k: v if k in ("rule", "model", "scenario") else float(v) if v else None
+                    for k, v in row.items()} for row in csv.DictReader(stream)]
+    artifact(out, saved, f"{PREFIX}-balance.csv", fp.files)
+    fp.verify()
+    payload = dict(areas=[t / 10 for t in PER_MILLE], original=contract["original_min_pixels"],
+                   scenarios=config["scenarios"], budget=contract["fpr_budget"], models=models,
+                   balance=summary["balance"], metrics=metrics, cases=cases, prefix=PREFIX, review=True)
+    page = out / f"{PREFIX}-review.html"
+    page.write_text(gallery.render(payload), encoding="utf-8")
+    return page, summary["balance"]
+
+
 def report(cd, *, train=False):
     run, bundle, splits, omitted = balance.load_events(cd)
     label_dir = cd / "labels"
@@ -259,10 +367,19 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("mode", choices=("gallery", "train"))
     cli.add_argument("--root", type=Path, default=Path.home() / "Facade_Change_Benchmark")
+    cli.add_argument("--from-run", type=Path, help="Открыть VAL 3–<5%% по готовому отчёту в pipeline_full/cd")
     cli.add_argument("--open", action="store_true", help="Открыть графики и галерею в браузере")
     args = cli.parse_args(argv)
+    if args.from_run and args.mode != "gallery":
+        cli.error("--from-run доступен только в режиме gallery")
+    cd = args.root.expanduser().resolve() / "pipeline_full/cd"
     try:
-        page, balances = report(args.root.expanduser().resolve() / "pipeline_full/cd", train=args.mode == "train")
+        if args.from_run:
+            page, balances = refresh_gallery(cd, args.from_run)
+            counts = {r["area_pct"]: r["positive"] for r in balances if r["split"] == "val"}
+            print(f"VAL · 3% ≤ доля < 5% · {counts[3] - counts[5]} событий · использованы сохранённые прогнозы")
+        else:
+            page, balances = report(cd, train=args.mode == "train")
         print("Порог        Часть   Событий   Метка 1   Метка 0   Доля 1  Смена метки  Пропуск")
         for r in sorted(balances, key=lambda x: x["area_pct"] or 0):
             label = f"{r['area_pct']:g}%" if r["area_pct"] else "Исходный"
