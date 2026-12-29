@@ -857,7 +857,7 @@ report-командой для сокращённого RGB/SSIM запуска.
 
 ```bash
 python -s -u -m facade_change workflow benchmark seg-all --plan-only
-python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs
+python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2former --setup-lposs --setup-sources
 ```
 
 План показывает 26 вариантов без загрузки данных. Для запуска нужны
@@ -881,10 +881,21 @@ python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2fo
   LPOSS ещё не поддерживает `weights_only`, проекция MaskCLIP и веса DINO для
   LPOSS и GLA-CLIP читаются на CPU через `scd_bench`. Временные массивы удаляются
   сразу после чтения. Явная настройка `trust_checkpoint` для LPOSS сохранена.
+- `--setup-sources` в режиме `--smoke` проверяет исходники для выбранных методов.
+  Недостающие версии GLA-CLIP, DINO, SAM3, YOLOE и Retrieve-and-Segment
+  сохраняются в `~/.cache/facade-change` по ревизиям адаптеров. SAM3 и RNS
+  используют общий файл словаря BPE. Для весов проверяется в том числе
+  `/mnt/d/FacadeModels/weights`. Этот флаг не скачивает веса и не устанавливает пакеты.
+  Если стандартному интерпретатору не хватает модулей, проверяются Python текущего
+  процесса и окружения `~/miniconda3/envs`. Явные настройки имеют приоритет.
+  При нехватке ресурсов команда выводит список проблем до создания папки прогона.
+  Проверка модулей не гарантирует совместимость CUDA, её проверяет сам smoke.
 - После прерывания укажите `--resume-from ИМЯ_ПАПКИ` из `pipeline_full/segmentation`.
   Из журнала `2026-12-29-training.json` берутся завершённые короткие обучения.
   Перед повторным использованием проверяются настройки, данные и контрольные
-  суммы. Новый отчёт ссылается на прежние веса. Сохраните исходную папку.
+  суммы. Для YOLOE Visual и Retrieve-and-Segment повторно проверяются выбранные
+  примеры TRAIN из сохранённой конфигурации, если не переданы другие манифесты.
+  Новый отчёт ссылается на прежние веса и примеры. Сохраните исходную папку.
 - Варианты `dino_set_no_ao` и `dino_set_m2f_no_ao` проверяются на тех же
   весах, что соответствующие модели SET. Выбор только варианта без AO
   автоматически добавляет исходный вариант.

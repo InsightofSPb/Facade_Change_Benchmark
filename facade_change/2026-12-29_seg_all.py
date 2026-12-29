@@ -113,6 +113,23 @@ def support_set(data, head, image, out, path, *, visual):
     return loader(data, head, [image], manifest)
 
 
+def resume_support(args, names):
+    """Reuse the previous selection only. SupportBank still rechecks the TRAIN data and masks."""
+    config = args.resume_from / CONFIG
+    if not config.is_file():
+        return
+    selection = read_json(config).get("selection", {})
+    for key, selected in (("yoloe_visual_support", "yoloe_visual_sam3" in names),
+                          ("rns_support", bool(set(names).intersection(RNS)))):
+        if not selected or getattr(args, key) or not selection.get(key):
+            continue
+        previous = selection[key]
+        path = Path(previous["path"]).resolve(strict=True)
+        cd.check(sha256(path) == previous["sha256"], f"Изменились примеры TRAIN · {path}")
+        setattr(args, key, path)
+        print(f"Примеры TRAIN · повторная проверка · {path}", flush=True)
+
+
 def verify_fit(folder, name, data, aug_hash, smoke):
     run = read_json(folder / "run.json")
     status = "completed_smoke" if smoke else "completed_exploratory"
@@ -391,6 +408,11 @@ def execute(root, out, names, args):
     image = image_for(data, args.image_id)
     print(f"VAL · {image['image_id']} · {image['width']}×{image['height']} · {out}", flush=True)
     config = settings.resolve(root, data, args.config)
+    if args.setup_sources:
+        settings.setup_sources(config, names, s1)
+    if args.resume_from:
+        resume_support(args, names)
+    out = new_directory(out)
     if set(names).intersection((*clip_study.METHODS, "lposs_plus")):
         try:
             settings.stock_source(config["segmenters"]["lposs_stock"], setup=args.setup_lposs,
@@ -471,12 +493,16 @@ def main(argv=None):
                      help="Install optional decoder packages into an isolated cache for the DINO worker")
     cli.add_argument("--setup-lposs", action="store_true",
                      help="Fetch pinned stock LPOSS sources into an isolated cache if missing")
+    cli.add_argument("--setup-sources", action="store_true",
+                     help="Prepare pinned GLA-CLIP, DINO, SAM3, YOLOE and RNS code and check worker modules")
     cli.add_argument("--resume-from", type=Path,
                      help="Reuse verified training checkpoints from an earlier run in the same mode")
     cli.add_argument("--image-id", help="One VAL image ID, default largest reviewed native grid")
     cli.add_argument("--yoloe-visual-support", type=Path)
     cli.add_argument("--rns-support", type=Path)
     args = cli.parse_args(argv)
+    if args.setup_sources and not args.smoke:
+        cli.error("--setup-sources доступен только с --smoke")
     full_clip = args.clip_val or args.clip_test or args.clip_rescore
     if (args.clip_only or full_clip) and args.methods:
         cli.error("Для общего протокола нужны все шесть вариантов. Уберите --methods.")
@@ -513,7 +539,7 @@ def main(argv=None):
                 stage = "test" if args.clip_test else "val" if args.clip_val else "rescore"
                 out = new_directory(parent / datetime.now().strftime(f"%Y-%m-%d-%H%M%S-%f-clip-{stage}"))
                 return clip_split(root, out, args)
-            out = new_directory(parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-smoke"))
+            out = parent / datetime.now().strftime("%Y-%m-%d-%H%M%S-%f-smoke")
             return execute(root, out, names, args)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         cli.error(str(exc))

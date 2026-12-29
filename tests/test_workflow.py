@@ -116,6 +116,90 @@ class ExtensionDownloadTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.data)
 
 
+class SegSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.seg = importlib.import_module(workflow.COMMANDS["benchmark"]["seg-all"].module)
+        self.settings = self.seg.settings
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def test_external_sources_bpe_and_weight_reuse(self):
+        data = Mock(categories=[dict(id=1, name="CRACK")])
+        directory = self.root / "weights"
+        directory.mkdir()
+        for name in ("dino_vitbase8_pretrain.pth", "ViT-B-16.pt", "yoloe-v8l-seg.pt",
+                     "mobileclip_blt.pt", "sam2.1_hiera_large.pt", "sam3.pt"):
+            (directory / name).write_bytes(b"fixture")
+
+        def checkout(path, repo, revision, marker, explicit):
+            folder = self.root / repo
+            if repo.endswith("/sam3"):
+                bpe = folder / "sam3/assets/bpe_simple_vocab_16e6.txt.gz"
+                bpe.parent.mkdir(parents=True)
+                bpe.touch()
+            return str(folder)
+
+        with patch.object(self.seg.cd, "DRIVE", self.root), patch.object(Path, "home", return_value=self.root), \
+                patch.object(self.settings, "DINO_B8", hashlib.sha256(b"fixture").hexdigest()), \
+                patch.object(self.settings, "pinned_source", side_effect=checkout) as fetch, \
+                patch.object(self.settings, "choose_workers", return_value=[]):
+            config = self.settings.resolve(self.root, data, None)
+            self.settings.setup_sources(config, self.seg.METHODS, self.seg.s1)
+        self.assertEqual(fetch.call_count, 5)
+        sam = config["segmenters"]["sam3"]
+        variant = config["rns_variants"]["sam3"]
+        self.assertEqual(variant["sam3_bpe"], sam["bpe_path"])
+        self.assertEqual(variant["sam3_root"], sam["source_root"])
+        self.assertEqual(variant["sam_checkpoint"], str(directory / "sam3.pt"))
+
+    def test_explicit_worker_and_checkout_are_not_replaced(self):
+        cfg = {"worker_python": "/explicit/python"}
+        with patch.object(self.settings, "worker_modules", return_value=set()) as probe:
+            errors = self.settings.choose_workers([("sam3", cfg, True, {"iopath"})])
+        self.assertIn("iopath", errors[0])
+        probe.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.settings.pinned_source(self.root, "facebookresearch/sam3", "abc", "sam3/model_builder.py",
+                                        explicit=True)
+
+    def test_auto_worker_falls_back_only_for_missing_dependencies(self):
+        basic = {"torch", "torchvision", "numpy", "cv2", "PIL", "tqdm"}
+        first = {"worker_python": "/first/python"}
+        second = dict(first)
+        jobs = [("a", first, False, {"torch"}), ("b", second, False, {"iopath"})]
+        with patch.object(self.settings, "worker_modules", side_effect=[basic, basic | {"iopath"}]) as probe:
+            self.assertEqual(self.settings.choose_workers(jobs), [])
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(first["worker_python"], "/first/python")
+        self.assertEqual(second["worker_python"], sys.executable)
+
+    def test_missing_dependencies_stop_before_fit_or_run_creation(self):
+        out = self.root / "2026-12-29-smoke"
+        image = {"image_id": "319", "width": 100, "height": 50}
+        args = argparse.Namespace(image_id="319", config=None, setup_sources=True)
+        with patch.object(self.seg, "PreparedData"), patch.object(self.seg, "image_for", return_value=image), \
+                patch.object(self.settings, "resolve"), patch.object(self.seg, "prepare_heads") as fit, \
+                patch.object(self.settings, "setup_sources", side_effect=ValueError("missing worker")):
+            with self.assertRaisesRegex(ValueError, "missing worker"):
+                self.seg.execute(self.root, out, self.seg.METHODS, args)
+        self.assertFalse(out.exists())
+        fit.assert_not_called()
+
+    def test_resume_reuses_verified_support_after_interrupted_smoke(self):
+        support = self.root / "2026-12-29-yoloe-train.json"
+        support.write_bytes(b"{}")
+        previous = dict(path=str(support), sha256=self.seg.sha256(support))
+        (self.root / self.seg.CONFIG).write_text(json.dumps({"selection": {"yoloe_visual_support": previous}}))
+        args = argparse.Namespace(resume_from=self.root, yoloe_visual_support=None, rns_support=None)
+        self.seg.resume_support(args, self.seg.METHODS)
+        self.assertEqual(args.yoloe_visual_support, support)
+        args.yoloe_visual_support = None
+        support.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "TRAIN"):
+            self.seg.resume_support(args, self.seg.METHODS)
+
+
 class WorkflowCLITests(unittest.TestCase):
     def test_cd_history_reuses_full_token_cache_without_dino_config(self):
         task = importlib.import_module(workflow.COMMANDS["train"]["cd-history"].module)

@@ -159,7 +159,7 @@ def parser():
         group = stages.add_parser(stage, help=STAGES[stage], description=STAGES[stage], allow_abbrev=False)
         tasks = group.add_subparsers(dest="task", required=True)
         for name, command in commands.items():
-            tasks.add_parser(name, help=command.help, add_help=False, allow_abbrev=False)
+            tasks.add_parser(name, help=command.help.replace("%", "%%"), add_help=False, allow_abbrev=False)
     return result
 
 
