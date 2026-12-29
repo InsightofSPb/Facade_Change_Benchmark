@@ -212,6 +212,16 @@ python -s -u -m facade_change workflow gallery classifier-balance
 python -s -u -m facade_change workflow gallery classifier-thresholds --open
 ```
 
+Чтобы сравнить исходные решения, повторную калибровку и обучение с нуля,
+запустите одну команду вместо предыдущей. Она обучит 12 классификаторов
+для каждого из шести порогов на GPU и откроет общую галерею.
+
+```bash
+python -s -u -m facade_change workflow train classifier-thresholds --open
+```
+
+Для продолжения повторите команду. Исходные веса и разметка сохраняются.
+
 ### Сравнение методов
 
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD

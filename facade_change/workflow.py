@@ -59,6 +59,9 @@ COMMANDS = {
                            "Train MSDZip ABS, three semantic DINOv2 and two RSCD models on one GPU"),
         "cd-history": Command("facade_change.2026-12-28_cd_history",
                               "Train temporal classifiers and spatial models on the full crop histories"),
+        "classifier-thresholds": Command("facade_change.2026-12-29_classifier_thresholds",
+                                         "Refit 12 history classifiers at six area cutoffs and compare on VAL",
+                                         ("train",)),
         "spatial-change": Command("facade_change.research.2026-10-25_spatial_change",
                                   "Pair, mean and ConvGRU spatial change masks", ("train",)),
         "history-models": Command("facade_change.research.2026-10-25_history_models",
@@ -104,7 +107,7 @@ COMMANDS = {
     },
     "gallery": {
         "classifier-thresholds": Command("facade_change.2026-12-29_classifier_thresholds",
-                                         "Compare six change-area thresholds with plots and a TRAIN/VAL gallery"),
+                                         "Compare six area cutoffs using saved classifiers only", ("gallery",)),
         "classifier-balance": Command("facade_change.2026-12-29_classifier_balance",
                                       "Check TRAIN/VAL event balance and saved classifier metrics without inference"),
         "class-balance": Command("facade_change.2026-12-28_class_balance",

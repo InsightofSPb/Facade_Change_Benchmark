@@ -19,6 +19,8 @@ h2{font-size:20px}h3{font-size:16px}small,.hint,figcaption{font-size:13px;color:
 .row,nav,.legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row{justify-content:space-between}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:14px 0}
 .card{background:white;border:1px solid #d5e0e1;border-radius:12px;padding:17px}
+.comparison{margin:0 0 14px;display:grid;grid-template-columns:1fr 2fr;gap:22px;align-items:center}
+.comparison[hidden]{display:none}.comparison>div{min-width:0}
 button,select{background:white;color:inherit;font:inherit;border:1px solid #b1c6cb;border-radius:7px;
 padding:8px 11px;cursor:pointer;max-width:100%}button:disabled{opacity:.5;cursor:default}
 button:hover,select:hover{border-color:#087568}button[aria-pressed=true]{color:white;background:#096b63}
@@ -41,9 +43,10 @@ width:100%;background:#862f25;color:white;text-align:center;padding:8px 0}
 figcaption{min-height:32px;display:flex;align-items:center;gap:8px}figcaption select{padding:3px 6px}
 #description,#meta{overflow-wrap:anywhere}input{accent-color:#096b63;vertical-align:middle}
 #decision{background:#eef6f5;padding:10px 12px;border-radius:7px;font-variant-numeric:tabular-nums}
+.miss{color:#ac381a}.hit{color:#076153}
 footer{padding:16px 0}details{margin-top:12px}summary{cursor:pointer;color:#06665d;font-weight:600}
 @media(max-width:950px){.charts{grid-template-columns:1fr 1fr}#filters{grid-template-columns:repeat(3,1fr)}
-.controls{position:static}}@media(max-width:680px){.grid{grid-template-columns:1fr}#filters{grid-template-columns:1fr 1fr}
+.controls{position:static}.comparison{grid-template-columns:1fr}}@media(max-width:680px){.grid{grid-template-columns:1fr}#filters{grid-template-columns:1fr 1fr}
 nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
 </style></head>
 <body><main>
@@ -51,15 +54,29 @@ nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
 <p>Истории наблюдений · TRAIN и VAL · один пример на переход между годами внутри участка</p></div>
 <nav id="links"></nav></header>
 <p class="hint">Метка 1 присваивается, если доля изменившихся пикселей среди известных достигает порога.
-Серые пиксели исключены. Исходные метки взяты из сохранённого запуска. Прогнозы и пороги моделей зафиксированы.</p>
+Серые пиксели исключены. Исходные метки взяты из сохранённого запуска.</p>
 <div class="row controls"><nav id="rules" aria-label="Порог площади"></nav><div class="row">
+<label id="scenarioLabel">Сценарий <select id="scenario"></select></label>
 <label>Классификатор <select id="model"></select></label><a href="#cases">К галерее ↓</a></div></div>
+<p id="method" class="hint"></p>
 <div class="grid" id="stats"></div>
 <div class="grid charts">
 <div class="card"><h3>Доля событий с меткой 1</h3><div id="balance"></div></div>
 <div class="card"><h3>Ранжирование · VAL</h3><div id="ranking"></div></div>
 <div class="card"><h3>Решения модели · VAL</h3><div id="errors"></div></div>
 </div>
+<section class="card comparison" id="comparison" hidden>
+<div><label>Сравнить на VAL <select id="measure">
+<option value="recall">Recall</option><option value="actual_fpr">FPR</option><option value="f1">F1</option>
+<option value="building_weighted_ap">AP для 1</option><option value="negative_ap">AP для 0</option>
+<option value="roc_auc">ROC-AUC</option></select></label><div id="variants"></div></div>
+<div><h2 id="comparisonTitle"></h2>
+<div class="scroll"><table><thead><tr><th>Сценарий</th><th>Порог</th><th>AP для 1</th><th>AP для 0</th>
+<th>ROC-AUC</th><th>F1</th><th>Recall</th><th>FPR</th><th>FP</th><th>FN</th></tr></thead>
+<tbody id="comparisonRows"></tbody></table></div>
+<p class="hint">Калибровка меняет порог решения. Ранжирование остаётся прежним, поэтому кривые AP и ROC-AUC
+для первых двух сценариев совпадают. Исходная точка общая для всех трёх сценариев.</p>
+<p class="hint" id="budget"></p></div></section>
 <section class="card">
 <div class="row"><h2 id="caption"></h2><p id="baseline" class="hint"></p></div>
 <p class="hint">Каждое здание имеет одинаковый вес. FP и FN приведены в событиях.
@@ -68,7 +85,7 @@ nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
 <th>ROC-AUC</th><th>F1</th><th>Recall</th><th>FPR</th><th>FP</th><th>FN</th><th>Было FN → 0</th></tr></thead>
 <tbody id="metrics"></tbody></table></div>
 <p class="hint">Нажмите на модель, чтобы обновить графики и галерею. Последний столбец показывает исходные пропуски,
-у которых метка стала 0. Прогноз остался прежним.</p>
+у которых метка стала 0. Этот столбец всегда относится к исходному прогнозу.</p>
 <details><summary>Числа для всех порогов выбранной модели</summary>
 <div class="scroll"><table><thead><tr><th>Порог</th><th>TRAIN · 1 / 0</th><th>VAL · 1 / 0</th>
 <th>AP для 1</th><th>AP для 0</th><th>ROC-AUC</th><th>F1</th><th>Recall</th><th>FPR</th>
@@ -102,6 +119,9 @@ nav{gap:5px}button{padding:6px 8px}.card{padding:12px}}
 <span style="--swatch:#14323b">Без изменения</span><span style="--swatch:#97a7b7">Неизвестно</span></div>
 <label>Наложение <input id="opacity" type="range" min="0" max="100" value="25"><output id="alpha">25%</output></label></div>
 <p class="stat" id="ratio"></p><p id="decision"></p><p id="categories"></p>
+<div class="scroll" id="verdicts"><table><thead>
+<tr><th>Сценарий</th><th>P(1)</th><th>Порог модели</th><th>Прогноз</th><th>Метка</th><th>Решение на VAL</th></tr>
+</thead><tbody id="caseRows"></tbody></table></div>
 <p class="hint" id="identity"></p></div></section>
 <footer class="hint">Доля считается по объединению изменений всех классов. Фильтр класса выбирает примеры, где этот класс
 изменился. При нескольких снимках одного года маска отражает согласованную разметку за год.
@@ -117,16 +137,33 @@ const titles=[data.original?data.original+" пикс.":"Исходный",...dat
 const original=0;
 const balances=split=>data.balance.filter(b=>b.split===split);
 const train=balances("train"), val=balances("val");
-const results=name=>data.metrics.filter(m=>m.model===name);
+const modes={fixed:"Исходные веса и порог",recalibrated:"Новый порог",retrained:"Переобучение"};
+const full=data.scenarios.includes("retrained");
+const results=(name,mode=$("scenario").value)=>data.metrics.filter(m=>
+  m.model===name && (m.rule==="original" || m.scenario===mode));
 const categories=r=>r.changed_categories?r.changed_categories.split("|"):[];
 let rule=data.areas.indexOf(3)+1, selection=[], position=0;
+const selected=()=>rule?$("scenario").value:"fixed";
+const available=()=>rule?data.scenarios:["fixed"];
+const probability=(r,name,mode)=>mode==="retrained" && rule?r.fitted[rule-1][name]:r.scores[name];
+const prediction=(r,name,mode)=>Number(probability(r,name,mode)>=results(name,mode)[rule].threshold);
 function node(parent,tag,text,cls){
   const child=document.createElement(tag); child.textContent=text;
   if(cls)child.className=cls;
   parent.append(child); return child;
 }
 function choose(i){rule=i; update()}
+function switchMode(mode){$("scenario").value=mode; update(true)}
 titles.forEach((value,i)=>{node($("rules"),"button",value).onclick=()=>choose(i)});
+for(const mode of data.scenarios)$("scenario").add(new Option(modes[mode],mode));
+$("scenarioLabel").hidden=!full;
+$("comparison").hidden=!full;
+if(full){
+  $("scenario").value="retrained";
+  $("subset").add(new Option("VAL · решения расходятся","disagree"));
+  $("budget").textContent="Для новых порогов лимит FPR на VAL равен "+pct(data.budget)+
+    ". Те же события VAL участвовали в калибровке и выборе эпохи.";
+}
 for(const [file,title] of [["balance","Баланс"],["val","Метрики VAL"],["events","События"]]){
   const a=node($("links"),"a",title+" ↓"); a.href=data.prefix+"-"+file+".csv"; a.download="";
 }
@@ -172,8 +209,26 @@ function row(target,title,values,active,callback){
 const columns=m=>[fmt(m.building_weighted_ap),fmt(m.negative_ap),fmt(m.roc_auc),fmt(m.f1),
                   pct(m.recall),pct(m.actual_fpr),m.fp,m.fn];
 const counts=b=>b.positive+" / "+b.negative;
-function update(){
+function compareModes(){
+  const name=$("model").value, key=$("measure").value;
+  const labels=["Исх.","Калибровка","Переобучение"], colors=["#bc4e18","#4757b0","#067369"];
+  chart("variants",data.scenarios.map((mode,i)=>[labels[i],colors[i],results(name,mode).map(m=>m[key])]),
+        ["recall","actual_fpr","f1"].includes(key));
+  $("comparisonTitle").textContent=name+" · "+titles[rule];
+  $("comparisonRows").replaceChildren();
+  for(const mode of available()){
+    const m=results(name,mode)[rule];
+    row("comparisonRows",modes[mode],[fmt(m.threshold,5),...columns(m)],mode===selected(),()=>switchMode(mode));
+  }
+}
+function update(keepEvent=false){
   const name=$("model").value, scores=results(name), metric=scores[rule], b=val[rule];
+  $("method").textContent=rule===original?"Исходные метки, веса и пороги сохранённого запуска.":({
+    fixed:"Веса и пороги решения зафиксированы при исходной разметке. Меняется только метка события.",
+    recalibrated:"Исходные веса. Порог решения для каждой модели заново подобран на VAL по выбранной разметке.",
+    retrained:"Веса обучены заново на TRAIN для выбранной доли площади. Эпоха и порог решения выбраны на VAL."
+  })[selected()];
+  if(full)compareModes();
   [...$("rules").children].forEach((el,i)=>el.setAttribute("aria-pressed",i===rule));
   $("stats").replaceChildren();
   for(const item of [train[rule],b]){
@@ -192,18 +247,18 @@ function update(){
         ["AP для 0",orange,scores.map(x=>x.negative_ap)],["ROC-AUC",blue,scores.map(x=>x.roc_auc)]],false);
   chart("errors",[["Recall",teal,scores.map(x=>x.recall)],["FPR",orange,scores.map(x=>x.actual_fpr)],
         ["F1",blue,scores.map(x=>x.f1)]],true);
-  $("caption").textContent="Классификаторы на VAL · "+titles[rule];
+  $("caption").textContent="Классификаторы на VAL · "+titles[rule]+" · "+modes[selected()];
   $("baseline").textContent="AP постоянного прогноза для 1 и 0 · "+fmt(b.constant_ap)+" / "+fmt(b.constant_negative_ap);
   $("metrics").replaceChildren(); $("allRules").replaceChildren();
   for(const key of data.models){
     const m=results(key)[rule];
     row("metrics",key,[fmt(m.threshold,5),...columns(m),m.original_fn_below],key===name,
-        ()=>{$("model").value=key; update()});
+        ()=>{$("model").value=key; update(true)});
   }
   scores.forEach((m,i)=>row("allRules",titles[i],[counts(train[i]),counts(val[i]),...columns(m)],i===rule,()=>choose(i)));
-  filter();
+  filter(keepEvent);
 }
-function accepts(r,model,cutoff){
+function accepts(r,model){
   const level=r.levels[rule], old=r.levels[original], kind=$("subset").value;
   if($("split").value && r.split!==$("split").value)return false;
   if($("building").value && r.building_id!==$("building").value)return false;
@@ -215,21 +270,24 @@ function accepts(r,model,cutoff){
   if(kind==="above")return level===1;
   if(kind==="below")return level===0;
   if(r.split!=="val")return false;
-  const predicted=r.scores[model]>=cutoff;
-  if(kind==="lost")return !predicted && old===1 && level===0;
+  if(kind==="disagree")return new Set(available().map(mode=>prediction(r,model,mode))).size>1;
+  if(kind==="lost")return r.scores[model]<results(model)[original].threshold && old===1 && level===0;
+  const predicted=prediction(r,model,selected());
   return kind==="fp"?predicted && level===0:!predicted && level===1;
 }
-function filter(){
-  const name=$("model").value, threshold=results(name)[rule].threshold;
+function filter(keepEvent=false){
+  const name=$("model").value, previous=selection[position];
   const distance=r=>rule?Math.abs(r.area_pct-data.areas[rule-1]):Math.abs(r.changed_pixels-(data.original||0));
-  selection=data.cases.filter(r=>accepts(r,name,threshold)).sort((a,b)=>distance(a)-distance(b)||
+  selection=data.cases.filter(r=>accepts(r,name)).sort((a,b)=>distance(a)-distance(b)||
     a.event_id.localeCompare(b.event_id));
-  position=0; show();
+  position=keepEvent?Math.max(0,selection.indexOf(previous)):0; show();
 }
 function picture(id,select,paths){
   const input=$(select), img=$(id);
+  const previous=input.value;
   input.replaceChildren(); input.hidden=paths.length===1;
   paths.forEach((_,i)=>input.add(new Option("Кадр "+(i+1)+" / "+paths.length,i)));
+  if(previous && paths[Number(previous)]===img.getAttribute("src"))input.value=previous;
   input.onchange=()=>{
     img.parentElement.classList.remove("bad");
     img.onerror=()=>img.parentElement.classList.add("bad");
@@ -252,20 +310,28 @@ function show(){
   $("ratio").textContent=fmt(r.area_pct,4)+"% · "+r.changed_pixels+" из "+r.known_pixels+
     " известных пикселей · неизвестно "+r.unknown_pixels;
   let description="Метка COCO · исходная "+r.levels[original]+" → выбранная "+r.levels[rule];
+  $("caseRows").replaceChildren();
+  $("verdicts").hidden=r.split!=="val";
   if(r.split==="val"){
-    const value=r.scores[name], cutoff=results(name)[rule].threshold, pred=Number(value>=cutoff);
-    const verdict=gt=>pred===gt?"верно":pred?"ложная тревога":"пропуск";
-    description+=" · "+name+" · P(1) "+fmt(value,6)+" · порог "+fmt(cutoff,6)+" · прогноз "+pred+
-      " · "+verdict(r.levels[original])+" → "+verdict(r.levels[rule]);
+    const base=Number(r.scores[name]>=results(name)[original].threshold);
+    description+=" · "+name+" · исходный прогноз "+base+" ("+(base===r.levels[original]?"верно":base?"FP":"FN")+")";
+    for(const mode of available()){
+      const m=results(name,mode)[rule], pred=prediction(r,name,mode), label=r.levels[rule];
+      const tr=node($("caseRows"),"tr","",mode===selected()?"active":"");
+      for(const value of [modes[mode],fmt(probability(r,name,mode),6),fmt(m.threshold,6),pred,label])node(tr,"td",value);
+      node(tr,"td",pred===label?"Верно":pred?"Ложная тревога (FP)":"Пропуск (FN)",pred===label?"hit":"miss");
+    }
   }else description+=" · для TRAIN показана только разметка";
   $("decision").textContent=description;
   $("categories").textContent=categories(r).join(" · ")||"Нет изменившихся классов";
   $("identity").textContent="ID события · "+r.event_id;
 }
-$("model").onchange=update;
+$("model").onchange=()=>update(true);
+$("scenario").onchange=()=>update(true);
+$("measure").onchange=compareModes;
 const filters=document.querySelectorAll("#filters select");
 for(const s of filters)s.onchange=()=>{
-  if(["fp","fn","lost"].includes($("subset").value)){
+  if(["fp","fn","lost","disagree"].includes($("subset").value)){
     if(s.id==="subset")$("split").value="val";
     else if($("split").value==="train")$("subset").value="";
   }

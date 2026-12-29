@@ -181,7 +181,14 @@ def write_csv(path, rows, fields):
         writer.writerows(rows)
 
 
-def read_labels(data, path, min_years=3, allow_derived=False):
+def area_label(changed, known, per_mille):
+    """Threshold the union mask once, excluding unknown pixels without rounding."""
+    if not (0 < known and 0 <= changed <= known and 0 < per_mille <= 1000):
+        raise ValueError("Invalid change area or threshold")
+    return int(changed * 1000 >= per_mille * known)
+
+
+def read_labels(data, path, min_years=3, allow_derived=False, *, area_per_mille=None):
     """Labels apply to fixed year-pooled prefixes; unknown and occluded stay unlabelled."""
     data.fingerprints.add(path)
     lookup = {row["event_id"]: row for row in data.samples}
@@ -273,6 +280,13 @@ def read_labels(data, path, min_years=3, allow_derived=False):
                           review_status=status, comparable=label["comparable"],
                           target_scope=label.get("target_scope", "reviewed event"),
                           label_kind="annotation_derived" if status == "derived" else "reviewed")
+            # Only redefine eligible annotation events, after validating their original labels.
+            if area_per_mille is not None:
+                if status != "derived":
+                    raise ValueError("Area thresholds require annotation-derived events only")
+                y = area_label(original["changed_pixels"], original["known_pixels"], area_per_mille)
+                sample.update(label=y, event_type="annotation_change" if y else "below_area_threshold",
+                              target_scope=f"{sample['target_scope']} · changed/known >= {area_per_mille}/1000")
             accepted.append(sample)
     coverage = {"accepted": len(accepted), "excluded_or_unreviewed": dict(reasons),
                 "missing_rows": len(set(lookup) - seen),
@@ -545,7 +559,7 @@ def predict(model, samples, device, batch_size, shuffle_past=False, seed=42):
     return np.asarray(probabilities), np.asarray(embeddings)
 
 
-def train_one(store, train, val, spec, args, torch):
+def train_one(store, train, val, spec, args, torch, progress=None):
     networks = importlib.import_module(NETWORK_MODULE)
     key = f"{spec['model']}_{spec['time_mode']}"
     folder = store.out / key
@@ -608,8 +622,11 @@ def train_one(store, train, val, spec, args, torch):
                     seconds=time.monotonic() - epoch_start_time, train_seconds=val_started - epoch_start_time,
                     val_seconds=val_seconds, train_loss=loss_sum/len(train),
                     val_building_weighted_ap=ap, best_epoch=best_epoch, checkpoint_sha256=sha256(last))
-        print(f"{key}: epoch {epoch+1}/{args.epochs}, loss={loss_sum/len(train):.5f}, "
-              f"VAL AP={ap:.5f}, best epoch={best_epoch}", flush=True)
+        if progress is None:
+            print(f"{key}: epoch {epoch+1}/{args.epochs}, loss={loss_sum/len(train):.5f}, "
+                  f"VAL AP={ap:.5f}, best epoch={best_epoch}", flush=True)
+        else:
+            progress.set_postfix_str(f"{key} · {epoch+1}/{args.epochs} · VAL AP {ap:.5f}")
     if best_state is None:
         raise ValueError("No trained checkpoint was produced")
     model.load_state_dict(best_state, strict=True)
@@ -636,13 +653,21 @@ def timed_samples(samples, args):
     return clock.timing_sample(samples, "event_id", both_labels=True)
 
 
-def train_models(args):
+def train_models(args, *, progress=None):
     data = load_histories(args.features, ("train", "val"), args.min_years, args.history_root)
-    samples, coverage = read_labels(data, args.labels, args.min_years, args.allow_derived_labels)
+    area = getattr(args, "area_per_mille", None)
+    samples, coverage = read_labels(data, args.labels, args.min_years, args.allow_derived_labels,
+                                    area_per_mille=area)
     all_counts = Counter(s["split"] for s in samples)
     samples = timed_samples(samples, args)
     train = [s for s in samples if s["split"] == "train"]
     val = [s for s in samples if s["split"] == "val"]
+    definition = {}
+    if area is not None:
+        cohort = digest([(s["split"], s["event_id"], s["label"]) for s in train + val])
+        if cohort != args.event_labels_sha256:
+            raise ValueError("Training labels or event order differ from the area diagnostic")
+        definition = dict(area_per_mille=area, event_labels_sha256=cohort)
     for split, rows in (("train", train), ("val", val)):
         if {s["label"] for s in rows} != {0, 1}:
             raise ValueError(f"{split.upper()} needs usable positive and negative events. "
@@ -656,7 +681,7 @@ def train_models(args):
     try:
         import torch
         networks = importlib.import_module(NETWORK_MODULE)
-        contract = {"inputs": data.fingerprints.files, "module_sha256": sha256(__file__),
+        contract = {**definition, "inputs": data.fingerprints.files, "module_sha256": sha256(__file__),
                     "networks_sha256": sha256(networks.__file__), "torch": str(torch.__version__),
                     "numpy": np.__version__, "min_years": args.min_years,
                     "primary_metric": "building_weighted_ap", "test_used": False,
@@ -680,8 +705,10 @@ def train_models(args):
                 spec = {"dimension": data.index["encoder"]["dimensions"], "model": model,
                         "width": args.width, "dropout": args.dropout, "time_mode": time_mode}
                 key = f"{model}_{time_mode}"
-                models[key] = train_one(store, train, val, spec, args, torch)
-        bundle = {"schema_version": 1, "models": models, "baselines": baselines,
+                models[key] = train_one(store, train, val, spec, args, torch, progress)
+                if progress is not None:
+                    progress.update()
+        bundle = {**definition, "schema_version": 1, "models": models, "baselines": baselines,
                   "networks_sha256": sha256(networks.__file__),
                   "encoder": data.index["encoder"], "min_years": args.min_years,
                   "fpr_budget": args.fpr, "seed": args.seed,
@@ -716,7 +743,8 @@ def evaluate_models(args):
         if old is not None and old != track["split"]:
             raise ValueError("A training building changed splits")
     if args.labels:
-        samples, coverage = read_labels(data, args.labels, bundle["min_years"], args.allow_derived_labels)
+        samples, coverage = read_labels(data, args.labels, bundle["min_years"], args.allow_derived_labels,
+                                        area_per_mille=bundle.get("area_per_mille"))
         samples = timed_samples(samples, args)
     else:
         samples, coverage = data.samples, {"status": "unlabelled inference; metrics not computed"}
