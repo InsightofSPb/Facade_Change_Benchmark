@@ -15,8 +15,8 @@ from .io import read_json, sha256
 history = importlib.import_module(".research.2026-10-25_history_models", __package__)
 
 
-def load_events(cd):
-    folder = cd / "classifiers"
+def load_events(cd, *, folder=None):
+    folder = folder or cd / "classifiers"
     run = read_json(folder / "run.json")
     if run["status"] != "completed":
         raise ValueError(f"Обучение классификаторов не завершено · {folder}")
@@ -27,6 +27,7 @@ def load_events(cd):
             or sha256(labels) != bundle["labels_sha256"]):
         raise ValueError("Нужны исходные метки и полный запуск TRAIN/VAL без TEST")
 
+    area = bundle.get("area_per_mille")
     events, omitted = {}, Counter()
     with labels.open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
@@ -43,6 +44,10 @@ def load_events(cd):
             if row["label"] not in ("0", "1"):
                 raise ValueError(f"Нет бинарной метки · {key}")
             row["label"] = int(row["label"])
+            if area is not None:
+                if row["review_status"] != "derived":
+                    raise ValueError(f"Порог площади применим только к разметке COCO · {key}")
+                row["label"] = history.area_label(int(row["changed_pixels"]), int(row["known_pixels"]), area)
 
     splits = {}
     for part in ("train", "val"):
@@ -54,6 +59,11 @@ def load_events(cd):
         splits[part] = [events[key] for key in ids]
         if {r["label"] for r in splits[part]} != {0, 1}:
             raise ValueError(f"В {part.upper()} нет обоих классов")
+    if area is not None:
+        cohort = history.digest([(part, row["event_id"], row["label"])
+                                 for part, rows in splits.items() for row in rows])
+        if cohort != bundle["event_labels_sha256"]:
+            raise ValueError("Метки порога площади не совпадают с выборкой обучения")
     return run, bundle, splits, omitted
 
 
@@ -96,6 +106,8 @@ def report(cd):
     run, bundle, splits, omitted = load_events(cd)
     scores = validation_scores(cd / "classifiers", run, bundle, splits["val"])
     print("Классификаторы историй · одно событие на переход между годами внутри участка")
+    if "area_per_mille" in bundle:
+        print(f"Метка 1 · изменилось не менее {bundle['area_per_mille']/10:g}% известных пикселей")
     print("Часть  Зданий  Событий  Пропуск  Стаб.  Изм.    Изм.%  AP константы  Зданий с обоими классами")
     for part, rows in splits.items():
         by_building = defaultdict(Counter)

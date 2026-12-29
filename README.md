@@ -231,6 +231,17 @@ python -s -u -m facade_change workflow train classifier-thresholds --open
 python -s -u -m facade_change workflow gallery classifier-thresholds --from-run ИМЯ_КАТАЛОГА --open
 ```
 
+Чтобы выбрать уже обученные классификаторы с порогом площади 5% и записать
+сводку VAL по ним и четырём пространственным моделям, выполните
+
+```bash
+python -s -u -m facade_change workflow prepare cd-results --apply
+```
+
+Команда удаляет пробный прогон `2026-12-28-smoke-epoch` и исходные веса
+на 8 пикселях. Исходные прогнозы и все шесть экспериментов сохраняются.
+Без `--apply` выводится только план.
+
 ### Сравнение методов
 
 Для четырёх вариантов с OpenZL один раз выполните в окружении CD

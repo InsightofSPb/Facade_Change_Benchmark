@@ -26,6 +26,7 @@ history = balance.history
 gallery = importlib.import_module(".gallery.2026-12-29_classifier_thresholds", __package__)
 PER_MILLE = (5, 10, 20, 30, 50, 100)
 PREFIX = "2026-12-29-classifier-thresholds"
+BASELINE = "2026-12-29-baseline-8px"
 CHANGE_COLORS = np.array([(0, 0, 0), (255, 88, 59), (50, 145, 255), (175, 85, 227),
                           (151, 167, 183)], dtype=np.uint8)
 
@@ -246,22 +247,35 @@ def export_events(path, cases, models, fitted):
     history.write_csv(path, rows, (*fields, *labels, *probabilities, *new_columns))
 
 
+def selected_fit(cd):
+    current = cd / "classifiers"
+    if current.is_symlink():
+        target = current.resolve(strict=True)
+        fit = target.parent.parent
+        if (fit.parent == cd and fit.name.startswith(f"{PREFIX}-fit-")
+                and target == fit / "models/5pct" and (fit / BASELINE).is_dir()):
+            return fit
+    return None
+
+
 def refresh_gallery(cd, folder):
     """Redraw a completed comparison from its exact CSV predictions, without fitting or calibration."""
     out = (cd / folder.expanduser()).resolve()
     saved = read_json(out / "run.json")
     config = saved["config"]
+    fit = selected_fit(cd)
+    original = fit / BASELINE if fit else cd / "classifiers"
     if (saved["status"] != "completed" or config.get("kind") != "classifier_thresholds"
             or config["per_mille"] != list(PER_MILLE) or config["splits"] != ["train", "val"]
-            or config["classifiers"] != sha256(cd / "classifiers/run.json")
+            or config["classifiers"] != sha256(original / "run.json")
             or config["labels"] != sha256(cd / "labels/run.json")):
         raise ValueError(f"Нужен готовый отчёт для тех же классификаторов и масок · {out}")
-    _, bundle, splits, _ = balance.load_events(cd)
+    _, bundle, splits, _ = balance.load_events(cd, folder=original)
     data = history.load_histories(cd / "features", ("train", "val"), bundle["min_years"])
     fp = data.fingerprints
     fp.add(data.index_path, bundle["feature_index_sha256"])
     fp.add(cd / "labels/run.json", config["labels"])
-    fp.add(cd / "classifiers/run.json", config["classifiers"])
+    fp.add(original / "run.json", config["classifiers"])
     record = read_json(cd / "labels/run.json")
     index = read_json(artifact(cd / "labels", record, "index.json", fp.files))
     contract = read_json(artifact(out, saved, "experiment_contract.json", fp.files))
@@ -299,7 +313,13 @@ def refresh_gallery(cd, folder):
 
 
 def report(cd, *, train=False):
+    fit = selected_fit(cd)
+    if fit:
+        print("Используем сохранённое сравнение шести порогов. Рабочий порог классификаторов 5%.")
+        return refresh_gallery(cd, fit)
     run, bundle, splits, omitted = balance.load_events(cd)
+    if "area_per_mille" in bundle:
+        raise ValueError("Для сравнения порогов требуется исходный запуск классификаторов на 8 пикселях")
     label_dir = cd / "labels"
     record = read_json(label_dir / "run.json")
     if record["status"] != "completed":

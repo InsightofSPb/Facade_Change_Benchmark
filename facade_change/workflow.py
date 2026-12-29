@@ -30,6 +30,8 @@ ROBUSTNESS = "scripts.real_eval.real_robustness"
 
 COMMANDS = {
     "prepare": {
+        "cd-results": Command("facade_change.2026-12-29_cd_results",
+                              "Record VAL history results and select the fitted 5% models without retraining"),
         "agentic-index": Command("facade_change.agentic.cli", "Local causal observation embeddings", ("index",)),
         "dataset": Command("facade_change.dataset_setup", "COCO, reviewed identities and facade-disjoint splits"),
         "align": Command(CORE, "Align original RGB pairs", ("batch",)),

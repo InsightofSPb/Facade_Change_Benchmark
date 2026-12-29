@@ -32,6 +32,9 @@ def check_features(out):
 
 
 def history_stage(out, name, module, args, explicit, *, inputs=None):
+    if name == "classifiers" and (out / name).is_symlink():
+        check_models(out, name, args, inputs=inputs)
+        return
     if name == "features":
         if (out / "features/index.json").exists():
             return check_features(out)
@@ -59,9 +62,9 @@ def history_stage(out, name, module, args, explicit, *, inputs=None):
         check_models(out, name, args, inputs=inputs)
 
 
-def check_models(out, name, args, *, inputs=None):
+def check_models(out, name, args, *, inputs=None, folder=None):
     inputs = inputs or out
-    folder = out / name
+    folder = folder or out / name
     run = read_json(folder / "run.json")
     cd.check(run.get("status") == "completed" and
              bool(run["config"].get("timing_sample")) == ("--timing-sample" in args),
@@ -75,6 +78,8 @@ def check_models(out, name, args, *, inputs=None):
                  "Классификаторы обучены с другими входными данными")
         expected = {f"{m}_{mode}" for m in args[args.index("--models") + 1:] for mode in ("none", "gaps")}
         models = bundle["models"]
+        if folder.is_symlink():
+            cd.check(bundle.get("area_per_mille") == 50, "В classifiers ожидались модели для порога 5%")
     else:
         source = "2026-10-25_spatial_change_model.py"
         inputs_file = folder / "inputs.json"
@@ -95,6 +100,7 @@ def check_models(out, name, args, *, inputs=None):
         cd.check(sha256(_inside(folder, item["checkpoint"])) == item["checkpoint_sha256"],
                  f"Изменены веса · {item['checkpoint']}")
     print(f"{name} · готово {len(models)}/{len(expected)} · {folder}")
+    return bundle
 
 
 def train_base(root, explicit, *, smoke_epoch=False, with_mod256=False, defer_dino=False):
