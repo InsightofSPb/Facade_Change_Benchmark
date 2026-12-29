@@ -307,6 +307,12 @@ class OnlineTrainingMetrics:
                 "per_group": _group_metrics(groups, self.groups, stats)}
 
 
+def load_best_checkpoint(snapshot, *, clip):
+    if clip:
+        return importlib.import_module(".2026-12-29_clip_weights", __package__).load(torch, snapshot)
+    return torch.load(snapshot, map_location="cpu", weights_only=True)
+
+
 def _save_checkpoint(path, model, optimizer, epoch, config, provenance, score, train_score=None,
                      *, selection=None, recovery=None):
     layers = {name: {key: tensor.cpu() for key, tensor in layer.state_dict().items()}
@@ -646,7 +652,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
             snapshot, _ = checkpoint_snapshot(destination / "best.pth", selection["sha256"])
         except (OSError, ValueError) as error:
             raise ValueError(f"Cannot verify best.pth (VAL epoch {best_epoch}): {error}") from error
-        saved = torch.load(snapshot, map_location="cpu", weights_only=True)
+        saved = load_best_checkpoint(snapshot, clip=clip)
         for key in ("epoch", "selection_metric", "val_miou"):
             if saved.get(key) != selection[key]:
                 raise ValueError(f"Selected best.pth differs in {key} (VAL epoch {best_epoch})")

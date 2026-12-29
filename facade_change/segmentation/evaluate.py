@@ -19,7 +19,7 @@ from . import HEAD_DESCRIPTIONS, checkpoint_snapshot, saved_recipe
 from .data import PreparedData
 from .metrics import write_reports
 from .prepared import PreparedAugmentations
-from .train import evaluate, gpu_preflight, ownership_masks
+from .train import evaluate, gpu_preflight, load_best_checkpoint, ownership_masks
 
 
 CONDITIONS = (
@@ -123,7 +123,7 @@ def _checked_run(training_run, *, source_root=None, backbone_checkpoint=None, he
     if not allow_source_change and actual_source != sources["python_tree_sha256"]:
         raise ValueError("Semantic source/checkpoint fingerprint differs from training")
     snapshot, identity = checkpoint_snapshot(head, artifacts.get("best.pth"))
-    saved = torch.load(snapshot, map_location="cpu", weights_only=True)
+    saved = load_best_checkpoint(snapshot, clip=clip)
     summary = read_json(root / "summary.json")
     if (saved.get("config") != config or saved.get("backbone_provenance") != record.get("model")
             or saved.get("epoch") != summary.get("best_epoch")

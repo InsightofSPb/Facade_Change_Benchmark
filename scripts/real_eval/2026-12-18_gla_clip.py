@@ -191,7 +191,8 @@ def _local_weights(torch, openai, hubconf, config):
             raise ValueError('Unexpected Torch Hub request')
         consumed.append('dino')
         model = hubconf.dino_vitb8(pretrained=False)
-        state = torch.load(config['dino_checkpoint'], map_location='cpu', weights_only=True)
+        reader = importlib.import_module('facade_change.segmentation.2026-12-29_clip_weights')
+        state = reader.load(torch, config['dino_checkpoint'])
         model.load_state_dict(state, strict=True)
         return model
 

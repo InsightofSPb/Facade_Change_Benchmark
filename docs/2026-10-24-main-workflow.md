@@ -877,7 +877,10 @@ python -s -u -m facade_change workflow benchmark seg-all --smoke --setup-mask2fo
 - `--setup-lposs` проверяет наличие `ovs_heritage`. Если локальная копия неполная,
   команда получает исходники `InsightofSPb/Compress_to_prevent` на ревизии
   `f4691b751d16123aae5a76f8ba6bc32bea98718d` в отдельный кэш. Каталог
-  `~/LPOSS` и существующие веса остаются без изменений.
+  `~/LPOSS` и существующие веса остаются без изменений. Если PyTorch в окружении
+  LPOSS ещё не поддерживает `weights_only`, проекция MaskCLIP и веса DINO для
+  LPOSS и GLA-CLIP читаются на CPU через `scd_bench`. Временные массивы удаляются
+  сразу после чтения. Явная настройка `trust_checkpoint` для LPOSS сохранена.
 - После прерывания укажите `--resume-from ИМЯ_ПАПКИ` из `pipeline_full/segmentation`.
   Из журнала `2026-12-29-training.json` берутся завершённые короткие обучения.
   Перед повторным использованием проверяются настройки, данные и контрольные

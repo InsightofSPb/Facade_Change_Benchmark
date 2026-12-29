@@ -551,7 +551,11 @@ class _StockSegmenter(_BaseSegmenter):
         if self.mode != "maskclip_raw":
             dino = settings["dino"]
             encoder = torch.hub.load(config["dino_source_root"], dino["model"], source="local", pretrained=False)
-            saved = _load_tensors(torch, config["dino_checkpoint"], config.get("trust_checkpoint", False))
+            if config.get("trust_checkpoint", False):
+                saved = _load_tensors(torch, config["dino_checkpoint"], True)
+            else:
+                reader = importlib.import_module("facade_change.segmentation.2026-12-29_clip_weights")
+                saved = reader.load(torch, config["dino_checkpoint"])
             state = saved.get("teacher", saved)
             state = {key.removeprefix("module.").removeprefix("backbone."): value for key, value in state.items()}
             encoder.load_state_dict(state, strict=True)
