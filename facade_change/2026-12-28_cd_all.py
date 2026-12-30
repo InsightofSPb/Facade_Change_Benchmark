@@ -413,7 +413,14 @@ def pair_summary(cd, name, count, smoke, *, crops=None, targets=None):
     expected = [name, *LAYER_MAPS] if name == "dinov2" else [name]
     if name == "dinomaly2_b":
         expected.append("dinov2_b_reg")
-    check(result["methods"] == expected and result["case_method_evaluations"] == count * len(expected),
+    unavailable = 0
+    if name == "anomalydino_train" and result.get("unavailable_train_pairs"):
+        with artifact(out, saved, "cases.csv", {}).open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        scored = {r["dataset_crop_id"]: r["split"] for r in rows}
+        check(len(scored) == len(rows) and all(r["method"] == name for r in rows), f"Другие карты · {out}")
+        unavailable = len(extensions.train_gaps(out, saved, result, scored))
+    check(result["methods"] == expected and result["case_method_evaluations"] + unavailable == count * len(expected),
           f"Неполный прогон {name}.")
     for filename in ("gallery.html", "cases.csv", "metrics.json"):
         artifact(out, saved, filename, {})

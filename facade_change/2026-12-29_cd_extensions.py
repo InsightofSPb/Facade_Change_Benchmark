@@ -1,6 +1,8 @@
 """Offline paths for the aligned CD baselines. Only --setup-extensions can fetch assets."""
 from __future__ import annotations
 
+from collections import Counter
+import csv
 from http.client import HTTPException
 import importlib
 from pathlib import Path
@@ -52,6 +54,35 @@ WEIGHTS = {
 FITTED = {"dinomaly2_b": "2026-12-29-best.pt", "anomalydino_train": "2026-12-29-bank.pt"}
 SMOKE = "2026-12-29-smoke-extensions"
 FIT = "facade_change.2026-12-29_anomaly_fit"
+UNAVAILABLE = "2026-12-30-unavailable.csv"
+
+
+class NoTrainReference(ValueError):
+    """A valid query can have no independent, strictly earlier bank entry."""
+
+
+def train_gaps(folder, record, summary, scored):
+    """Only explicit TRAIN exclusions may fill a gap in the AnomalyDINO pair inventory."""
+    from .alignment_session import artifact
+
+    def saved(name):
+        return artifact(folder, record, name, {})
+
+    selection = read_json(saved("selection.json"))
+    with saved(UNAVAILABLE).open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    missing = {r["dataset_crop_id"] for r in rows}
+    counts = Counter(scored.values())
+    counts["train"] += len(missing)
+    if (summary["methods"] != ["anomalydino_train"]
+            or any(r["split"] != "train" or r["reason"] != "no_eligible_train_reference" for r in rows)
+            or not missing or len(missing) != len(rows) or len(missing) != summary["unavailable_train_pairs"]
+            or len(scored) != summary["case_method_evaluations"] or scored.keys() & missing
+            or scored.keys() | missing != set(selection["pair_ids"])
+            or dict(counts) != selection["selected_by_split"]
+            or len(scored) + len(missing) != summary["selected_pair_count"]):
+        raise ValueError(f"Неполный или противоречивый учёт пар AnomalyDINO TRAIN · {folder}")
+    return missing
 
 
 def checkout_source(name, cache, repo, commit):
@@ -196,6 +227,17 @@ def python(cd, name):
                             dependencies + "; assert torch.cuda.is_available(), 'CUDA недоступна'")
 
 
+def same_fit(saved, expected):
+    """The empty-reference check only affects inference, never the bank or reconstruction fit."""
+    if saved == expected:
+        return True
+    recovery = importlib.import_module(".2026-12-30_cd_resume", __package__)
+    source = "methods/2026-12-29_anomaly.py"
+    return (expected["method"] in FITTED and "model_code" in saved
+            and dict(saved, model_code=expected["model_code"]) == expected
+            and recovery.compatible_code({source: saved["model_code"]}, {source: expected["model_code"]}))
+
+
 def fit(cd, source, out, name, smoke, no_training):
     folder = out / "training" / name
     module = importlib.import_module(FIT)
@@ -207,7 +249,7 @@ def fit(cd, source, out, name, smoke, no_training):
         command = [python(cd, name), "-s", "-B", "-u", "-m", FIT, str(source), str(folder), name]
         subprocess.run([*command, *(["--smoke"] if smoke else [])], cwd=cd.REPO, check=True)
     run = read_json(record)
-    if run["status"] != "completed" or run["config"] != config:
+    if run["status"] != "completed" or not same_fit(run["config"], config):
         raise ValueError(f"Другие входные данные или параметры обучения · {folder}")
     if sha256(folder / FITTED[name]) != run["artifact_sha256"][FITTED[name]]:
         raise ValueError(f"Повреждены веса · {folder}")
@@ -221,7 +263,7 @@ def inference(data, out, method):
         record = read_json(folder / "run.json")
         expected_smoke = out.name in {SMOKE, "2026-12-28-smoke-epoch"}
         expected = importlib.import_module(FIT).request(data / "pipeline_full", method, expected_smoke)
-        if record["status"] != "completed" or record["config"] != expected:
+        if record["status"] != "completed" or not same_fit(record["config"], expected):
             raise ValueError(f"Нужна завершённая подготовка · {folder}")
         opts.update(head_checkpoint=str(folder / FITTED[method]),
                     head_sha256=record["artifact_sha256"][FITTED[method]], training_run=str(folder))

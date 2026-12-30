@@ -35,6 +35,7 @@ from scripts.real_eval.real_gt_metrics import evaluate_mask
 
 compression = importlib.import_module(".2026-12-28_crop_compression", __package__)
 learned = importlib.import_module(".2026-12-29_dino_fusion", __package__)
+extensions = importlib.import_module(".2026-12-29_cd_extensions", __package__)
 # Distinct runs and thresholds, shared inference implementations.
 TRAINED_ADAPTERS = {"semantic_dino_cnn": "semantic_dino", "semantic_dino_lora": "semantic_dino",
                     "rscd_facade": "rscd_pscd", "rscd_facade_finetuned": "rscd_pscd"}
@@ -722,6 +723,7 @@ def run(args):
     pool = RemotePool(log_dir=out / "worker_logs")
     processed, computed, reused, thresholds, macro, html_rows = 0, 0, 0, {}, Macro(), []
     checkpoint_exposure, block_summary, case_seconds = {}, {}, {}
+    unavailable = []
     gallery_ids = _gallery_case_ids(data.cases, args.gallery_limit)
     try:
         contract = dict(protocol=protocol, inputs=dict(data.fp.files), sources=source_hashes,
@@ -928,7 +930,17 @@ def run(args):
                 eval_seconds = defaultdict(float)
                 for case in progress(data.cases, f"{method}: frozen thresholds"):
                     case_started = time.monotonic()
-                    record, arrays, reference, source, target, layers = score_case(case)
+                    try:
+                        record, arrays, reference, source, target, layers = score_case(case)
+                    except extensions.NoTrainReference:
+                        # Only in-sample diagnostics may lack an independent historical reference.
+                        if method != "anomalydino_train" or case["split"] != "train":
+                            raise
+                        key = case["parent_dataset_crop_id"]
+                        unavailable.append(dict(dataset_crop_id=key, split="train", building_id=case["building_id"],
+                                                source_year=data.pairs[key]["source_year"],
+                                                reason="no_eligible_train_reference"))
+                        continue
                     for variant, score_key in variants.items():
                         threshold = thresholds[variant][case["branch"]]["threshold"]
                         prediction = arrays["native_prediction"].copy() if native else arrays[score_key] > np.float32(threshold)
@@ -955,6 +967,16 @@ def run(args):
                         if (case["branch"], case["case_id"]) in gallery_ids:
                             html_rows.append(_gallery_row(case, variant, reference, source, target, arrays[score_key], prediction))
                     eval_seconds[case["split"]] += time.monotonic() - case_started
+                if method == "anomalydino_train" and unavailable:
+                    total = data.selection["selected_by_split"]["train"]
+                    with (out / extensions.UNAVAILABLE).open("w", encoding="utf-8", newline="") as stream:
+                        writer = csv.DictWriter(stream, fieldnames=list(unavailable[0]))
+                        writer.writeheader()
+                        writer.writerows(unavailable)
+                    print(f"{method} · TRAIN оценено {total - len(unavailable)}/{total} · "
+                          f"без допустимого эталона {len(unavailable)} · {out / extensions.UNAVAILABLE}", flush=True)
+                    if len(unavailable) == len(data.cases):
+                        raise ValueError("AnomalyDINO TRAIN · нет ни одной пары с допустимым эталоном")
                 case_seconds[method] = dict(calibration=calibration_seconds, evaluation=dict(eval_seconds))
                 if method == compression.LEARNED:
                     case_seconds[method]["fit"] = scorer.timing
@@ -986,6 +1008,10 @@ def run(args):
         exposure_notes = [f"<p>{method}: {', '.join(part.upper() for part in row['exploratory_splits']) or 'evaluation'} "
                           "results are exploratory due to checkpoint training/selection exposure.</p>"
                           for method, row in checkpoint_exposure.items() if row["known_holdout_overlap"]]
+        if unavailable:
+            exposure_notes.append(f'<p>AnomalyDINO TRAIN · без допустимого эталона '
+                                  f'<a href="{extensions.UNAVAILABLE}">{len(unavailable)} пар TRAIN</a>. '
+                                  'Эти пары исключены из метрик метода.</p>')
         page = ['<!doctype html><meta charset="utf-8"><title>Crop benchmark</title>',
                 '<style>body{font:16px system-ui;margin:24px}td{padding:6px;vertical-align:top}</style>',
                 '<h1>Frozen crop comparisons</h1><p>Reference / source / target (gray unknown) / score / prediction on known support.</p>',
@@ -1015,6 +1041,8 @@ def run(args):
                            overall_by_split={part: [r for r in aggregates if r["split"] == part
                                and r["target_type"] == "event" and r["scenario_id"] == "all" and r["hypothesis"] == "all"]
                                for part in actual_splits})
+        if unavailable:
+            summary["unavailable_train_pairs"] = len(unavailable)
         write_json(out / "verified_inputs.json", data.fp.files)
         write_json(out / "summary.json", summary)
         store.finish("completed", summary=summary, artifact_sha256={p.relative_to(out).as_posix(): sha256(p)

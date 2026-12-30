@@ -20,7 +20,7 @@ def compatible_code(old, new):
     if old == new:
         return True
     changes = {key for key in old.keys() | new.keys() if old.get(key) != new.get(key)}
-    for version in ("de0afdd", "2de5560"):
+    for version in ("de0afdd", "2de5560", "2c4b245"):
         if all(key in reviewed() and reviewed()[key][version] == old.get(key)
                and reviewed()[key]["current"] == new.get(key) for key in changes):
             return True
@@ -50,11 +50,12 @@ def bind(store, live, *, enabled):
         # Reconstruct the expected prior contract using only the reviewed file hashes.
         expected = live.copy()
         if "sources" in live:
-            file = "facade_change/crop_benchmark.py"
-            before, after = saved["sources"][file], live["sources"][file]
-            if compatible_code({"crop_benchmark.py": before}, {"crop_benchmark.py": after}):
-                expected["sources"] = {**live["sources"], file: before}
-                expected["inputs"] = {**live["inputs"], str(PACKAGE.parent / file): before}
+            paths = ("crop_benchmark.py", "methods/2026-12-29_anomaly.py")
+            before = {p: saved["sources"]["facade_change/" + p] for p in paths}
+            after = {p: live["sources"]["facade_change/" + p] for p in paths}
+            if compatible_code(before, after):
+                expected["sources"] = {**live["sources"], **{"facade_change/" + p: h for p, h in before.items()}}
+                expected["inputs"] = {**live["inputs"], **{str(PACKAGE / p): h for p, h in before.items()}}
         elif same_runtime(saved["environment"], live["environment"]):
             expected["environment"] = saved["environment"]
             if "code" in live and compatible_code(saved["code"], live["code"]):

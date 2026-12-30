@@ -259,6 +259,10 @@ def run(root, args):
                     results.extend(values)
                 if name in base.MSD:
                     stage["detail"] = cd.block_detail(result["msdzip_blocks"][name])
+                if name == "anomalydino_train" and result.get("unavailable_train_pairs"):
+                    total = result["selected_by_split"]["train"]
+                    missing = result["unavailable_train_pairs"]
+                    stage["detail"] = f"TRAIN оценено {total - missing}/{total} · без эталона {missing}"
                 if pair:
                     entry["reused_result"] = ready
                     if not ready:

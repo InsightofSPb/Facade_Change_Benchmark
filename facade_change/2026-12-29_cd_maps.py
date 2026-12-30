@@ -230,7 +230,7 @@ def worker(path, name):
                         expected = read_json(contract)
                     else:
                         expected = identity
-                    if json.loads(json.dumps(identity)) != expected:
+                    if not benchmark.recovery.same_worker(expected, json.loads(json.dumps(identity))):
                         raise ValueError(f"Отличаются настройки модели {name} от основного запуска")
                 if network:
                     torch.cuda.synchronize()

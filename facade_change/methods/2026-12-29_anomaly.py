@@ -78,6 +78,9 @@ class AnomalyDINO:
             self.bank = bank["tokens"].to(self.device).float()
             self.owners = np.asarray(bank["buildings"])
             self.origins = bank["origins"]
+            if (not self.origins or len(self.origins) != len(self.bank)
+                    or [r["building"] for r in self.origins] != self.owners.tolist()):
+                raise ValueError("Invalid TRAIN bank or inconsistent crop origins")
             self.metadata.update(head_checkpoint=info, training_run=settings["training_run"],
                                  score_formula="abs(NN distance(current) - NN distance(anchor)) / 2")
             self.metadata["settings"].update(bank="TRAIN candidates", exclude_same_building=True,
@@ -100,15 +103,17 @@ class AnomalyDINO:
         valid = complete_patches(support)
         if not valid.any():
             raise ValueError("No complete 14x14 patch on common support")
-        ref = self._features(context["reference_sha256"], reference)
-        query = self._features(context["source_sha256"], source)
         if self.method == "anomalydino_train":
             keep = np.array([i for i, r in enumerate(self.origins)
                              if r["building"] != context["building_id"]
                              and r["image"] not in context["images"]
                              and isinstance(r["year"], int) and r["year"] < context["year"]], dtype=int)
             if not len(keep):
-                raise ValueError("No normal TRAIN references outside the query building")
+                raise assets.NoTrainReference(
+                    f"No independent TRAIN reference before {context['year']} for {context['building_id']}")
+        ref = self._features(context["reference_sha256"], reference)
+        query = self._features(context["source_sha256"], source)
+        if self.method == "anomalydino_train":
             bank = self.bank[torch.as_tensor(keep, device=self.device)].flatten(0, 1)
             neighbors, idx = (torch.cat([ref, query]) @ bank.T).max(dim=1)
             first, last = neighbors.chunk(2)

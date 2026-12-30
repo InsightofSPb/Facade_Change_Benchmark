@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from scripts.real_eval.real_gt_metrics import _metrics
 from .alignment_session import artifact
-from .crop_benchmark import Calibration, FULL_PROTOCOL, METRICS, calibration_grid
+from .crop_benchmark import Calibration, FULL_PROTOCOL, METRICS, calibration_grid, extensions
 from .hypothesis_benchmark import _counts
 from .history_features import cache_lock
 from .io import read_json, sha256
@@ -79,6 +79,7 @@ def saved_cases(out, targets, parts, events, categories):
     """Match methods by crop ID. Never silently compare disjoint sets or partitions."""
     status = read_json(out / "2026-12-28-status.json")
     groups, runs, skipped = defaultdict(list), {}, []
+    inventory, excluded = None, set()
     parent = sha256(targets / "run.json")
     for name, stage in status["stages"].items():
         if stage["folder"] != "methods/" + name:
@@ -113,15 +114,26 @@ def saved_cases(out, targets, parts, events, categories):
                     raise ValueError(f"Несогласованная пара · {name} · {key}")
                 seen[variant].add(key)
                 groups[key].append((name, row))
-        if (set(seen) != set(cuts) or len(groups) != summary["selected_pair_count"]
-                or any(keys != groups.keys() for keys in seen.values())):
+        missing = set()
+        if name == "anomalydino_train" and summary.get("unavailable_train_pairs"):
+            scored = {key: events[key]["split"] for key in seen[name]}
+            missing = extensions.train_gaps(folder, run, summary, scored)
+            if any(events.get(key, {}).get("split") != "train" for key in missing):
+                raise ValueError(f"Пропуск вне TRAIN · {folder}")
+            excluded.update(missing)
+        if inventory is None and seen:
+            inventory = next(iter(seen.values())) | missing
+        if (not seen or set(seen) != set(cuts) or len(inventory) != summary["selected_pair_count"]
+                or any(keys | missing != inventory for keys in seen.values())):
             raise ValueError(f"Разный набор пар у методов · {folder}")
+    for key in excluded:
+        groups.pop(key, None)
     if not groups:
         raise ValueError(f"Нет завершённых парных методов · {out}")
     expected = sum(len(cuts) for _, _, _, cuts in runs.values())
     if any(len(rows) != expected for rows in groups.values()):
         raise ValueError("Для сравнения нужны одни и те же пары у всех методов")
-    return runs, groups, skipped
+    return runs, groups, skipped, len(excluded)
 
 
 def ranking(scores, labels):
@@ -198,7 +210,7 @@ def analyze(out, targets, parts, *, refine=False):
         raise ValueError(f"Нужны завершённые маски с фоном COCO · {targets}")
     categories = [contract["categories"][i] for i in contract["target_channels"]]
     events = {e["dataset_crop_id"]: e for e in index["events"] if e["split"] in parts}
-    runs, groups, skipped = saved_cases(out, targets, parts, events, categories)
+    runs, groups, skipped, excluded = saved_cases(out, targets, parts, events, categories)
     classes, details = ClassReport(categories), []
     curves = defaultdict(lambda: Calibration("val"))
     for key, rows in tqdm(groups.items(), desc="Проверка сохранённых карт", unit="пар"):
@@ -230,7 +242,7 @@ def analyze(out, targets, parts, *, refine=False):
                                                 nuisance_kind="identity"), counts)
     choices = {m: values.choose(calibration_grid(m), refine=not m.startswith("rscd_"))
                for m, values in curves.items() if values.f1 and values.fpr}
-    return details, classes.rows(), skipped, choices
+    return details, classes.rows(), skipped, choices, excluded
 
 
 def summarize(details):
@@ -254,7 +266,7 @@ def summarize(details):
     return results
 
 
-def display(out, details, classes, skipped, choices, smoke):
+def display(out, details, classes, skipped, choices, excluded, smoke):
     summary = summarize(details)
     page = [report.STYLE, "<h1>Пары с опорным снимком · диагностика CD</h1>",
             "<p>Короткий прогон для проверки расчётов. Данных недостаточно для выбора метода.</p>" if smoke else "",
@@ -263,6 +275,11 @@ def display(out, details, classes, skipped, choices, smoke):
             "Для непрерывных карт порог выбран на VAL. TEST открывается отдельно.</p>"]
     if skipped:
         page.append("<p>Не завершены · " + report.escape(", ".join(skipped)) + "</p>")
+    if excluded:
+        note = (f"Из общей диагностики исключено {excluded} пар TRAIN без эталона AnomalyDINO TRAIN. "
+                "Оценки на VAL и исходные отчёты методов сохранены.")
+        page.append(f"<p>{note}</p>")
+        print(note)
     if choices:
         rows = []
         filename = PREFIX + "val-curves.csv"

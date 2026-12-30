@@ -1228,16 +1228,99 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed outputs"):
             benchmark.run(self.args("--resume"))
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires torch")
+    def test_anomalydino_train_missing_reference_is_not_a_stable_prediction(self):
+        import torch
+        api = importlib.import_module("facade_change.methods.2026-12-29_anomaly")
+        cd = importlib.import_module("facade_change.2026-12-28_cd_all")
+        diagnostics = importlib.import_module("facade_change.2026-12-29_cd_diagnostics")
+        self.target_index["contract"]["coco_background"] = True
+        self.save_targets()
+        bank = self.root / "2026-12-30-bank.pt"
+        bank.write_bytes(b"fixture")
+        model = object.__new__(api.AnomalyDINO)
+        model.method, model.device = "anomalydino_train", "cpu"
+        model.metadata = dict(method=model.method, output_kind="score", settings={},
+                              head_checkpoint=dict(path=str(bank), sha256=sha256(bank)))
+        model.origins = [
+            dict(building="b-train", image="own", year=2011),
+            dict(building="other", image=self.rows[1]["source_image_sha256"]["source"], year=2012),
+            dict(building="other", image="same-year", year=2020),
+            dict(building="other", image="future", year=2021),
+            dict(building="other", image="undated", year=None),
+        ]
+        model.bank = torch.tensor([[[0., 1.]], [[1., 0.]], [[0., 1.]], [[0., 1.]], [[0., 1.]]])
+        model._features = lambda key, rgb: torch.tensor([[0., 1.]]) if rgb[0, 0, 0] > 80 else torch.tensor([[1., 0.]])
+        config = self.root / "configs" / f"2026-12-28-{model.method}.local.json"
+        config.parent.mkdir()
+        write_json(config, dict(methods={model.method: dict(checkpoint_path="unused", head_checkpoint=str(bank),
+                                                          head_sha256=sha256(bank))}))
+        out = self.root / "methods" / model.method
+        args = self.args("--methods", model.method, "--methods-config", str(config), "--out", str(out),
+                         "--device", "cpu", "--splits", "train", "val")
+        score = model.score_aligned
+
+        def interrupt(reference, source, support, context):
+            if context["building_id"] == "b-train":
+                raise ValueError("bad bank")
+            return score(reference, source, support, context)
+
+        with benchmark.gate.policy(), patch.object(benchmark, "aligned_scorer", return_value=model), \
+                patch.object(api, "complete_patches", return_value=np.ones((1, 1), bool)):
+            # A different ValueError must still interrupt the run, including after calibration.
+            with patch.object(model, "score_aligned", side_effect=interrupt):
+                with self.assertRaisesRegex(ValueError, "bad bank"):
+                    benchmark.run(args)
+            args.resume = True
+            result = benchmark.run(args)
+            with patch.object(cd.extensions, "verify"):
+                cd.pair_summary(self.root, model.method, 6, False, crops=self.crops)
+            benchmark.run(self.args("--splits", "train", "val", "--out", str(out.parent / "rgb_diff")))
+            stages = {name: dict(folder="methods/" + name, status="completed") for name in (model.method, "rgb_diff")}
+            write_json(self.root / "2026-12-28-status.json", dict(stages=stages))
+            details, _, _, _, excluded = diagnostics.analyze(self.root, self.targets, ("train", "val"))
+            self.assertEqual((len(details), excluded), (10, 1))
+            self.assertEqual(sum(r["split"] == "val" for r in details), 6)
+        self.assertEqual(result["selected_pair_count"], 6)
+        self.assertEqual(result["case_method_evaluations"], 5)
+        self.assertEqual(result["computed_maps"], 2)
+        self.assertEqual(result["threshold_split"], "clean VAL")
+        with (out / "cases.csv").open() as stream:
+            scored = {row["dataset_crop_id"]: row for row in csv.DictReader(stream)}
+        self.assertEqual(set(scored), {r["dataset_crop_id"] for r in self.rows[:6] if r != self.rows[1]})
+        with np.load(out / scored[self.rows[0]["dataset_crop_id"]]["score_path"]) as saved:
+            np.testing.assert_array_equal(saved["neighbor_crop"], 1)
+            np.testing.assert_allclose(saved["scores"][:-1], .5)
+        with (out / "2026-12-30-unavailable.csv").open() as stream:
+            missing = list(csv.DictReader(stream))
+        self.assertEqual([r["dataset_crop_id"] for r in missing], [self.rows[1]["dataset_crop_id"]])
+        self.assertEqual(missing[0]["split"], "train")
+        self.assertEqual(missing[0]["reason"], "no_eligible_train_reference")
+
+    def test_anomaly_bank_and_dinomaly_fit_survive_only_reviewed_inference_changes(self):
+        source = "methods/2026-12-29_anomaly.py"
+        hashes = benchmark.recovery.reviewed()[source]
+        for method in ("anomalydino_train", "dinomaly2_b"):
+            live = dict(method=method, model_code=sha256(benchmark.recovery.PACKAGE / source),
+                        fit_code="training", crops="sample", settings={"seed": 42})
+            for version in ("de0afdd", "2de5560", "2c4b245"):
+                old = dict(live, model_code=hashes[version])
+                self.assertTrue(benchmark.extensions.same_fit(old, live))
+                for change in (dict(model_code="unknown"), dict(fit_code="modified"),
+                               dict(crops="other"), dict(settings={"seed": 43})):
+                    self.assertFalse(benchmark.extensions.same_fit(old, dict(live, **change)))
+
     def test_cd_full_resumes_legacy_pair_keys_across_two_interruptions(self):
         store = importlib.import_module("facade_change.2026-10-14_temporal_experiment").RunStore
         save, bind = store.save_unit, benchmark.recovery.bind
-        legacy = benchmark.recovery.reviewed()["crop_benchmark.py"]["de0afdd"]
+        legacy = benchmark.recovery.reviewed()
         keys = []
 
         def old_version(instance, live, *, enabled):
             self.assertTrue(enabled)
-            live["sources"]["facade_change/crop_benchmark.py"] = legacy
-            live["inputs"][str(Path(benchmark.__file__).resolve())] = legacy
+            for path in ("crop_benchmark.py", "methods/2026-12-29_anomaly.py"):
+                live["sources"]["facade_change/" + path] = legacy[path]["de0afdd"]
+                live["inputs"][str(benchmark.recovery.PACKAGE / path)] = legacy[path]["de0afdd"]
             return bind(instance, live, enabled=enabled)
 
         def interrupt(instance, record, arrays):
