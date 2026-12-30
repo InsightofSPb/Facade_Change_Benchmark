@@ -35,6 +35,14 @@ BATCH = 4
 TRAIN_BYTES, VAL_BYTES = 10_000_000, 1_000_000
 
 
+class IncompleteTraining(RuntimeError):
+    """Preparation succeeded. Only the listed model jobs are unavailable."""
+
+    def __init__(self, models):
+        self.models = models
+        super().__init__("Не завершено обучение · " + ", ".join(models))
+
+
 def prepare_pairs(crops, targets, out, policy):
     """Freeze real pairs for both models. Retain the legacy H0 field for old readers."""
     import numpy as np
@@ -351,7 +359,10 @@ def worker(folder, stage, device=None):
         timer.data["gpu"] = gpu_preflight(timer.device)["name"]
         counts, data, prepared = prepare(base, base / "cd/training/shared", sys.executable)
         if not config.get("smoke_epoch"):
-            forecast(timer, options, counts, data, prepared)
+            try:
+                forecast(timer, options, counts, data, prepared)
+            except (ImportError, OSError, RuntimeError, ValueError) as error:
+                print(f"Прогноз до обучения недоступен · {error}", flush=True)
         timer.show()
         return
     torch.cuda.set_device(timer.device)
@@ -421,20 +432,26 @@ def launch(root, folder, options, driver, device, smoke_epoch=False, *, jobs=DEF
     print("Python для обучения", driver, "\nРезультаты", folder, flush=True)
     # Deferral changes only the schedule. The same config and checkpoints serve both runs.
     timer = clock.Timing(folder, jobs, device)
-    for name in DINO:
+    for name in jobs:
         row = timer.rows[name]
-        if row["status"] in {"pending", "deferred"}:
-            row["status"] = "deferred" if defer_dino else "pending"
+        if row["status"] == "failed" or (name in DINO and row["status"] in {"pending", "deferred"}):
+            row["status"] = "deferred" if defer_dino and name in DINO else "pending"
     timer.save()
     active = [name for name in jobs if not defer_dino or name not in DINO]
+    failures = []
     for stage in ("prepare", "msdzip", *(m for m in active if m not in MSD)):
         timer = clock.Timing(folder, jobs, device)
         names = [m for m in MSD if m in jobs] if stage == "msdzip" else [stage]
+        started = time.monotonic()
         if stage != "prepare":
             label = "1–2" if len(names) == 2 else str(active.index(names[0]) + 1)
             print(f"\n[{label}/{len(active)}] {', '.join(names)}", flush=True)
-            if all(timer.rows[m]["status"] == "completed"
-                   and (m not in MSD or timer.rows[m].get("pair_policy") == msd.REAL_PAIR_POLICY) for m in names):
+        else:
+            print("Проверка TRAIN и VAL" if (folder / INPUTS).is_file() else "Подготовка TRAIN и VAL", flush=True)
+        try:
+            if stage != "prepare" and all(
+                    timer.rows[m]["status"] == "completed"
+                    and (m not in MSD or timer.rows[m].get("pair_policy") == msd.REAL_PAIR_POLICY) for m in names):
                 for name in names:
                     row = timer.rows[name]
                     path = Path(row["checkpoint"])
@@ -445,18 +462,30 @@ def launch(root, folder, options, driver, device, smoke_epoch=False, *, jobs=DEF
                              f"Изменены веса или статус обучения · {name}")
                 print("Уже обучено, веса проверены.", flush=True)
                 continue
-        else:
-            print("Проверка TRAIN и VAL" if (folder / INPUTS).is_file() else "Подготовка TRAIN и VAL", flush=True)
-        started = time.monotonic()
-        try:
             subprocess.run([driver, "-s", "-B", "-u", "-m", __spec__.name, "--worker", str(folder), stage],
                            cwd=cd.REPO, check=True)
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+            if stage == "prepare":
+                raise
+            if isinstance(error, subprocess.CalledProcessError) and error.returncode in (-2, 130):
+                raise KeyboardInterrupt from error
+            timer = clock.Timing(folder, jobs, device)
+            for name in names:
+                timer.rows[name].update(status="failed", error=str(error))
+                failures.append(name)
+            timer.save()
+            print(f"{stage} · ошибка · {error} · продолжаю остальные модели", flush=True)
         finally:
             timer = clock.Timing(folder, jobs, device)
+            for name in names:
+                if name in timer.rows and timer.rows[name]["status"] == "completed":
+                    timer.rows[name].pop("error", None)
             walls = timer.data.setdefault("wall_seconds", {})
             walls[stage] = walls.get(stage, 0.) + time.monotonic() - started
             timer.save()
     timer.show()
+    if failures:
+        raise IncompleteTraining(failures)
     print(f"Готово в выбранной очереди · {len(active)}. Время запусков с подготовкой",
           clock.duration(sum(timer.data["wall_seconds"].values())))
     if defer_dino:

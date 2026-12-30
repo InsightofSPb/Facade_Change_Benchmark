@@ -264,6 +264,7 @@ class FrozenCrops:
 
 
 gate = importlib.import_module('facade_change.2026-12-29_cd_scope')
+recovery = importlib.import_module('facade_change.2026-12-30_cd_resume')
 
 
 class ExportCrops(FrozenCrops):
@@ -712,7 +713,6 @@ def run(args):
         data.fp.add(path)
     cached_fusions = {m: compression.CachedFusion(m, args.component_runs, data, out) for m in fusions}
     past = _past_crops(data) if "anomalydino_history" in args.methods else {}
-    snapshot_hash = digest(data.fp.files)
     selection_hash = digest(data.selection)
     config = {k: v for k, v in vars(args).items() if k != "resume"}
     runtime = environment()
@@ -724,7 +724,7 @@ def run(args):
     checkpoint_exposure, block_summary, case_seconds = {}, {}, {}
     gallery_ids = _gallery_case_ids(data.cases, args.gallery_limit)
     try:
-        store.contract(dict(protocol=protocol, inputs=dict(data.fp.files), sources=source_hashes,
+        contract = dict(protocol=protocol, inputs=dict(data.fp.files), sources=source_hashes,
             runtime={k: runtime[k] for k in ("python", "platform", "packages")},
             selection=data.selection, categories=data.categories,
             target_scope=(data.target_scope if raw_export else
@@ -738,7 +738,10 @@ def run(args):
                          dict(train="model training and in-sample diagnostics",
                               val="threshold and hyperparameter selection", test="separate frozen-threshold evaluation",
                               checkpoint_independence="not established by this crop split; retain checkpoint provenance")
-                         if raw_export else dict(train="calibration and diagnostics", val="development evaluation"))))
+                         if raw_export else dict(train="calibration and diagnostics", val="development evaluation")))
+        upgrade = raw_export and gate.parts() == ("train", "val") and not smoke and not args.max_pairs_per_split
+        pinned = recovery.bind(store, contract, enabled=upgrade)
+        snapshot_hash = digest(pinned["inputs"])
         write_json(out / "selection.json", data.selection)
         write_json(out / "split.json", data.split)
         writers = {}
@@ -808,14 +811,16 @@ def run(args):
                     # Component predictions are necessarily different on disjoint inputs.
                     if method in compression.FUSIONS:
                         old["settings"]["run_sha256"] = identity["settings"]["run_sha256"]
-                    if old != identity:
+                    if not recovery.same_worker(old, identity):
                         raise ValueError(f"{method} · конфигурация или веса отличаются от VAL")
                 block_mode = identity.get("implementation_version") == compression.BLOCK_VERSION
                 block_cases = {}
                 method_contract = out / "method_contracts" / (method+".json")
                 if method_contract.exists():
-                    if read_json(method_contract) != identity:
+                    pinned_identity = read_json(method_contract)
+                    if pinned_identity != identity and not (upgrade and recovery.same_worker(pinned_identity, identity)):
                         raise ValueError("Model/weight/worker identity changed since the interrupted run")
+                    identity = pinned_identity
                 else:
                     method_contract.parent.mkdir(exist_ok=True)
                     write_json(method_contract, identity)

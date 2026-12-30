@@ -23,6 +23,7 @@ from ..scorers import make_scorer
 
 
 data_module = importlib.import_module("facade_change.research.2026-11-04_history_benchmark_data")
+recovery = importlib.import_module("facade_change.2026-12-30_cd_resume")
 metrics = importlib.import_module("facade_change.research.2026-11-04_history_benchmark_metrics")
 TemporalMemory = importlib.import_module("facade_change.research.2026-10-14_temporal_history").TemporalMemory
 METHODS = ("rgb_diff", "ssim", "lpips", "dinov2", "semantic_dino", "anychange", "msdzip_abs")
@@ -76,9 +77,10 @@ def scorer_options(method, options, args, data):
 class PairCache:
     """A score is reusable only for identical ordered RGB, support, code and model."""
 
-    def __init__(self, store, scorer, method, signature, deadline, reuse=None):
+    def __init__(self, store, scorer, method, signature, deadline, reuse=None, *, sources=()):
         self.store, self.scorer, self.method = store, scorer, method
         self.signature, self.deadline, self.reuse = signature, deadline, reuse
+        self.sources = [(reuse, signature)] if reuse else list(sources)
         self.identity = _identity(scorer.metadata)
         self.native = scorer.metadata.get("output_kind") == "native_mask"
         self.mode = "previous"
@@ -97,14 +99,31 @@ class PairCache:
         stats = self.calls[self.mode]
         stats["requested"] += 1
         cached = self.store.read_unit(identifier)
-        if not cached and self.reuse:
-            cached = read_unit(self.reuse, identifier)
-            if cached:
-                old, arrays = cached
+        if not cached:
+            for source, signature in self.sources:
+                previous_key = digest([signature, reference.shape, hashes])
+                try:
+                    saved = read_unit(source, "pair-" + previous_key)
+                    if not saved:
+                        continue
+                    old, arrays = saved
+                    if (old.get("kind") != "pair_map" or old.get("method") != self.method
+                            or old.get("signature") != signature or old.get("input_sha256") != previous_key
+                            or not np.array_equal(arrays["support"], support)):
+                        raise ValueError("Incompatible history pair")
+                    _validate_arrays({k: v for k, v in arrays.items() if k != "support"},
+                                     support, self.native, self.scorer.metadata)
+                except (KeyError, OSError, ValueError) as error:
+                    if self.reuse:
+                        raise
+                    self.store.event("rejected_history_map", source=str(source), unit=previous_key, reason=str(error))
+                    continue
                 cached = (self.store.save_unit(dict(unit_id=identifier, kind="pair_map", method=self.method,
                     signature=self.signature, mode=self.mode, input_sha256=key, scoring_seconds=0.0,
-                    reused_from=str(self.reuse), original_scoring_seconds=old["scoring_seconds"],
+                    reused_from=str(source), reused_unit=old["unit_id"], reused_sha256=old["artifact_sha256"],
+                    original_scoring_seconds=old.get("original_scoring_seconds", old["scoring_seconds"]),
                     **({"block_stats": old["block_stats"]} if "block_stats" in old else {})), arrays), arrays)
+                break
         if cached:
             record, arrays = cached
             if record.get("input_sha256") != key or record.get("signature") != self.signature:
@@ -415,8 +434,11 @@ def run(args):
     try:
         env = environment()
         env = {k: v for k, v in env.items() if k not in ("git_commit", "git_dirty")}
-        store.contract(dict(protocol=data_module.PROTOCOL, inputs=data.fp.files.copy(), code=code,
-                            environment=env, selection=data.selection))
+        contract = dict(protocol=data_module.PROTOCOL, inputs=data.fp.files.copy(), code=code,
+                        environment=env, selection=data.selection)
+        development = not pilot and data_module.gate.parts() == ("train", "val")
+        pinned = recovery.bind(store, contract, enabled=development)
+        donors = recovery.history_sources(out, config, contract, args.methods_config) if development else []
         write_json(out / "selection.json", data.selection)
         for method in methods:
             settings, remote = scorer_options(method, options, args, data)
@@ -430,18 +452,23 @@ def run(args):
                 identity = _identity(scorer.metadata)
                 path = out / "method_contracts" / (method + ".json")
                 prior = data_module.gate.prior()
-                if prior and read_json(prior / "method_contracts" / path.name) != identity:
+                if prior and not recovery.same_worker(read_json(prior / "method_contracts" / path.name), identity):
                     raise ValueError(f"History {method} differs from VAL")
-                if path.exists() and read_json(path) != identity:
+                bound = read_json(path) if path.exists() else identity
+                if bound != identity and not (development and recovery.same_worker(bound, identity)):
                     raise ValueError("Model/worker identity changed since the interrupted run")
                 path.parent.mkdir(exist_ok=True)
-                write_json(path, identity)
+                write_json(path, bound)
                 _pin_model_files(identity, data.fp)
                 exposure[method] = _checkpoint_exposure(scorer.metadata)
                 store.event("method_activated", method=method, cold_start_seconds=startup[method],
                             checkpoint_exposure=exposure[method])
-                signature = digest([code, method, settings, identity])
-                cache = PairCache(store, scorer, method, signature, deadline, reuse_by_method.get(method, reuse))
+                signature = digest([pinned["code"], method, settings, bound])
+                sources = list(recovery.pair_sources(donors, method, settings, identity, options))
+                if sources:
+                    print(f"{method} · проверяю ранее рассчитанные карты из {', '.join(p.name for p, _ in sources)}")
+                cache = PairCache(store, scorer, method, signature, deadline, reuse_by_method.get(method, reuse),
+                                  sources=sources)
                 maps[method], thresholds[method] = {}, {}
                 for mode in MODES:
                     cache.mode = mode

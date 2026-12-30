@@ -23,6 +23,11 @@ SEMANTIC = {"semantic_dino": "dino_linear", "semantic_dino_cnn": "dino_cnn",
 TRAINED = {**SEMANTIC, **{m: m for m in (*base.MSD, *base.RSCD)}}
 
 
+def needs_base(method, stage):
+    # A common preparation failure blocks all heads. A worker failure affects only its own map.
+    return "failed_models" not in stage or TRAINED[method] in stage["failed_models"]
+
+
 def trained_options(folder, method, smoke):
     """Use only the checkpoint selected in this queue, never a legacy local head."""
     job = TRAINED[method]
@@ -184,6 +189,7 @@ def run(root, args):
     training = (shared / base.EPOCH_DIR if smoke else shared) / "training/shared"
     limit = ["--max-pairs-per-split", str(PAIR_LIMIT)] if smoke else []
     stages, results, times, scores = {}, [], {}, []
+    pair_seconds = {}
     started = time.monotonic()
     covered = len({r["pair_id"] for r in rows})
 
@@ -198,6 +204,9 @@ def run(root, args):
             for bound in ("low", "high"):
                 key = "estimated_seconds_" + bound
                 summary["estimated_hours_" + bound] = sum(t[key] for t in times.values() if key in t) / 3600
+        else:
+            # Do not lose earlier measurements if the retry stops before reaching those methods.
+            summary["pair_seconds"] = pair_seconds
         write_json(out / TIME_FILE, summary)
         cd.report(out, stages, results, len(session.selected), covered, len(rows),
                   no_training=args.no_training, epoch=smoke, model_scores=scores)
@@ -212,7 +221,14 @@ def run(root, args):
         try:
             if missing:
                 stage.update(status="blocked", detail="Не завершено · " + ", ".join(missing))
+                if "cd-base" in missing and stages["cd-base"].get("failed_models"):
+                    stage["detail"] += " · " + TRAINED[name]
                 return
+            pair = folder.parent.name == "methods" and not smoke
+            record = folder / "run.json"
+            ready = pair and record.is_file() and read_json(record).get("status") == "completed"
+            if pair and not ready and (folder / "request.json").is_file():
+                print("Продолжаю · проверяю сохранённые карты пар", flush=True)
             result = action()
             wall = time.monotonic() - start
             entry = times[name] = dict(seconds=wall, folder=stage["folder"])
@@ -243,11 +259,19 @@ def run(root, args):
                     results.extend(values)
                 if name in base.MSD:
                     stage["detail"] = cd.block_detail(result["msdzip_blocks"][name])
+                if pair:
+                    entry["reused_result"] = ready
+                    if not ready:
+                        pair_seconds[name] = wall
+                    message = "Проверен готовый результат" if ready else f"Новых карт {result['computed_maps']}"
+                    stage["detail"] = " · ".join(filter(None, (message, stage["detail"])))
         except KeyboardInterrupt:
             stage.update(status="interrupted", detail="Прервано пользователем")
             raise
         except (ValueError, KeyError, OSError, RuntimeError, StopIteration, subprocess.SubprocessError) as exc:
             stage.update(status="failed", detail=str(exc))
+            if isinstance(exc, base.IncompleteTraining):
+                stage["failed_models"] = exc.models
         finally:
             print(name, stage["status"], stage.get("timing", ""), stage["detail"], flush=True)
             save()
@@ -280,10 +304,15 @@ def run(root, args):
             limits=clock.LIMITS if smoke else {}, pair_limit=PAIR_LIMIT if smoke else 0,
             track_limit=TRACK_LIMIT if smoke else 0, coco_background=True))
         previous = {}
-        if smoke and (out / TIME_FILE).exists():
+        if (out / TIME_FILE).exists():
             saved = read_json(out / TIME_FILE)
-            previous = {k: v for k, v in saved["stages"].items()
-                        if k not in saved["incomplete"] and "estimated_seconds_high" in v}
+            if smoke:
+                previous = {k: v for k, v in saved["stages"].items()
+                            if k not in saved["incomplete"] and "estimated_seconds_high" in v}
+            else:
+                pair_seconds.update(saved.get("pair_seconds", {
+                    k: v["seconds"] for k, v in saved["stages"].items()
+                    if k not in saved["incomplete"] and v.get("folder") == "methods/" + k and "seconds" in v}))
         if (not smoke or extension_smoke) and (args.methods or args.exclude_methods):
             for method in cd.methods(["*"], full=True):
                 record = out / "methods" / method / "run.json"
@@ -329,7 +358,7 @@ def run(root, args):
                 step(prepare, out / "training" / name, lambda: cd.extensions.fit(
                     cd, source, out, name, smoke, args.no_training), ("targets",))
                 required.append(prepare)
-            if name in TRAINED and not args.no_training:
+            if name in TRAINED and not args.no_training and needs_base(name, stages["cd-base"]):
                 required.append("cd-base")
             step(name, out / "methods" / name, lambda: compare(name), required)
         if not args.pairs_only:

@@ -1228,13 +1228,45 @@ class FullCropBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "completed outputs"):
             benchmark.run(self.args("--resume"))
 
+    def test_cd_full_resumes_legacy_pair_keys_across_two_interruptions(self):
+        store = importlib.import_module("facade_change.2026-10-14_temporal_experiment").RunStore
+        save, bind = store.save_unit, benchmark.recovery.bind
+        legacy = benchmark.recovery.reviewed()["crop_benchmark.py"]["de0afdd"]
+        keys = []
+
+        def old_version(instance, live, *, enabled):
+            self.assertTrue(enabled)
+            live["sources"]["facade_change/crop_benchmark.py"] = legacy
+            live["inputs"][str(Path(benchmark.__file__).resolve())] = legacy
+            return bind(instance, live, enabled=enabled)
+
+        def interrupt(instance, record, arrays):
+            result = save(instance, record, arrays)
+            keys.append(record["unit_id"])
+            if len(keys) in (2, 4):
+                raise KeyboardInterrupt
+            return result
+
+        with benchmark.gate.policy(), patch.object(store, "save_unit", interrupt):
+            args = self.args("--splits", "train", "val")
+            with patch.object(benchmark.recovery, "bind", old_version), self.assertRaises(KeyboardInterrupt):
+                benchmark.run(args)
+            args.resume = True
+            with self.assertRaises(KeyboardInterrupt):
+                benchmark.run(args)
+            result = benchmark.run(args)
+        self.assertEqual(len(keys), 6)
+        self.assertEqual(len(set(keys)), 6)
+        self.assertEqual(result["computed_maps"], 2)
+        self.assertIn("resumed_contract_sha256", read_json(self.root / "run/run.json"))
+
     def test_export_requires_val_and_calibrates_before_test_without_train(self):
         with self.assertRaisesRegex(ValueError, "including val"):
             benchmark.run(self.args("--splits", "train", "test"))
-        with patch.object(benchmark, "_calibrate", wraps=benchmark._calibrate) as calibrate:
+        with patch.object(benchmark.Calibration, "add", autospec=True, side_effect=benchmark.Calibration.add) as add:
             result = benchmark.run(self.args("--splits", "test", "val"))
         self.assertEqual(result["threshold_split"], "clean VAL")
-        self.assertEqual([case["split"] for case, _ in calibrate.call_args.args[0]], ["val"] * 3)
+        self.assertEqual([call.args[1]["split"] for call in add.call_args_list], ["val"] * 3)
         data = benchmark.ExportCrops(self.crops, self.targets, ["train", "val", "test"], 1)
         self.assertEqual(len(data.cases), 3)
         self.assertFalse(data.selection["complete_requested_splits"])

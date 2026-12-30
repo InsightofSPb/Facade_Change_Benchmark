@@ -438,6 +438,39 @@ class WorkflowCLITests(unittest.TestCase):
                              ["features", "labels", "classifiers", "spatial"])
             train.assert_called_once_with(["--root", str(root), "--device", "cuda:0"])
 
+    def test_cd_base_continues_after_a_single_worker_failure(self):
+        pipeline = importlib.import_module("facade_change.2026-12-28_cd_pipeline")
+        base = pipeline.base
+        with tempfile.TemporaryDirectory() as tmp, patch.object(base.subprocess, "run") as worker:
+            root = Path(tmp)
+            crops = root / "pipeline_full/crops"
+            crops.mkdir(parents=True)
+            for name in ("run.json", "dataset.json", "split.json", "manifest.json"):
+                (crops / name).write_text("{}")
+            options = {name: str(crops / "run.json") for name in (
+                "checkpoint_path", "dino_checkpoint", "source_root", "py_utils_root", "dino_root")}
+            folder = root / "pipeline_full/cd/training/shared"
+            calls = []
+
+            def execute(cmd, **kwargs):
+                calls.append(cmd[-1])
+                if cmd[-1] == "dino_linear":
+                    raise subprocess.CalledProcessError(1, cmd)
+
+            worker.side_effect = execute
+            with self.assertRaises(RuntimeError) as failure:
+                base.launch(root, folder, options, "python", "cuda:0")
+            self.assertEqual(calls, ["prepare", "msdzip", "dino_linear", "dino_cnn", "dino_lora",
+                                     "rscd_facade", "rscd_facade_finetuned"])
+            self.assertEqual(failure.exception.models, ["dino_linear"])
+            failed = {"status": "failed", "failed_models": failure.exception.models}
+            self.assertTrue(pipeline.needs_base("semantic_dino", failed))
+            for method in ("msdzip_abs", "semantic_dino_cnn", "semantic_dino_lora", "rscd_facade"):
+                self.assertFalse(pipeline.needs_base(method, failed))
+                self.assertTrue(pipeline.needs_base(method, {"status": "failed"}))
+            self.assertEqual(read_json(folder / (base.clock.REPORT + ".json"))["models"]["dino_linear"]["status"],
+                             "failed")
+
     def test_cd_base_plan_is_gpu_only_and_excludes_comparisons(self):
         module = importlib.import_module(workflow.COMMANDS["train"]["cd-base"].module)
         with patch.object(module, "launch") as launch, contextlib.redirect_stdout(io.StringIO()) as output:

@@ -53,6 +53,38 @@ def make_grid(width, height, size, xs, ys):
 
 @unittest.skipUnless(HAS_TORCH, "optional torch dependency is unavailable")
 class OwnershipTests(unittest.TestCase):
+    def test_amp_overflow_retries_same_batch_once_before_optimizer_step(self):
+        module = importlib.import_module("facade_change.segmentation.train")
+        model = nn.Sequential(nn.BatchNorm1d(2), nn.Linear(2, 1))
+        optimizer = torch.optim.SGD(model.parameters(), lr=.1)
+        scaler = torch.amp.GradScaler("cpu", init_scale=128.)
+        rgb = torch.tensor([[.1, .2], [.4, .5]])
+        before = model[1].bias.detach().clone()
+        calls = []
+
+        def loss(logits, *unused):
+            calls.append(logits.detach().clone())
+            if len(calls) == 1:
+                logits.register_hook(lambda grad: torch.full_like(grad, float("inf")))
+            return logits.mean()
+
+        with patch.object(module, "_autocast", side_effect=lambda device, on: torch.autocast("cpu", enabled=False)), \
+                patch.object(module, "masked_multilabel_loss", side_effect=loss):
+            _, _, retried = module._backward_batch(model, list(model.parameters()), optimizer, scaler,
+                                                   rgb, None, None, True, list(model[0].buffers()))
+        self.assertTrue(retried)
+        self.assertEqual(len(calls), 2)
+        torch.testing.assert_close(calls[0], calls[1])
+        self.assertEqual(model[0].num_batches_tracked.item(), 1)
+        self.assertEqual(scaler.get_scale(), 64.)
+        torch.testing.assert_close(before, model[1].bias)
+        self.assertTrue(all(torch.isfinite(p.grad).all() for p in model.parameters()))
+        optimizer.step()
+        self.assertFalse(torch.equal(before, model[1].bias))
+        with patch.object(module, "masked_multilabel_loss", side_effect=lambda x, *_: x.sum() * float("nan")):
+            with self.assertRaisesRegex(RuntimeError, "Non-finite training loss"):
+                module._backward_batch(model, list(model.parameters()), optimizer, scaler, rgb, None, None, True)
+
     def test_maskclip_depth_paths_and_checkpoint(self):
         from copy import deepcopy
         from types import SimpleNamespace

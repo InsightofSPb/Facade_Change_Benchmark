@@ -127,6 +127,44 @@ def _autocast(device, enabled):
     return torch.autocast(device_type="cuda", dtype=torch.float16) if enabled else contextlib.nullcontext()
 
 
+def _backward_batch(model, trainable, optimizer, scaler, rgb, target, valid, amp, running=()):
+    """Retry an overflowing AMP batch once in FP32, before any optimizer update."""
+    if amp:
+        rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state(rgb.device) if rgb.is_cuda else None
+        buffers = [(value, value.clone()) for value in running]
+    for retry in (False, True):
+        optimizer.zero_grad(set_to_none=True)
+        with _autocast(rgb.device, amp and not retry):
+            logits = model(rgb)
+            loss = masked_multilabel_loss(logits, target, valid)
+        finite_loss = torch.isfinite(loss).item()
+        if finite_loss:
+            if amp and not retry:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+            else:
+                loss.backward()
+            if any(p.grad is None for p in trainable):
+                raise RuntimeError("Missing gradient for a trainable segmentation parameter")
+            norm = torch.nn.utils.clip_grad_norm_(trainable, 1.)
+            if torch.isfinite(norm):
+                return logits, loss, retry
+        if not amp or retry:
+            reason = "gradients" if finite_loss else "loss"
+            raise RuntimeError(f"Non-finite training {reason} in FP32")
+        if finite_loss:
+            # unscale_ has recorded inf/NaN. Clear this attempt and lower the scale.
+            scaler.update(new_scale=scaler.get_scale() * .5)
+        del loss, logits
+        torch.set_rng_state(rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state(cuda_rng, rgb.device)
+        with torch.no_grad():
+            for value, saved in buffers:
+                value.copy_(saved)
+
+
 def fixed_batches(prepared, records, batch_size, rng):
     """Visit every supervised prepared sample once; shuffle order only."""
     order = rng.permutation(len(records))
@@ -557,33 +595,31 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
         for epoch in range(len(history) + 1, epochs + 1):
             start = time.monotonic()
             model.train()
+            running = [buf for layer in model.modules() if layer.training
+                       and isinstance(layer, torch.nn.modules.batchnorm._BatchNorm)
+                       for buf in layer.buffers(recurse=False)]
+            retries = 0
             losses = []
             online = OnlineTrainingMetrics(data.categories, groups, device)
             batches = fixed_batches(prepared, samples, batch_size, np.random.default_rng(seed + epoch))
             progress = tqdm(batches, total=math.ceil(len(samples) / batch_size),
                             desc=f"{head} TRAIN {epoch}/{epochs}", unit="batch")
-            for crops in progress:
+            for batch_no, crops in enumerate(progress, 1):
                 rgb, target, valid = _tensor_batch(crops, device)
-                optimizer.zero_grad(set_to_none=True)
-                with _autocast(device, amp):
-                    logits = model(rgb)
-                    loss = masked_multilabel_loss(logits, target, valid)
-                if not torch.isfinite(loss):
-                    raise RuntimeError("Non-finite training loss; reduce LR or try --no-amp")
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                if any(p.grad is None for p in trainable):
-                    raise RuntimeError("Missing gradient for a trainable segmentation parameter")
-                norm = torch.nn.utils.clip_grad_norm_(trainable, 1.)
-                if not torch.isfinite(norm):
-                    raise RuntimeError("Non-finite training gradients; try --no-amp")
+                logits, loss, retry = _backward_batch(model, trainable, optimizer, scaler, rgb, target,
+                                                      valid, amp, running)
                 if audit and not updates:
                     audit.before_step(rgb)
-                scaler.step(optimizer)
+                if retry:
+                    retries += 1
+                    tqdm.write(f"{head} · эпоха {epoch} · батч {batch_no} · повтор AMP → FP32 успешен")
+                    optimizer.step()
+                else:
+                    scaler.step(optimizer)
+                    scaler.update()
                 if audit and not updates:
                     audit.after_step()
                 updates += 1
-                scaler.update()
                 online.update(logits, target, valid)
                 losses.append(float(loss.detach()))
                 progress.set_postfix(loss=f"{np.mean(losses):.4f}")
@@ -611,7 +647,7 @@ def train(dataset, out, augmentations=None, methods_config=None, source_root=Non
                      "optimizer_loss_aggregation": "mean augmented mini-batch objectives during weight updates",
                      "learning_rate": optimizer.param_groups[0]["lr"],
                      "seconds": time.monotonic() - start, "train_seconds": train_seconds,
-                     "optimizer_updates": updates,
+                     "optimizer_updates": updates, "amp_fp32_retries": retries,
                      "train_evaluated": "train" in reports, "evaluation_seconds": eval_seconds,
                      "train_online": online_report["primary"],
                      "train": reports.get("train", {}).get("primary"), "val": reports["val"]["primary"]}

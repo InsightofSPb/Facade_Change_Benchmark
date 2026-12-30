@@ -117,7 +117,7 @@ class Timing:
             peer = self.rows[self.jobs[name].get("peer", name)]
             estimate = row.get("epoch_seconds", peer.get("epoch_seconds", row.get("probe_epoch_seconds")))
             row["estimated_epoch_seconds"] = estimate
-            left = 0 if row["status"] in {"completed", "deferred"} else row["epochs"] - row["epochs_completed"]
+            left = 0 if row["status"] in {"completed", "deferred", "failed"} else row["epochs"] - row["epochs_completed"]
             row["eta_seconds"] = 0 if not left else None if estimate is None else left * estimate
         remaining = [row["eta_seconds"] for row in self.rows.values()]
         self.data["eta_seconds"] = None if None in remaining else sum(remaining)

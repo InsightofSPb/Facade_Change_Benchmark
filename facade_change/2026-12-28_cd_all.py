@@ -532,7 +532,7 @@ def block_detail(stats):
             f'{stats["bits_per_valid_byte"]:.4f} бит/байт · {stats["valid_bytes"]} байт')
 
 
-def previous_results(cd, count, smoke):
+def previous_results(cd, count, smoke, *, crops=None):
     """Rebuild the cumulative tables from completed, compatible runs only."""
     stages, results = {}, []
     for method in methods(["*"]):
@@ -540,7 +540,7 @@ def previous_results(cd, count, smoke):
         record = cd / folder / "run.json"
         if not record.is_file() or read_json(record).get("status") != "completed":
             continue
-        summary = pair_summary(cd, method, count, smoke, crops=(cd.parents[2] if smoke else cd.parents[1]) / 'crops')
+        summary = pair_summary(cd, method, count, smoke, crops=crops)
         for values in summary["overall_by_split"].values():
             results.extend(values)
         detail = "Из предыдущего запуска"
@@ -855,7 +855,7 @@ def run(root, explicit=None, plan_only=False, smoke_pairs=None, setup_rscd=False
             binding["pair_protocol"] = FULL_PROTOCOL
         write_settings(cd / "2026-12-28-inputs.json", binding)
         pinned = list(names)
-        stages, results = previous_results(cd, len(rows), bool(limit))
+        stages, results = previous_results(cd, len(rows), bool(limit), crops=small / "crops")
         names = [name for name in names if name not in stages]
         history = [s for s in history if not s[0].startswith("history-parts/") or s[0] not in stages]
         if "history" in stages:

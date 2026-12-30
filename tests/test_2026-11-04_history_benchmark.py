@@ -203,6 +203,61 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(read_json(self.root / "full/summary.json")["results"],
                          read_json(self.root / "reuse/summary.json")["results"])
 
+    def test_cd_full_expands_interrupted_subset_without_recomputing_anychange(self):
+        bind = runner.recovery.bind
+
+        def old_version(store, contract, *, enabled):
+            self.assertTrue(enabled)
+            before = {name: row["de0afdd"] for name, row in runner.recovery.reviewed().items()}
+            code = {k: v for k, v in {**contract["code"], **before}.items() if v}
+            contract["environment"]["source_sha256"] = contract["code"] = code
+            return bind(store, contract, enabled=enabled)
+
+        def queue(methods):
+            args = arguments(self.root, methods=methods)
+            suffix = "" if len(methods) == 3 else "-" + runner.digest(methods)[:10]
+            args.out = str(self.root / ("history" + suffix))
+            config = self.root / "configs" / f"2026-12-28-history{suffix}.local.json"
+            config.parent.mkdir(exist_ok=True)
+            write_json(config, {"methods": {k: {} for k in methods}})
+            args.methods_config = str(config)
+            return args
+
+        with data_module.gate.policy():
+            subset = queue(["anychange", "rgb_diff"])
+            FakeScorer.fail_at = 5
+            with mock.patch.object(runner.recovery, "bind", old_version), self.assertRaisesRegex(RuntimeError, "injected"):
+                self.run_quiet(subset, fake=True)
+            old = Path(subset.out)
+            snapshot = {p.name: sha256(p) for p in (old / "units").glob("pair-*.json")}
+            self.assertEqual(len(snapshot), 4)
+            FakeScorer.fail_at = None
+            full = queue(["rgb_diff", "anychange", "ssim"])
+            self.run_quiet(full, fake=True)
+            dest = Path(full.out)
+            pairs = [read_json(p) for p in (dest / "units").glob("pair-*.json")]
+            reused = [p for p in pairs if p.get("reused_from") == str(old)]
+            self.assertEqual(len(reused), len(snapshot))
+            self.assertEqual({p["method"] for p in reused}, {"anychange"})
+            self.assertEqual(snapshot, {p.name: sha256(p) for p in (old / "units").glob("pair-*.json")})
+            full.out = str(self.root / "independent")
+            self.run_quiet(full, fake=True)
+            self.assertEqual(read_json(dest / "summary.json")["results"],
+                             read_json(Path(full.out) / "summary.json")["results"])
+
+    def test_cd_resume_refuses_changed_model_environment_or_scorer(self):
+        known = runner.recovery.reviewed()
+        old = {name: row["de0afdd"] for name, row in known.items() if row["de0afdd"]}
+        live = {name: row["current"] for name, row in known.items()}
+        worker = dict(worker_environment=dict(source_sha256=old, python="3.10"), checkpoint_sha256="first")
+        runtime = dict(source_sha256=live, python="3.10")
+        self.assertTrue(runner.recovery.same_worker(worker, dict(worker, worker_environment=runtime)))
+        self.assertFalse(runner.recovery.same_worker(worker, dict(worker, worker_environment=runtime,
+                                                                  checkpoint_sha256="second")))
+        for change in (dict(python="3.12"), dict(source_sha256={**live, "scorers.py": "changed"}),
+                       dict(source_sha256={**live, "crop_benchmark.py": "unreviewed"})):
+            self.assertFalse(runner.recovery.same_worker(worker, dict(worker, worker_environment={**runtime, **change})))
+
     def test_combine_filtered_history_runs_reuses_each_verified_map(self):
         args = arguments(self.root)
         parts = []

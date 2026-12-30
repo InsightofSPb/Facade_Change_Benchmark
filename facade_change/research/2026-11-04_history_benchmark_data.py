@@ -18,6 +18,7 @@ from ..io import environment, load_rgb, read_json, sha256, write_json
 
 PROTOCOL = "canonical-history-val-calibration-v1"
 gate = importlib.import_module('facade_change.2026-12-29_cd_scope')
+recovery = importlib.import_module("facade_change.2026-12-30_cd_resume")
 SPLITS = ("train", "val", "test")
 Store = importlib.import_module("facade_change.2026-10-14_temporal_experiment").RunStore
 
@@ -188,11 +189,12 @@ def prepare(args):
         import facade_change.annotation_targets as annotation_core
         env = {k: v for k, v in environment().items() if k not in ("git_commit", "git_dirty")}
         env["pycocotools"] = importlib.metadata.version("pycocotools")
-        store.contract(dict(protocol=PROTOCOL, inputs=fp.files, source=sha256(__file__),
+        contract = dict(protocol=PROTOCOL, inputs=fp.files, source=sha256(__file__),
             environment=env, **policy,
             annotation_core=sha256(annotation_core.__file__), categories=categories, groups=groups,
             selection="maximum valid_fraction, then string image_id, then observation_id per track/year",
-            target="selected previous/current observations; annotation differences, not reviewed events"))
+            target="selected previous/current observations; annotation differences, not reviewed events")
+        recovery.bind(store, contract, enabled=gate.parts() == ("train", "val") and not smoke)
         for image_hash, items in progress(sorted(jobs.items()), "Project selected observation masks"):
             image = source["images"].get(image_hash)
             raster_data = None
